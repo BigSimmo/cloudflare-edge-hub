@@ -292,11 +292,11 @@ export interface PatientFilterResult {
 const S1A_PROXIMITY_CHARS = 240;
 const S1A_OBJECT_CHUNK_MAX_CHARS = 65536;
 
-// S1a-calibrated WA Health WebPAS UMRN ([A-Z]\d{7}) and labelled UMRN/MRN/URN (6-8 digits)
-const WEBPAS_UMRN_RE = /\b[A-Z]\d{7}\b/g;
-const LABELLED_UMRN_MRN_RE = /\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#-]?\s*[A-Z]?\d{6,8}\b/gi;
+// S1a-calibrated WA Health WebPAS UMRN ([A-Za-z]\d{7}) and labelled UMRN/MRN/URN (5-10 digits)
+const WEBPAS_UMRN_RE = /\b[A-Z]\d{7}\b/gi;
+const LABELLED_UMRN_MRN_RE = /\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#-]?\s*[A-Z]?\d{5,10}\b/gi;
 const ANY_UMRN_FOR_PROXIMITY_RE =
-  /(?:\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#-]?\s*[A-Z]?\d{6,8}\b|\b[A-Z]\d{7}\b)/g;
+  /(?:\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#-]?\s*[A-Z]?\d{5,10}\b|\b[A-Z]\d{7}\b)/gi;
 
 // Patient name patterns (case-sensitive Title Case after label or SURNAME, Given)
 const PATIENT_NAME_RE =
@@ -315,7 +315,7 @@ const STORE_SEND_SINGLE_PATTERNS: ReadonlyArray<{
 }> = [
   {
     id: "labelled_umrn_mrn",
-    regex: /\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#-]?\s*[A-Z]?\d{6,8}\b/i,
+    regex: /\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#-]?\s*[A-Z]?\d{5,10}\b/i,
   },
   {
     id: "medicare_number",
@@ -380,7 +380,7 @@ export function checkStoreSendPatientData(text: string): PatientFilterResult {
   };
 
   for (const candidate of variants) {
-    // 1. Read-tier superset: WebPAS UMRN ([A-Z]\d{7}) or labelled UMRN/MRN/URN (6-8 digits) + patient name within 240 chars
+    // 1. Read-tier superset: WebPAS UMRN ([A-Za-z]\d{7}) or labelled UMRN/MRN/URN (5-10 digits) + patient name within 240 chars
     if (
       hasProximityMatch(candidate, ANY_UMRN_FOR_PROXIMITY_RE, PATIENT_NAME_RE, S1A_PROXIMITY_CHARS) ||
       hasProximityMatch(candidate, WEBPAS_UMRN_RE, PATIENT_NAME_RE, S1A_PROXIMITY_CHARS) ||
@@ -389,7 +389,7 @@ export function checkStoreSendPatientData(text: string): PatientFilterResult {
       addReason("read_umrn_and_name");
     }
 
-    // 2. Store/send single-identifier patterns (UMRN/MRN/URN 6-8 digits, Medicare, IHI, NDIS, DVA, MHA patient ID)
+    // 2. Store/send single-identifier patterns (UMRN/MRN/URN 5-10 digits, Medicare, IHI, NDIS, DVA, MHA patient ID)
     for (const rule of STORE_SEND_SINGLE_PATTERNS) {
       if (rule.requireContext && !rule.requireContext.test(candidate)) continue;
       if (rule.regex.test(candidate)) {

@@ -17,6 +17,7 @@ import { listBackups } from "./backups";
 import { runReadOnlyOpsQuery } from "./opsDb";
 import { checkWatchers, listWatchers } from "./watchers";
 import { createShareLink, revokeShareLink } from "./shares";
+import { readEstopState } from "./estop";
 
 export function getAiGatewayInfo(env: Env) {
   const accountId = env.CF_ACCOUNT_ID;
@@ -327,11 +328,29 @@ const MCP_TOOLS = [
   },
 ] as const;
 
+const ESTOP_GATED_MCP_TOOLS = new Set([
+  "edge_inbox_enqueue",
+  "edge_workflow_start",
+  "edge_pc_cmd_enqueue",
+  "edge_approval_workflow_start",
+  "edge_share_create",
+]);
+
 function buildWorkflowParams(args: Record<string, unknown>): JobPayload {
   return validateWorkflowPayload(args);
 }
 
 async function executeTool(env: Env, name: string, args: Record<string, unknown>): Promise<unknown> {
+  if (ESTOP_GATED_MCP_TOOLS.has(name)) {
+    const estop = await readEstopState(env);
+    if (estop.stopped || estop.corrupt) {
+      const code = estop.corrupt ? "estop_corrupt_stop" : "estop_active";
+      const detail = estop.corrupt
+        ? "Global ESTOP state is corrupt/unavailable (fail-closed STOP)"
+        : `Global ESTOP is active: ${estop.reason || "Manual emergency stop"}`;
+      throw new Error(`estop_blocked (${code}): ${detail}`);
+    }
+  }
   switch (name) {
     case "edge_status":
       return await getHubState(env).getSummary();

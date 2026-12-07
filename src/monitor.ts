@@ -2,6 +2,7 @@ import type { Env, InboxItem, PcMailCommand, ProbeResult, ProbeTarget } from "./
 import { redactSecrets, resolveSecret, validatePcMailCommand } from "./security";
 import { getHubState } from "./state";
 import { logMonitorHistory } from "./opsDb";
+import { readEstopState } from "./estop";
 
 const PROBE_TIMEOUT_MS = 12000;
 
@@ -431,11 +432,18 @@ export async function runMonitorCycle(
   const paperclipOk = results.find((r) => r.target === "paperclip-hub")?.ok === true;
   const mailMcpOk = results.find((r) => r.target === "mail-mcp")?.ok === true;
   if (options.flushInboxIfHealthy !== false) {
-    if (paperclipOk) {
-      inboxFlush = await flushPaperclipInbox(env);
-    }
-    if (mailMcpOk) {
-      pcCmdFlush = await flushPcMailCommandQueue(env);
+    const estop = await readEstopState(env);
+    if (estop.stopped || estop.corrupt) {
+      console.log(
+        `[estop] Skipping monitor inbox/pc-cmd flush (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
+      );
+    } else {
+      if (paperclipOk) {
+        inboxFlush = await flushPaperclipInbox(env);
+      }
+      if (mailMcpOk) {
+        pcCmdFlush = await flushPcMailCommandQueue(env);
+      }
     }
   }
 

@@ -9,6 +9,7 @@ import {
   getApprovalTelegramChatId,
   getApprovalTelegramToken,
   probeEndpoint,
+  runMonitorCycle,
   sendApprovalTelegramMessage,
   sendTelegramAlert,
 } from "../src/monitor.ts";
@@ -275,6 +276,7 @@ function createFakeEnv(overrides: Partial<Env> = {}) {
     },
     BROWSER: {},
     BACKUPS_KV: {},
+    OAUTH_KV: createMemoryKV(),
     EDGE_HUB_TOKEN: "test-edge-hub-token",
     WEBHOOK_SECRET: "test-webhook-secret",
     TELEGRAM_BOT_TOKEN: "123456:TEST_BOT_TOKEN",
@@ -1829,6 +1831,8 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
 
     // Gated routes return 423 Locked while ESTOP is active
     for (const [path, body] of [
+      ["/api/inbox/enqueue", { title: "Blocked task", body: "Should be 423", target: "inbox" }],
+      ["/api/inbox/flush", {}],
       ["/api/pc-cmd/enqueue", { cmd: "run_catchup" }],
       ["/api/pc-cmd/flush", {}],
       ["/api/workflows/run", { kind: "health-audit" }],
@@ -1879,6 +1883,167 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
     );
     assert.equal(afterRelease.status, 202);
   });
+
+  it("blocks mutating MCP tools (active & corrupt ESTOP) while keeping read-only tools accessible", async () => {
+    const oauthKv = createMemoryKV();
+    const sharesBucket = createMemoryR2();
+    const opsDb = createMemoryD1();
+    const { env, items, createdWorkflows } = createFakeEnv({
+      OAUTH_KV: oauthKv,
+      SHARES_BUCKET: sharesBucket,
+      OPS_DB: opsDb,
+    });
+
+    const callMcp = async (toolName: string, args: Record<string, unknown>) => {
+      const resp = await handleMcp(
+        new Request("https://edge.joshsimpson.me/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer test-edge-hub-token",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 100,
+            method: "tools/call",
+            params: { name: toolName, arguments: args },
+          }),
+        }),
+        env,
+      );
+      assert.equal(resp.status, 200);
+      return (await resp.json()) as { result: { content: Array<{ text: string }>; isError?: boolean } };
+    };
+
+    const mutatingCalls: Array<[string, Record<string, unknown>]> = [
+      ["edge_inbox_enqueue", { title: "Task", body: "Details", target: "inbox" }],
+      ["edge_workflow_start", { kind: "health-audit" }],
+      ["edge_pc_cmd_enqueue", { cmd: "run_catchup", deliverNow: false }],
+      ["edge_approval_workflow_start", { title: "Approve check", actionKind: "noop" }],
+      ["edge_share_create", { filename: "notes.txt", content: "non-clinical note" }],
+    ];
+
+    // 1. Active ESTOP -> all mutating tools return isError=true with estop_blocked (estop_active)
+    const setRes = await setGlobalEstop(env, { reason: "MCP gate test", setBy: "josh:cli", source: "cli" });
+    assert.equal(setRes.ok, true);
+
+    for (const [toolName, args] of mutatingCalls) {
+      const res = await callMcp(toolName, args);
+      assert.equal(res.result.isError, true, `Expected isError=true on ${toolName} under active ESTOP`);
+      assert.match(res.result.content[0].text, /estop_blocked \(estop_active\)/);
+    }
+    assert.equal(items.size, 0);
+    assert.equal(createdWorkflows.length, 0);
+
+    // Read-only MCP tools remain readable while ESTOP is active
+    const statusRes = await callMcp("edge_status", {});
+    assert.notEqual(statusRes.result.isError, true);
+    const listRes = await callMcp("edge_inbox_list", {});
+    assert.notEqual(listRes.result.isError, true);
+
+    // 2. Corrupt ESTOP -> all mutating tools fail-closed with estop_blocked (estop_corrupt_stop)
+    await oauthKv.put(ESTOP_KV_KEY, "{corrupt-estop-json");
+    for (const [toolName, args] of mutatingCalls) {
+      const res = await callMcp(toolName, args);
+      assert.equal(res.result.isError, true, `Expected isError=true on ${toolName} under corrupt ESTOP`);
+      assert.match(res.result.content[0].text, /estop_blocked \(estop_corrupt_stop\)/);
+    }
+
+    // Corrupt ESTOP also returns 423 on POST /api/inbox/enqueue and POST /api/inbox/flush
+    const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+    const authHeaders = { authorization: "Bearer test-edge-hub-token", "content-type": "application/json" };
+    for (const [path, body] of [
+      ["/api/inbox/enqueue", { title: "Blocked", body: "Corrupt estop" }],
+      ["/api/inbox/flush", {}],
+    ] as const) {
+      const resp = await worker.fetch(
+        new Request(`https://edge.joshsimpson.me${path}`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify(body),
+        }),
+        env,
+        ctx,
+      );
+      assert.equal(resp.status, 423, `Expected 423 on ${path} under corrupt ESTOP`);
+      const json = (await resp.json()) as { error: string };
+      assert.equal(json.error, "estop_corrupt_stop");
+    }
+  });
+
+  it("skips Paperclip and PC-mail queue flushes in runMonitorCycle when ESTOP is active or corrupt", async () => {
+    const oauthKv = createMemoryKV();
+    const { env, items } = createFakeEnv({ OAUTH_KV: oauthKv });
+
+    items.set("pcp-1", {
+      id: "pcp-1",
+      created_at: new Date().toISOString(),
+      source: "api",
+      title: "Queued Paperclip item",
+      body: "Should not flush under ESTOP",
+      priority: "normal",
+      target: "paperclip",
+      status: "queued",
+      attempts: 0,
+      last_error: null,
+      delivered_at: null,
+      remote_id: null,
+    });
+    items.set("cmd-1", {
+      id: "cmd-1",
+      created_at: new Date().toISOString(),
+      source: "api",
+      title: "pc-cmd: run_catchup",
+      body: JSON.stringify({ cmd: "run_catchup" }),
+      priority: "high",
+      target: "pc-mail-cmd",
+      status: "queued",
+      attempts: 0,
+      last_error: null,
+      delivered_at: null,
+      remote_id: null,
+    });
+
+    const flushFetchCalls: string[] = [];
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const u = String(input);
+        if (u.includes("/issues") || u.includes("/api/pc-cmd")) {
+          flushFetchCalls.push(u);
+          return new Response(JSON.stringify({ ok: true, id: "should-not-happen" }), { status: 200 });
+        }
+        if (u.includes("/api/health")) {
+          return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+        }
+        if (u.includes("/health/deep")) {
+          return new Response(JSON.stringify({ ok: true, com_ok: true }), { status: 200 });
+        }
+        if (u.includes("/health")) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response("ok", { status: 200 });
+      };
+
+      // 1. Active ESTOP -> skips both flushes even though paperclip-hub and mail-mcp are healthy
+      await setGlobalEstop(env, { reason: "Pause monitor flushes", setBy: "josh:cli", source: "cli" });
+      const activeCycle = await runMonitorCycle(env, { flushInboxIfHealthy: true, notifyOnTransition: false });
+      assert.equal(activeCycle.inboxFlush, null);
+      assert.equal(activeCycle.pcCmdFlush, null);
+      assert.equal(flushFetchCalls.length, 0);
+      assert.equal(items.get("pcp-1")?.status, "queued");
+      assert.equal(items.get("cmd-1")?.status, "queued");
+
+      // 2. Corrupt ESTOP -> also skips both flushes (fail-closed)
+      await oauthKv.put(ESTOP_KV_KEY, "{bad-json");
+      const corruptCycle = await runMonitorCycle(env, { flushInboxIfHealthy: true, notifyOnTransition: false });
+      assert.equal(corruptCycle.inboxFlush, null);
+      assert.equal(corruptCycle.pcCmdFlush, null);
+      assert.equal(flushFetchCalls.length, 0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
 
 describe("Phase A4: S1a-calibrated store_send patient filter & MCP result filter", () => {
@@ -1905,10 +2070,14 @@ describe("Phase A4: S1a-calibrated store_send patient filter & MCP result filter
   it("blocks all synthetic S1a PHI identifiers and co-occurrence rules in strings and split objects", () => {
     const mustBlock: Array<[string, string]> = [
       ["Patient: Jane Citizen | UMRN: A1234567 — please review triage form.", "read_umrn_and_name"],
+      ["Patient: Jane Citizen | ref a1234567 — please review triage form.", "read_umrn_and_name"],
       ["CITIZEN, Jane (A7654321) scheduled for Thursday review.", "read_umrn_and_name"],
       ["Re: John Sample\nWard 4B handover note.\nUMRN A9876543", "read_umrn_and_name"],
       ["Follow up UMRN: A1234567 on Monday.", "labelled_umrn_mrn"],
       ["Hospital MRN #904512 needs discharge coding.", "labelled_umrn_mrn"],
+      ["Clinic UMRN: 54321 follow-up required.", "labelled_umrn_mrn"],
+      ["Clinic MRN #A1234567890 follow-up required.", "labelled_umrn_mrn"],
+      ["Clinic URN 9876543210 follow-up required.", "labelled_umrn_mrn"],
       ["Medicare number: 2950 12345 1 (ref 2)", "medicare_number"],
       ["IHI: 800360 1234 5678 90", "ihi_number"],
       ["NDIS participant number: 430123456", "ndis_id"],
@@ -1927,13 +2096,20 @@ describe("Phase A4: S1a-calibrated store_send patient filter & MCP result filter
       );
     }
 
-    // Split object fields (sibling projection catches WebPAS UMRN + patient name across fields)
+    // Split object fields (sibling projection catches WebPAS UMRN + patient name across fields, including lowercase)
     const splitObjRes = checkObjectStoreSendPatientData({
       subject: "Re: Alex Example",
       body: "Ref B2345678",
     });
     assert.equal(splitObjRes.blocked, true);
     assert.ok(splitObjRes.reasons.includes("read_umrn_and_name"));
+
+    const splitLowerRes = checkObjectStoreSendPatientData({
+      subject: "Re: Alex Example",
+      body: "Ref b2345678",
+    });
+    assert.equal(splitLowerRes.blocked, true);
+    assert.ok(splitLowerRes.reasons.includes("read_umrn_and_name"));
   });
 
   it("filters synthetic PHI out of MCP tool results while passing WA Health SOP results through", async () => {

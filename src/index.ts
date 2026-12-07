@@ -40,6 +40,23 @@ function parseJsonObject(request: Request, maxBytes = 131072): Promise<Record<st
   return parseBoundedJsonObject(request, maxBytes);
 }
 
+async function checkEstopHttpGate(env: Env): Promise<Response | null> {
+  const estop = await readEstopState(env);
+  if (estop.stopped || estop.corrupt) {
+    return jsonResponse(
+      {
+        error: estop.corrupt ? "estop_corrupt_stop" : "estop_active",
+        detail: estop.corrupt
+          ? "Global ESTOP state is corrupt/unavailable (fail-closed STOP)"
+          : `Global ESTOP is active: ${estop.reason || "Manual emergency stop"}`,
+        estop: { stopped: estop.stopped, corrupt: estop.corrupt, effective_expiry: estop.effective_expiry },
+      },
+      423,
+    );
+  }
+  return null;
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -162,6 +179,8 @@ export default {
     }
 
     if (method === "POST" && path === "/api/inbox/enqueue") {
+      const estopBlocked = await checkEstopHttpGate(env);
+      if (estopBlocked) return estopBlocked;
       const body = await parseJsonObject(request);
       if (!body) {
         return jsonResponse({ error: "invalid_request", detail: "Valid JSON object required" }, 400);
@@ -308,6 +327,8 @@ export default {
     }
 
     if (method === "POST" && path === "/api/inbox/flush") {
+      const estopBlocked = await checkEstopHttpGate(env);
+      if (estopBlocked) return estopBlocked;
       const result = await flushPaperclipInbox(env);
       return jsonResponse({ ok: true, ...result });
     }
@@ -561,7 +582,16 @@ export default {
           });
           throw err;
         }),
-        runMonitorCycle(env, { flushInboxIfHealthy: true, notifyOnTransition: true }).catch(async (err) => {
+        (async () => {
+          const estop = await readEstopState(env);
+          const flushInboxIfHealthy = !(estop.stopped || estop.corrupt);
+          if (!flushInboxIfHealthy) {
+            console.log(
+              `[estop] Scheduled monitor cycle running with flush disabled (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
+            );
+          }
+          await runMonitorCycle(env, { flushInboxIfHealthy, notifyOnTransition: true });
+        })().catch(async (err) => {
           await reportWorkerCrash(env, "josh-edge-hub", err, {
             path: "scheduled",
             status: 500,
