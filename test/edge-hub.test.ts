@@ -2110,6 +2110,34 @@ describe("Phase A4: S1a-calibrated store_send patient filter & MCP result filter
     });
     assert.equal(splitLowerRes.blocked, true);
     assert.ok(splitLowerRes.reasons.includes("read_umrn_and_name"));
+
+    // Codex P1 #2: single-field object clinical labels and nested split fields
+    const singleFieldUmrn = checkObjectStoreSendPatientData({ umrn: "A1234567" });
+    assert.equal(singleFieldUmrn.blocked, true);
+    assert.ok(singleFieldUmrn.reasons.includes("labelled_umrn_mrn"));
+
+    const nestedSingleFieldUmrn = checkObjectStoreSendPatientData({ content: { umrn: "A1234567" } });
+    assert.equal(nestedSingleFieldUmrn.blocked, true);
+    assert.ok(nestedSingleFieldUmrn.reasons.includes("labelled_umrn_mrn"));
+
+    const nestedSplitNameDob = checkObjectStoreSendPatientData({
+      patient: { name: "Jane Citizen" },
+      meta: { dob: "01/02/1980" },
+    });
+    assert.equal(nestedSplitNameDob.blocked, true);
+    assert.ok(nestedSplitNameDob.reasons.includes("name_plus_dob"));
+
+    const nestedSplitNameUmrn = checkObjectStoreSendPatientData({
+      patient: { name: "Jane Citizen" },
+      ref: { umrn: "A1234567" },
+    });
+    assert.equal(nestedSplitNameUmrn.blocked, true);
+    assert.ok(nestedSplitNameUmrn.reasons.includes("read_umrn_and_name"));
+    assert.ok(nestedSplitNameUmrn.reasons.includes("labelled_umrn_mrn"));
+
+    const allowedSingleFieldSop = checkObjectStoreSendPatientData({ title: "WA Health Handover SOP" });
+    assert.equal(allowedSingleFieldSop.blocked, false);
+    assert.deepEqual(allowedSingleFieldSop.reasons, []);
   });
 
   it("filters synthetic PHI out of MCP tool results while passing WA Health SOP results through", async () => {

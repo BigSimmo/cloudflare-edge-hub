@@ -291,6 +291,7 @@ export interface PatientFilterResult {
 
 const S1A_PROXIMITY_CHARS = 240;
 const S1A_OBJECT_CHUNK_MAX_CHARS = 65536;
+const S1A_OBJECT_CHUNK_OVERLAP_CHARS = 512;
 
 // S1a-calibrated WA Health WebPAS UMRN ([A-Za-z]\d{7}) and labelled UMRN/MRN/URN (5-10 digits)
 const WEBPAS_UMRN_RE = /\b[A-Z]\d{7}\b/gi;
@@ -415,21 +416,61 @@ export function checkStoreSendPatientData(text: string): PatientFilterResult {
 }
 
 /**
- * Walks all string leaves and evaluates bounded sibling-field projections so split fields
- * (e.g. `{ subject: "Re: Alex Example", body: "Ref B2345678" }`) cannot evade co-occurrence rules.
+ * Walks all string leaves (preserving object key labels for single-field and nested split fields)
+ * and evaluates bounded sibling-field and cross-leaf projections so neither single-field clinical
+ * labels (e.g. `{ umrn: "A1234567" }`, `{ content: { umrn: "A1234567" } }`) nor split fields
+ * (e.g. `{ patient: { name: "Jane Citizen" }, meta: { dob: "01/02/1980" } }`) can evade rules.
  */
 export function checkObjectStoreSendPatientData(value: unknown): PatientFilterResult {
+  if (typeof value === "string") {
+    return checkStoreSendPatientData(value);
+  }
+
   const reasons = new Set<string>();
   const leaves: string[] = [];
+  const siblingGroups: string[][] = [];
   const visited = new Set<unknown>();
 
-  const walk = (node: unknown, depth: number) => {
+  const addReasons = (res: PatientFilterResult) => {
+    for (const r of res.reasons) reasons.add(r);
+  };
+
+  const evalChunks = (parts: string[]) => {
+    let chunk = "";
+    for (const part of parts) {
+      const seg = chunk ? ` | ${part}` : part;
+      if (chunk.length + seg.length > S1A_OBJECT_CHUNK_MAX_CHARS && chunk) {
+        addReasons(checkStoreSendPatientData(chunk));
+        const tail = chunk.slice(Math.max(0, chunk.length - S1A_OBJECT_CHUNK_OVERLAP_CHARS));
+        chunk = `${tail} | ${part}`;
+      } else {
+        chunk += seg;
+      }
+      while (chunk.length > S1A_OBJECT_CHUNK_MAX_CHARS) {
+        addReasons(checkStoreSendPatientData(chunk.slice(0, S1A_OBJECT_CHUNK_MAX_CHARS)));
+        chunk = chunk.slice(S1A_OBJECT_CHUNK_MAX_CHARS - S1A_OBJECT_CHUNK_OVERLAP_CHARS);
+      }
+    }
+    if (chunk) {
+      addReasons(checkStoreSendPatientData(chunk));
+    }
+  };
+
+  const project = (val: string, keyLabel?: string): string => {
+    if (keyLabel) {
+      const normKey = keyLabel.replace(/_+/g, " ").trim();
+      if (normKey) return `${normKey}: ${val}`;
+    }
+    return val;
+  };
+
+  const walk = (node: unknown, depth: number, keyLabel?: string) => {
     if (depth > 20 || node === null || node === undefined) return;
     if (typeof node === "string") {
       if (node.length > 0) {
-        leaves.push(node);
-        const res = checkStoreSendPatientData(node);
-        for (const r of res.reasons) reasons.add(r);
+        const projected = project(node, keyLabel);
+        leaves.push(projected);
+        addReasons(checkStoreSendPatientData(projected));
       }
       return;
     }
@@ -438,7 +479,18 @@ export function checkObjectStoreSendPatientData(value: unknown): PatientFilterRe
     visited.add(node);
 
     if (Array.isArray(node)) {
-      for (const item of node) walk(item, depth + 1);
+      const sibs: string[] = [];
+      for (const item of node) {
+        if (typeof item === "string" && item.length > 0) {
+          const projected = project(item, keyLabel);
+          sibs.push(projected);
+          leaves.push(projected);
+          addReasons(checkStoreSendPatientData(projected));
+        } else {
+          walk(item, depth + 1, Array.isArray(item) ? keyLabel : undefined);
+        }
+      }
+      if (sibs.length > 1) siblingGroups.push(sibs);
       return;
     }
 
@@ -446,51 +498,26 @@ export function checkObjectStoreSendPatientData(value: unknown): PatientFilterRe
     const siblingStrings: string[] = [];
     for (const [k, v] of Object.entries(obj)) {
       if (typeof v === "string" && v.length > 0) {
-        siblingStrings.push(`${k}: ${v}`);
+        const projected = project(v, k);
+        siblingStrings.push(projected);
+        leaves.push(projected);
+        addReasons(checkStoreSendPatientData(projected));
+      } else {
+        walk(v, depth + 1, Array.isArray(v) ? k : undefined);
       }
-      walk(v, depth + 1);
     }
     if (siblingStrings.length > 1) {
-      let chunk = "";
-      for (const seg of siblingStrings) {
-        const next = chunk ? `${chunk} | ${seg}` : seg;
-        if (next.length > S1A_OBJECT_CHUNK_MAX_CHARS) {
-          if (chunk) {
-            const res = checkStoreSendPatientData(chunk);
-            for (const r of res.reasons) reasons.add(r);
-          }
-          chunk = seg.slice(0, S1A_OBJECT_CHUNK_MAX_CHARS);
-        } else {
-          chunk = next;
-        }
-      }
-      if (chunk) {
-        const res = checkStoreSendPatientData(chunk);
-        for (const r of res.reasons) reasons.add(r);
-      }
+      siblingGroups.push(siblingStrings);
     }
   };
 
   walk(value, 0);
 
+  for (const group of siblingGroups) {
+    evalChunks(group);
+  }
   if (leaves.length > 1) {
-    let chunk = "";
-    for (const leaf of leaves) {
-      const next = chunk ? `${chunk} | ${leaf}` : leaf;
-      if (next.length > S1A_OBJECT_CHUNK_MAX_CHARS) {
-        if (chunk) {
-          const res = checkStoreSendPatientData(chunk);
-          for (const r of res.reasons) reasons.add(r);
-        }
-        chunk = leaf.slice(0, S1A_OBJECT_CHUNK_MAX_CHARS);
-      } else {
-        chunk = next;
-      }
-    }
-    if (chunk) {
-      const res = checkStoreSendPatientData(chunk);
-      for (const r of res.reasons) reasons.add(r);
-    }
+    evalChunks(leaves);
   }
 
   const reasonList = Array.from(reasons);
