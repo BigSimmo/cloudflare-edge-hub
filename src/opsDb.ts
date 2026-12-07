@@ -1,0 +1,208 @@
+import type { Env, ProbeResult } from "./types";
+import { matchesClinicalPolicy, redactSecrets } from "./security";
+
+export const PUBLIC_WATCHER_SEEDS: ReadonlyArray<{ id: string; name: string; url: string }> = [
+  {
+    id: "tga-safety-alerts",
+    name: "TGA Safety Alerts",
+    url: "https://www.tga.gov.au/news/safety-alerts",
+  },
+  {
+    id: "ranzcp-guidelines",
+    name: "RANZCP Clinical Guidelines",
+    url: "https://www.ranzcp.org/clinical-guidelines-publications/clinical-guidelines-publications-library",
+  },
+  {
+    id: "wa-mha-2014",
+    name: "WA Mental Health Act 2014 (MHC Public)",
+    url: "https://www.mhc.wa.gov.au/about-us/legislation/mental-health-act-2014",
+  },
+];
+
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS monitor_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    checked_at TEXT NOT NULL,
+    target TEXT NOT NULL,
+    url TEXT NOT NULL,
+    ok INTEGER NOT NULL,
+    code INTEGER NOT NULL,
+    latency_ms INTEGER NOT NULL,
+    error TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_monitor_history_time ON monitor_history (checked_at DESC, target)`,
+  `CREATE TABLE IF NOT EXISTS webhook_audit (
+    id TEXT PRIMARY KEY,
+    received_at TEXT NOT NULL,
+    source TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    accepted INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    triage_urgency TEXT,
+    triage_summary TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_webhook_audit_time ON webhook_audit (received_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS watcher_snapshots (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL UNIQUE,
+    last_checked_at TEXT,
+    last_changed_at TEXT,
+    content_sha256 TEXT,
+    last_status INTEGER,
+    last_error TEXT,
+    snippet TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS share_links (
+    token TEXT PRIMARY KEY,
+    r2_key TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT,
+    downloads INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_share_links_expires ON share_links (expires_at)`,
+];
+
+let schemaReadyDb: D1Database | null = null;
+
+/**
+ * Ensures the josh-edge-ops D1 tables and default public guideline watchers exist.
+ */
+export async function ensureOpsSchema(env: Env): Promise<D1Database | null> {
+  const db = env.OPS_DB;
+  if (!db) return null;
+  if (schemaReadyDb === db) return db;
+
+  const stmts = [
+    ...SCHEMA_STATEMENTS.map((sql) => db.prepare(sql)),
+    ...PUBLIC_WATCHER_SEEDS.map((seed) =>
+      db
+        .prepare("INSERT OR IGNORE INTO watcher_snapshots (id, name, url) VALUES (?, ?, ?)")
+        .bind(seed.id, seed.name, seed.url),
+    ),
+  ];
+  await db.batch(stmts);
+  schemaReadyDb = db;
+  return db;
+}
+
+export async function logMonitorHistory(env: Env, results: ProbeResult[]): Promise<void> {
+  if (!results.length) return;
+  try {
+    const db = await ensureOpsSchema(env);
+    if (!db) return;
+    const now = new Date().toISOString();
+    const stmts = results.map((r) =>
+      db
+        .prepare(
+          `INSERT INTO monitor_history (checked_at, target, url, ok, code, latency_ms, error)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          now,
+          r.target.slice(0, 80),
+          r.url.slice(0, 300),
+          r.ok ? 1 : 0,
+          r.code,
+          r.latencyMs,
+          r.error ? redactSecrets(r.error).slice(0, 240) : null,
+        ),
+    );
+    await db.batch(stmts);
+  } catch {
+    // Non-fatal D1 logging failure must never break monitor probes.
+  }
+}
+
+export async function logWebhookAudit(
+  env: Env,
+  entry: {
+    id: string;
+    received_at: string;
+    source: string;
+    event_type: string;
+    accepted: number;
+    reason: string;
+    triage_urgency?: string | null;
+    triage_summary?: string | null;
+  },
+): Promise<void> {
+  try {
+    const db = await ensureOpsSchema(env);
+    if (!db) return;
+    const rawSummary = entry.triage_summary ? redactSecrets(entry.triage_summary).slice(0, 240) : null;
+    const safeSummary =
+      rawSummary && matchesClinicalPolicy(rawSummary) ? "[REDACTED_CLINICAL_POLICY]" : rawSummary;
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO webhook_audit
+         (id, received_at, source, event_type, accepted, reason, triage_urgency, triage_summary)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        entry.id.slice(0, 120),
+        entry.received_at,
+        entry.source.slice(0, 64),
+        entry.event_type.slice(0, 100),
+        entry.accepted,
+        entry.reason.slice(0, 80),
+        entry.triage_urgency ? entry.triage_urgency.slice(0, 32) : null,
+        safeSummary,
+      )
+      .run();
+  } catch {
+    // Non-fatal D1 audit logging failure must never break webhook handling.
+  }
+}
+
+const FORBIDDEN_SQL_KEYWORDS =
+  /\b(insert|update|delete|drop|alter|create|replace|attach|detach|pragma|vacuum|reindex|trigger|transaction|begin|commit|rollback|into|sqlite_master|sqlite_schema|sqlite_temp_master)\b/i;
+
+export function validateReadOnlySelectSql(rawSql: string, requestedLimit?: number): {
+  sql: string;
+  limit: number;
+} {
+  const trimmed = (rawSql || "").trim().replace(/;+\s*$/, "");
+  if (!trimmed) {
+    throw new Error("SQL query must be non-empty");
+  }
+  if (trimmed.length > 2000) {
+    throw new Error("SQL query exceeds 2000 character limit");
+  }
+  if (trimmed.includes(";") || trimmed.includes("--") || trimmed.includes("/*") || trimmed.includes("*/")) {
+    throw new Error("Multiple statements and SQL comments are not permitted");
+  }
+  if (!/^select\b/i.test(trimmed)) {
+    throw new Error("Only read-only SELECT queries are permitted");
+  }
+  if (FORBIDDEN_SQL_KEYWORDS.test(trimmed)) {
+    throw new Error("Write, DDL, PRAGMA, and system-table keywords are not permitted");
+  }
+  const limit =
+    typeof requestedLimit === "number" && Number.isFinite(requestedLimit)
+      ? Math.max(1, Math.min(50, Math.floor(requestedLimit)))
+      : 50;
+  return {
+    sql: `SELECT * FROM (${trimmed}) LIMIT ?`,
+    limit,
+  };
+}
+
+export async function runReadOnlyOpsQuery(
+  env: Env,
+  rawSql: string,
+  requestedLimit?: number,
+): Promise<{ ok: true; count: number; limit: number; rows: Record<string, unknown>[] }> {
+  const { sql, limit } = validateReadOnlySelectSql(rawSql, requestedLimit);
+  const db = await ensureOpsSchema(env);
+  if (!db) {
+    throw new Error("OPS_DB binding is not configured");
+  }
+  const res = await db.prepare(sql).bind(limit).all<Record<string, unknown>>();
+  const rows = Array.isArray(res.results) ? res.results : [];
+  return { ok: true, count: rows.length, limit, rows };
+}

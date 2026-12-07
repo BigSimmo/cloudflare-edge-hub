@@ -1,0 +1,91 @@
+import { defineConfig, bindings, exports, triggers } from "cf/config";
+import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
+
+export default defineConfig({
+  accountId: "3595a7fd319d3f70688957006273406a",
+  worker: {
+    name: "josh-edge-hub",
+    compatibilityDate: "2026-11-28",
+    entrypoint,
+    domains: ["edge.joshsimpson.me"],
+    workersDev: true,
+    observability: { enabled: true },
+    env: {
+      HUB_STATE: bindings.durableObject({ worker: "josh-edge-hub", exportName: "EdgeHubState" }),
+      EDGE_WORKFLOW: {
+        type: "unsafe:workflow",
+        workflow_name: "josh-edge-jobs",
+        class_name: "EdgeJobWorkflow",
+        script_name: "josh-edge-hub",
+      },
+      INTAKE_QUEUE: bindings.queue({ name: "josh-edge-intake" }),
+      BROWSER: bindings.browser(),
+      BACKUPS_KV: bindings.kv({ id: "749c2487cf364babb15069977f504d61" }),
+      OAUTH_KV: bindings.kv({ id: "5c0e5353165a47fcb3e84cc77a621e00" }),
+      BACKUPS_R2: bindings.r2({ name: "josh-edge-backups" }),
+      OPS_DB: bindings.d1({ id: "fc69c9a3-d747-49cc-a134-f20b766b6829" }),
+      AI: bindings.ai(),
+      PUBLIC_RAG_SEARCH: bindings.aiSearch({ name: "josh-public-rag" }),
+      PAPERCLIP_SERVICE: bindings.worker({ worker: "paperclip-hub" }),
+      CROSSWALK_SERVICE: bindings.worker({ worker: "openclaw-crosswalk-relay" }),
+      TAIL_MONITOR: bindings.worker({ worker: "josh-tail-monitor" }),
+      EDGE_HUB_TOKEN: bindings.secret(),
+      WEBHOOK_SECRET: bindings.secret(),
+      TELEGRAM_BOT_TOKEN: bindings.secret(),
+      PAPERCLIP_API_KEY: bindings.secret(),
+      PAPERCLIP_COMPANY_ID: bindings.secret(),
+      CF_ACCESS_CLIENT_ID: bindings.secret(),
+      CF_ACCESS_CLIENT_SECRET: bindings.secret(),
+      MAIL_MCP_TOKEN: bindings.secret(),
+      SS_EDGE_HUB_TOKEN: bindings.secretsStoreSecret({
+        storeId: "9b61e2a4c79046099a180290bca6dfcb",
+        secretName: "EDGE_HUB_TOKEN",
+      }),
+      SS_WEBHOOK_SECRET: bindings.secretsStoreSecret({
+        storeId: "9b61e2a4c79046099a180290bca6dfcb",
+        secretName: "WEBHOOK_SECRET",
+      }),
+      SS_TELEGRAM_BOT_TOKEN: bindings.secretsStoreSecret({
+        storeId: "9b61e2a4c79046099a180290bca6dfcb",
+        secretName: "TELEGRAM_BOT_TOKEN",
+      }),
+      SS_TELEGRAM_APPROVAL_BOT_TOKEN: bindings.secretsStoreSecret({
+        storeId: "9b61e2a4c79046099a180290bca6dfcb",
+        secretName: "TELEGRAM_BOT_EDGE_APPROVALS",
+      }),
+      SS_PAPERCLIP_API_KEY: bindings.secretsStoreSecret({
+        storeId: "9b61e2a4c79046099a180290bca6dfcb",
+        secretName: "PAPERCLIP_API_KEY",
+      }),
+      SS_CF_ACCESS_CLIENT_ID: bindings.secretsStoreSecret({
+        storeId: "9b61e2a4c79046099a180290bca6dfcb",
+        secretName: "CF_ACCESS_EDGE_HUB_MONITOR_CLIENT_ID",
+      }),
+      SS_CF_ACCESS_CLIENT_SECRET: bindings.secretsStoreSecret({
+        storeId: "9b61e2a4c79046099a180290bca6dfcb",
+        secretName: "CF_ACCESS_EDGE_HUB_MONITOR_CLIENT_SECRET",
+      }),
+      TELEGRAM_CHAT_ID: bindings.text("-1003978991425"),
+      TELEGRAM_APPROVAL_CHAT_ID: bindings.text("7094862245"),
+      PAPERCLIP_PUBLIC_URL: bindings.text("https://paperclip-hub.joshsimpson.workers.dev"),
+      OPENCLAW_PUBLIC_URL: bindings.text("https://joshsimpson.me"),
+      CROSSWALK_RELAY_URL: bindings.text("https://openclaw-crosswalk-relay.joshsimpson.workers.dev"),
+      MAIL_MCP_URL: bindings.text("https://mail-mcp.joshsimpson.me"),
+      CLINICAL_RAG_URL: bindings.text("https://clinical-rag.joshsimpson.me"),
+      ZOTERO_MCP_URL: bindings.text("https://zotero-mcp.joshsimpson.me"),
+      ACCESS_TEAM_DOMAIN: bindings.text("young-star-3948.cloudflareaccess.com"),
+      ACCESS_AUD: bindings.text("233da966180a3cab3fd16249cc5e9be9e02a86d842303828979e9def6c9a16e8"),
+      AI_GATEWAY_ID: bindings.text("josh-ai-gateway"),
+      CF_ACCOUNT_ID: bindings.text("3595a7fd319d3f70688957006273406a"),
+    },
+    exports: {
+      EdgeHubState: exports.durableObject({ storage: "sqlite" }),
+      EdgeJobWorkflow: exports.workflow({ name: "josh-edge-jobs", limits: { steps: 50 } }),
+    },
+    triggers: [
+      triggers.scheduled({ schedule: "*/5 * * * *" }),
+      triggers.scheduled({ schedule: "0 1 * * *" }),
+      triggers.queue({ name: "josh-edge-intake", maxBatchSize: 10, maxBatchTimeout: 5, maxRetries: 3 }),
+    ],
+  },
+});

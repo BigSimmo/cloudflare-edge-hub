@@ -1,0 +1,531 @@
+import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
+import {
+  PayloadTooLargeError,
+  assertSafePublicUrl,
+  jsonResponse,
+  matchesClinicalPolicy,
+  parseBoundedJsonObject,
+  redactSecrets,
+  reportWorkerCrash,
+  requireResolvedBearerAuth,
+  safeDecodeUriSegment,
+  validatePcMailCommand,
+  validateWorkflowPayload,
+} from "./security";
+import { EdgeHubState, getHubState } from "./state";
+import { runBrowserAction, type BrowserQuickAction } from "./browser";
+import {
+  deliverItemToPaperclip,
+  deliverPcMailCommand,
+  flushPaperclipInbox,
+  flushPcMailCommandQueue,
+  runMonitorCycle,
+} from "./monitor";
+import { handleWebhook } from "./webhooks";
+import { getAiGatewayInfo, handleMcp } from "./mcp";
+import { EdgeJobWorkflow } from "./workflow";
+import { handleDashboardRoute } from "./dashboard";
+import { getEncryptedBackup, listBackups, putEncryptedBackup } from "./backups";
+import { handleIncomingEmail, ingestStructuredEmail } from "./email";
+import { handleVoiceNote } from "./voice";
+import { checkWatchers, listWatchers } from "./watchers";
+import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
+
+export { EdgeHubState, EdgeJobWorkflow };
+
+const VALID_PRIORITIES = new Set(["low", "normal", "high", "critical"]);
+
+function parseJsonObject(request: Request, maxBytes = 131072): Promise<Record<string, unknown> | null> {
+  return parseBoundedJsonObject(request, maxBytes);
+}
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const method = request.method;
+    try {
+
+    if (method === "GET" && path === "/health") {
+      return jsonResponse({ ok: true, service: "josh-edge-hub" });
+    }
+
+    const sharePublicMatch = /^\/s\/([^/]+)$/.exec(path);
+    if (sharePublicMatch && method === "GET") {
+      const token = safeDecodeUriSegment(sharePublicMatch[1]);
+      if (!token) return jsonResponse({ error: "not_found" }, 404);
+      return await servePublicShare(env, token);
+    }
+
+    const webhookMatch = /^\/webhooks\/([^/]+)$/.exec(path);
+    if (webhookMatch && method === "POST") {
+      const source = safeDecodeUriSegment(webhookMatch[1]);
+      if (!source) return jsonResponse({ error: "invalid_source" }, 400);
+      return await handleWebhook(request, env, source);
+    }
+
+    if (method === "GET" && path === "/" && (request.headers.get("accept") || "").includes("text/html")) {
+      return Response.redirect(new URL("/dashboard", url).toString(), 302);
+    }
+
+    if (path === "/dashboard" || path === "/dashboard/" || path.startsWith("/dashboard-api/")) {
+      return await handleDashboardRoute(request, env, url);
+    }
+
+    const authError = await requireResolvedBearerAuth(request, env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN);
+    if (authError) return authError;
+
+    if (path === "/mcp") {
+      return await handleMcp(request, env);
+    }
+
+    if (method === "POST" && path === "/api/test-tail-error") {
+      throw new Error("Synthetic tail-monitor verification error (POST /api/test-tail-error)");
+    }
+
+    if (method === "GET" && path === "/api/status") {
+      return jsonResponse({ ok: true, ...(await getHubState(env).getSummary()) });
+    }
+
+    if (method === "POST" && path === "/api/monitor/check") {
+      const result = await runMonitorCycle(env, { flushInboxIfHealthy: false, notifyOnTransition: false });
+      return jsonResponse({ ok: true, ...result });
+    }
+
+    const browserMatch = /^\/api\/browser\/(markdown|content|screenshot|pdf|links)$/.exec(path);
+    if (browserMatch && method === "POST") {
+      const body = await parseJsonObject(request);
+      if (!body || typeof body.url !== "string" || !body.url.trim()) {
+        return jsonResponse({ error: "invalid_request", detail: "JSON body with non-empty url is required" }, 400);
+      }
+      const { url: rawUrl, ...options } = body;
+      try {
+        assertSafePublicUrl(rawUrl as string);
+      } catch (err) {
+        return jsonResponse(
+          { error: "invalid_url", detail: err instanceof Error ? err.message : "Invalid URL" },
+          400,
+        );
+      }
+      return await runBrowserAction(env, browserMatch[1] as BrowserQuickAction, rawUrl as string, options);
+    }
+
+    if (method === "GET" && path === "/api/inbox") {
+      const status = url.searchParams.get("status") || undefined;
+      const limitRaw = url.searchParams.get("limit");
+      const parsedLimit = limitRaw ? Number(limitRaw) : undefined;
+      const limit = parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : undefined;
+      const items = await getHubState(env).listItems(status, limit);
+      return jsonResponse({ ok: true, items });
+    }
+
+    if (method === "POST" && path === "/api/inbox/enqueue") {
+      const body = await parseJsonObject(request);
+      if (!body) {
+        return jsonResponse({ error: "invalid_request", detail: "Valid JSON object required" }, 400);
+      }
+      const title = typeof body.title === "string" ? body.title.trim() : "";
+      const itemBody = typeof body.body === "string" ? body.body.trim() : "";
+      if (!title || !itemBody) {
+        return jsonResponse({ error: "invalid_request", detail: "title and body are required" }, 400);
+      }
+
+      if (
+        body.target !== undefined &&
+        body.target !== null &&
+        body.target !== "inbox" &&
+        body.target !== "paperclip" &&
+        body.target !== "pc-mail-cmd"
+      ) {
+        return jsonResponse({ error: "invalid_request", detail: "target must be 'inbox', 'paperclip', or 'pc-mail-cmd'" }, 400);
+      }
+      if (
+        body.priority !== undefined &&
+        body.priority !== null &&
+        (typeof body.priority !== "string" || !VALID_PRIORITIES.has(body.priority))
+      ) {
+        return jsonResponse(
+          { error: "invalid_request", detail: "priority must be one of: low, normal, high, critical" },
+          400,
+        );
+      }
+
+      const id = typeof body.id === "string" && body.id.trim() ? body.id.trim() : crypto.randomUUID();
+      const source = typeof body.source === "string" && body.source.trim() ? body.source.trim() : "api";
+      const priority =
+        typeof body.priority === "string" ? (body.priority as IntakeMessage["priority"]) : "normal";
+      const target: IntakeMessage["target"] =
+        body.target === "paperclip" || body.target === "pc-mail-cmd" ? body.target : "inbox";
+
+      let normalizedTitle = title;
+      let normalizedBody = itemBody;
+      if (target === "pc-mail-cmd") {
+        if (matchesClinicalPolicy(`${title}\n${itemBody}`)) {
+          return jsonResponse({ error: "blocked_clinical_policy", detail: "Blocked by WA Health / clinical privacy policy" }, 400);
+        }
+        try {
+          const parsedCmd = JSON.parse(itemBody);
+          const validated = validatePcMailCommand(parsedCmd);
+          normalizedBody = JSON.stringify(validated);
+          normalizedTitle = `pc-cmd: ${validated.cmd}${validated.ref ? ` ${validated.ref}` : ""}`;
+        } catch (err) {
+          return jsonResponse(
+            { error: "invalid_pc_cmd", detail: err instanceof Error ? err.message : "Invalid pc-mail-cmd" },
+            400,
+          );
+        }
+      }
+
+      const item = await getHubState(env).enqueueItem({
+        id,
+        source,
+        title: normalizedTitle,
+        body: normalizedBody,
+        priority,
+        target,
+      });
+
+      if (body.deliverAsync === true) {
+        const message: IntakeMessage = {
+          id: item.id,
+          source: item.source,
+          title: item.title,
+          body: item.body,
+          priority,
+          target,
+        };
+        await env.INTAKE_QUEUE.send(message);
+      }
+
+      return jsonResponse({ ok: true, queued: true, item }, 202);
+    }
+
+    if (method === "POST" && path === "/api/pc-cmd/enqueue") {
+      const body = await parseJsonObject(request);
+      if (!body) {
+        return jsonResponse({ error: "invalid_request", detail: "Valid JSON object required" }, 400);
+      }
+      const cmdInput: Record<string, unknown> = { cmd: body.cmd };
+      if (body.ref !== undefined) cmdInput.ref = body.ref;
+      if (body.when !== undefined) cmdInput.when = body.when;
+      let command;
+      try {
+        command = validatePcMailCommand(cmdInput);
+      } catch (err) {
+        return jsonResponse(
+          { error: "invalid_pc_cmd", detail: err instanceof Error ? err.message : "Invalid pc-mail-cmd" },
+          400,
+        );
+      }
+      const item = await getHubState(env).enqueueItem({
+        id: typeof body.id === "string" && body.id.trim() ? body.id.trim() : crypto.randomUUID(),
+        source: typeof body.source === "string" && body.source.trim() ? body.source.trim() : "api",
+        title: `pc-cmd: ${command.cmd}${command.ref ? ` ${command.ref}` : ""}`,
+        body: JSON.stringify(command),
+        priority: "high",
+        target: "pc-mail-cmd",
+      });
+      const flush = body.deliverNow === false ? null : await flushPcMailCommandQueue(env);
+      let workflow: { id: string; status: unknown } | null = null;
+      if (body.startWorkflow === true && (!flush || flush.failed > 0)) {
+        const inst = await env.EDGE_WORKFLOW.create({ params: { kind: "pc-cmd-deliver", maxAttempts: 3 } });
+        workflow = { id: inst.id, status: await inst.status() };
+      }
+      return jsonResponse({ ok: true, queued: true, item, command, flush, workflow }, 202);
+    }
+
+    if (method === "POST" && path === "/api/pc-cmd/flush") {
+      const result = await flushPcMailCommandQueue(env);
+      return jsonResponse({ ok: true, ...result });
+    }
+
+    if (method === "POST" && path === "/api/inbox/flush") {
+      const result = await flushPaperclipInbox(env);
+      return jsonResponse({ ok: true, ...result });
+    }
+
+    const ackMatch = /^\/api\/inbox\/([^/]+)\/ack$/.exec(path);
+    if (ackMatch && method === "POST") {
+      const id = safeDecodeUriSegment(ackMatch[1]);
+      if (!id) return jsonResponse({ error: "invalid_id" }, 400);
+      return jsonResponse({ ok: await getHubState(env).ackItem(id), id });
+    }
+
+    if (method === "POST" && path === "/api/workflows/run") {
+      const body = await parseJsonObject(request);
+      if (!body) {
+        return jsonResponse({ error: "invalid_request", detail: "Valid JSON object required" }, 400);
+      }
+      let payload: JobPayload;
+      try {
+        payload = validateWorkflowPayload(body);
+      } catch (err) {
+        return jsonResponse(
+          { error: "invalid_workflow_payload", detail: err instanceof Error ? err.message : "Invalid payload" },
+          400,
+        );
+      }
+      const inst = await env.EDGE_WORKFLOW.create({ id: crypto.randomUUID(), params: payload });
+      return jsonResponse({ ok: true, id: inst.id, status: await inst.status() }, 202);
+    }
+
+    const workflowMatch = /^\/api\/workflows\/([^/]+)$/.exec(path);
+    if (workflowMatch && method === "GET") {
+      const id = safeDecodeUriSegment(workflowMatch[1]);
+      if (!id) return jsonResponse({ error: "invalid_id" }, 400);
+      try {
+        const inst = await env.EDGE_WORKFLOW.get(id);
+        return jsonResponse({ ok: true, id, ...(await inst.status()) });
+      } catch (err) {
+        const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 240);
+        return jsonResponse({ error: "workflow_not_found", id, detail }, 404);
+      }
+    }
+
+    if (method === "GET" && path === "/api/webhooks/recent") {
+      const events = await getHubState(env).getRecentWebhooks(25);
+      return jsonResponse({ ok: true, events });
+    }
+
+    if (method === "GET" && path === "/api/ai-gateway") {
+      return jsonResponse({ ok: true, ...getAiGatewayInfo(env) });
+    }
+
+    if (method === "GET" && path === "/api/backups") {
+      const limitRaw = url.searchParams.get("limit");
+      const parsedLimit = limitRaw ? Number(limitRaw) : undefined;
+      const limit = parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : undefined;
+      const backups = await listBackups(env, limit);
+      return jsonResponse({ ok: true, backups });
+    }
+
+    if (method === "PUT" && path === "/api/backups") {
+      const body = await parseJsonObject(request, 2_850_000);
+      if (!body) {
+        return jsonResponse({ error: "invalid_request", detail: "Valid JSON object required" }, 400);
+      }
+      try {
+        const meta = await putEncryptedBackup(env, body as unknown as BackupUploadRequest);
+        return jsonResponse({ ok: true, backup: meta }, 201);
+      } catch (err) {
+        const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 240);
+        const status = /exceeds/i.test(detail) ? 413 : 400;
+        return jsonResponse({ error: status === 413 ? "payload_too_large" : "invalid_backup", detail }, status);
+      }
+    }
+
+    const backupMatch = /^\/api\/backups\/([^/]+)$/.exec(path);
+    if (backupMatch && method === "GET") {
+      const id = safeDecodeUriSegment(backupMatch[1]);
+      if (!id) return jsonResponse({ error: "invalid_id" }, 400);
+      const stored = await getEncryptedBackup(env, id);
+      if (!stored) {
+        return jsonResponse({ error: "backup_not_found", id }, 404);
+      }
+      return jsonResponse({
+        ok: true,
+        id: stored.meta.id,
+        meta: stored.meta,
+        ciphertextB64: stored.ciphertextB64,
+        ivB64: stored.ivB64,
+        sha256: stored.sha256,
+        keyVersion: stored.keyVersion,
+      });
+    }
+
+    if (method === "GET" && path === "/api/emails/recent") {
+      const limitRaw = url.searchParams.get("limit");
+      const parsedLimit = limitRaw ? Number(limitRaw) : undefined;
+      const limit = parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : undefined;
+      const events = await getHubState(env).listEmailEvents(limit);
+      return jsonResponse({ ok: true, events });
+    }
+
+    if (method === "POST" && path === "/api/email/ingest") {
+      const body = await parseJsonObject(request);
+      const hasSubjectOrText =
+        body !== null &&
+        ((typeof body.subject === "string" && body.subject.trim().length > 0) ||
+          (typeof body.text === "string" && body.text.trim().length > 0) ||
+          (typeof body.html === "string" && body.html.trim().length > 0));
+      if (!body || typeof body.from !== "string" || !body.from.trim() || !hasSubjectOrText) {
+        return jsonResponse({ error: "invalid_request", detail: "from and subject or text are required" }, 400);
+      }
+      const dryRunHeader = (request.headers.get("x-dry-run") || "").trim().toLowerCase() === "true";
+      const dryRun = dryRunHeader || body.dryRun === true || body.dry_run === true;
+      const headers =
+        body.headers && typeof body.headers === "object" && !Array.isArray(body.headers)
+          ? (body.headers as Record<string, string>)
+          : undefined;
+      const target = body.target === "inbox" ? "inbox" : "paperclip";
+      const input: EmailIngestInput = {
+        from: body.from,
+        to: typeof body.to === "string" ? body.to : undefined,
+        subject: typeof body.subject === "string" ? body.subject : "",
+        text: typeof body.text === "string" ? body.text : undefined,
+        html: typeof body.html === "string" ? body.html : undefined,
+        headers,
+        dryRun,
+        target,
+      };
+      const result = await ingestStructuredEmail(env, input);
+      return jsonResponse(result, result.accepted ? 202 : 200);
+    }
+
+    if (method === "POST" && path === "/api/voice-note") {
+      return await handleVoiceNote(request, env, url);
+    }
+
+    if (method === "GET" && path === "/api/watchers") {
+      return jsonResponse({ ok: true, watchers: await listWatchers(env) });
+    }
+
+    if (method === "POST" && path === "/api/watchers/check") {
+      const body = (await parseJsonObject(request)) || {};
+      const ids = Array.isArray(body.ids)
+        ? body.ids.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        : undefined;
+      const notify = typeof body.notify === "boolean" ? body.notify : true;
+      const result = await checkWatchers(env, { ids, notify });
+      return jsonResponse(result);
+    }
+
+    if (method === "POST" && path === "/api/share/create") {
+      const body = await parseJsonObject(request, 7_500_000);
+      if (!body) {
+        return jsonResponse({ error: "invalid_request", detail: "Valid JSON object required" }, 400);
+      }
+      try {
+        const created = await createShareLink(env, {
+          filename: typeof body.filename === "string" ? body.filename : "",
+          content: typeof body.content === "string" ? body.content : undefined,
+          content_base64: typeof body.content_base64 === "string" ? body.content_base64 : undefined,
+          content_type: typeof body.content_type === "string" ? body.content_type : undefined,
+          ttlHours: typeof body.ttlHours === "number" ? body.ttlHours : undefined,
+        });
+        return jsonResponse(created, 201);
+      } catch (err) {
+        const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 240);
+        const status = /exceeds/i.test(detail) ? 413 : 400;
+        const code = /clinical privacy policy/i.test(detail)
+          ? "blocked_clinical_policy"
+          : status === 413
+            ? "payload_too_large"
+            : "invalid_share";
+        return jsonResponse({ error: code, detail }, status);
+      }
+    }
+
+    const shareDeleteMatch = /^\/api\/share\/([^/]+)$/.exec(path);
+    if (shareDeleteMatch && method === "DELETE") {
+      const token = safeDecodeUriSegment(shareDeleteMatch[1]);
+      if (!token) return jsonResponse({ error: "invalid_token" }, 400);
+      try {
+        const revoked = await revokeShareLink(env, token);
+        return jsonResponse(revoked, revoked.ok ? 200 : 404);
+      } catch (err) {
+        return jsonResponse(
+          { error: "invalid_token", detail: err instanceof Error ? err.message : "Invalid token" },
+          400,
+        );
+      }
+    }
+
+    return jsonResponse({ error: "not_found" }, 404);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return jsonResponse({ error: "payload_too_large", detail: err.message }, 413);
+      }
+      const reportPromise = reportWorkerCrash(env, "josh-edge-hub", err, {
+        path,
+        status: 500,
+        outcome: "exception",
+      });
+      if (typeof ctx?.waitUntil === "function") {
+        ctx.waitUntil(reportPromise);
+      } else {
+        await reportPromise;
+      }
+      return jsonResponse(
+        {
+          error: "internal_error",
+          detail: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
+        },
+        500,
+      );
+    }
+  },
+
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    if (controller.cron === "0 1 * * *") {
+      ctx.waitUntil(
+        checkWatchers(env, { notify: true }).catch(async (err) => {
+          await reportWorkerCrash(env, "josh-edge-hub", err, {
+            path: "scheduled:watchers",
+            status: 500,
+            outcome: "exception",
+          });
+          throw err;
+        }),
+      );
+      return;
+    }
+    ctx.waitUntil(
+      runMonitorCycle(env, { flushInboxIfHealthy: true, notifyOnTransition: true }).catch(async (err) => {
+        await reportWorkerCrash(env, "josh-edge-hub", err, {
+          path: "scheduled",
+          status: 500,
+          outcome: "exception",
+        });
+        throw err;
+      }),
+    );
+  },
+
+  async queue(batch: MessageBatch<IntakeMessage>, env: Env, ctx: ExecutionContext): Promise<void> {
+    const state = getHubState(env);
+    for (const msg of batch.messages) {
+      try {
+        const item = await state.enqueueItem(msg.body);
+        if (item.target === "paperclip" && item.status === "queued" && !msg.body.dryRun) {
+          const res = await deliverItemToPaperclip(env, item);
+          if (res.delivered) {
+            await state.markDelivered(item.id, res.remoteId ?? null);
+          } else {
+            await state.markAttemptFailed(item.id, res.error || "delivery_failed");
+          }
+        } else if (item.target === "pc-mail-cmd" && item.status === "queued" && !msg.body.dryRun) {
+          const res = await deliverPcMailCommand(env, item);
+          if (res.delivered) {
+            await state.markDelivered(item.id, res.remoteId ?? null);
+          } else {
+            await state.markAttemptFailed(item.id, res.error || "pc_cmd_delivery_failed");
+          }
+        }
+        msg.ack();
+      } catch (err) {
+        const safeErr = redactSecrets(err instanceof Error ? err.message : String(err));
+        console.error("Queue message processing failed", msg.id, safeErr);
+        const crashPromise = reportWorkerCrash(env, "josh-edge-hub", err, {
+          path: `queue:${batch.queue || "josh-edge-intake"}`,
+          status: 500,
+          outcome: "exception",
+        });
+        if (typeof ctx?.waitUntil === "function") {
+          ctx.waitUntil(crashPromise);
+        } else {
+          await crashPromise;
+        }
+        if (/clinical privacy policy|pc-mail-cmd|cmd must be one of|requires ref|does not accept/i.test(safeErr)) {
+          msg.ack();
+        } else {
+          msg.retry();
+        }
+      }
+    }
+  },
+
+  async email(message: ForwardableEmailMessage, env: Env, _ctx: ExecutionContext): Promise<void> {
+    await handleIncomingEmail(message, env);
+  },
+};

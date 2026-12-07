@@ -1,0 +1,534 @@
+import type {
+  ApprovalGatedAction,
+  Env,
+  JobPayload,
+  PcMailCommand,
+  PcMailCommandName,
+  PcMailSnoozeWhen,
+} from "./types";
+
+const SENSITIVE_PATTERNS: Array<[RegExp, string]> = [
+  [/pcp_[A-Za-z0-9_-]{10,}/g, "pcp_[REDACTED]"],
+  [/sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}/g, "sk-[REDACTED]"],
+  [/gh[pousr]_[A-Za-z0-9]{20,}/g, "gh_[REDACTED]"],
+  [/github_pat_[A-Za-z0-9_]{20,}/g, "github_pat_[REDACTED]"],
+  [/AIza[0-9A-Za-z_-]{30,}/g, "AIza[REDACTED]"],
+  [/(Bearer\s+)[A-Za-z0-9._-]{16,}/gi, "$1[REDACTED]"],
+  [/([?&](?:api_?key|token|secret|password|key)=)[^&\s]+/gi, "$1[REDACTED]"],
+];
+
+export function redactSecrets(input: string): string {
+  let out = input || "";
+  for (const [pattern, replacement] of SENSITIVE_PATTERNS) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
+}
+
+export function timingSafeEqualStr(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const ab = enc.encode(a);
+  const bb = enc.encode(b);
+  if (ab.length !== bb.length) {
+    // Still burn constant work on ab to avoid empty-length early return timing leaks
+    let diff = 1;
+    for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ ab[i];
+    return diff === 0 && false;
+  }
+  let diff = 0;
+  for (let i = 0; i < ab.length; i++) {
+    diff |= ab[i] ^ bb[i];
+  }
+  return diff === 0;
+}
+
+export function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      ...extraHeaders,
+    },
+  });
+}
+
+export function requireBearerAuth(request: Request, expectedToken: string | undefined): Response | null {
+  const token = (expectedToken || "").trim();
+  if (!token) {
+    return jsonResponse({ error: "server_misconfigured", detail: "EDGE_HUB_TOKEN not set" }, 500);
+  }
+  const auth = request.headers.get("authorization") || "";
+  const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+  if (!match || !timingSafeEqualStr(match[1].trim(), token)) {
+    return jsonResponse(
+      { error: "unauthorized", detail: "Valid Bearer token required" },
+      401,
+      { "www-authenticate": 'Bearer realm="josh-edge-hub"' },
+    );
+  }
+  return null;
+}
+
+export async function requireResolvedBearerAuth(
+  request: Request,
+  directToken: string | undefined,
+  storeBinding?: SecretsStoreSecret,
+): Promise<Response | null> {
+  const token = await resolveSecret(directToken, storeBinding);
+  return requireBearerAuth(request, token);
+}
+
+export async function verifyHmacSha256(
+  secret: string | undefined,
+  bodyBytes: ArrayBuffer,
+  signatureHeader: string | null,
+  prefix = "sha256=",
+): Promise<boolean> {
+  const keyText = (secret || "").trim();
+  const sigRaw = (signatureHeader || "").trim();
+  if (!keyText || !sigRaw) return false;
+  const suppliedHex = sigRaw.startsWith(prefix) ? sigRaw.slice(prefix.length).toLowerCase() : sigRaw.toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(suppliedHex)) return false;
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(keyText),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const mac = await crypto.subtle.sign("HMAC", key, bodyBytes);
+  const expectedHex = Array.from(new Uint8Array(mac))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return timingSafeEqualStr(suppliedHex, expectedHex);
+}
+
+export class PayloadTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`Request body exceeds ${maxBytes} byte limit`);
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+export function safeDecodeUriSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+export async function readBoundedBytes(request: Request, maxBytes: number): Promise<Uint8Array> {
+  const contentLength = Number(request.headers.get("content-length") || "");
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new PayloadTooLargeError(maxBytes);
+  }
+  if (!request.body) {
+    return new Uint8Array(0);
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new PayloadTooLargeError(maxBytes);
+      }
+      chunks.push(value);
+    }
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+export async function parseBoundedJsonObject(
+  request: Request,
+  maxBytes = 131072,
+): Promise<Record<string, unknown> | null> {
+  const bytes = await readBoundedBytes(request, maxBytes);
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+    const data: unknown = JSON.parse(text);
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    return data as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function isBlockedIpv4(ip: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return false;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (octets.some((n) => n < 0 || n > 255)) return true;
+  const [a, b, c] = octets;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function parseIpv6Hextets(ip: string): number[] | null {
+  let addr = ip.toLowerCase();
+  const zoneIdx = addr.indexOf("%");
+  if (zoneIdx >= 0) addr = addr.slice(0, zoneIdx);
+
+  // Convert trailing dotted-quad IPv4 segment if present (e.g., ::ffff:127.0.0.1)
+  const lastColon = addr.lastIndexOf(":");
+  if (lastColon >= 0 && addr.slice(lastColon + 1).includes(".")) {
+    const ipv4Part = addr.slice(lastColon + 1);
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ipv4Part);
+    if (!m) return null;
+    const nums = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    if (nums.some((n) => n < 0 || n > 255)) return null;
+    const hi = ((nums[0] << 8) | nums[1]).toString(16);
+    const lo = ((nums[2] << 8) | nums[3]).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const dblParts = addr.split("::");
+  if (dblParts.length > 2) return null;
+
+  const parseGroups = (seg: string): number[] | null => {
+    if (!seg) return [];
+    const items = seg.split(":");
+    const out: number[] = [];
+    for (const item of items) {
+      if (!/^[0-9a-f]{1,4}$/.test(item)) return null;
+      out.push(Number.parseInt(item, 16));
+    }
+    return out;
+  };
+
+  if (dblParts.length === 1) {
+    const groups = parseGroups(dblParts[0]);
+    return groups && groups.length === 8 ? groups : null;
+  }
+
+  const left = parseGroups(dblParts[0]);
+  const right = parseGroups(dblParts[1]);
+  if (!left || !right || left.length + right.length >= 8) return null;
+  const missing = 8 - (left.length + right.length);
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isBlockedIpv6(host: string): boolean {
+  const h = parseIpv6Hextets(host);
+  if (!h) return true;
+  // Special prefixes: ::/96, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48, 100::/64, fc00::/7, fe80::/10, ff00::/8, 2001:db8::/32
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && (h[5] === 0 || h[5] === 0xffff)) {
+    return true;
+  }
+  if (h[0] === 0x0064 && h[1] === 0xff9b) return true;
+  if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+  if ((h[0] & 0xfe00) === 0xfc00) return true;
+  if ((h[0] & 0xffc0) === 0xfe80) return true;
+  if ((h[0] & 0xff00) === 0xff00) return true;
+  if (h[0] === 0x2001 && h[1] === 0x0db8) return true;
+  // Require global unicast 2000::/3
+  return (h[0] & 0xe000) !== 0x2000;
+}
+
+export function assertSafePublicUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error("Invalid URL");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Only http and https URLs are permitted");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Embedded URL credentials are not permitted");
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".ts.net") ||
+    host === "health.wa.gov.au" ||
+    host.endsWith(".health.wa.gov.au")
+  ) {
+    throw new Error(`Blocked destination host: ${host}`);
+  }
+  if (isBlockedIpv4(host)) {
+    throw new Error(`Blocked private/CGNAT IPv4 host: ${host}`);
+  }
+  if (host.includes(":") && isBlockedIpv6(host)) {
+    throw new Error(`Blocked private/loopback IPv6 host: ${host}`);
+  }
+  return parsed;
+}
+
+export const STRICT_PHI_PATTERNS: RegExp[] = [
+  /health\.wa\.gov\.au/i,
+  /\bwa\s*health\b/i,
+  /\bhealth\s*wa\b/i,
+  /\bmyhealthrecord\b/i,
+  /\bumrn\b/i,
+  /\bmrn\s*[:#]?\s*[a-z0-9-]{4,}/i,
+  /\bmedicare\s*(?:no|number|#)?\s*[:#]?\s*\d{4}/i,
+  /\bpsolis\b/i,
+  /\bwebpas\b/i,
+  /\bpatient\s*(?:id|name|dob|mrn|details|record)\s*[:#]/i,
+];
+
+export const CLINICAL_POLICY_PATTERNS: RegExp[] = [
+  ...STRICT_PHI_PATTERNS.slice(0, 9),
+  /\bpatient\s*(?:id|name|dob|record|summary|discharge|referral|consultation|mail)\b/i,
+  /\bclinical\s*(?:record|note|consultation|discharge|referral|letter)\b/i,
+  /\bmental\s+health\s+act\b/i,
+];
+
+function matchesAnyPattern(text: string, patterns: ReadonlyArray<RegExp>): boolean {
+  const normalized = text.replace(/[_-]+/g, " ");
+  return patterns.some((re) => re.test(text) || re.test(normalized));
+}
+
+export function matchesStrictPhiPolicy(text: string): boolean {
+  return matchesAnyPattern(text, STRICT_PHI_PATTERNS);
+}
+
+export function matchesClinicalPolicy(text: string): boolean {
+  return matchesAnyPattern(text, CLINICAL_POLICY_PATTERNS);
+}
+
+export async function resolveSecret(
+  directValue: string | undefined,
+  storeBinding?: SecretsStoreSecret,
+): Promise<string> {
+  if (storeBinding && typeof storeBinding.get === "function") {
+    try {
+      const value = (await storeBinding.get()).trim();
+      if (value) return value;
+    } catch {
+      // Fall back to direct Worker secret if Secrets Store read fails or is unpopulated.
+    }
+  }
+  return (directValue || "").trim();
+}
+
+export const PC_MAIL_COMMANDS = new Set<PcMailCommandName>([
+  "run_catchup",
+  "refresh_brief",
+  "check_shifts",
+  "sync_archive",
+  "snooze",
+  "done",
+]);
+
+export const PC_MAIL_SNOOZE_WHEN = new Set<PcMailSnoozeWhen>([
+  "1h",
+  "2h",
+  "1700",
+  "shift",
+  "tmrw08",
+  "mon08",
+  "overnight",
+]);
+
+export const PC_MAIL_REF_RE = /^[A-Z]\d{1,4}$/;
+
+/**
+ * Strictly validates an allowlisted non-patient PC mail trigger command and rejects any clinical policy match.
+ */
+export function validatePcMailCommand(input: unknown): PcMailCommand {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new Error("pc-mail-cmd payload must be a JSON object");
+  }
+  const obj = input as Record<string, unknown>;
+  const allowedKeys = new Set(["cmd", "ref", "when"]);
+  for (const key of Object.keys(obj)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(`Unexpected field in pc-mail-cmd: ${key}`);
+    }
+  }
+
+  let serialized = "";
+  try {
+    serialized = JSON.stringify(obj);
+  } catch {
+    throw new Error("Invalid pc-mail-cmd payload");
+  }
+  if (matchesClinicalPolicy(serialized)) {
+    throw new Error("Blocked by WA Health / clinical privacy policy");
+  }
+
+  const rawCmd = typeof obj.cmd === "string" ? obj.cmd.trim() : "";
+  if (!PC_MAIL_COMMANDS.has(rawCmd as PcMailCommandName)) {
+    throw new Error(
+      "cmd must be one of: run_catchup, refresh_brief, check_shifts, sync_archive, snooze, done",
+    );
+  }
+  const cmd = rawCmd as PcMailCommandName;
+
+  const hasRef = obj.ref !== undefined && obj.ref !== null && obj.ref !== "";
+  const hasWhen = obj.when !== undefined && obj.when !== null && obj.when !== "";
+
+  if (cmd === "done") {
+    if (typeof obj.ref !== "string" || !PC_MAIL_REF_RE.test(obj.ref.trim())) {
+      throw new Error("done requires ref matching ^[A-Z]\\d{1,4}$");
+    }
+    if (hasWhen) {
+      throw new Error("when is not permitted for done");
+    }
+    return { cmd, ref: obj.ref.trim() };
+  }
+
+  if (cmd === "snooze") {
+    if (typeof obj.ref !== "string" || !PC_MAIL_REF_RE.test(obj.ref.trim())) {
+      throw new Error("snooze requires ref matching ^[A-Z]\\d{1,4}$");
+    }
+    const when = typeof obj.when === "string" ? obj.when.trim() : "";
+    if (!PC_MAIL_SNOOZE_WHEN.has(when as PcMailSnoozeWhen)) {
+      throw new Error("snooze requires when in: 1h, 2h, 1700, shift, tmrw08, mon08, overnight");
+    }
+    return { cmd, ref: obj.ref.trim(), when: when as PcMailSnoozeWhen };
+  }
+
+  if (hasRef || hasWhen) {
+    throw new Error(`${cmd} does not accept ref or when`);
+  }
+  return { cmd };
+}
+
+export function validateApprovalGatedAction(rawAction: unknown): ApprovalGatedAction {
+  if (!rawAction || typeof rawAction !== "object" || Array.isArray(rawAction)) {
+    throw new Error("approval-gated-job requires an action object");
+  }
+  const obj = rawAction as Record<string, unknown>;
+  switch (obj.kind) {
+    case "pc-cmd":
+      return { kind: "pc-cmd", command: validatePcMailCommand(obj.command) };
+    case "health-audit":
+      return { kind: "health-audit", notify: obj.notify === true };
+    case "inbox-flush":
+      return { kind: "inbox-flush" };
+    case "noop": {
+      const note = typeof obj.note === "string" ? redactSecrets(obj.note.trim()).slice(0, 200) : undefined;
+      if (note && matchesClinicalPolicy(note)) {
+        throw new Error("Blocked by WA Health / clinical privacy policy");
+      }
+      return note ? { kind: "noop", note } : { kind: "noop" };
+    }
+    default:
+      throw new Error("action.kind must be one of: pc-cmd, health-audit, inbox-flush, noop");
+  }
+}
+
+export function validateWorkflowPayload(body: Record<string, unknown>): JobPayload {
+  const kind = body.kind;
+  if (kind === "health-audit") {
+    return typeof body.notify === "boolean" ? { kind: "health-audit", notify: body.notify } : { kind: "health-audit" };
+  }
+  if (kind === "url-research") {
+    if (!Array.isArray(body.urls) || body.urls.length < 1 || body.urls.length > 5) {
+      throw new Error("urls must contain between 1 and 5 URLs for url-research");
+    }
+    const urls = body.urls.map((raw) => {
+      if (typeof raw !== "string" || !raw.trim()) {
+        throw new Error("Each URL must be a non-empty string");
+      }
+      return assertSafePublicUrl(raw).toString();
+    });
+    const payload: JobPayload = { kind: "url-research", urls };
+    if (typeof body.title === "string" && body.title.trim()) {
+      payload.title = body.title.trim().slice(0, 160);
+    }
+    if (typeof body.notify === "boolean") {
+      payload.notify = body.notify;
+    }
+    return payload;
+  }
+  if (kind === "inbox-deliver" || kind === "pc-cmd-deliver") {
+    const payload: Extract<JobPayload, { kind: "inbox-deliver" | "pc-cmd-deliver" }> = { kind };
+    if (typeof body.maxAttempts === "number" && Number.isFinite(body.maxAttempts) && body.maxAttempts >= 1) {
+      payload.maxAttempts = Math.min(5, Math.floor(body.maxAttempts));
+    }
+    return payload;
+  }
+  if (kind === "approval-gated-job") {
+    const rawTitle = typeof body.title === "string" ? body.title.trim() : "";
+    if (!rawTitle) {
+      throw new Error("approval-gated-job requires a non-empty title");
+    }
+    if (matchesClinicalPolicy(rawTitle)) {
+      throw new Error("Blocked by WA Health / clinical privacy policy");
+    }
+    const action = validateApprovalGatedAction(body.action);
+    const payload: JobPayload = {
+      kind: "approval-gated-job",
+      title: redactSecrets(rawTitle).slice(0, 200),
+      action,
+    };
+    if (typeof body.notify === "boolean") {
+      payload.notify = body.notify;
+    }
+    return payload;
+  }
+  throw new Error(
+    "kind must be one of: health-audit, url-research, inbox-deliver, pc-cmd-deliver, approval-gated-job",
+  );
+}
+
+/**
+ * Reports a sanitized crash metadata event to josh-tail-monitor over Service Binding (never logs bodies/secrets).
+ */
+export async function reportWorkerCrash(
+  env: Pick<Env, "TAIL_MONITOR">,
+  scriptName: string,
+  err: unknown,
+  meta: { path?: string; status?: number; outcome?: string } = {},
+): Promise<void> {
+  if (!env.TAIL_MONITOR || typeof env.TAIL_MONITOR.fetch !== "function") {
+    return;
+  }
+  const rawError = err instanceof Error ? `${err.name}: ${err.message}` : String(err ?? "unknown error");
+  const safeError = redactSecrets(rawError).slice(0, 300);
+  const safePath = redactSecrets((meta.path || "/").split("?")[0]).slice(0, 160);
+  if (matchesClinicalPolicy(`${safeError}\n${safePath}`)) {
+    return;
+  }
+  try {
+    const resp = await env.TAIL_MONITOR.fetch("https://tail-monitor.internal/ingest", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "x-tail-monitor-source": scriptName,
+      },
+      body: JSON.stringify({
+        script: scriptName,
+        outcome: meta.outcome || "exception",
+        error: safeError,
+        path: safePath,
+        status: meta.status ?? 500,
+        timestamp: new Date().toISOString(),
+      }),
+    });
+    await resp.body?.cancel?.().catch(() => {});
+  } catch {
+    // Best-effort crash reporting must never throw back into the Worker error path.
+  }
+}

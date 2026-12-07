@@ -1,0 +1,613 @@
+import type { ApprovalGatedAction, Env, JobPayload } from "./types";
+import {
+  assertSafePublicUrl,
+  jsonResponse,
+  matchesClinicalPolicy,
+  redactSecrets,
+  requireResolvedBearerAuth,
+  validatePcMailCommand,
+  validateWorkflowPayload,
+} from "./security";
+import { getHubState } from "./state";
+import { renderMarkdownText } from "./browser";
+import { flushPcMailCommandQueue, runMonitorCycle } from "./monitor";
+import { listBackups } from "./backups";
+import { runReadOnlyOpsQuery } from "./opsDb";
+import { checkWatchers, listWatchers } from "./watchers";
+import { createShareLink, revokeShareLink } from "./shares";
+
+export function getAiGatewayInfo(env: Env) {
+  const accountId = env.CF_ACCOUNT_ID;
+  const gatewayId = env.AI_GATEWAY_ID;
+  const baseUrl = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}`;
+  return {
+    accountId,
+    gatewayId,
+    baseUrl,
+    compatEndpoint: `${baseUrl}/compat`,
+    providers: {
+      openai: `${baseUrl}/openai`,
+      anthropic: `${baseUrl}/anthropic`,
+      googleAiStudio: `${baseUrl}/google-ai-studio`,
+      workersAi: `${baseUrl}/workers-ai`,
+    },
+    authenticationRequired: true,
+    authHeader: "cf-aig-authorization: Bearer <CF_AIG_TOKEN>",
+    cacheTtlSeconds: 300,
+    rateLimit: "60 req / 60s (sliding)",
+  };
+}
+
+interface JsonRpcRequest {
+  jsonrpc: string;
+  id?: string | number | null;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+const VALID_PRIORITIES = new Set(["low", "normal", "high", "critical"]);
+const VALID_TARGETS = new Set(["inbox", "paperclip", "pc-mail-cmd"]);
+
+const MCP_TOOLS = [
+  {
+    name: "edge_status",
+    description: "Get current edge hub summary including inbox counts, monitor states, and recent webhook events.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_monitor_check",
+    description: "Run an immediate health check against Paperclip Hub, OpenClaw Cloud, Crosswalk Relay, Mail MCP, Clinical RAG, and Zotero MCP.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_browser_markdown",
+    description: "Render a public http/https URL using Cloudflare Browser Rendering and extract Markdown text.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "Public http/https URL to render as Markdown" },
+      },
+      required: ["url"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_inbox_enqueue",
+    description: "Enqueue an item into the persistent edge inbox, Paperclip delivery queue, or strictly allowlisted pc-mail-cmd queue.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Short item title" },
+        body: { type: "string", description: "Item body or payload details (JSON command object for pc-mail-cmd)" },
+        target: { type: "string", enum: ["inbox", "paperclip", "pc-mail-cmd"], description: "Delivery target (default: inbox)" },
+        priority: {
+          type: "string",
+          enum: ["low", "normal", "high", "critical"],
+          description: "Item priority (default: normal)",
+        },
+        source: { type: "string", description: "Source label (default: mcp)" },
+      },
+      required: ["title", "body"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_inbox_list",
+    description: "List persisted items from the edge inbox.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: {
+          type: "string",
+          enum: ["queued", "delivered", "acked", "all"],
+          description: "Filter by item status",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Maximum number of items to return (1-100)",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_workflow_start",
+    description: "Start an asynchronous Cloudflare Workflow job (health-audit, url-research, inbox-deliver, pc-cmd-deliver, or approval-gated-job).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: {
+          type: "string",
+          enum: ["health-audit", "url-research", "inbox-deliver", "pc-cmd-deliver", "approval-gated-job"],
+          description: "Workflow job kind",
+        },
+        urls: {
+          type: "array",
+          items: { type: "string" },
+          description: "Public URLs to research (required for url-research)",
+        },
+        title: { type: "string", description: "Optional title for url-research or required label for approval-gated-job" },
+        maxAttempts: {
+          type: "integer",
+          minimum: 1,
+          description: "Optional max attempts for inbox-deliver or pc-cmd-deliver",
+        },
+        action: {
+          type: "object",
+          description: "Action payload for approval-gated-job",
+        },
+        notify: { type: "boolean", description: "Send Telegram notifications" },
+      },
+      required: ["kind"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_pc_cmd_enqueue",
+    description: "Queue an allowlisted non-patient PC mail trigger command (run_catchup, refresh_brief, check_shifts, sync_archive, snooze, done) for delivery to mail-mcp.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cmd: {
+          type: "string",
+          enum: ["run_catchup", "refresh_brief", "check_shifts", "sync_archive", "snooze", "done"],
+          description: "Allowlisted non-patient trigger command",
+        },
+        ref: {
+          type: "string",
+          pattern: "^[A-Z]\\d{1,4}$",
+          description: "Short item reference matching ^[A-Z]\\d{1,4}$ (required for snooze and done)",
+        },
+        when: {
+          type: "string",
+          enum: ["1h", "2h", "1700", "shift", "tmrw08", "mon08", "overnight"],
+          description: "Snooze duration/target (required for snooze)",
+        },
+        deliverNow: {
+          type: "boolean",
+          description: "Attempt immediate flush to mail-mcp (default: true); otherwise remains queued for cron/workflow",
+        },
+        startWorkflow: {
+          type: "boolean",
+          description: "Start a pc-cmd-deliver retry workflow if immediate delivery does not succeed (default: false)",
+        },
+      },
+      required: ["cmd"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_approval_workflow_start",
+    description: "Start a Telegram approval-gated workflow that sends Approve/Reject inline buttons and waits up to 24h for tap confirmation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Non-clinical summary label for the Telegram approval prompt" },
+        actionKind: {
+          type: "string",
+          enum: ["pc-cmd", "health-audit", "inbox-flush", "noop"],
+          description: "Action to execute when approved",
+        },
+        cmd: {
+          type: "string",
+          enum: ["run_catchup", "refresh_brief", "check_shifts", "sync_archive", "snooze", "done"],
+          description: "Allowlisted PC command (required when actionKind is pc-cmd)",
+        },
+        ref: {
+          type: "string",
+          pattern: "^[A-Z]\\d{1,4}$",
+          description: "Short item reference matching ^[A-Z]\\d{1,4}$ (for snooze/done)",
+        },
+        when: {
+          type: "string",
+          enum: ["1h", "2h", "1700", "shift", "tmrw08", "mon08", "overnight"],
+          description: "Snooze target (for snooze)",
+        },
+        note: { type: "string", description: "Optional non-clinical note (for noop)" },
+        notify: { type: "boolean", description: "Send Telegram completion notice (default: true)" },
+      },
+      required: ["title", "actionKind"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_workflow_status",
+    description: "Check the execution status and output of a workflow instance.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        instanceId: { type: "string", description: "Workflow instance ID" },
+      },
+      required: ["instanceId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_ai_gateway_info",
+    description: "Get Cloudflare AI Gateway endpoints, rate limits, caching config, and auth header requirements.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_backups_list",
+    description: "List encrypted backup snapshot metadata stored in EdgeHubState (ciphertext in KV/R2).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Maximum number of backup snapshots to return (1-100)",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_ops_query",
+    description: "Run a strictly read-only SELECT query (max 50 rows) against josh-edge-ops D1 tables (monitor_history, webhook_audit, watcher_snapshots, share_links).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sql: { type: "string", description: "Read-only SELECT SQL statement" },
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "Row limit (1-50, default 50)" },
+      },
+      required: ["sql"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_watcher_list",
+    description: "List public Australian psychiatry/health guideline change watchers and latest snapshot metadata.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_watcher_check",
+    description: "Check watched public guideline pages for content changes, update D1 hashes, and alert Telegram on post-baseline changes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional watcher IDs to check (defaults to all)",
+        },
+        notify: { type: "boolean", description: "Send Telegram alert on change (default: true)" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_share_create",
+    description: "Create an expiring non-clinical R2 share link (1-72h TTL, max 5 MiB) returning https://edge.joshsimpson.me/s/<token>.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        filename: { type: "string", description: "Download filename" },
+        content: { type: "string", description: "UTF-8 text content (provide content or content_base64)" },
+        content_base64: { type: "string", description: "Base64-encoded binary/text content" },
+        content_type: { type: "string", description: "MIME content-type" },
+        ttlHours: { type: "integer", minimum: 1, maximum: 72, description: "Expiry TTL in hours (1-72, default 24)" },
+      },
+      required: ["filename"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_share_revoke",
+    description: "Revoke an active R2 share link and delete its backing object from R2.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        token: { type: "string", description: "Share link token" },
+      },
+      required: ["token"],
+      additionalProperties: false,
+    },
+  },
+] as const;
+
+function buildWorkflowParams(args: Record<string, unknown>): JobPayload {
+  return validateWorkflowPayload(args);
+}
+
+async function executeTool(env: Env, name: string, args: Record<string, unknown>): Promise<unknown> {
+  switch (name) {
+    case "edge_status":
+      return await getHubState(env).getSummary();
+
+    case "edge_monitor_check":
+      return await runMonitorCycle(env, { flushInboxIfHealthy: false, notifyOnTransition: false });
+
+    case "edge_browser_markdown": {
+      if (typeof args.url !== "string" || !args.url.trim()) {
+        throw new Error("url is required");
+      }
+      const safeUrl = assertSafePublicUrl(args.url).toString();
+      return await renderMarkdownText(env, safeUrl);
+    }
+
+    case "edge_inbox_enqueue": {
+      const title = typeof args.title === "string" ? args.title.trim() : "";
+      const body = typeof args.body === "string" ? args.body.trim() : "";
+      if (!title || !body) {
+        throw new Error("title and body must be non-empty strings");
+      }
+      if (args.target !== undefined && args.target !== null && (typeof args.target !== "string" || !VALID_TARGETS.has(args.target))) {
+        throw new Error("target must be 'inbox', 'paperclip', or 'pc-mail-cmd'");
+      }
+      if (args.priority !== undefined && args.priority !== null && (typeof args.priority !== "string" || !VALID_PRIORITIES.has(args.priority))) {
+        throw new Error("priority must be one of: low, normal, high, critical");
+      }
+      const target =
+        typeof args.target === "string" ? (args.target as "inbox" | "paperclip" | "pc-mail-cmd") : "inbox";
+      const priority = typeof args.priority === "string" ? args.priority : "normal";
+      const source = typeof args.source === "string" && args.source.trim() ? args.source.trim() : "mcp";
+      return await getHubState(env).enqueueItem({
+        id: crypto.randomUUID(),
+        source,
+        title,
+        body,
+        target,
+        priority,
+      });
+    }
+
+    case "edge_inbox_list": {
+      const status = typeof args.status === "string" && args.status.trim() ? args.status.trim() : undefined;
+      const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
+      return await getHubState(env).listItems(status, limit);
+    }
+
+    case "edge_workflow_start": {
+      const params = buildWorkflowParams(args);
+      const inst = await env.EDGE_WORKFLOW.create({ id: crypto.randomUUID(), params });
+      return {
+        id: inst.id,
+        status: await inst.status(),
+      };
+    }
+
+    case "edge_workflow_status": {
+      if (typeof args.instanceId !== "string" || !args.instanceId.trim()) {
+        throw new Error("instanceId is required");
+      }
+      const instanceId = args.instanceId.trim();
+      const inst = await env.EDGE_WORKFLOW.get(instanceId);
+      return {
+        instanceId,
+        ...(await inst.status()),
+      };
+    }
+
+    case "edge_ai_gateway_info":
+      return getAiGatewayInfo(env);
+
+    case "edge_backups_list": {
+      const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
+      return await listBackups(env, limit);
+    }
+
+    case "edge_pc_cmd_enqueue": {
+      const cmdInput: Record<string, unknown> = { cmd: args.cmd };
+      if (args.ref !== undefined) cmdInput.ref = args.ref;
+      if (args.when !== undefined) cmdInput.when = args.when;
+      const command = validatePcMailCommand(cmdInput);
+      const item = await getHubState(env).enqueueItem({
+        id: crypto.randomUUID(),
+        source: "mcp",
+        title: `pc-cmd: ${command.cmd}${command.ref ? ` ${command.ref}` : ""}`,
+        body: JSON.stringify(command),
+        target: "pc-mail-cmd",
+        priority: "high",
+      });
+      const flush = args.deliverNow === false ? null : await flushPcMailCommandQueue(env);
+      let workflow: { id: string; status: unknown } | null = null;
+      if (args.startWorkflow === true && (!flush || flush.failed > 0)) {
+        const inst = await env.EDGE_WORKFLOW.create({
+          id: crypto.randomUUID(),
+          params: { kind: "pc-cmd-deliver", maxAttempts: 3 },
+        });
+        workflow = { id: inst.id, status: await inst.status() };
+      }
+      return { ok: true, item, command, flush, workflow };
+    }
+
+    case "edge_approval_workflow_start": {
+      const rawTitle = typeof args.title === "string" ? args.title.trim() : "";
+      if (!rawTitle) {
+        throw new Error("title is required");
+      }
+      if (matchesClinicalPolicy(rawTitle)) {
+        throw new Error("Blocked by WA Health / clinical privacy policy");
+      }
+      const actionKind = typeof args.actionKind === "string" ? args.actionKind.trim() : "";
+      let action: ApprovalGatedAction;
+      if (actionKind === "pc-cmd") {
+        const cmdInput: Record<string, unknown> = { cmd: args.cmd };
+        if (args.ref !== undefined) cmdInput.ref = args.ref;
+        if (args.when !== undefined) cmdInput.when = args.when;
+        action = { kind: "pc-cmd", command: validatePcMailCommand(cmdInput) };
+      } else if (actionKind === "health-audit") {
+        action = { kind: "health-audit", notify: args.notify === true };
+      } else if (actionKind === "inbox-flush") {
+        action = { kind: "inbox-flush" };
+      } else if (actionKind === "noop") {
+        const note = typeof args.note === "string" ? args.note.trim() : undefined;
+        if (note && matchesClinicalPolicy(note)) {
+          throw new Error("Blocked by WA Health / clinical privacy policy");
+        }
+        action = note ? { kind: "noop", note } : { kind: "noop" };
+      } else {
+        throw new Error("actionKind must be one of: pc-cmd, health-audit, inbox-flush, noop");
+      }
+      const params: JobPayload = {
+        kind: "approval-gated-job",
+        title: redactSecrets(rawTitle).slice(0, 200),
+        action,
+        notify: args.notify !== false,
+      };
+      const inst = await env.EDGE_WORKFLOW.create({ id: crypto.randomUUID(), params });
+      return { id: inst.id, status: await inst.status() };
+    }
+
+    case "edge_ops_query": {
+      if (typeof args.sql !== "string" || !args.sql.trim()) {
+        throw new Error("sql is required");
+      }
+      const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
+      return await runReadOnlyOpsQuery(env, args.sql, limit);
+    }
+
+    case "edge_watcher_list":
+      return await listWatchers(env);
+
+    case "edge_watcher_check": {
+      const ids = Array.isArray(args.ids)
+        ? args.ids.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        : undefined;
+      const notify = typeof args.notify === "boolean" ? args.notify : true;
+      return await checkWatchers(env, { ids, notify });
+    }
+
+    case "edge_share_create":
+      return await createShareLink(env, {
+        filename: typeof args.filename === "string" ? args.filename : "",
+        content: typeof args.content === "string" ? args.content : undefined,
+        content_base64: typeof args.content_base64 === "string" ? args.content_base64 : undefined,
+        content_type: typeof args.content_type === "string" ? args.content_type : undefined,
+        ttlHours: typeof args.ttlHours === "number" ? args.ttlHours : undefined,
+      });
+
+    case "edge_share_revoke": {
+      if (typeof args.token !== "string" || !args.token.trim()) {
+        throw new Error("token is required");
+      }
+      return await revokeShareLink(env, args.token.trim());
+    }
+
+    default:
+      return undefined;
+  }
+}
+
+export async function handleMcp(request: Request, env: Env): Promise<Response> {
+  const authError = await requireResolvedBearerAuth(request, env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN);
+  if (authError) return authError;
+
+  if (request.method !== "POST") {
+    return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "POST" });
+  }
+
+  let body: JsonRpcRequest;
+  try {
+    body = (await request.json()) as JsonRpcRequest;
+  } catch {
+    return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
+  }
+
+  if (!body || typeof body !== "object" || body.jsonrpc !== "2.0" || typeof body.method !== "string") {
+    return jsonResponse({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, 400);
+  }
+
+  const id = body.id ?? null;
+
+  if (body.method === "notifications/initialized" || (body.id === undefined && body.method.startsWith("notifications/"))) {
+    return new Response(null, { status: 202 });
+  }
+
+  if (body.method === "initialize") {
+    return jsonResponse({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: "2024-11-05",
+        capabilities: { tools: {} },
+        serverInfo: { name: "josh-edge-hub", version: "1.0.0" },
+      },
+    });
+  }
+
+  if (body.method === "ping") {
+    return jsonResponse({ jsonrpc: "2.0", id, result: {} });
+  }
+
+  if (body.method === "tools/list") {
+    return jsonResponse({
+      jsonrpc: "2.0",
+      id,
+      result: { tools: MCP_TOOLS },
+    });
+  }
+
+  if (body.method === "tools/call") {
+    const params = body.params && typeof body.params === "object" ? body.params : {};
+    const toolName = typeof params.name === "string" ? params.name.trim() : "";
+    const args =
+      params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
+        ? (params.arguments as Record<string, unknown>)
+        : {};
+
+    if (!toolName) {
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: "Invalid params: tool name is required" },
+      });
+    }
+
+    if (!MCP_TOOLS.some((t) => t.name === toolName)) {
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32601, message: `Unknown tool: ${toolName}` },
+      });
+    }
+
+    try {
+      const output = await executeTool(env, toolName, args);
+      const text = typeof output === "string" ? output : JSON.stringify(output, null, 2);
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text }],
+        },
+      });
+    } catch (err) {
+      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [{ type: "text", text: msg }],
+          isError: true,
+        },
+      });
+    }
+  }
+
+  return jsonResponse({
+    jsonrpc: "2.0",
+    id,
+    error: { code: -32601, message: `Method not found: ${body.method}` },
+  });
+}

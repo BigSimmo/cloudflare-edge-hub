@@ -1,0 +1,290 @@
+export interface BrowserRunBinding {
+  quickAction?(action: string, payload: Record<string, unknown>): Promise<Response>;
+  fetch?(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+
+export interface IntakeMessage {
+  id: string;
+  source: string;
+  title: string;
+  body: string;
+  priority: "low" | "normal" | "high" | "critical";
+  target: "inbox" | "paperclip" | "pc-mail-cmd";
+  dryRun?: boolean;
+}
+
+export type PcMailCommandName =
+  | "run_catchup"
+  | "refresh_brief"
+  | "check_shifts"
+  | "sync_archive"
+  | "snooze"
+  | "done";
+
+export type PcMailSnoozeWhen = "1h" | "2h" | "1700" | "shift" | "tmrw08" | "mon08" | "overnight";
+
+export interface PcMailCommand {
+  cmd: PcMailCommandName;
+  ref?: string;
+  when?: PcMailSnoozeWhen;
+}
+
+export type ApprovalGatedAction =
+  | { kind: "pc-cmd"; command: PcMailCommand }
+  | { kind: "health-audit"; notify?: boolean }
+  | { kind: "inbox-flush" }
+  | { kind: "noop"; note?: string };
+
+export interface InboxItem {
+  id: string;
+  created_at: string;
+  source: string;
+  title: string;
+  body: string;
+  priority: string;
+  target: string;
+  status: string;
+  attempts: number;
+  last_error: string | null;
+  delivered_at: string | null;
+  remote_id: string | null;
+}
+
+export interface ProbeTarget {
+  name: string;
+  url: string;
+  expectedStatuses: number[];
+  expectJsonStatusOk?: boolean;
+  expectJsonOk?: boolean;
+  expectDeepHealth?: boolean;
+  headers?: Record<string, string>;
+}
+
+export interface ProbeResult {
+  target: string;
+  url: string;
+  ok: boolean;
+  code: number;
+  latencyMs: number;
+  error: string | null;
+}
+
+export interface MonitorRow {
+  target: string;
+  url: string;
+  last_ok: number;
+  last_code: number;
+  last_latency_ms: number;
+  consecutive_failures: number;
+  alerted_down: number;
+  last_checked_at: string;
+  last_error: string | null;
+}
+
+export interface WebhookEventRecord {
+  id: string;
+  received_at: string;
+  source: string;
+  event_type: string;
+  accepted: number;
+  reason: string;
+  summary: string;
+}
+
+export interface BackupSnapshotMeta {
+  id: string;
+  label: string;
+  created_at: string;
+  size_bytes: number;
+  sha256: string;
+  storage_backend: "kv" | "r2";
+  key_version: string;
+}
+
+export interface BackupUploadRequest {
+  id?: string;
+  label: string;
+  ciphertextB64: string;
+  ivB64: string;
+  sha256: string;
+  keyVersion?: string;
+}
+
+export interface EmailEventRow {
+  id: string;
+  received_at: string;
+  from_addr: string;
+  to_addr: string;
+  subject: string;
+  accepted: number;
+  reason: string;
+  summary: string;
+}
+
+export interface EmailIngestInput {
+  from: string;
+  to?: string;
+  subject: string;
+  text?: string;
+  html?: string;
+  headers?: Record<string, string>;
+  dryRun?: boolean;
+  target?: "inbox" | "paperclip";
+}
+
+export interface EmailIngestResult {
+  ok: boolean;
+  id: string;
+  accepted: boolean;
+  reason: string;
+  queued: boolean;
+  dryRun: boolean;
+  alertSent: boolean;
+  event: EmailEventRow;
+}
+
+export type JobPayload =
+  | { kind: "health-audit"; notify?: boolean }
+  | { kind: "url-research"; urls: string[]; title?: string; notify?: boolean }
+  | { kind: "inbox-deliver"; maxAttempts?: number }
+  | { kind: "pc-cmd-deliver"; maxAttempts?: number }
+  | {
+      kind: "approval-gated-job";
+      title: string;
+      action: ApprovalGatedAction;
+      notify?: boolean;
+    };
+
+export interface EdgeHubStateRpc {
+  enqueueItem(input: Partial<InboxItem> & { id: string; source: string; title: string; body: string }): Promise<InboxItem>;
+  listItems(status?: string, limit?: number): Promise<InboxItem[]>;
+  markDelivered(id: string, remoteId?: string | null): Promise<boolean>;
+  markAttemptFailed(id: string, errorText: string): Promise<boolean>;
+  ackItem(id: string): Promise<boolean>;
+  updateMonitorResult(res: ProbeResult): Promise<{
+    row: MonitorRow;
+    transition: "down_alert" | "recovered_alert" | "none";
+  }>;
+  getMonitorSnapshot(): Promise<MonitorRow[]>;
+  recordWebhook(ev: WebhookEventRecord): Promise<void>;
+  getRecentWebhooks(limit?: number): Promise<WebhookEventRecord[]>;
+  recordBackupSnapshot(meta: BackupSnapshotMeta): Promise<BackupSnapshotMeta>;
+  listBackupSnapshots(limit?: number): Promise<BackupSnapshotMeta[]>;
+  getBackupSnapshot(id: string): Promise<BackupSnapshotMeta | null>;
+  deleteBackupSnapshot(id: string): Promise<boolean>;
+  recordEmailEvent(ev: EmailEventRow): Promise<void>;
+  listEmailEvents(limit?: number): Promise<EmailEventRow[]>;
+  getSummary(): Promise<{
+    inboxQueued: number;
+    inboxDelivered: number;
+    inboxAcked: number;
+    monitors: MonitorRow[];
+    recentWebhooks: WebhookEventRecord[];
+    recentEmails: EmailEventRow[];
+    backupCount: number;
+  }>;
+}
+
+export interface WatcherSnapshotRow {
+  id: string;
+  name: string;
+  url: string;
+  last_checked_at: string | null;
+  last_changed_at: string | null;
+  content_sha256: string | null;
+  last_status: number | null;
+  last_error: string | null;
+  snippet: string | null;
+}
+
+export interface ShareLinkRow {
+  token: string;
+  r2_key: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  created_at: string;
+  expires_at: string;
+  revoked_at: string | null;
+  downloads: number;
+}
+
+export interface TriageResult {
+  urgency: "low" | "normal" | "high" | "critical";
+  summary: string;
+  model: string;
+}
+
+export interface PublicRagSearchBinding {
+  search(params: {
+    query: string;
+    ai_search_options?: {
+      retrieval?: {
+        max_num_results?: number;
+        match_threshold?: number;
+        return_on_failure?: boolean;
+      };
+    };
+  }): Promise<Record<string, unknown>>;
+  chatCompletions(params: {
+    messages: Array<{ role: string; content: string }>;
+    ai_search_options?: {
+      retrieval?: {
+        max_num_results?: number;
+        match_threshold?: number;
+        return_on_failure?: boolean;
+      };
+    };
+  }): Promise<Record<string, unknown>>;
+  info(): Promise<{ paused?: boolean } & Record<string, unknown>>;
+  stats(): Promise<{ completed?: number; running?: number } & Record<string, unknown>>;
+}
+
+export interface Env {
+  HUB_STATE: DurableObjectNamespace & {
+    idFromName(name: string): DurableObjectId;
+    get(id: DurableObjectId): DurableObjectStub & EdgeHubStateRpc;
+  };
+  EDGE_WORKFLOW: Workflow<JobPayload>;
+  INTAKE_QUEUE: Queue<IntakeMessage>;
+  BROWSER: BrowserRunBinding;
+  BACKUPS_KV: KVNamespace;
+  OAUTH_KV?: KVNamespace;
+  BACKUPS_R2?: R2Bucket;
+  OPS_DB?: D1Database;
+  AI?: Ai;
+  PUBLIC_RAG_SEARCH?: PublicRagSearchBinding;
+  PAPERCLIP_SERVICE?: Fetcher;
+  CROSSWALK_SERVICE?: Fetcher;
+  TAIL_MONITOR?: Fetcher;
+  EDGE_HUB_TOKEN: string;
+  WEBHOOK_SECRET: string;
+  TELEGRAM_BOT_TOKEN: string;
+  PAPERCLIP_API_KEY: string;
+  PAPERCLIP_COMPANY_ID: string;
+  CF_ACCESS_CLIENT_ID?: string;
+  CF_ACCESS_CLIENT_SECRET?: string;
+  MAIL_MCP_TOKEN?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
+  SS_EDGE_HUB_TOKEN?: SecretsStoreSecret;
+  SS_WEBHOOK_SECRET?: SecretsStoreSecret;
+  SS_TELEGRAM_BOT_TOKEN?: SecretsStoreSecret;
+  SS_TELEGRAM_APPROVAL_BOT_TOKEN?: SecretsStoreSecret;
+  SS_PAPERCLIP_API_KEY?: SecretsStoreSecret;
+  SS_CF_ACCESS_CLIENT_ID?: SecretsStoreSecret;
+  SS_CF_ACCESS_CLIENT_SECRET?: SecretsStoreSecret;
+  SS_MAIL_MCP_TOKEN?: SecretsStoreSecret;
+  SS_TELEGRAM_WEBHOOK_SECRET?: SecretsStoreSecret;
+  TELEGRAM_CHAT_ID: string;
+  TELEGRAM_APPROVAL_CHAT_ID?: string;
+  PAPERCLIP_PUBLIC_URL: string;
+  OPENCLAW_PUBLIC_URL: string;
+  CROSSWALK_RELAY_URL: string;
+  MAIL_MCP_URL?: string;
+  CLINICAL_RAG_URL?: string;
+  ZOTERO_MCP_URL?: string;
+  ACCESS_TEAM_DOMAIN: string;
+  ACCESS_AUD?: string;
+  AI_GATEWAY_ID: string;
+  CF_ACCOUNT_ID: string;
+}

@@ -1,0 +1,48 @@
+CREATE TABLE IF NOT EXISTS monitor_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  checked_at TEXT NOT NULL,
+  target TEXT NOT NULL,
+  url TEXT NOT NULL,
+  ok INTEGER NOT NULL,
+  code INTEGER NOT NULL,
+  latency_ms INTEGER NOT NULL,
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_monitor_history_time ON monitor_history (checked_at DESC, target);
+
+CREATE TABLE IF NOT EXISTS webhook_audit (
+  id TEXT PRIMARY KEY,
+  received_at TEXT NOT NULL,
+  source TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  accepted INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  triage_urgency TEXT,
+  triage_summary TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_audit_time ON webhook_audit (received_at DESC);
+
+CREATE TABLE IF NOT EXISTS watcher_snapshots (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  url TEXT NOT NULL UNIQUE,
+  last_checked_at TEXT,
+  last_changed_at TEXT,
+  content_sha256 TEXT,
+  last_status INTEGER,
+  last_error TEXT,
+  snippet TEXT
+);
+
+CREATE TABLE IF NOT EXISTS share_links (
+  token TEXT PRIMARY KEY,
+  r2_key TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  revoked_at TEXT,
+  downloads INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_share_links_expires ON share_links (expires_at);
