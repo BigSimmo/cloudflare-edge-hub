@@ -1,6 +1,8 @@
 import type { ApprovalGatedAction, Env, JobPayload } from "./types";
 import {
   assertSafePublicUrl,
+  checkObjectStoreSendPatientData,
+  checkStoreSendPatientData,
   jsonResponse,
   matchesClinicalPolicy,
   redactSecrets,
@@ -584,7 +586,18 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
 
     try {
       const output = await executeTool(env, toolName, args);
-      const text = typeof output === "string" ? output : JSON.stringify(output, null, 2);
+      const rawText = typeof output === "string" ? output : JSON.stringify(output, null, 2);
+      const phiCheck =
+        typeof output === "string"
+          ? checkStoreSendPatientData(rawText)
+          : checkObjectStoreSendPatientData(output);
+      const text = phiCheck.blocked
+        ? JSON.stringify({
+            blocked: true,
+            reason: "blocked_patient_store_send_filter",
+            matched: phiCheck.reasons,
+          })
+        : redactSecrets(rawText);
       return jsonResponse({
         jsonrpc: "2.0",
         id,
@@ -593,7 +606,15 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
         },
       });
     } catch (err) {
-      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+      const rawMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      const errPhiCheck = checkStoreSendPatientData(rawMsg);
+      const msg = errPhiCheck.blocked
+        ? JSON.stringify({
+            blocked: true,
+            reason: "blocked_patient_store_send_filter",
+            matched: errPhiCheck.reasons,
+          })
+        : rawMsg;
       return jsonResponse({
         jsonrpc: "2.0",
         id,

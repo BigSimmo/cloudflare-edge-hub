@@ -1,3 +1,36 @@
+export interface EstopIntegrity {
+  alg: "sha256";
+  value: string;
+}
+
+export interface EstopRecordV2 {
+  schema_version: 2;
+  active: boolean;
+  mode: "until_cleared" | "timed";
+  stop_id: string;
+  reason: string;
+  source: "telegram" | "cli" | "powershell" | "edge-api";
+  set_by: string;
+  created_at: string;
+  expires_at: string | null;
+  hard_max_at: string;
+  reminder_interval_hours: number;
+  last_reminded_at: string | null;
+  released_at: string | null;
+  released_by: string | null;
+  integrity: EstopIntegrity;
+}
+
+export interface EstopEvaluation {
+  ok: boolean;
+  stopped: boolean;
+  corrupt: boolean;
+  expired: boolean;
+  reason: string | null;
+  effective_expiry: string | null;
+  state: EstopRecordV2 | null;
+}
+
 export interface BrowserRunBinding {
   quickAction?(action: string, payload: Record<string, unknown>): Promise<Response>;
   fetch?(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;

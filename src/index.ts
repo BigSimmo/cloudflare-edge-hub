@@ -30,6 +30,7 @@ import { handleIncomingEmail, ingestStructuredEmail } from "./email";
 import { handleVoiceNote } from "./voice";
 import { checkWatchers, listWatchers } from "./watchers";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
+import { checkEstopReminderAndExpiry, readEstopState, setGlobalEstop } from "./estop";
 
 export { EdgeHubState, EdgeJobWorkflow };
 
@@ -85,6 +86,47 @@ export default {
 
     if (method === "GET" && path === "/api/status") {
       return jsonResponse({ ok: true, ...(await getHubState(env).getSummary()) });
+    }
+
+    if (method === "GET" && path === "/api/estop") {
+      const ev = await readEstopState(env);
+      return jsonResponse({
+        ok: ev.ok,
+        stopped: ev.stopped,
+        corrupt: ev.corrupt,
+        expired: ev.expired,
+        reason: ev.reason,
+        effective_expiry: ev.effective_expiry,
+        state: ev.state,
+        server_time: new Date().toISOString(),
+      });
+    }
+
+    if (method === "POST" && path === "/api/estop/stop") {
+      const body = (await parseJsonObject(request)) || {};
+      const reason = typeof body.reason === "string" ? body.reason : undefined;
+      const durationMs = typeof body.durationMs === "number" ? body.durationMs : undefined;
+      const res = await setGlobalEstop(env, {
+        reason,
+        setBy: "edge-api:token",
+        source: "edge-api",
+        durationMs,
+      });
+      if (!res.ok) {
+        const status = /durationMs/i.test(res.error) ? 400 : 500;
+        return jsonResponse({ ok: false, error: "estop_set_failed", detail: res.error }, status);
+      }
+      return jsonResponse({ ok: true, stopped: true, state: res.state });
+    }
+
+    if (method === "POST" && (path === "/api/estop/go" || path === "/api/estop/release")) {
+      return jsonResponse(
+        {
+          error: "agent_release_denied",
+          detail: "Only Josh may release ESTOP via Telegram DM /go",
+        },
+        403,
+      );
     }
 
     if (method === "POST" && path === "/api/monitor/check") {
@@ -201,6 +243,19 @@ export default {
     }
 
     if (method === "POST" && path === "/api/pc-cmd/enqueue") {
+      const estop = await readEstopState(env);
+      if (estop.stopped || estop.corrupt) {
+        return jsonResponse(
+          {
+            error: estop.corrupt ? "estop_corrupt_stop" : "estop_active",
+            detail: estop.corrupt
+              ? "Global ESTOP state is corrupt/unavailable (fail-closed STOP)"
+              : `Global ESTOP is active: ${estop.reason || "Manual emergency stop"}`,
+            estop: { stopped: estop.stopped, corrupt: estop.corrupt, effective_expiry: estop.effective_expiry },
+          },
+          423,
+        );
+      }
       const body = await parseJsonObject(request);
       if (!body) {
         return jsonResponse({ error: "invalid_request", detail: "Valid JSON object required" }, 400);
@@ -235,6 +290,19 @@ export default {
     }
 
     if (method === "POST" && path === "/api/pc-cmd/flush") {
+      const estop = await readEstopState(env);
+      if (estop.stopped || estop.corrupt) {
+        return jsonResponse(
+          {
+            error: estop.corrupt ? "estop_corrupt_stop" : "estop_active",
+            detail: estop.corrupt
+              ? "Global ESTOP state is corrupt/unavailable (fail-closed STOP)"
+              : `Global ESTOP is active: ${estop.reason || "Manual emergency stop"}`,
+            estop: { stopped: estop.stopped, corrupt: estop.corrupt, effective_expiry: estop.effective_expiry },
+          },
+          423,
+        );
+      }
       const result = await flushPcMailCommandQueue(env);
       return jsonResponse({ ok: true, ...result });
     }
@@ -252,6 +320,19 @@ export default {
     }
 
     if (method === "POST" && path === "/api/workflows/run") {
+      const estop = await readEstopState(env);
+      if (estop.stopped || estop.corrupt) {
+        return jsonResponse(
+          {
+            error: estop.corrupt ? "estop_corrupt_stop" : "estop_active",
+            detail: estop.corrupt
+              ? "Global ESTOP state is corrupt/unavailable (fail-closed STOP)"
+              : `Global ESTOP is active: ${estop.reason || "Manual emergency stop"}`,
+            estop: { stopped: estop.stopped, corrupt: estop.corrupt, effective_expiry: estop.effective_expiry },
+          },
+          423,
+        );
+      }
       const body = await parseJsonObject(request);
       if (!body) {
         return jsonResponse({ error: "invalid_request", detail: "Valid JSON object required" }, 400);
@@ -471,21 +552,36 @@ export default {
       return;
     }
     ctx.waitUntil(
-      runMonitorCycle(env, { flushInboxIfHealthy: true, notifyOnTransition: true }).catch(async (err) => {
-        await reportWorkerCrash(env, "josh-edge-hub", err, {
-          path: "scheduled",
-          status: 500,
-          outcome: "exception",
-        });
-        throw err;
-      }),
+      Promise.allSettled([
+        checkEstopReminderAndExpiry(env).catch(async (err) => {
+          await reportWorkerCrash(env, "josh-edge-hub", err, {
+            path: "scheduled:estop",
+            status: 500,
+            outcome: "exception",
+          });
+          throw err;
+        }),
+        runMonitorCycle(env, { flushInboxIfHealthy: true, notifyOnTransition: true }).catch(async (err) => {
+          await reportWorkerCrash(env, "josh-edge-hub", err, {
+            path: "scheduled",
+            status: 500,
+            outcome: "exception",
+          });
+          throw err;
+        }),
+      ]),
     );
   },
 
   async queue(batch: MessageBatch<IntakeMessage>, env: Env, ctx: ExecutionContext): Promise<void> {
     const state = getHubState(env);
+    const estop = await readEstopState(env);
     for (const msg of batch.messages) {
       try {
+        if ((estop.stopped || estop.corrupt) && !msg.body.dryRun) {
+          msg.retry();
+          continue;
+        }
         const item = await state.enqueueItem(msg.body);
         if (item.target === "paperclip" && item.status === "queued" && !msg.body.dryRun) {
           const res = await deliverItemToPaperclip(env, item);

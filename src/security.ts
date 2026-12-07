@@ -282,37 +282,232 @@ export function assertSafePublicUrl(rawUrl: string): URL {
   return parsed;
 }
 
-export const STRICT_PHI_PATTERNS: RegExp[] = [
-  /health\.wa\.gov\.au/i,
-  /\bwa\s*health\b/i,
-  /\bhealth\s*wa\b/i,
-  /\bmyhealthrecord\b/i,
-  /\bumrn\b/i,
-  /\bmrn\s*[:#]?\s*[a-z0-9-]{4,}/i,
-  /\bmedicare\s*(?:no|number|#)?\s*[:#]?\s*\d{4}/i,
-  /\bpsolis\b/i,
-  /\bwebpas\b/i,
-  /\bpatient\s*(?:id|name|dob|mrn|details|record)\s*[:#]/i,
+export interface PatientFilterResult {
+  blocked: boolean;
+  tier: "store_send";
+  reasons: string[];
+  s1aCalibrated: true;
+}
+
+const S1A_PROXIMITY_CHARS = 240;
+const S1A_OBJECT_CHUNK_MAX_CHARS = 65536;
+
+// S1a-calibrated WA Health WebPAS UMRN ([A-Z]\d{7}) and labelled UMRN/MRN/URN (6-8 digits)
+const WEBPAS_UMRN_RE = /\b[A-Z]\d{7}\b/g;
+const LABELLED_UMRN_MRN_RE = /\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#-]?\s*[A-Z]?\d{6,8}\b/gi;
+const ANY_UMRN_FOR_PROXIMITY_RE =
+  /(?:\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#-]?\s*[A-Z]?\d{6,8}\b|\b[A-Z]\d{7}\b)/g;
+
+// Patient name patterns (case-sensitive Title Case after label or SURNAME, Given)
+const PATIENT_NAME_RE =
+  /(?:\b(?:[Pp]atient|PATIENT|[Pp]t|PT|[Nn]ame|NAME|[Cc]lient|CLIENT|[Ss]urname|SURNAME|[Gg]iven\s+[Nn]ame|[Rr][Ee])\s*[:#-]\s*[A-Z][a-z'’-]{1,24}(?:\s+[A-Z][a-z'’-]{1,24}){1,2}\b|\b[A-Z]{2,20},\s*[A-Z][a-z'’-]{1,20}\b)/g;
+
+const DOB_RE =
+  /\b(?:DOB|D\.O\.B\.?|date\s+of\s+birth)\s*[:#-]?\s*(?:\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{4}-\d{2}-\d{2})\b/gi;
+
+const CLINICAL_DETAIL_RE =
+  /\b(?:diagnos(?:is|ed)|schizophrenia|bipolar|psychosis|suicid(?:al|e)|involuntary|inpatient|admitted|discharged|prescribed|clozapine|lithium|olanzapine|risperidone|depot|MSE|mental\s+state\s+exam|risk\s+assessment|triage\s+note|discharge\s+summary|referral\s+letter)\b/gi;
+
+const STORE_SEND_SINGLE_PATTERNS: ReadonlyArray<{
+  id: string;
+  regex: RegExp;
+  requireContext?: RegExp;
+}> = [
+  {
+    id: "labelled_umrn_mrn",
+    regex: /\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#-]?\s*[A-Z]?\d{6,8}\b/i,
+  },
+  {
+    id: "medicare_number",
+    regex: /\b(?:medicare(?:\s*(?:no\.?|num|number|#|id|card))?\s*[:#-]?\s*)?[2-6]\d{3}[\s-]?\d{5}[\s-]?\d(?:[\s/-]?\d)?\b/i,
+    requireContext: /\bmedicare\b/i,
+  },
+  {
+    id: "ihi_number",
+    regex: /\b(?:IHI\s*(?:no\.?|number|#)?\s*[:#-]?\s*)?800360(?:[\s-]?\d{4}){2}[\s-]?\d{2}\b/i,
+  },
+  {
+    id: "ndis_id",
+    regex: /\bNDIS\s*(?:participant\s*)?(?:no\.?|number|id|#)?\s*[:#-]?\s*\d{9}\b/i,
+  },
+  {
+    id: "dva_id",
+    regex: /\bDVA\s*(?:(?:file|card|no\.?|number|id|#)\s*){0,2}[:#-]?\s*[A-Z]{1,2}\d{5,8}[A-Z]?\b/i,
+  },
+  {
+    id: "mha_patient_id",
+    regex:
+      /\b(?:MHA\s*(?:(?:id|no\.?|number|order|ref)\s*){1,2}[:#-]?\s*[A-Z0-9-]{4,14}|Form\s+(?:1[A-D]|2|3[A-D]|4[A-B]|5[A-B]|6[A-D]|7[A-D]|8[A-B]|9|10[A-B]|11[A-B])\b[^\n]{0,80}\b(?:UMRN|DOB|patient\s*name|surname)\b)/i,
+  },
 ];
 
-export const CLINICAL_POLICY_PATTERNS: RegExp[] = [
-  ...STRICT_PHI_PATTERNS.slice(0, 9),
-  /\bpatient\s*(?:id|name|dob|record|summary|discharge|referral|consultation|mail)\b/i,
-  /\bclinical\s*(?:record|note|consultation|discharge|referral|letter)\b/i,
-  /\bmental\s+health\s+act\b/i,
-];
+function hasProximityMatch(text: string, reA: RegExp, reB: RegExp, maxDistance = S1A_PROXIMITY_CHARS): boolean {
+  const spansA: Array<[number, number]> = [];
+  const spansB: Array<[number, number]> = [];
+  const ga = new RegExp(reA.source, reA.flags.includes("g") ? reA.flags : `${reA.flags}g`);
+  const gb = new RegExp(reB.source, reB.flags.includes("g") ? reB.flags : `${reB.flags}g`);
+  for (const m of text.matchAll(ga)) {
+    if (m.index !== undefined) spansA.push([m.index, m.index + m[0].length]);
+  }
+  if (spansA.length === 0) return false;
+  for (const m of text.matchAll(gb)) {
+    if (m.index !== undefined) spansB.push([m.index, m.index + m[0].length]);
+  }
+  if (spansB.length === 0) return false;
+  for (const [aStart, aEnd] of spansA) {
+    for (const [bStart, bEnd] of spansB) {
+      const dist = aEnd <= bStart ? bStart - aEnd : bEnd <= aStart ? aStart - bEnd : 0;
+      if (dist <= maxDistance) return true;
+    }
+  }
+  return false;
+}
 
-function matchesAnyPattern(text: string, patterns: ReadonlyArray<RegExp>): boolean {
-  const normalized = text.replace(/[_-]+/g, " ");
-  return patterns.some((re) => re.test(text) || re.test(normalized));
+/**
+ * S1a-calibrated store/send patient filter.
+ * Zero blanket "WA Health" or "Mental Health Act" content blocks.
+ */
+export function checkStoreSendPatientData(text: string): PatientFilterResult {
+  const input = typeof text === "string" ? text : "";
+  if (!input) {
+    return { blocked: false, tier: "store_send", reasons: [], s1aCalibrated: true };
+  }
+
+  const variants = input.includes("_") ? [input, input.replace(/_+/g, " ")] : [input];
+  const reasons: string[] = [];
+  const addReason = (id: string) => {
+    if (!reasons.includes(id)) reasons.push(id);
+  };
+
+  for (const candidate of variants) {
+    // 1. Read-tier superset: WebPAS UMRN ([A-Z]\d{7}) or labelled UMRN/MRN/URN (6-8 digits) + patient name within 240 chars
+    if (
+      hasProximityMatch(candidate, ANY_UMRN_FOR_PROXIMITY_RE, PATIENT_NAME_RE, S1A_PROXIMITY_CHARS) ||
+      hasProximityMatch(candidate, WEBPAS_UMRN_RE, PATIENT_NAME_RE, S1A_PROXIMITY_CHARS) ||
+      hasProximityMatch(candidate, LABELLED_UMRN_MRN_RE, PATIENT_NAME_RE, S1A_PROXIMITY_CHARS)
+    ) {
+      addReason("read_umrn_and_name");
+    }
+
+    // 2. Store/send single-identifier patterns (UMRN/MRN/URN 6-8 digits, Medicare, IHI, NDIS, DVA, MHA patient ID)
+    for (const rule of STORE_SEND_SINGLE_PATTERNS) {
+      if (rule.requireContext && !rule.requireContext.test(candidate)) continue;
+      if (rule.regex.test(candidate)) {
+        addReason(rule.id);
+      }
+    }
+
+    // 3. Co-occurrence rules (patient name + DOB, patient name + clinical detail within 240 chars)
+    if (hasProximityMatch(candidate, PATIENT_NAME_RE, DOB_RE, S1A_PROXIMITY_CHARS)) {
+      addReason("name_plus_dob");
+    }
+    if (hasProximityMatch(candidate, PATIENT_NAME_RE, CLINICAL_DETAIL_RE, S1A_PROXIMITY_CHARS)) {
+      addReason("name_plus_clinical_detail");
+    }
+  }
+
+  return {
+    blocked: reasons.length > 0,
+    tier: "store_send",
+    reasons,
+    s1aCalibrated: true,
+  };
+}
+
+/**
+ * Walks all string leaves and evaluates bounded sibling-field projections so split fields
+ * (e.g. `{ subject: "Re: Alex Example", body: "Ref B2345678" }`) cannot evade co-occurrence rules.
+ */
+export function checkObjectStoreSendPatientData(value: unknown): PatientFilterResult {
+  const reasons = new Set<string>();
+  const leaves: string[] = [];
+  const visited = new Set<unknown>();
+
+  const walk = (node: unknown, depth: number) => {
+    if (depth > 20 || node === null || node === undefined) return;
+    if (typeof node === "string") {
+      if (node.length > 0) {
+        leaves.push(node);
+        const res = checkStoreSendPatientData(node);
+        for (const r of res.reasons) reasons.add(r);
+      }
+      return;
+    }
+    if (typeof node !== "object") return;
+    if (visited.has(node)) return;
+    visited.add(node);
+
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+
+    const obj = node as Record<string, unknown>;
+    const siblingStrings: string[] = [];
+    for (const [k, v] of Object.entries(obj)) {
+      if (typeof v === "string" && v.length > 0) {
+        siblingStrings.push(`${k}: ${v}`);
+      }
+      walk(v, depth + 1);
+    }
+    if (siblingStrings.length > 1) {
+      let chunk = "";
+      for (const seg of siblingStrings) {
+        const next = chunk ? `${chunk} | ${seg}` : seg;
+        if (next.length > S1A_OBJECT_CHUNK_MAX_CHARS) {
+          if (chunk) {
+            const res = checkStoreSendPatientData(chunk);
+            for (const r of res.reasons) reasons.add(r);
+          }
+          chunk = seg.slice(0, S1A_OBJECT_CHUNK_MAX_CHARS);
+        } else {
+          chunk = next;
+        }
+      }
+      if (chunk) {
+        const res = checkStoreSendPatientData(chunk);
+        for (const r of res.reasons) reasons.add(r);
+      }
+    }
+  };
+
+  walk(value, 0);
+
+  if (leaves.length > 1) {
+    let chunk = "";
+    for (const leaf of leaves) {
+      const next = chunk ? `${chunk} | ${leaf}` : leaf;
+      if (next.length > S1A_OBJECT_CHUNK_MAX_CHARS) {
+        if (chunk) {
+          const res = checkStoreSendPatientData(chunk);
+          for (const r of res.reasons) reasons.add(r);
+        }
+        chunk = leaf.slice(0, S1A_OBJECT_CHUNK_MAX_CHARS);
+      } else {
+        chunk = next;
+      }
+    }
+    if (chunk) {
+      const res = checkStoreSendPatientData(chunk);
+      for (const r of res.reasons) reasons.add(r);
+    }
+  }
+
+  const reasonList = Array.from(reasons);
+  return {
+    blocked: reasonList.length > 0,
+    tier: "store_send",
+    reasons: reasonList,
+    s1aCalibrated: true,
+  };
 }
 
 export function matchesStrictPhiPolicy(text: string): boolean {
-  return matchesAnyPattern(text, STRICT_PHI_PATTERNS);
+  return checkStoreSendPatientData(text).blocked;
 }
 
 export function matchesClinicalPolicy(text: string): boolean {
-  return matchesAnyPattern(text, CLINICAL_POLICY_PATTERNS);
+  return checkStoreSendPatientData(text).blocked;
 }
 
 export async function resolveSecret(

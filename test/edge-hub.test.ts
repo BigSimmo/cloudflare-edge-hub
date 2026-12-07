@@ -12,7 +12,24 @@ import {
   sendApprovalTelegramMessage,
   sendTelegramAlert,
 } from "../src/monitor.ts";
-import { resolveSecret, validatePcMailCommand, validateWorkflowPayload } from "../src/security.ts";
+import {
+  assertSafePublicUrl,
+  checkObjectStoreSendPatientData,
+  checkStoreSendPatientData,
+  resolveSecret,
+  validatePcMailCommand,
+  validateWorkflowPayload,
+} from "../src/security.ts";
+import {
+  ESTOP_KV_KEY,
+  ESTOP_MAX_HOLD_MS,
+  ESTOP_REMINDER_MS,
+  checkEstopReminderAndExpiry,
+  computeEstopDigest,
+  readEstopState,
+  releaseGlobalEstop,
+  setGlobalEstop,
+} from "../src/estop.ts";
 import { handleMcp } from "../src/mcp.ts";
 import { handleTelegramWebhook } from "../src/webhooks.ts";
 import { EdgeJobWorkflow } from "../src/workflow.ts";
@@ -598,7 +615,7 @@ describe("Telegram webhook + approval workflow", () => {
     assert.throws(() =>
       validateWorkflowPayload({
         kind: "approval-gated-job",
-        title: "Patient UMRN review",
+        title: "Patient: Jane Citizen UMRN A1234567 review",
         action: { kind: "noop" },
       }),
     );
@@ -767,8 +784,8 @@ describe("Wave 3: D1 Ops, Workers AI Triage, Voice, Watchers, and R2 Shares", ()
       () =>
         summarizeNonClinicalTriage(env, {
           source: "email",
-          title: "Patient UMRN 1234",
-          text: "health.wa.gov.au clinical note",
+          title: "Patient: Jane Citizen UMRN A1234567",
+          text: "DOB: 14/03/1988 discharge summary",
         }),
       /clinical privacy policy/,
     );
@@ -881,15 +898,15 @@ describe("Wave 3: D1 Ops, Workers AI Triage, Voice, Watchers, and R2 Shares", ()
     const { env } = createFakeEnv({ OPS_DB: opsDb, BACKUPS_R2: r2 });
 
     await assert.rejects(
-      () => createShareLink(env, { filename: "patient_summary.txt", content: "UMRN 12345 WA Health" }),
+      () => createShareLink(env, { filename: "patient_summary.txt", content: "UMRN A1234567 WA Health" }),
       /clinical privacy policy/,
     );
     await assert.rejects(
-      () => createShareLink(env, { filename: "WA_Health_patient_UMRN_note.txt", content: "harmless text" }),
+      () => createShareLink(env, { filename: "patient_UMRN_A1234567_note.txt", content: "harmless text" }),
       /clinical privacy policy/,
     );
     await assert.rejects(
-      () => createShareLink(env, { filename: "clinical-discharge-draft.md", content: "harmless text" }),
+      () => createShareLink(env, { filename: "summary.md", content: "Patient: Jane Citizen, DOB: 14/03/1988" }),
       /clinical privacy policy/,
     );
 
@@ -1151,7 +1168,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       };
 
       const blockedResp = await handleTelegramWebhook(
-        tgReq({ message: { message_id: 1, chat: { id: 7094862245 }, from: { id: 7094862245 }, text: "/rag patient record UMRN 12345" } }),
+        tgReq({ message: { message_id: 1, chat: { id: 7094862245 }, from: { id: 7094862245 }, text: "/rag patient record UMRN A1234567" } }),
         env,
       );
       assert.equal(blockedResp.status, 200);
@@ -1247,7 +1264,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
 
   it("handles Telegram voice notes: clinical block, single-use Paperclip, Inbox, and Discard", async () => {
     const backupsKv = createMemoryKV();
-    let transcriptToReturn = "Patient UMRN 99999 WA Health consult note";
+    let transcriptToReturn = "Patient: Jane Citizen UMRN A9988776 consult note";
     const { env, items, webhooks } = createFakeEnv({
       TELEGRAM_APPROVAL_CHAT_ID: "7094862245",
       BACKUPS_KV: backupsKv,
@@ -1288,7 +1305,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       );
       assert.equal(clinicalResp.status, 200);
       assert.equal((await backupsKv.list({ prefix: "tg_voice_draft:" })).keys.length, 0);
-      assert.doesNotMatch(JSON.stringify(webhooks), /99999/);
+      assert.doesNotMatch(JSON.stringify(webhooks), /A9988776/);
 
       // 2. Non-clinical voice note -> KV draft + Paperclip delivery (single-use deletes draft)
       transcriptToReturn = "Remind me to review edge worker logs tomorrow";
@@ -1505,5 +1522,501 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
     assert.equal((sentEvents[0].payload as { decision: string }).decision, "approve");
     assert.equal((sentEvents[1].payload as { decision: string }).decision, "reject");
     assert.equal(webhooks.length, 2);
+  });
+});
+
+
+describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7d max, 12h reminder)", () => {
+  const tgReq = (body: unknown) =>
+    new Request("https://edge.joshsimpson.me/webhooks/telegram", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-telegram-bot-api-secret-token": "test-webhook-secret",
+      },
+      body: JSON.stringify(body),
+    });
+
+  it("handles /stop [reason] and /go Telegram DM flow with inline confirmation, estop.v2 schema, and /status display", async () => {
+    const oauthKv = createMemoryKV();
+    const { env } = createFakeEnv({
+      TELEGRAM_APPROVAL_CHAT_ID: "7094862245",
+      OAUTH_KV: oauthKv,
+      SS_TELEGRAM_APPROVAL_BOT_TOKEN: { async get() { return "222:APPROVAL_BOT"; } },
+    });
+
+    const tgCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input, init) => {
+        tgCalls.push({ url: String(input), body: JSON.parse(String(init?.body || "{}")) as Record<string, unknown> });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 101 } }), { status: 200 });
+      };
+
+      // 1. /stop with custom reason -> prompts with inline confirm button
+      const stopPrompt = await handleTelegramWebhook(
+        tgReq({
+          message: {
+            message_id: 1,
+            chat: { id: 7094862245 },
+            from: { id: 7094862245, username: "JoshuaSimpson99" },
+            text: "/stop Ward drill hold",
+          },
+        }),
+        env,
+      );
+      assert.equal(stopPrompt.status, 200);
+      const stopKeyboard = (tgCalls[0].body.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }).inline_keyboard;
+      const confirmData = stopKeyboard[0][0].callback_data;
+      assert.match(confirmData, /^bot:estop:stop:confirm:[A-Za-z0-9_-]+$/);
+
+      // 2. Tap Confirm Global STOP -> writes estop.v2 + disables remote_pc_bridge + writes 6-field audit
+      const stopConfirm = await handleTelegramWebhook(
+        tgReq({
+          callback_query: {
+            id: "cb-estop-stop",
+            from: { id: 7094862245, username: "JoshuaSimpson99" },
+            message: { message_id: 101, chat: { id: 7094862245 } },
+            data: confirmData,
+          },
+        }),
+        env,
+      );
+      assert.equal(stopConfirm.status, 200);
+
+      const rawEstop = await oauthKv.get(ESTOP_KV_KEY);
+      assert.ok(rawEstop);
+      const parsed = JSON.parse(rawEstop);
+      assert.equal(parsed.schema_version, 2);
+      assert.equal(parsed.active, true);
+      assert.equal(parsed.mode, "until_cleared");
+      assert.equal(parsed.reason, "Ward drill hold");
+      assert.equal(parsed.source, "telegram");
+      assert.equal(parsed.set_by, "josh:telegram:7094862245");
+      assert.equal(parsed.expires_at, null);
+      assert.equal(parsed.reminder_interval_hours, 12);
+      assert.equal(parsed.integrity.alg, "sha256");
+      assert.equal(parsed.integrity.value, await computeEstopDigest(parsed));
+
+      // Verify /status shows Global ESTOP: ACTIVE
+      const statusResp = await handleTelegramWebhook(
+        tgReq({ message: { message_id: 2, chat: { id: 7094862245 }, from: { id: 7094862245 }, text: "/status" } }),
+        env,
+      );
+      assert.equal(statusResp.status, 200);
+      const statusMsg = tgCalls.find((c) => String(c.body.text || "").includes("Edge Hub Status"));
+      assert.ok(statusMsg);
+      assert.match(String(statusMsg.body.text), /Global ESTOP: ACTIVE/);
+
+      // 3. /go -> prompts confirm -> clears ESTOP and restores bridge
+      const goPrompt = await handleTelegramWebhook(
+        tgReq({ message: { message_id: 3, chat: { id: 7094862245 }, from: { id: 7094862245 }, text: "/go" } }),
+        env,
+      );
+      assert.equal(goPrompt.status, 200);
+
+      const goConfirm = await handleTelegramWebhook(
+        tgReq({
+          callback_query: {
+            id: "cb-estop-go",
+            from: { id: 7094862245, username: "JoshuaSimpson99" },
+            message: { message_id: 101, chat: { id: 7094862245 } },
+            data: "bot:estop:go:confirm",
+          },
+        }),
+        env,
+      );
+      assert.equal(goConfirm.status, 200);
+
+      const evAfterGo = await readEstopState(env);
+      assert.equal(evAfterGo.ok, true);
+      assert.equal(evAfterGo.stopped, false);
+      assert.equal(evAfterGo.corrupt, false);
+      assert.equal(evAfterGo.state?.active, false);
+      assert.equal(evAfterGo.state?.released_by, "josh:telegram:7094862245");
+      const bridgeAfterGo = JSON.parse((await oauthKv.get("config:remote_pc_bridge_enabled"))!);
+      assert.equal(bridgeAfterGo.remote_pc_bridge_enabled, true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("fails CLOSED on corrupt ESTOP KV, tampered SHA-256 digest, missing OAUTH_KV, and corrupt kill-switch JSON", async () => {
+    // 1. Missing OAUTH_KV -> fail-closed STOP
+    const { env: noKvEnv } = createFakeEnv({ OAUTH_KV: undefined });
+    const noKvEval = await readEstopState(noKvEnv);
+    assert.equal(noKvEval.ok, false);
+    assert.equal(noKvEval.stopped, true);
+    assert.equal(noKvEval.corrupt, true);
+    assert.equal(noKvEval.reason, "OAUTH_KV_UNAVAILABLE");
+
+    // 2. Truncated/corrupt JSON in estop:global -> fail-closed STOP
+    const oauthKv = createMemoryKV();
+    const { env } = createFakeEnv({
+      TELEGRAM_APPROVAL_CHAT_ID: "7094862245",
+      OAUTH_KV: oauthKv,
+    });
+    await oauthKv.put(ESTOP_KV_KEY, '{"schema_version":2,"active":tr');
+    const corruptEval = await readEstopState(env);
+    assert.equal(corruptEval.ok, false);
+    assert.equal(corruptEval.stopped, true);
+    assert.equal(corruptEval.corrupt, true);
+
+    // 3. Valid JSON with active=false but tampered SHA-256 -> fail-closed STOP
+    const setRes = await setGlobalEstop(env, { reason: "Legit stop", setBy: "josh:cli", source: "cli" });
+    assert.equal(setRes.ok, true);
+    if (setRes.ok) {
+      const tampered = { ...setRes.state, active: false }; // digest still matches active=true!
+      await oauthKv.put(ESTOP_KV_KEY, JSON.stringify(tampered));
+    }
+    const tamperedEval = await readEstopState(env);
+    assert.equal(tamperedEval.ok, false);
+    assert.equal(tamperedEval.stopped, true);
+    assert.equal(tamperedEval.corrupt, true);
+
+    // 4. Corrupt JSON in config:remote_pc_bridge_enabled -> fails CLOSED (fixes botCommands.ts:131 open bias)
+    await oauthKv.put("config:remote_pc_bridge_enabled", "{corrupt-json");
+    const tgTexts: string[] = [];
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (_input, init) => {
+        const body = JSON.parse(String(init?.body || "{}")) as { text?: string };
+        if (body.text) tgTexts.push(body.text);
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 102 } }), { status: 200 });
+      };
+      const statusResp = await handleTelegramWebhook(
+        tgReq({ message: { message_id: 10, chat: { id: 7094862245 }, from: { id: 7094862245 }, text: "/status" } }),
+        env,
+      );
+      assert.equal(statusResp.status, 200);
+      assert.match(tgTexts[0], /Global ESTOP: CORRUPT \(STOP/);
+      assert.match(tgTexts[0], /Remote PC Bridge: PAUSED \(KILLED\) \(corrupt_fail_closed\)/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("enforces 12h Telegram reminder without invalidating digest and 7-day hard max auto-release", async () => {
+    const oauthKv = createMemoryKV();
+    const { env } = createFakeEnv({
+      TELEGRAM_APPROVAL_CHAT_ID: "7094862245",
+      OAUTH_KV: oauthKv,
+      SS_TELEGRAM_APPROVAL_BOT_TOKEN: { async get() { return "222:APPROVAL_BOT"; } },
+    });
+
+    const t0 = Date.parse("2026-12-08T00:00:00.000Z");
+    const setRes = await setGlobalEstop(env, {
+      reason: "Overnight incident hold",
+      setBy: "josh:telegram:7094862245",
+      source: "telegram",
+      nowMs: t0,
+    });
+    assert.equal(setRes.ok, true);
+
+    const tgCalls: Array<Record<string, unknown>> = [];
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (_input, init) => {
+        tgCalls.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 200 } }), { status: 200 });
+      };
+
+      // T0 + 6h: active, no reminder yet
+      const r6h = await checkEstopReminderAndExpiry(env, t0 + 6 * 3600 * 1000);
+      assert.equal(r6h.action, "active_no_reminder");
+      assert.equal(tgCalls.length, 0);
+
+      // T0 + 12h: reminder sent with [Resume (/go)] button, and digest remains valid!
+      const r12h = await checkEstopReminderAndExpiry(env, t0 + ESTOP_REMINDER_MS);
+      assert.equal(r12h.action, "reminder_sent");
+      assert.equal(r12h.notified, true);
+      assert.equal(tgCalls.length, 1);
+      assert.match(String(tgCalls[0].text), /Global ESTOP Reminder/);
+      assert.match(JSON.stringify(tgCalls[0].reply_markup), /bot:estop:go:confirm/);
+
+      // Verify state is STILL valid & active after last_reminded_at update (digest unaffected)
+      const evAfterReminder = await readEstopState(env, t0 + ESTOP_REMINDER_MS + 60_000);
+      assert.equal(evAfterReminder.ok, true);
+      assert.equal(evAfterReminder.stopped, true);
+      assert.equal(evAfterReminder.corrupt, false);
+      assert.equal(evAfterReminder.state?.last_reminded_at, new Date(t0 + ESTOP_REMINDER_MS).toISOString());
+
+      // T0 + 18h: only 6h since last reminder -> no duplicate
+      const r18h = await checkEstopReminderAndExpiry(env, t0 + 18 * 3600 * 1000);
+      assert.equal(r18h.action, "active_no_reminder");
+      assert.equal(tgCalls.length, 1);
+
+      // T0 + 6d 23h: still active (does NOT lapse early)
+      const ev6d23h = await readEstopState(env, t0 + ESTOP_MAX_HOLD_MS - 3600 * 1000);
+      assert.equal(ev6d23h.stopped, true);
+      assert.equal(ev6d23h.expired, false);
+
+      // T0 + 7d + 1m: hard max reached -> auto-released and Josh notified
+      const r7d = await checkEstopReminderAndExpiry(env, t0 + ESTOP_MAX_HOLD_MS + 60_000);
+      assert.equal(r7d.action, "expired_released");
+      assert.equal(r7d.notified, true);
+      assert.equal(r7d.detail, "system:hard_max_7d");
+      const evAfter7d = await readEstopState(env, t0 + ESTOP_MAX_HOLD_MS + 120_000);
+      assert.equal(evAfter7d.stopped, false);
+      assert.equal(evAfter7d.state?.active, false);
+      assert.equal(evAfter7d.state?.released_by, "system:hard_max_7d");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("exposes GET /api/estop, POST /api/estop/stop, denies POST /api/estop/go (403), and gates execution routes (423) & queue()", async () => {
+    const oauthKv = createMemoryKV();
+    const { env } = createFakeEnv({ OAUTH_KV: oauthKv });
+    const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+    const authHeaders = { authorization: "Bearer test-edge-hub-token", "content-type": "application/json" };
+
+    // Unauthenticated GET /api/estop -> 401
+    const unauth = await worker.fetch(new Request("https://edge.joshsimpson.me/api/estop"), env, ctx);
+    assert.equal(unauth.status, 401);
+
+    // Authenticated GET /api/estop -> clear
+    const clearResp = await worker.fetch(
+      new Request("https://edge.joshsimpson.me/api/estop", { headers: authHeaders }),
+      env,
+      ctx,
+    );
+    assert.equal(clearResp.status, 200);
+    const clearJson = (await clearResp.json()) as { ok: boolean; stopped: boolean; corrupt: boolean; server_time: string };
+    assert.equal(clearJson.ok, true);
+    assert.equal(clearJson.stopped, false);
+    assert.equal(clearJson.corrupt, false);
+    assert.ok(Date.parse(clearJson.server_time) > 0);
+
+    // POST /api/estop/stop rejects > 7d duration
+    const tooLong = await worker.fetch(
+      new Request("https://edge.joshsimpson.me/api/estop/stop", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ reason: "too long", durationMs: ESTOP_MAX_HOLD_MS + 60_000 }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(tooLong.status, 400);
+
+    // POST /api/estop/stop engages global ESTOP
+    const stopResp = await worker.fetch(
+      new Request("https://edge.joshsimpson.me/api/estop/stop", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ reason: "Automated safety trip" }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(stopResp.status, 200);
+    const stopJson = (await stopResp.json()) as { ok: boolean; stopped: boolean; state: { schema_version: number } };
+    assert.equal(stopJson.stopped, true);
+    assert.equal(stopJson.state.schema_version, 2);
+
+    // POST /api/estop/go and /api/estop/release MUST return 403 agent_release_denied
+    for (const releasePath of ["/api/estop/go", "/api/estop/release"]) {
+      const denyResp = await worker.fetch(
+        new Request(`https://edge.joshsimpson.me${releasePath}`, { method: "POST", headers: authHeaders }),
+        env,
+        ctx,
+      );
+      assert.equal(denyResp.status, 403);
+      const denyJson = (await denyResp.json()) as { error: string };
+      assert.equal(denyJson.error, "agent_release_denied");
+    }
+
+    // Gated routes return 423 Locked while ESTOP is active
+    for (const [path, body] of [
+      ["/api/pc-cmd/enqueue", { cmd: "run_catchup" }],
+      ["/api/pc-cmd/flush", {}],
+      ["/api/workflows/run", { kind: "health-audit" }],
+    ] as const) {
+      const gated = await worker.fetch(
+        new Request(`https://edge.joshsimpson.me${path}`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify(body),
+        }),
+        env,
+        ctx,
+      );
+      assert.equal(gated.status, 423, `Expected 423 on ${path} while ESTOP active`);
+    }
+
+    // queue() defers delivery (calls retry(), not ack()) while ESTOP is active
+    let acked = 0;
+    let retried = 0;
+    await worker.queue(
+      {
+        queue: "josh-edge-intake",
+        messages: [
+          {
+            id: "q-1",
+            body: { id: "i-1", source: "api", title: "Task", body: "Run", priority: "normal", target: "paperclip" },
+            ack() { acked += 1; },
+            retry() { retried += 1; },
+          },
+        ],
+      } as unknown as MessageBatch<import("../src/types.ts").IntakeMessage>,
+      env,
+      ctx,
+    );
+    assert.equal(acked, 0);
+    assert.equal(retried, 1);
+
+    // After human release, /api/workflows/run succeeds again (202)
+    await releaseGlobalEstop(env, { releasedBy: "josh:telegram:7094862245", source: "telegram" });
+    const afterRelease = await worker.fetch(
+      new Request("https://edge.joshsimpson.me/api/workflows/run", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ kind: "health-audit" }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(afterRelease.status, 202);
+  });
+});
+
+describe("Phase A4: S1a-calibrated store_send patient filter & MCP result filter", () => {
+  it("passes non-patient WA Health SOPs, Mental Health Act 2014 discussions, and bare UMRN code references while keeping health.wa.gov.au URL host block", () => {
+    const mustPass = [
+      "WA Health Clinical Handover SOP (contact guidelines@health.wa.gov.au) under Mental Health Act 2014.",
+      "Update WA Health clozapine monitoring SOP summary for Mental Health Act 2014 Form 1A workflow.",
+      "Refactor patient-filter.mjs so the UMRN regex slot reads from sensitive-patterns.json.",
+      "Submit WA Health Q4 leave request before Friday 17:00 AWST.",
+      "From: Dr Sarah Example <sarah.example@health.wa.gov.au>\nSubject: Roster swap for Friday shift.",
+      "Fix Ward Flow bed-board badge spacing on mobile breakpoint (synthetic demo fixtures only).",
+    ];
+    for (const sample of mustPass) {
+      const res = checkStoreSendPatientData(sample);
+      assert.equal(res.blocked, false, `Expected PASS for: ${sample} (got ${res.reasons.join(",")})`);
+      assert.equal(res.s1aCalibrated, true);
+    }
+
+    // assertSafePublicUrl MUST still block health.wa.gov.au hosts
+    assert.throws(() => assertSafePublicUrl("https://health.wa.gov.au/guidelines"), /Blocked destination host/);
+    assert.throws(() => assertSafePublicUrl("https://ww2.health.wa.gov.au/Articles/A_E"), /Blocked destination host/);
+  });
+
+  it("blocks all synthetic S1a PHI identifiers and co-occurrence rules in strings and split objects", () => {
+    const mustBlock: Array<[string, string]> = [
+      ["Patient: Jane Citizen | UMRN: A1234567 — please review triage form.", "read_umrn_and_name"],
+      ["CITIZEN, Jane (A7654321) scheduled for Thursday review.", "read_umrn_and_name"],
+      ["Re: John Sample\nWard 4B handover note.\nUMRN A9876543", "read_umrn_and_name"],
+      ["Follow up UMRN: A1234567 on Monday.", "labelled_umrn_mrn"],
+      ["Hospital MRN #904512 needs discharge coding.", "labelled_umrn_mrn"],
+      ["Medicare number: 2950 12345 1 (ref 2)", "medicare_number"],
+      ["IHI: 800360 1234 5678 90", "ihi_number"],
+      ["NDIS participant number: 430123456", "ndis_id"],
+      ["DVA file number: WX123456A", "dva_id"],
+      ["MHA order ref: MHA-2026-00991", "mha_patient_id"],
+      ["Patient: Jane Citizen, DOB: 14/03/1988", "name_plus_dob"],
+      ["Re: John Sample — admitted involuntary under MHA, commenced clozapine titration.", "name_plus_clinical_detail"],
+    ];
+
+    for (const [sample, expectedReason] of mustBlock) {
+      const res = checkStoreSendPatientData(sample);
+      assert.equal(res.blocked, true, `Expected BLOCK for: ${sample}`);
+      assert.ok(
+        res.reasons.includes(expectedReason),
+        `Expected reason ${expectedReason} for "${sample}", got [${res.reasons.join(", ")}]`,
+      );
+    }
+
+    // Split object fields (sibling projection catches WebPAS UMRN + patient name across fields)
+    const splitObjRes = checkObjectStoreSendPatientData({
+      subject: "Re: Alex Example",
+      body: "Ref B2345678",
+    });
+    assert.equal(splitObjRes.blocked, true);
+    assert.ok(splitObjRes.reasons.includes("read_umrn_and_name"));
+  });
+
+  it("filters synthetic PHI out of MCP tool results while passing WA Health SOP results through", async () => {
+    const { env, items } = createFakeEnv();
+
+    // 1. Non-patient WA Health SOP item in inbox passes through MCP edge_inbox_list untouched
+    items.set("sop-1", {
+      id: "sop-1",
+      created_at: new Date().toISOString(),
+      source: "api",
+      title: "WA Health Clozapine SOP",
+      body: "Mental Health Act 2014 Form 1A workflow guidance for registrars.",
+      priority: "normal",
+      target: "inbox",
+      status: "queued",
+      attempts: 0,
+      last_error: null,
+      delivered_at: null,
+      remote_id: null,
+    });
+
+    const passResp = await handleMcp(
+      new Request("https://edge.joshsimpson.me/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer test-edge-hub-token",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 41,
+          method: "tools/call",
+          params: { name: "edge_inbox_list", arguments: { status: "queued" } },
+        }),
+      }),
+      env,
+    );
+    const passJson = (await passResp.json()) as { result: { content: Array<{ text: string }> } };
+    assert.match(passJson.result.content[0].text, /WA Health Clozapine SOP/);
+    assert.doesNotMatch(passJson.result.content[0].text, /blocked_patient_store_send_filter/);
+
+    // 2. Synthetic PHI in split object fields of MCP output is blocked by MCP result filter
+    items.set("phi-1", {
+      id: "phi-1",
+      created_at: new Date().toISOString(),
+      source: "api",
+      title: "Re: Alex Example",
+      body: "Ref B2345678",
+      priority: "normal",
+      target: "inbox",
+      status: "queued",
+      attempts: 0,
+      last_error: null,
+      delivered_at: null,
+      remote_id: null,
+    });
+
+    const blockResp = await handleMcp(
+      new Request("https://edge.joshsimpson.me/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer test-edge-hub-token",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 42,
+          method: "tools/call",
+          params: { name: "edge_inbox_list", arguments: { status: "queued" } },
+        }),
+      }),
+      env,
+    );
+    const blockJson = (await blockResp.json()) as { result: { content: Array<{ text: string }> } };
+    const parsedBlocked = JSON.parse(blockJson.result.content[0].text) as {
+      blocked: boolean;
+      reason: string;
+      matched: string[];
+    };
+    assert.equal(parsedBlocked.blocked, true);
+    assert.equal(parsedBlocked.reason, "blocked_patient_store_send_filter");
+    assert.ok(parsedBlocked.matched.includes("read_umrn_and_name"));
+    assert.doesNotMatch(blockJson.result.content[0].text, /Alex Example/);
+    assert.doesNotMatch(blockJson.result.content[0].text, /B2345678/);
   });
 });

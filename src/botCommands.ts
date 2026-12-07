@@ -21,6 +21,7 @@ import {
 } from "./monitor";
 import { ensureOpsSchema, logMonitorHistory, logWebhookAudit } from "./opsDb";
 import { transcribeAndStructureVoice } from "./voice";
+import { readEstopState, releaseGlobalEstop, setGlobalEstop } from "./estop";
 
 const MAX_TELEGRAM_AUDIO_BYTES = 8 * 1024 * 1024;
 const KILL_SWITCH_KEY = "config:remote_pc_bridge_enabled";
@@ -113,24 +114,43 @@ async function verifyDmLock(
 
 async function readKillSwitchState(env: Env): Promise<KillSwitchState> {
   if (!env.OAUTH_KV) {
+    return { remote_pc_bridge_enabled: false, updated_at: "", updated_by: "kv_unavailable" };
+  }
+  let raw: string | null;
+  try {
+    raw = await env.OAUTH_KV.get(KILL_SWITCH_KEY);
+  } catch {
+    return { remote_pc_bridge_enabled: false, updated_at: "", updated_by: "kv_read_error" };
+  }
+  if (raw === null) {
     return { remote_pc_bridge_enabled: true, updated_at: "", updated_by: "default" };
   }
-  const raw = await env.OAUTH_KV.get(KILL_SWITCH_KEY);
-  if (!raw) {
-    return { remote_pc_bridge_enabled: true, updated_at: "", updated_by: "default" };
+  if (raw === "false") {
+    return { remote_pc_bridge_enabled: false, updated_at: "", updated_by: "legacy" };
+  }
+  if (raw === "true") {
+    return { remote_pc_bridge_enabled: true, updated_at: "", updated_by: "legacy" };
   }
   try {
-    const parsed = JSON.parse(raw) as Partial<KillSwitchState>;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { remote_pc_bridge_enabled: false, updated_at: "", updated_by: "corrupt_fail_closed" };
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (typeof obj.remote_pc_bridge_enabled !== "boolean") {
+      return { remote_pc_bridge_enabled: false, updated_at: "", updated_by: "corrupt_fail_closed" };
+    }
     return {
-      remote_pc_bridge_enabled: parsed.remote_pc_bridge_enabled !== false,
-      updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : "",
-      updated_by: typeof parsed.updated_by === "string" ? parsed.updated_by : "unknown",
+      remote_pc_bridge_enabled: obj.remote_pc_bridge_enabled,
+      updated_at: typeof obj.updated_at === "string" ? obj.updated_at : "",
+      updated_by: typeof obj.updated_by === "string" ? obj.updated_by : "unknown",
     };
   } catch {
+    // Fail-closed on corrupt/unparseable KV value
     return {
-      remote_pc_bridge_enabled: raw !== "false",
+      remote_pc_bridge_enabled: false,
       updated_at: "",
-      updated_by: "legacy",
+      updated_by: "corrupt_fail_closed",
     };
   }
 }
@@ -210,9 +230,10 @@ async function buildStatusCard(env: Env, recheck: boolean): Promise<string> {
     await logMonitorHistory(env, results);
   }
 
-  const [summary, killSwitch, crashes] = await Promise.all([
+  const [summary, killSwitch, estop, crashes] = await Promise.all([
     state.getSummary(),
     readKillSwitchState(env),
+    readEstopState(env),
     getD124hCrashCounts(env),
   ]);
 
@@ -224,6 +245,11 @@ async function buildStatusCard(env: Env, recheck: boolean): Promise<string> {
         )
       : ["- No monitor checks recorded yet"];
 
+  const estopText = estop.corrupt
+    ? `CORRUPT (STOP — fail-closed: ${estop.reason})`
+    : estop.stopped
+      ? `ACTIVE (${estop.state?.mode || "until_cleared"}, hard max ${estop.effective_expiry || "7d"})`
+      : "CLEAR";
   const killText = killSwitch.remote_pc_bridge_enabled ? "ENABLED" : "PAUSED (KILLED)";
   const crashText = crashes.available
     ? `24h probe failures=${crashes.monitorFailures}, critical/error events=${crashes.webhookErrors}`
@@ -231,6 +257,7 @@ async function buildStatusCard(env: Env, recheck: boolean): Promise<string> {
 
   const lines = [
     `Edge Hub Status (${recheck ? "live re-check" : "snapshot"})`,
+    `Global ESTOP: ${estopText}`,
     `Remote PC Bridge: ${killText}${killSwitch.updated_by ? ` (${killSwitch.updated_by})` : ""}`,
     `Queue: queued=${summary.inboxQueued}, delivered=${summary.inboxDelivered}, acked=${summary.inboxAcked}`,
     `D1 24h Crashes/Failures: ${crashText}`,
@@ -262,7 +289,9 @@ const PC_KEYBOARD = {
 function buildHelpText(): string {
   return [
     "Edge Hub DM Commands:",
-    "/status — Check edge services, kill switch, queue, and 24h crashes/failures",
+    "/status — Check edge services, global ESTOP, kill switch, queue, and 24h crashes/failures",
+    "/stop [reason] — Engage global emergency stop (until cleared, 7d hard max, 12h reminder)",
+    "/go — Clear global emergency stop and resume agents (with confirmation)",
     "/rag <question> — Ask public clinical guidelines (non-patient only)",
     "/pc — Trigger allowlisted PC Outlook/mail actions (Draft-Only)",
     "/kill — Pause remote PC bridge (with confirmation)",
@@ -553,7 +582,7 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
   if (!cmdMatch) {
     await sendApprovalTelegramMessage(
       env,
-      "Send /help for commands (/status, /rag, /pc, /kill, /restore), or send a non-clinical voice note.",
+      "Send /help for commands (/status, /stop, /go, /rag, /pc, /kill, /restore), or send a non-clinical voice note.",
     );
     return jsonResponse({ ok: true, handled: "hint" });
   }
@@ -575,6 +604,54 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
       const card = await buildStatusCard(env, false);
       await sendApprovalTelegramMessage(env, card, { replyMarkup: STATUS_KEYBOARD });
       return jsonResponse({ ok: true, handled: "status" });
+    }
+    case "stop": {
+      const current = await readEstopState(env);
+      const currentLabel = current.corrupt
+        ? "CORRUPT (STOP)"
+        : current.stopped
+          ? `ACTIVE (${current.state?.stop_id || "estop"})`
+          : "CLEAR";
+      const customReason = redactSecrets(arg.trim()).slice(0, 300);
+      let confirmData = "bot:estop:stop:confirm";
+      if (customReason && env.OAUTH_KV) {
+        const rid = crypto.randomUUID().replace(/-/g, "").slice(0, 10);
+        await env.OAUTH_KV.put(`estop:pending_reason:${rid}`, customReason, { expirationTtl: 600 });
+        confirmData = `bot:estop:stop:confirm:${rid}`;
+      }
+      const reasonLine = customReason ? `\nReason: ${customReason}` : "\nReason: Manual emergency stop";
+      const prompt = `Global ESTOP is currently ${currentLabel}.${reasonLine}\nConfirm engaging Global ESTOP (holds until /go, 7-day hard max, 12h reminder)?`;
+      await sendApprovalTelegramMessage(env, prompt, {
+        replyMarkup: {
+          inline_keyboard: [
+            [
+              { text: "🛑 Confirm Global STOP", callback_data: confirmData },
+              { text: "Cancel", callback_data: "bot:cancel" },
+            ],
+          ],
+        },
+      });
+      return jsonResponse({ ok: true, handled: "stop" });
+    }
+    case "go": {
+      const current = await readEstopState(env);
+      const currentLabel = current.corrupt
+        ? "CORRUPT (STOP)"
+        : current.stopped
+          ? `ACTIVE (${current.state?.stop_id || "estop"})`
+          : "CLEAR";
+      const prompt = `Global ESTOP is currently ${currentLabel}.\nConfirm clearing Global ESTOP and resuming agents?`;
+      await sendApprovalTelegramMessage(env, prompt, {
+        replyMarkup: {
+          inline_keyboard: [
+            [
+              { text: "✅ Confirm Resume (/go)", callback_data: "bot:estop:go:confirm" },
+              { text: "Cancel", callback_data: "bot:cancel" },
+            ],
+          ],
+        },
+      });
+      return jsonResponse({ ok: true, handled: "go" });
     }
     case "kill":
     case "restore": {
@@ -645,6 +722,49 @@ export async function handleBotCallbackQuery(env: Env, cq: Record<string, unknow
     const card = await buildStatusCard(env, true);
     const { callbackAnswered, messageEdited } = await finishCallback("Status refreshed", card, STATUS_KEYBOARD);
     return jsonResponse({ ok: true, action: "status_recheck", callbackAnswered, messageEdited });
+  }
+
+  const estopStopMatch = /^bot:estop:stop:confirm(?::([A-Za-z0-9_-]{4,24}))?$/.exec(data);
+  if (estopStopMatch) {
+    let reason = "Manual emergency stop";
+    const rid = estopStopMatch[1];
+    if (rid && env.OAUTH_KV) {
+      const stored = await env.OAUTH_KV.get(`estop:pending_reason:${rid}`);
+      if (stored) reason = stored;
+      await env.OAUTH_KV.delete(`estop:pending_reason:${rid}`).catch(() => {});
+    }
+    const res = await setGlobalEstop(env, {
+      reason,
+      setBy: `josh:telegram:${lock.dmId}`,
+      source: "telegram",
+    });
+    if (!res.ok) {
+      const { callbackAnswered, messageEdited } = await finishCallback("Error", `Failed to engage ESTOP: ${res.error}`);
+      return jsonResponse({ ok: false, action: "estop_stop", error: res.error, callbackAnswered, messageEdited }, 500);
+    }
+    const msg = [
+      `🛑 Global ESTOP ENGAGED (${res.state.stop_id})`,
+      `By: ${lock.by} (${res.state.set_by})`,
+      `Reason: ${res.state.reason}`,
+      `Mode: ${res.state.mode} (hard max: ${res.state.hard_max_at}, reminder every ${res.state.reminder_interval_hours}h)`,
+      "Remote PC bridge also paused. Send /go when ready to resume.",
+    ].join("\n");
+    const { callbackAnswered, messageEdited } = await finishCallback("Global ESTOP engaged", msg);
+    return jsonResponse({ ok: true, action: "estop_stop", state: res.state, callbackAnswered, messageEdited });
+  }
+
+  if (data === "bot:estop:go:confirm") {
+    const res = await releaseGlobalEstop(env, {
+      releasedBy: `josh:telegram:${lock.dmId}`,
+      source: "telegram",
+    });
+    if (!res.ok) {
+      const { callbackAnswered, messageEdited } = await finishCallback("Error", `Failed to clear ESTOP: ${res.error}`);
+      return jsonResponse({ ok: false, action: "estop_go", error: res.error, callbackAnswered, messageEdited }, 500);
+    }
+    const msg = `✅ Global ESTOP CLEARED by ${lock.by} at ${res.state.released_at}. Remote PC bridge restored. Audit entry recorded.`;
+    const { callbackAnswered, messageEdited } = await finishCallback("Global ESTOP cleared", msg);
+    return jsonResponse({ ok: true, action: "estop_go", state: res.state, callbackAnswered, messageEdited });
   }
 
   if (data === "bot:kill:confirm" || data === "bot:restore:confirm") {

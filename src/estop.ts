@@ -1,0 +1,487 @@
+import type { Env, EstopEvaluation, EstopRecordV2 } from "./types";
+import { redactSecrets, timingSafeEqualStr } from "./security";
+import { sendApprovalTelegramMessage } from "./monitor";
+
+export const ESTOP_KV_KEY = "estop:global";
+export const ESTOP_CORRUPT_ALERT_KEY = "estop:corrupt_alert_last";
+export const KILL_SWITCH_KEY = "config:remote_pc_bridge_enabled";
+export const ESTOP_MAX_HOLD_MS = 7 * 24 * 3600 * 1000;
+export const ESTOP_REMINDER_INTERVAL_HOURS = 12;
+export const ESTOP_REMINDER_MS = ESTOP_REMINDER_INTERVAL_HOURS * 3600 * 1000;
+const CORRUPT_ALERT_COOLDOWN_MS = 3600 * 1000;
+const AUDIT_TTL_SECONDS = 30 * 24 * 3600;
+
+export async function computeEstopDigest(
+  rec: Pick<
+    EstopRecordV2,
+    | "schema_version"
+    | "active"
+    | "mode"
+    | "stop_id"
+    | "reason"
+    | "source"
+    | "set_by"
+    | "created_at"
+    | "expires_at"
+    | "hard_max_at"
+    | "reminder_interval_hours"
+  >,
+): Promise<string> {
+  const tuple = [
+    rec.schema_version,
+    rec.active,
+    rec.mode,
+    rec.stop_id,
+    rec.reason,
+    rec.source,
+    rec.set_by,
+    rec.created_at,
+    rec.expires_at,
+    rec.hard_max_at,
+    rec.reminder_interval_hours,
+  ];
+  const encoded = new TextEncoder().encode(JSON.stringify(tuple));
+  const hashBuf = await crypto.subtle.digest("SHA-256", encoded);
+  return Array.from(new Uint8Array(hashBuf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function isValidIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== "string" || !value.trim()) return false;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed);
+}
+
+function validateEstopSchema(raw: unknown): EstopRecordV2 | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.schema_version !== 2) return null;
+  if (typeof obj.active !== "boolean") return null;
+  if (obj.mode !== "until_cleared" && obj.mode !== "timed") return null;
+  if (typeof obj.stop_id !== "string" || !obj.stop_id.trim()) return null;
+  if (typeof obj.reason !== "string") return null;
+  if (
+    obj.source !== "telegram" &&
+    obj.source !== "cli" &&
+    obj.source !== "powershell" &&
+    obj.source !== "edge-api"
+  ) {
+    return null;
+  }
+  if (typeof obj.set_by !== "string" || !obj.set_by.trim()) return null;
+  if (!isValidIsoTimestamp(obj.created_at)) return null;
+  if (!isValidIsoTimestamp(obj.hard_max_at)) return null;
+  if (obj.expires_at !== null && !isValidIsoTimestamp(obj.expires_at)) return null;
+  if (
+    typeof obj.reminder_interval_hours !== "number" ||
+    !Number.isFinite(obj.reminder_interval_hours) ||
+    obj.reminder_interval_hours <= 0
+  ) {
+    return null;
+  }
+  if (obj.last_reminded_at !== null && !isValidIsoTimestamp(obj.last_reminded_at)) return null;
+  if (obj.released_at !== null && !isValidIsoTimestamp(obj.released_at)) return null;
+  if (obj.released_by !== null && typeof obj.released_by !== "string") return null;
+
+  const integrity = obj.integrity;
+  if (!integrity || typeof integrity !== "object" || Array.isArray(integrity)) return null;
+  const intObj = integrity as Record<string, unknown>;
+  if (intObj.alg !== "sha256" || typeof intObj.value !== "string" || !/^[0-9a-f]{64}$/.test(intObj.value)) {
+    return null;
+  }
+
+  return obj as unknown as EstopRecordV2;
+}
+
+export function computeEffectiveExpiryMs(rec: EstopRecordV2): number {
+  const createdMs = Date.parse(rec.created_at);
+  const hardMaxCapMs = Math.min(Date.parse(rec.hard_max_at), createdMs + ESTOP_MAX_HOLD_MS);
+  if (rec.expires_at !== null) {
+    const expiresMs = Date.parse(rec.expires_at);
+    return Math.min(expiresMs, hardMaxCapMs);
+  }
+  return hardMaxCapMs;
+}
+
+/**
+ * Reads and verifies `estop:global` from `OAUTH_KV`.
+ * Fail-closed: unavailable KV, malformed JSON, invalid schema, or tampered SHA-256 digest all return stopped=true, corrupt=true.
+ */
+export async function readEstopState(env: Env, nowMs = Date.now()): Promise<EstopEvaluation> {
+  if (!env.OAUTH_KV) {
+    return {
+      ok: false,
+      stopped: true,
+      corrupt: true,
+      expired: false,
+      reason: "OAUTH_KV_UNAVAILABLE",
+      effective_expiry: null,
+      state: null,
+    };
+  }
+
+  let raw: string | null;
+  try {
+    raw = await env.OAUTH_KV.get(ESTOP_KV_KEY);
+  } catch {
+    return {
+      ok: false,
+      stopped: true,
+      corrupt: true,
+      expired: false,
+      reason: "OAUTH_KV_READ_ERROR",
+      effective_expiry: null,
+      state: null,
+    };
+  }
+
+  if (raw === null) {
+    return {
+      ok: true,
+      stopped: false,
+      corrupt: false,
+      expired: false,
+      reason: null,
+      effective_expiry: null,
+      state: null,
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {
+      ok: false,
+      stopped: true,
+      corrupt: true,
+      expired: false,
+      reason: "corrupt_or_tampered_estop",
+      effective_expiry: null,
+      state: null,
+    };
+  }
+
+  const rec = validateEstopSchema(parsed);
+  if (!rec) {
+    return {
+      ok: false,
+      stopped: true,
+      corrupt: true,
+      expired: false,
+      reason: "corrupt_or_tampered_estop",
+      effective_expiry: null,
+      state: null,
+    };
+  }
+
+  const expectedDigest = await computeEstopDigest(rec);
+  if (!timingSafeEqualStr(rec.integrity.value, expectedDigest)) {
+    return {
+      ok: false,
+      stopped: true,
+      corrupt: true,
+      expired: false,
+      reason: "corrupt_or_tampered_estop",
+      effective_expiry: null,
+      state: null,
+    };
+  }
+
+  const effectiveExpiryMs = computeEffectiveExpiryMs(rec);
+  const effectiveExpiryIso = new Date(effectiveExpiryMs).toISOString();
+
+  if (!rec.active) {
+    return {
+      ok: true,
+      stopped: false,
+      corrupt: false,
+      expired: false,
+      reason: null,
+      effective_expiry: effectiveExpiryIso,
+      state: rec,
+    };
+  }
+
+  if (nowMs >= effectiveExpiryMs) {
+    return {
+      ok: true,
+      stopped: false,
+      corrupt: false,
+      expired: true,
+      reason: rec.mode === "timed" ? "timed_expiry_reached" : "hard_max_7d_reached",
+      effective_expiry: effectiveExpiryIso,
+      state: rec,
+    };
+  }
+
+  return {
+    ok: true,
+    stopped: true,
+    corrupt: false,
+    expired: false,
+    reason: rec.reason || "Manual emergency stop",
+    effective_expiry: effectiveExpiryIso,
+    state: rec,
+  };
+}
+
+async function writeAdminAudit(
+  kv: KVNamespace,
+  toolName: string,
+  target: string,
+  startedAtMs: number,
+  nowIso: string,
+): Promise<void> {
+  const auditEntry = {
+    timestamp: nowIso,
+    scope: "admin",
+    tool_name: toolName,
+    target,
+    status: "ok",
+    latency_ms: Math.max(0, Date.now() - startedAtMs),
+  };
+  const auditKey = `audit:${Date.now().toString().padStart(15, "0")}:${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  await kv.put(auditKey, JSON.stringify(auditEntry), {
+    expirationTtl: AUDIT_TTL_SECONDS,
+  });
+}
+
+function makeStopId(nowMs: number): string {
+  const d = new Date(nowMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
+  const rand = crypto.randomUUID().replace(/-/g, "").slice(0, 6);
+  return `estop-${stamp}-${rand}`;
+}
+
+export async function setGlobalEstop(
+  env: Env,
+  opts: {
+    reason?: string;
+    setBy: string;
+    source: EstopRecordV2["source"];
+    durationMs?: number;
+    nowMs?: number;
+  },
+): Promise<{ ok: true; state: EstopRecordV2 } | { ok: false; error: string }> {
+  if (!env.OAUTH_KV) {
+    return { ok: false, error: "OAUTH_KV binding is not configured" };
+  }
+  const t0 = Date.now();
+  const nowMs = opts.nowMs ?? t0;
+  if (opts.durationMs !== undefined) {
+    if (!Number.isFinite(opts.durationMs) || opts.durationMs <= 0 || opts.durationMs > ESTOP_MAX_HOLD_MS) {
+      return { ok: false, error: "durationMs must be > 0 and <= 7 days (604800000 ms)" };
+    }
+  }
+
+  const createdAt = new Date(nowMs).toISOString();
+  const hardMaxAt = new Date(nowMs + ESTOP_MAX_HOLD_MS).toISOString();
+  const mode: EstopRecordV2["mode"] = opts.durationMs !== undefined ? "timed" : "until_cleared";
+  const expiresAt = opts.durationMs !== undefined ? new Date(nowMs + opts.durationMs).toISOString() : null;
+  const cleanReason = redactSecrets((opts.reason || "").trim() || "Manual emergency stop").slice(0, 300);
+
+  const unsigned: Omit<EstopRecordV2, "integrity"> = {
+    schema_version: 2,
+    active: true,
+    mode,
+    stop_id: makeStopId(nowMs),
+    reason: cleanReason,
+    source: opts.source,
+    set_by: opts.setBy,
+    created_at: createdAt,
+    expires_at: expiresAt,
+    hard_max_at: hardMaxAt,
+    reminder_interval_hours: ESTOP_REMINDER_INTERVAL_HOURS,
+    last_reminded_at: null,
+    released_at: null,
+    released_by: null,
+  };
+
+  const digest = await computeEstopDigest(unsigned);
+  const record: EstopRecordV2 = {
+    ...unsigned,
+    integrity: { alg: "sha256", value: digest },
+  };
+
+  await env.OAUTH_KV.put(ESTOP_KV_KEY, JSON.stringify(record));
+  await env.OAUTH_KV.put(
+    KILL_SWITCH_KEY,
+    JSON.stringify({
+      remote_pc_bridge_enabled: false,
+      updated_at: createdAt,
+      updated_by: opts.setBy,
+    }),
+  );
+  await writeAdminAudit(env.OAUTH_KV, "estop_activate", opts.source, t0, createdAt);
+
+  return { ok: true, state: record };
+}
+
+/**
+ * Releases `estop:global`.
+ * Human-only gate: must ONLY be invoked from Josh's DM-locked Telegram `/go` handler or 7d hard-max expiry cron — never from `EDGE_HUB_TOKEN` APIs.
+ */
+export async function releaseGlobalEstop(
+  env: Env,
+  opts: {
+    releasedBy: string;
+    source: EstopRecordV2["source"];
+    nowMs?: number;
+  },
+): Promise<{ ok: true; state: EstopRecordV2 } | { ok: false; error: string }> {
+  if (!env.OAUTH_KV) {
+    return { ok: false, error: "OAUTH_KV binding is not configured" };
+  }
+  const t0 = Date.now();
+  const nowMs = opts.nowMs ?? t0;
+  const nowIso = new Date(nowMs).toISOString();
+
+  const existing = await readEstopState(env, nowMs);
+  const prev = existing.state;
+
+  const unsigned: Omit<EstopRecordV2, "integrity"> = prev
+    ? {
+        schema_version: 2,
+        active: false,
+        mode: prev.mode,
+        stop_id: prev.stop_id,
+        reason: prev.reason,
+        source: prev.source,
+        set_by: prev.set_by,
+        created_at: prev.created_at,
+        expires_at: prev.expires_at,
+        hard_max_at: prev.hard_max_at,
+        reminder_interval_hours: prev.reminder_interval_hours,
+        last_reminded_at: prev.last_reminded_at,
+        released_at: nowIso,
+        released_by: opts.releasedBy,
+      }
+    : {
+        schema_version: 2,
+        active: false,
+        mode: "until_cleared",
+        stop_id: makeStopId(nowMs),
+        reason: existing.corrupt ? "Cleared corrupt ESTOP state" : "Manual resume",
+        source: opts.source,
+        set_by: opts.releasedBy,
+        created_at: nowIso,
+        expires_at: null,
+        hard_max_at: new Date(nowMs + ESTOP_MAX_HOLD_MS).toISOString(),
+        reminder_interval_hours: ESTOP_REMINDER_INTERVAL_HOURS,
+        last_reminded_at: null,
+        released_at: nowIso,
+        released_by: opts.releasedBy,
+      };
+
+  const digest = await computeEstopDigest(unsigned);
+  const record: EstopRecordV2 = {
+    ...unsigned,
+    integrity: { alg: "sha256", value: digest },
+  };
+
+  await env.OAUTH_KV.put(ESTOP_KV_KEY, JSON.stringify(record));
+  await env.OAUTH_KV.put(
+    KILL_SWITCH_KEY,
+    JSON.stringify({
+      remote_pc_bridge_enabled: true,
+      updated_at: nowIso,
+      updated_by: opts.releasedBy,
+    }),
+  );
+  await writeAdminAudit(env.OAUTH_KV, "estop_release", opts.source, t0, nowIso);
+
+  return { ok: true, state: record };
+}
+
+export interface EstopCronResult {
+  action: "clear" | "active_no_reminder" | "reminder_sent" | "expired_released" | "corrupt_alert";
+  notified: boolean;
+  detail?: string;
+}
+
+/**
+ * Runs on every 5-minute cron tick:
+ * - Alerts Josh (max 1/hr) if `estop:global` KV is corrupt/tampered.
+ * - Auto-releases when 7-day hard max (or explicit timed expiry) is reached and notifies Josh.
+ * - Sends a 12-hour Telegram DM reminder with a `[Resume (/go)]` button while active.
+ */
+export async function checkEstopReminderAndExpiry(
+  env: Env,
+  nowMs = Date.now(),
+): Promise<EstopCronResult> {
+  const ev = await readEstopState(env, nowMs);
+
+  if (ev.corrupt) {
+    let shouldAlert = true;
+    if (env.OAUTH_KV) {
+      const lastAlertRaw = await env.OAUTH_KV.get(ESTOP_CORRUPT_ALERT_KEY).catch(() => null);
+      const lastAlertMs = lastAlertRaw ? Date.parse(lastAlertRaw) : Number.NaN;
+      if (Number.isFinite(lastAlertMs) && nowMs - lastAlertMs < CORRUPT_ALERT_COOLDOWN_MS) {
+        shouldAlert = false;
+      }
+    }
+    if (shouldAlert) {
+      await sendApprovalTelegramMessage(
+        env,
+        `🚨 URGENT: Global ESTOP KV state is CORRUPT or unavailable (${ev.reason}). System is in fail-closed STOP.\nTap below or send /go after inspecting to restore normal operation.`,
+        {
+          replyMarkup: {
+            inline_keyboard: [[{ text: "✅ Resume (/go)", callback_data: "bot:estop:go:confirm" }]],
+          },
+        },
+      );
+      if (env.OAUTH_KV) {
+        await env.OAUTH_KV.put(ESTOP_CORRUPT_ALERT_KEY, new Date(nowMs).toISOString()).catch(() => {});
+      }
+      return { action: "corrupt_alert", notified: true, detail: ev.reason ?? undefined };
+    }
+    return { action: "corrupt_alert", notified: false, detail: "rate_limited" };
+  }
+
+  if (ev.expired && ev.state?.active) {
+    const releasedBy = ev.state.mode === "timed" ? "system:timed_expiry" : "system:hard_max_7d";
+    await releaseGlobalEstop(env, {
+      releasedBy,
+      source: "edge-api",
+      nowMs,
+    });
+    const label = ev.state.mode === "timed" ? "timed expiry" : "7-day hard maximum";
+    await sendApprovalTelegramMessage(
+      env,
+      `ℹ️ Global ESTOP (${ev.state.stop_id}) reached its ${label} (${ev.effective_expiry}) and has been automatically cleared. Send /stop if you want to re-engage.`,
+    );
+    return { action: "expired_released", notified: true, detail: releasedBy };
+  }
+
+  if (ev.stopped && ev.state) {
+    const intervalMs = (ev.state.reminder_interval_hours || ESTOP_REMINDER_INTERVAL_HOURS) * 3600 * 1000;
+    const lastRefIso = ev.state.last_reminded_at ?? ev.state.created_at;
+    const lastRefMs = Date.parse(lastRefIso);
+    if (Number.isFinite(lastRefMs) && nowMs - lastRefMs >= intervalMs) {
+      const remindedIso = new Date(nowMs).toISOString();
+      const updated: EstopRecordV2 = {
+        ...ev.state,
+        last_reminded_at: remindedIso,
+      };
+      if (env.OAUTH_KV) {
+        await env.OAUTH_KV.put(ESTOP_KV_KEY, JSON.stringify(updated));
+      }
+      await sendApprovalTelegramMessage(
+        env,
+        `⏰ Global ESTOP Reminder (${ev.state.stop_id})\nReason: ${ev.state.reason}\nActive since: ${ev.state.created_at}\nHard max: ${ev.effective_expiry}\nTap below or send /go when ready to resume.`,
+        {
+          replyMarkup: {
+            inline_keyboard: [[{ text: "✅ Resume (/go)", callback_data: "bot:estop:go:confirm" }]],
+          },
+        },
+      );
+      return { action: "reminder_sent", notified: true, detail: remindedIso };
+    }
+    return { action: "active_no_reminder", notified: false };
+  }
+
+  return { action: "clear", notified: false };
+}
