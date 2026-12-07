@@ -4,7 +4,10 @@ import type {
   EdgeHubStateRpc,
   EmailEventRow,
   Env,
+  GithubWorkflowEffect,
+  GithubWorkflowEffectStatus,
   InboxItem,
+  IntakeMessage,
   MonitorRow,
   ProbeResult,
   WebhookEventRecord,
@@ -54,6 +57,18 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
           summary TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_webhooks_time ON webhook_events (received_at);
+
+        CREATE TABLE IF NOT EXISTS github_workflow_effects (
+          id TEXT NOT NULL,
+          effect TEXT NOT NULL,
+          status TEXT NOT NULL,
+          token TEXT,
+          queue_lease_until INTEGER,
+          message_json TEXT,
+          updated_at_ms INTEGER NOT NULL,
+          plan_started INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (id, effect)
+        );
 
         CREATE TABLE IF NOT EXISTS backup_snapshots (
           id TEXT PRIMARY KEY,
@@ -249,6 +264,10 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
   }
 
   async recordWebhook(ev: WebhookEventRecord): Promise<void> {
+    this.storeWebhook(ev);
+  }
+
+  private storeWebhook(ev: WebhookEventRecord): void {
     this.ctx.storage.sql.exec(
       `INSERT OR IGNORE INTO webhook_events (id, received_at, source, event_type, accepted, reason, summary)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -264,6 +283,144 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       `DELETE FROM webhook_events
        WHERE id NOT IN (SELECT id FROM webhook_events ORDER BY received_at DESC LIMIT 100)`,
     );
+  }
+
+  private workflowEffect(id: string, effect: GithubWorkflowEffect): GithubWorkflowEffectStatus | null {
+    return this.ctx.storage.sql.exec<{ status: GithubWorkflowEffectStatus }>(
+      "SELECT status FROM github_workflow_effects WHERE id = ? AND effect = ?", id, effect,
+    ).toArray()[0]?.status ?? null;
+  }
+
+  async getGithubWorkflowEffect(id: string, effect: GithubWorkflowEffect): Promise<GithubWorkflowEffectStatus | null> {
+    return this.workflowEffect(id, effect);
+  }
+
+  async admitGithubWorkflow(ev: WebhookEventRecord, message: IntakeMessage): Promise<{
+    duplicate: boolean; message: IntakeMessage | null;
+  }> {
+    return this.ctx.storage.transactionSync(() => {
+      const previous = this.ctx.storage.sql.exec<{ message_json: string | null }>(
+        "SELECT message_json FROM github_workflow_effects WHERE id = ? AND effect = 'queue'", ev.id,
+      ).toArray()[0];
+      if (previous) return {
+        duplicate: true,
+        message: previous.message_json === null ? null : JSON.parse(previous.message_json) as IntakeMessage,
+      };
+      this.storeWebhook({ ...ev, reason: "queue_admission_unconfirmed" });
+      const now = Date.now();
+      this.ctx.storage.sql.exec(
+        `INSERT INTO github_workflow_effects (id, effect, status, message_json, updated_at_ms)
+         VALUES (?, 'queue', 'pending', ?, ?), (?, 'telegram', ?, NULL, ?), (?, 'paperclip', ?, NULL, ?)`,
+        ev.id, JSON.stringify(message), now, ev.id, message.githubWorkflowAlert ? "pending" : "not_required", now,
+        ev.id, message.target === "paperclip" ? "pending" : "not_required", now,
+      );
+      return { duplicate: false, message };
+    });
+  }
+
+  async claimGithubWorkflowEffect(id: string, effect: GithubWorkflowEffect): Promise<{
+    token: string | null; status: GithubWorkflowEffectStatus; plan: boolean; message: IntakeMessage | null;
+  }> {
+    return this.ctx.storage.transactionSync(() => {
+      const token = crypto.randomUUID();
+      const now = Date.now();
+      const claimed = this.ctx.storage.sql.exec<{ plan_started: number; message_json: string | null }>(
+        `UPDATE github_workflow_effects SET status = 'sending', token = ?, queue_lease_until = ?, updated_at_ms = ?
+         WHERE id = ? AND effect = ? AND (status = 'pending'
+           OR (effect = 'queue' AND status = 'sending' AND queue_lease_until <= ?))
+           AND (effect != 'paperclip' OR EXISTS (
+             SELECT 1 FROM inbox_items i WHERE i.id = github_workflow_effects.id AND i.status = 'queued'))
+         RETURNING plan_started, message_json`, token, effect === "queue" ? now + 60_000 : null, now, id, effect, now,
+      ).toArray();
+      const plan = effect === "queue" && claimed[0]?.plan_started === 0;
+      if (plan) this.ctx.storage.sql.exec(
+        "UPDATE github_workflow_effects SET plan_started = 1 WHERE id = ? AND effect = 'queue'", id,
+      );
+      const status = this.workflowEffect(id, effect);
+      if (!status) throw new Error("GitHub workflow effect is not admitted");
+      if (claimed.length && effect === "paperclip") {
+        this.ctx.storage.sql.exec(
+          // v22 also skips acked items. Keep its rollback flusher from replaying an unconfirmed POST.
+          "UPDATE inbox_items SET status = 'acked', last_error = 'paperclip_delivery_unconfirmed' WHERE id = ?", id,
+        );
+      }
+      const saved = effect === "queue" ? claimed[0]?.message_json : null;
+      return {
+        token: claimed.length ? token : null, status, plan,
+        message: saved ? JSON.parse(saved) as IntakeMessage : null,
+      };
+    });
+  }
+
+  async saveGithubWorkflowPlan(id: string, token: string, message: IntakeMessage): Promise<boolean> {
+    return this.ctx.storage.transactionSync(() => {
+      const rows = this.ctx.storage.sql.exec<{ id: string }>(
+        `UPDATE github_workflow_effects SET message_json = ?
+         WHERE id = ? AND effect = 'queue' AND status = 'sending' AND token = ? RETURNING id`,
+        JSON.stringify(message), id, token,
+      ).toArray();
+      if (!rows.length) return false;
+      this.ctx.storage.sql.exec(
+        `UPDATE github_workflow_effects SET status = ?, updated_at_ms = ?
+         WHERE id = ? AND effect = 'telegram' AND status IN ('pending', 'not_required')`,
+        message.githubWorkflowAlert ? "pending" : "not_required", Date.now(), id,
+      );
+      return true;
+    });
+  }
+
+  async finishGithubWorkflowEffect(
+    id: string, effect: GithubWorkflowEffect, token: string, status: "sent" | "uncertain" | "pending",
+  ): Promise<void> {
+    if (status === "pending" && effect !== "queue") throw new Error("External sends cannot be replayed automatically");
+    this.ctx.storage.transactionSync(() => {
+      const result = this.ctx.storage.sql.exec<{ status: string }>(
+        `UPDATE github_workflow_effects SET status = ?, token = NULL, queue_lease_until = NULL, updated_at_ms = ?,
+           message_json = CASE WHEN effect = 'queue' AND ? = 'sent' THEN NULL ELSE message_json END
+         WHERE id = ? AND effect = ? AND token = ? AND status = 'sending' RETURNING status`,
+        status, Date.now(), status, id, effect, token,
+      ).toArray();
+      if (!result.length) return;
+      if (effect === "queue" && status === "sent") {
+        this.ctx.storage.sql.exec(
+          "UPDATE webhook_events SET reason = 'queued' WHERE id = ? AND reason = 'queue_admission_unconfirmed'", id,
+        );
+      } else if (effect === "telegram" && status === "uncertain") {
+        this.ctx.storage.sql.exec(
+          "UPDATE webhook_events SET reason = 'alert_delivery_uncertain' WHERE id = ?", id,
+        );
+      }
+    });
+  }
+
+  async confirmGithubWorkflowQueued(id: string): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `UPDATE github_workflow_effects SET status = 'sent', token = NULL, queue_lease_until = NULL,
+           message_json = NULL, updated_at_ms = ?
+         WHERE id = ? AND effect = 'queue' AND status != 'sent'`, Date.now(), id,
+      );
+      this.ctx.storage.sql.exec(
+        "UPDATE webhook_events SET reason = 'queued' WHERE id = ? AND reason = 'queue_admission_unconfirmed'", id,
+      );
+    });
+  }
+
+  async getUnresolvedGithubWorkflowEffects(id: string): Promise<{
+    effect: GithubWorkflowEffect;
+    status: "pending" | "sending" | "uncertain";
+    ageMs: number;
+  }[]> {
+    const now = Date.now();
+    return this.ctx.storage.sql.exec<{
+      effect: GithubWorkflowEffect;
+      status: "pending" | "sending" | "uncertain";
+      age_ms: number;
+    }>(
+      `SELECT effect, status, MAX(0, ? - updated_at_ms) AS age_ms
+       FROM github_workflow_effects WHERE id = ? AND status IN ('pending', 'sending', 'uncertain')
+       ORDER BY effect LIMIT 3`, now, id,
+    ).toArray().map(({ effect, status, age_ms }) => ({ effect, status, ageMs: age_ms }));
   }
 
   async getRecentWebhooks(limit = 20): Promise<WebhookEventRecord[]> {

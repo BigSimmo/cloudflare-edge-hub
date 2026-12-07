@@ -264,7 +264,38 @@ export async function sendTelegramAlert(env: Env, text: string): Promise<boolean
   return res.ok;
 }
 
+export async function notifyGithubWorkflow(env: Env, id: string, alertText: string): Promise<string> {
+  const state = getHubState(env);
+  const { token, status } = await state.claimGithubWorkflowEffect(id, "telegram");
+  if (!token) return status;
+  const receipt = await sendTelegramMessage(env, alertText);
+  const outcome = receipt.ok && Number.isSafeInteger(receipt.messageId) ? "sent" : "uncertain";
+  await state.finishGithubWorkflowEffect(id, "telegram", token, outcome);
+  return outcome;
+}
+
 export async function deliverItemToPaperclip(
+  env: Env,
+  item: InboxItem,
+): Promise<{ delivered: boolean; remoteId?: string; error?: string; effectRecorded?: boolean }> {
+  if (!item.id.startsWith("wh_github_workflow_")) return createPaperclipIssue(env, item);
+  const state = getHubState(env);
+  if (!(await state.getGithubWorkflowEffect(item.id, "paperclip"))) return createPaperclipIssue(env, item);
+  const { token } = await state.claimGithubWorkflowEffect(item.id, "paperclip");
+  if (!token) return { delivered: false, effectRecorded: true };
+  const result = await createPaperclipIssue(env, item);
+  const confirmed = result.delivered && result.remoteId !== "created";
+  if (confirmed) {
+    await state.markDelivered(item.id, result.remoteId ?? null);
+  } else {
+    await state.markAttemptFailed(item.id, "paperclip_delivery_unconfirmed");
+  }
+  await state.finishGithubWorkflowEffect(item.id, "paperclip", token, confirmed ? "sent" : "uncertain");
+  return { ...result, delivered: confirmed, effectRecorded: true,
+    error: confirmed ? undefined : result.error || "paperclip_delivery_unconfirmed" };
+}
+
+async function createPaperclipIssue(
   env: Env,
   item: InboxItem,
 ): Promise<{ delivered: boolean; remoteId?: string; error?: string }> {
@@ -317,13 +348,12 @@ export async function flushPaperclipInbox(env: Env): Promise<{
 
   for (const item of queued) {
     const res = await deliverItemToPaperclip(env, item);
-    if (res.delivered) {
-      await state.markDelivered(item.id, res.remoteId ?? null);
-      delivered++;
-    } else {
-      await state.markAttemptFailed(item.id, res.error || "delivery_failed");
-      failed++;
+    if (!res.effectRecorded) {
+      if (res.delivered) await state.markDelivered(item.id, res.remoteId ?? null);
+      else await state.markAttemptFailed(item.id, res.error || "delivery_failed");
     }
+    if (res.delivered) delivered++;
+    else if (!res.effectRecorded || res.error) failed++;
   }
   return { checked: queued.length, delivered, failed };
 }

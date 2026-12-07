@@ -37,6 +37,8 @@ export interface BrowserRunBinding {
 }
 
 export interface IntakeMessage {
+  githubWorkflowAlert?: string;
+  githubWorkflowCompletion?: boolean;
   id: string;
   source: string;
   title: string;
@@ -188,7 +190,26 @@ export type JobPayload =
       notify?: boolean;
     };
 
+export type GithubWorkflowEffect = "queue" | "telegram" | "paperclip";
+export type GithubWorkflowEffectStatus = "pending" | "sending" | "sent" | "uncertain" | "not_required";
+
 export interface EdgeHubStateRpc {
+  getGithubWorkflowEffect(id: string, effect: GithubWorkflowEffect): Promise<GithubWorkflowEffectStatus | null>;
+  admitGithubWorkflow(ev: WebhookEventRecord, message: IntakeMessage): Promise<{ duplicate: boolean; message: IntakeMessage | null }>;
+  getUnresolvedGithubWorkflowEffects(id: string): Promise<{
+    effect: GithubWorkflowEffect;
+    status: "pending" | "sending" | "uncertain";
+    ageMs: number;
+  }[]>;
+  claimGithubWorkflowEffect(id: string, effect: GithubWorkflowEffect): Promise<{
+    token: string | null;
+    status: GithubWorkflowEffectStatus;
+    plan: boolean;
+    message: IntakeMessage | null;
+  }>;
+  saveGithubWorkflowPlan(id: string, token: string, message: IntakeMessage): Promise<boolean>;
+  finishGithubWorkflowEffect(id: string, effect: GithubWorkflowEffect, token: string, status: "sent" | "uncertain" | "pending"): Promise<void>;
+  confirmGithubWorkflowQueued(id: string): Promise<void>;
   enqueueItem(input: Partial<InboxItem> & { id: string; source: string; title: string; body: string }): Promise<InboxItem>;
   listItems(status?: string, limit?: number): Promise<InboxItem[]>;
   markDelivered(id: string, remoteId?: string | null): Promise<boolean>;

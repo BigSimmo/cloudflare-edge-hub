@@ -1,4 +1,4 @@
-import type { Env, IntakeMessage } from "./types";
+import type { Env, IntakeMessage, WebhookEventRecord } from "./types";
 import {
   PayloadTooLargeError,
   jsonResponse,
@@ -9,7 +9,7 @@ import {
   verifyHmacSha256,
 } from "./security";
 import { getHubState } from "./state";
-import { answerTelegramCallback, editApprovalTelegramMessage, getApprovalTelegramChatId, sendTelegramAlert } from "./monitor";
+import { answerTelegramCallback, editApprovalTelegramMessage, getApprovalTelegramChatId, notifyGithubWorkflow, sendTelegramAlert } from "./monitor";
 import { logWebhookAudit } from "./opsDb";
 import { summarizeNonClinicalTriage } from "./triage";
 import { handleBotCallbackQuery, handleBotMessage } from "./botCommands";
@@ -143,6 +143,20 @@ function classifyGithub(request: Request, body: Record<string, unknown>): Classi
     title,
     summary: summaryParts.join(" | "),
   };
+}
+
+function githubWorkflowCompletionId(request: Request, body: Record<string, unknown>): string | null {
+  if (request.headers.get("x-github-event")?.trim().toLowerCase() !== "workflow_run" ||
+      asString(body.action).toLowerCase() !== "completed") return null;
+  const workflow = asRecord(body.workflow_run);
+  const status = asString(workflow?.status).toLowerCase();
+  const conclusion = asString(workflow?.conclusion).toLowerCase();
+  const identity = [asRecord(body.repository)?.id, workflow?.id, workflow?.run_attempt];
+  if (status !== "completed" || !["failure", "timed_out", "action_required"].includes(conclusion) ||
+      !identity.every((value) => typeof value === "number" && Number.isSafeInteger(value) && value > 0)) {
+    return null;
+  }
+  return `wh_github_workflow_${identity.join("_")}_${status}_${conclusion}`;
 }
 
 function classifySentry(request: Request, body: Record<string, unknown>): ClassifiedWebhook {
@@ -506,7 +520,9 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   const dryRun =
     (request.headers.get("x-dry-run") || "").trim().toLowerCase() === "true" || body.dry_run === true;
   const classified = classifyWebhook(typedSource, request, body);
-  const eventId = `wh_${typedSource}_${crypto.randomUUID()}`;
+  const githubId = typedSource === "github" && classified.accepted && !dryRun
+    ? githubWorkflowCompletionId(request, body) : null;
+  const eventId = githubId ?? `wh_${typedSource}_${crypto.randomUUID()}`;
 
   const safeTitle = redactSecrets(classified.title).slice(0, 200);
   const safeSummary = redactSecrets(classified.summary).slice(0, 2000);
@@ -514,19 +530,18 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   const receivedAt = new Date().toISOString();
 
   let triage: { urgency: IntakeMessage["priority"]; summary: string; model: string } | null = null;
-  if (classified.accepted) {
+  async function tryTriage(input: { source: string; title: string; text: string }) {
     try {
-      triage = await summarizeNonClinicalTriage(env, {
-        source: typedSource,
-        title: safeTitle,
-        text: safeSummary,
-      });
+      return await summarizeNonClinicalTriage(env, input);
     } catch {
-      triage = null;
+      return null;
     }
   }
+  if (classified.accepted && !githubId) {
+    triage = await tryTriage({ source: typedSource, title: safeTitle, text: safeSummary });
+  }
 
-  await getHubState(env).recordWebhook({
+  const webhookRecord: WebhookEventRecord = {
     id: eventId,
     received_at: receivedAt,
     source: typedSource,
@@ -534,18 +549,21 @@ export async function handleWebhook(request: Request, env: Env, source: string):
     accepted: classified.accepted ? 1 : 0,
     reason,
     summary: (triage ? `[${triage.urgency}] ${triage.summary} | ${safeSummary}` : safeSummary).slice(0, 300),
-  });
+  };
+  const state = getHubState(env);
+  if (!githubId) await state.recordWebhook(webhookRecord);
 
-  await logWebhookAudit(env, {
+  const writeAudit = (fallbackSummary = safeSummary) => logWebhookAudit(env, {
     id: eventId,
     received_at: receivedAt,
     source: typedSource,
     event_type: classified.eventType.slice(0, 80),
     accepted: classified.accepted ? 1 : 0,
-    reason,
+    reason: githubId ? "workflow_completion" : reason,
     triage_urgency: triage?.urgency ?? classified.priority,
-    triage_summary: triage?.summary ?? safeSummary.slice(0, 200),
+    triage_summary: triage?.summary ?? fallbackSummary.slice(0, 200),
   });
+  if (!githubId) await writeAudit();
 
   if (!classified.accepted) {
     return jsonResponse({ ok: true, accepted: false, reason: "filtered_noise", eventId });
@@ -555,24 +573,84 @@ export async function handleWebhook(request: Request, env: Env, source: string):
     return jsonResponse({ ok: true, accepted: true, dryRun: true, queued: false, eventId, triage }, 202);
   }
 
-  const effectivePriority = triage?.urgency || classified.priority;
-  const enrichedBody = triage
-    ? `AI Triage (${triage.urgency}, ${triage.model}): ${triage.summary}\n\n${safeSummary}`.slice(0, 3500)
-    : safeSummary;
-
-  const target: IntakeMessage["target"] = body.target === "paperclip" ? "paperclip" : "inbox";
-  await env.INTAKE_QUEUE.send({
-    id: eventId,
-    source: typedSource,
-    title: safeTitle,
-    body: enrichedBody,
-    priority: effectivePriority,
-    target,
-  });
-
-  if (effectivePriority === "high" || effectivePriority === "critical") {
-    await sendTelegramAlert(env, `[${typedSource.toUpperCase()}] ${safeTitle}\n${triage?.summary || safeSummary}`);
+  const initialItem: IntakeMessage = {
+    id: eventId, source: typedSource, title: safeTitle, body: safeSummary, priority: classified.priority,
+    target: body.target === "paperclip" ? "paperclip" : "inbox",
+  };
+  function buildDispatch(assessment: typeof triage, base: IntakeMessage) {
+    const priority = assessment?.urgency || base.priority;
+    const enrichedBody = assessment
+      ? `AI Triage (${assessment.urgency}, ${assessment.model}): ${assessment.summary}\n\n${base.body}`.slice(0, 3500)
+      : base.body;
+    const item: IntakeMessage = { ...base, body: enrichedBody, priority };
+    const notify = priority === "high" || priority === "critical";
+    const alertText = `[${base.source.toUpperCase()}] ${base.title}\n${assessment?.summary || base.body}`;
+    return { item, notify, alertText };
   }
+
+  const { item, notify, alertText } = buildDispatch(triage, initialItem);
+  if (githubId) {
+    let admission: { duplicate: boolean; message: IntakeMessage | null };
+    let ownsQueueAttempt = false;
+    let auditSummary = safeSummary;
+    try {
+      admission = await state.admitGithubWorkflow(webhookRecord, {
+        ...item, githubWorkflowCompletion: true, githubWorkflowAlert: notify ? alertText : undefined,
+      });
+      const claim = await state.claimGithubWorkflowEffect(eventId, "queue");
+      if (claim.token) {
+        ownsQueueAttempt = true;
+        try {
+          if (!claim.message) throw new Error("Queue retry message is unavailable");
+          admission.message = claim.message;
+          auditSummary = claim.message.body;
+          if (claim.plan) {
+            const original = claim.message;
+            triage = await tryTriage({ source: original.source, title: original.title, text: original.body });
+            const plan = buildDispatch(triage, original);
+            const message: IntakeMessage = {
+              ...plan.item, githubWorkflowCompletion: true,
+              githubWorkflowAlert: plan.notify ? plan.alertText : undefined,
+            };
+            if (!await state.saveGithubWorkflowPlan(eventId, claim.token, message)) {
+              throw new Error("Queue planning claim expired");
+            }
+            admission.message = message;
+          }
+          await env.INTAKE_QUEUE.send(admission.message);
+        } catch {
+          // A queue submission can be accepted before the response is lost. The stable ID and
+          // downstream effect claims make a later queue submission safe.
+          await state.finishGithubWorkflowEffect(eventId, "queue", claim.token, "pending");
+          throw new Error("Queue admission unconfirmed");
+        }
+        await state.finishGithubWorkflowEffect(eventId, "queue", claim.token, "sent");
+      } else if (claim.status !== "sent") {
+        throw new Error("Queue admission unconfirmed");
+      }
+    } catch {
+      if (ownsQueueAttempt) await writeAudit(auditSummary);
+      return jsonResponse({ ok: false, accepted: true, queued: false, eventId, reason: "queue_admission_unconfirmed" }, 503);
+    }
+    if (ownsQueueAttempt) await writeAudit(auditSummary);
+    let alert: string;
+    try {
+      if (admission.message?.githubWorkflowAlert) {
+        alert = await notifyGithubWorkflow(env, eventId, admission.message.githubWorkflowAlert);
+      } else {
+        // The queue now owns the retained message. A duplicate without its body only reads the effect.
+        alert = (await state.getGithubWorkflowEffect(eventId, "telegram")) ?? "uncertain";
+      }
+    } catch {
+      alert = "uncertain";
+    }
+    const confirmed = alert === "sent" || alert === "not_required";
+    return jsonResponse({ ok: confirmed, accepted: true, queued: true, eventId, triage,
+      duplicate: admission.duplicate, alert }, confirmed ? 202 : 503);
+  }
+
+  await env.INTAKE_QUEUE.send(item);
+  if (notify) await sendTelegramAlert(env, alertText);
 
   return jsonResponse({ ok: true, accepted: true, queued: true, eventId, triage }, 202);
 }

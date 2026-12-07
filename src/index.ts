@@ -18,6 +18,7 @@ import {
   deliverItemToPaperclip,
   deliverPcMailCommand,
   flushPaperclipInbox,
+  notifyGithubWorkflow,
   flushPcMailCommandQueue,
   runMonitorCycle,
 } from "./monitor";
@@ -384,6 +385,15 @@ export default {
       }
     }
 
+    if (method === "GET" && path === "/api/webhooks/github-workflow-effects") {
+      const id = url.searchParams.get("id") || "";
+      if (!/^wh_github_workflow_(?:[1-9][0-9]{0,15}_){3}completed_(?:failure|timed_out|action_required)$/.test(id)) {
+        return jsonResponse({ error: "invalid_github_workflow_id" }, 400);
+      }
+      const effects = await getHubState(env).getUnresolvedGithubWorkflowEffects(id);
+      return jsonResponse({ ok: true, id, effects }, 200, { "cache-control": "no-store" });
+    }
+
     if (method === "GET" && path === "/api/webhooks/recent") {
       const events = await getHubState(env).getRecentWebhooks(25);
       return jsonResponse({ ok: true, events });
@@ -613,12 +623,12 @@ export default {
           continue;
         }
         const item = await state.enqueueItem(msg.body);
+        if (msg.body.githubWorkflowCompletion) await state.confirmGithubWorkflowQueued(item.id);
         if (item.target === "paperclip" && item.status === "queued" && !msg.body.dryRun) {
           const res = await deliverItemToPaperclip(env, item);
-          if (res.delivered) {
-            await state.markDelivered(item.id, res.remoteId ?? null);
-          } else {
-            await state.markAttemptFailed(item.id, res.error || "delivery_failed");
+          if (!res.effectRecorded) {
+            if (res.delivered) await state.markDelivered(item.id, res.remoteId ?? null);
+            else await state.markAttemptFailed(item.id, res.error || "delivery_failed");
           }
         } else if (item.target === "pc-mail-cmd" && item.status === "queued" && !msg.body.dryRun) {
           const res = await deliverPcMailCommand(env, item);
@@ -627,6 +637,9 @@ export default {
           } else {
             await state.markAttemptFailed(item.id, res.error || "pc_cmd_delivery_failed");
           }
+        }
+        if (msg.body.githubWorkflowCompletion && msg.body.githubWorkflowAlert) {
+          await notifyGithubWorkflow(env, item.id, msg.body.githubWorkflowAlert);
         }
         msg.ack();
       } catch (err) {
