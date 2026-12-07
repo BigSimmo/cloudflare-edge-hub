@@ -18,6 +18,14 @@ import { runReadOnlyOpsQuery } from "./opsDb";
 import { checkWatchers, listWatchers } from "./watchers";
 import { createShareLink, revokeShareLink } from "./shares";
 import { readEstopState } from "./estop";
+import {
+  executeReadonlyPcCommand,
+  isReadonlyPcCmdEnabled,
+  isToolAllowedForClient,
+  resolveClientProfile,
+  validateReadonlyPcCommand,
+} from "./clientPolicy";
+import { resolveAccessAndBridgeAuth } from "./monitor";
 
 export function getAiGatewayInfo(env: Env) {
   const accountId = env.CF_ACCOUNT_ID;
@@ -326,14 +334,104 @@ const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "edge_pc_readonly_cmd",
+    description: "Run a fixed allowlisted read-only PC diagnostic command (20s timeout; disabled until S3 Cloudflare Access approval).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cmd: {
+          type: "string",
+          enum: ["health", "disk_free", "service_status", "rag_health", "uptime", "tunnel_status"],
+          description: "Fixed read-only PC diagnostic command",
+        },
+        route: {
+          type: "string",
+          enum: ["primary", "grok-box"],
+          description: "Delivery route (primary PC bridge or staged 2nd non-SSH Grok-box route)",
+        },
+      },
+      required: ["cmd"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_webhook_effect_status",
+    description: "Read idempotent effect status (queue, telegram, paperclip) and unresolved effects for a GitHub workflow webhook ID.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: {
+          type: "string",
+          description: "Deterministic GitHub workflow event ID (wh_github_workflow_...)",
+        },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "mail_outlook_read",
+    description: "Read an Outlook mail item via mail-mcp (allowlisted clients only; store/send patient filter applied).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Message ID" },
+        mailbox: { type: "string", description: "Optional mailbox identifier" },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "mail_outlook_search",
+    description: "Search Outlook mail headers/summaries via mail-mcp (allowlisted clients only; store/send patient filter applied).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query" },
+        limit: { type: "integer", minimum: 1, maximum: 25, description: "Max results (1-25)" },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "mail_outlook_draft",
+    description: "Create a Draft-Only Outlook message via mail-mcp (never sends; allowlisted clients only).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        to: { type: "string", description: "Recipient address" },
+        subject: { type: "string", description: "Draft subject" },
+        body: { type: "string", description: "Draft body text" },
+      },
+      required: ["to", "subject", "body"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "patient_lookup",
+    description: "Local PC-operator-only patient lookup hook (strictly denied for anonymous, cloud, and Dot clients).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Lookup query" },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 const ESTOP_GATED_MCP_TOOLS = new Set([
   "edge_inbox_enqueue",
   "edge_workflow_start",
   "edge_pc_cmd_enqueue",
+  "edge_pc_readonly_cmd",
   "edge_approval_workflow_start",
   "edge_share_create",
+  "mail_outlook_draft",
 ]);
 
 function buildWorkflowParams(args: Record<string, unknown>): JobPayload {
@@ -525,6 +623,69 @@ async function executeTool(env: Env, name: string, args: Record<string, unknown>
       return await revokeShareLink(env, args.token.trim());
     }
 
+    case "edge_pc_readonly_cmd": {
+      const validated = validateReadonlyPcCommand(args);
+      const route = args.route === "grok-box" ? "grok-box" : "primary";
+      return await executeReadonlyPcCommand(env, validated.cmd, { route });
+    }
+
+    case "edge_webhook_effect_status": {
+      const id = typeof args.id === "string" ? args.id.trim() : "";
+      if (!/^wh_github_workflow_(?:[1-9][0-9]{0,15}_){3}completed_(?:failure|timed_out|action_required)$/.test(id)) {
+        throw new Error("invalid_github_workflow_id");
+      }
+      const state = getHubState(env);
+      const unresolved = await state.getUnresolvedGithubWorkflowEffects(id);
+      const summary =
+        typeof state.getGithubWorkflowEffectSummary === "function"
+          ? await state.getGithubWorkflowEffectSummary(id)
+          : {
+              queue: await state.getGithubWorkflowEffect(id, "queue"),
+              telegram: await state.getGithubWorkflowEffect(id, "telegram"),
+              paperclip: await state.getGithubWorkflowEffect(id, "paperclip"),
+            };
+      return { ok: true, id, summary, unresolved };
+    }
+
+    case "mail_outlook_read":
+    case "mail_outlook_search":
+    case "mail_outlook_draft": {
+      const auth = await resolveAccessAndBridgeAuth(env);
+      if (!auth.mailMcpToken) {
+        throw new Error("MAIL_MCP_TOKEN not configured");
+      }
+      const baseUrl = (env.MAIL_MCP_URL || "https://mail-mcp.joshsimpson.me").replace(/\/+$/, "");
+      const headers: Record<string, string> = {
+        "content-type": "application/json; charset=utf-8",
+        authorization: `Bearer ${auth.mailMcpToken}`,
+      };
+      if (auth.accessClientId) headers["CF-Access-Client-Id"] = auth.accessClientId;
+      if (auth.accessClientSecret) headers["CF-Access-Client-Secret"] = auth.accessClientSecret;
+      const endpoint =
+        name === "mail_outlook_read"
+          ? "/api/mail/read"
+          : name === "mail_outlook_search"
+            ? "/api/mail/search"
+            : "/api/mail/draft";
+      const resp = await fetch(`${baseUrl}${endpoint}`, {
+        method: "POST",
+        redirect: "manual",
+        headers,
+        body: JSON.stringify(args),
+      });
+      if (!resp.ok) {
+        throw new Error(`mail-mcp HTTP ${resp.status}`);
+      }
+      return await resp.json();
+    }
+
+    case "patient_lookup":
+      return {
+        ok: false,
+        error: "patient_lookup_local_only",
+        detail: "Patient lookup executes only on local PC clinical bridge, never over cloud relay.",
+      };
+
     default:
       return undefined;
   }
@@ -571,11 +732,14 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
     return jsonResponse({ jsonrpc: "2.0", id, result: {} });
   }
 
+  const clientProfile = resolveClientProfile(request);
+
   if (body.method === "tools/list") {
+    const allowedTools = MCP_TOOLS.filter((t) => isToolAllowedForClient(clientProfile, t.name, env));
     return jsonResponse({
       jsonrpc: "2.0",
       id,
-      result: { tools: MCP_TOOLS },
+      result: { tools: allowedTools },
     });
   }
 
@@ -600,6 +764,18 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
         jsonrpc: "2.0",
         id,
         error: { code: -32601, message: `Unknown tool: ${toolName}` },
+      });
+    }
+
+    if (!isToolAllowedForClient(clientProfile, toolName, env)) {
+      const reason =
+        toolName === "edge_pc_readonly_cmd" && !isReadonlyPcCmdEnabled(env)
+          ? "readonly_pc_cmd_disabled_pending_s3_access"
+          : `client_tool_denied: client '${clientProfile}' is not allowlisted for '${toolName}'`;
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32003, message: reason },
       });
     }
 

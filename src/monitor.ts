@@ -1,10 +1,26 @@
-import type { Env, InboxItem, PcMailCommand, ProbeResult, ProbeTarget } from "./types";
+import type { Env, InboxItem, PcMailCommand, ProbeResult, ProbeStatus, ProbeTarget } from "./types";
 import { redactSecrets, resolveSecret, validatePcMailCommand } from "./security";
 import { getHubState } from "./state";
 import { logMonitorHistory } from "./opsDb";
 import { readEstopState } from "./estop";
 
 const PROBE_TIMEOUT_MS = 12000;
+export const DEADMAN_KV_KEY = "monitor:deadman:v1";
+export const DEADMAN_DEFAULT_MAX_STALE_MS = 15 * 60 * 1000;
+
+/** Q79 / L8-13 hard deferral: prescribing.tools must NEVER be probed or monitored until explicitly lifted. */
+const BLOCKED_MONITOR_HOSTS = new Set(["prescribing.tools", "www.prescribing.tools"]);
+
+const TUNNEL_UPSTREAM_UNKNOWN_CODES = new Set([0, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530]);
+
+function isBlockedMonitorUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase().replace(/\.+$/, "");
+    return BLOCKED_MONITOR_HOSTS.has(host) || host.endsWith(".prescribing.tools");
+  } catch {
+    return false;
+  }
+}
 
 export interface MonitorAuthHeaders {
   accessClientId?: string;
@@ -35,7 +51,7 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
   const clinicalRagBase = (env.CLINICAL_RAG_URL || "https://clinical-rag.joshsimpson.me").replace(/\/+$/, "");
   const zoteroMcpBase = (env.ZOTERO_MCP_URL || "https://zotero-mcp.joshsimpson.me").replace(/\/+$/, "");
 
-  return [
+  const targets: ProbeTarget[] = [
     {
       name: "paperclip-hub",
       url: `${env.PAPERCLIP_PUBLIC_URL.replace(/\/+$/, "")}/api/health`,
@@ -45,18 +61,19 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
     {
       name: "openclaw-cloud",
       url: env.OPENCLAW_PUBLIC_URL,
-      expectedStatuses: [200, 302],
+      expectedStatuses: [200],
     },
     {
       name: "crosswalk-relay",
       url: env.CROSSWALK_RELAY_URL,
-      expectedStatuses: [200, 405],
+      expectedStatuses: [200],
     },
     {
       name: "mail-mcp",
       url: `${mailMcpBase}/health/deep`,
       expectedStatuses: [200],
       expectDeepHealth: true,
+      tunneled: true,
       headers: mailHeaders,
     },
     {
@@ -64,6 +81,7 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
       url: `${clinicalRagBase}/health`,
       expectedStatuses: [200],
       expectJsonOk: true,
+      tunneled: true,
       headers: accessHeaders,
     },
     {
@@ -71,9 +89,39 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
       url: `${zoteroMcpBase}/health`,
       expectedStatuses: [200],
       expectJsonOk: true,
+      tunneled: true,
       headers: accessHeaders,
     },
+    {
+      name: "psychiatry-tools",
+      url: "https://psychiatry.tools",
+      expectedStatuses: [200],
+    },
+    {
+      name: "bedchart",
+      url: "https://bedchart.com",
+      expectedStatuses: [200],
+    },
   ];
+
+  const optionalTargets: Array<{ name: string; url?: string; expectJsonOk?: boolean }> = [
+    { name: "ward-flow", url: env.WARD_FLOW_URL },
+    { name: "communication", url: env.COMMUNICATION_URL },
+    { name: "hermes-agent", url: env.HERMES_AGENT_HEALTH_URL, expectJsonOk: true },
+  ];
+  for (const opt of optionalTargets) {
+    const trimmed = (opt.url || "").trim();
+    if (trimmed && !isBlockedMonitorUrl(trimmed)) {
+      targets.push({
+        name: opt.name,
+        url: trimmed,
+        expectedStatuses: [200],
+        ...(opt.expectJsonOk ? { expectJsonOk: true } : {}),
+      });
+    }
+  }
+
+  return targets.filter((t) => !isBlockedMonitorUrl(t.url));
 }
 
 export async function resolveAccessAndBridgeAuth(env: Env): Promise<MonitorAuthHeaders> {
@@ -103,6 +151,17 @@ function fetchTarget(targetName: string, url: string, init: RequestInit, env?: E
 }
 
 export async function probeEndpoint(target: ProbeTarget, env?: Env): Promise<ProbeResult> {
+  if (isBlockedMonitorUrl(target.url)) {
+    return {
+      target: target.name,
+      url: target.url,
+      ok: false,
+      status: "unknown",
+      code: 0,
+      latencyMs: 0,
+      error: "Blocked deferred monitor host (Q79)",
+    };
+  }
   const started = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
@@ -116,13 +175,16 @@ export async function probeEndpoint(target: ProbeTarget, env?: Env): Promise<Pro
         signal: controller.signal,
         headers: {
           "user-agent": "josh-edge-hub-monitor/1.0",
+          "cache-control": "no-cache, no-store",
+          pragma: "no-cache",
           ...(target.headers || {}),
         },
       },
       env,
     );
     const latencyMs = Date.now() - started;
-    let ok = target.expectedStatuses.includes(resp.status);
+    // L3-12: strictly HTTP 200 only as UP (405 and non-200 are never UP).
+    let ok = resp.status === 200 && target.expectedStatuses.includes(200);
     let error: string | null = ok ? null : `Unexpected HTTP ${resp.status}`;
 
     const needsJson = Boolean(target.expectJsonStatusOk || target.expectJsonOk || target.expectDeepHealth);
@@ -147,14 +209,97 @@ export async function probeEndpoint(target: ProbeTarget, env?: Env): Promise<Pro
       await resp.body?.cancel?.().catch(() => {});
     }
 
-    return { target: target.name, url: target.url, ok, code: resp.status, latencyMs, error };
+    const status: ProbeStatus = ok
+      ? "up"
+      : target.tunneled && TUNNEL_UPSTREAM_UNKNOWN_CODES.has(resp.status)
+        ? "unknown"
+        : "down";
+    return { target: target.name, url: target.url, ok, status, code: resp.status, latencyMs, error };
   } catch (err) {
     const latencyMs = Date.now() - started;
     const msg = err instanceof Error ? err.message : String(err);
-    return { target: target.name, url: target.url, ok: false, code: 0, latencyMs, error: msg };
+    const status: ProbeStatus = target.tunneled ? "unknown" : "down";
+    return { target: target.name, url: target.url, ok: false, status, code: 0, latencyMs, error: msg };
   } finally {
     clearTimeout(timer);
   }
+}
+
+export interface DeadManState {
+  last_seen_ms: number;
+  last_seen_at: string;
+  source: string;
+  alerted: boolean;
+  last_alerted_at?: string | null;
+}
+
+export async function recordCloudHeartbeat(
+  env: Env,
+  source = "scheduled-monitor",
+  nowMs = Date.now(),
+): Promise<DeadManState | null> {
+  if (!env.OAUTH_KV || typeof env.OAUTH_KV.put !== "function") return null;
+  const state: DeadManState = {
+    last_seen_ms: nowMs,
+    last_seen_at: new Date(nowMs).toISOString(),
+    source,
+    alerted: false,
+    last_alerted_at: null,
+  };
+  await env.OAUTH_KV.put(DEADMAN_KV_KEY, JSON.stringify(state));
+  return state;
+}
+
+export async function evaluateCloudDeadManAlarm(
+  env: Env,
+  options: { nowMs?: number; maxStaleMs?: number; notify?: boolean } = {},
+): Promise<{
+  ok: boolean;
+  triggered: boolean;
+  staleMs: number | null;
+  alerted: boolean;
+  lastSeenAt: string | null;
+  reason?: string;
+}> {
+  const nowMs = options.nowMs ?? Date.now();
+  const maxStaleMs = options.maxStaleMs ?? DEADMAN_DEFAULT_MAX_STALE_MS;
+  if (!env.OAUTH_KV || typeof env.OAUTH_KV.get !== "function") {
+    return { ok: false, triggered: true, staleMs: null, alerted: false, lastSeenAt: null, reason: "kv_unavailable" };
+  }
+  const raw = await env.OAUTH_KV.get(DEADMAN_KV_KEY);
+  if (!raw) {
+    return { ok: true, triggered: false, staleMs: null, alerted: false, lastSeenAt: null, reason: "no_baseline_yet" };
+  }
+  let parsed: DeadManState;
+  try {
+    parsed = JSON.parse(raw) as DeadManState;
+  } catch {
+    return { ok: false, triggered: true, staleMs: null, alerted: false, lastSeenAt: null, reason: "corrupt_deadman_state" };
+  }
+  const staleMs = Math.max(0, nowMs - Number(parsed.last_seen_ms || 0));
+  if (staleMs <= maxStaleMs) {
+    return { ok: true, triggered: false, staleMs, alerted: false, lastSeenAt: parsed.last_seen_at };
+  }
+  let alerted = false;
+  if (options.notify !== false && !parsed.alerted) {
+    const mins = Math.round(staleMs / 60000);
+    const msg = `RED: Cloud dead-man alarm triggered. No heartbeat recorded for ${mins}m (last_seen=${parsed.last_seen_at}, source=${parsed.source}).`;
+    alerted = await sendTelegramAlert(env, msg);
+    if (alerted && typeof env.OAUTH_KV.put === "function") {
+      await env.OAUTH_KV.put(
+        DEADMAN_KV_KEY,
+        JSON.stringify({ ...parsed, alerted: true, last_alerted_at: new Date(nowMs).toISOString() }),
+      );
+    }
+  }
+  return {
+    ok: false,
+    triggered: true,
+    staleMs,
+    alerted,
+    lastSeenAt: parsed.last_seen_at,
+    reason: "stale_heartbeat",
+  };
 }
 
 export async function getApprovalTelegramToken(env: Env): Promise<string> {
@@ -456,6 +601,7 @@ export async function runMonitorCycle(
   }
 
   await logMonitorHistory(env, results);
+  await recordCloudHeartbeat(env, "monitor-cycle").catch(() => {});
 
   let inboxFlush: { checked: number; delivered: number; failed: number } | null = null;
   let pcCmdFlush: { checked: number; delivered: number; failed: number } | null = null;
