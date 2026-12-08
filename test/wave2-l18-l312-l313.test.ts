@@ -272,7 +272,7 @@ describe("Wave 2 L3-12: Truthful monitors (200 only, 405=down, tunnel=unknown, d
     const targets = buildMonitorTargets(env);
     assert.ok(targets.every((t) => t.expectedStatuses.length === 1 && t.expectedStatuses[0] === 200));
     assert.ok(targets.some((t) => t.url === "https://psychiatry.tools"));
-    assert.ok(targets.some((t) => t.url === "https://bedchart.com"));
+    assert.ok(targets.some((t) => t.url === "https://bedchart.com/sign-in"));
     assert.equal(
       targets.some((t) => t.url.includes("prescribing.tools")),
       false,
@@ -288,6 +288,9 @@ describe("Wave 2 L3-12: Truthful monitors (200 only, 405=down, tunnel=unknown, d
         if ((hdrs["cache-control"] || "").includes("no-store")) sawNoStoreHeader = true;
         if (u.includes("crosswalk")) return new Response("Method Not Allowed", { status: 405 });
         if (u.includes("clinical-rag")) return new Response("Origin DNS error", { status: 530 });
+        if (u === "https://bedchart.com") {
+          return new Response(null, { status: 307, headers: { location: "/sign-in" } });
+        }
         return new Response("OK", { status: 200 });
       }) as typeof fetch;
 
@@ -296,6 +299,18 @@ describe("Wave 2 L3-12: Truthful monitors (200 only, 405=down, tunnel=unknown, d
       assert.equal(cw.status, "down");
       assert.equal(cw.code, 405);
       assert.equal(sawNoStoreHeader, true);
+
+      const bedchartApex = await probeEndpoint({ name: "bedchart", url: "https://bedchart.com", expectedStatuses: [200] });
+      assert.equal(bedchartApex.ok, false);
+      assert.equal(bedchartApex.status, "down");
+      assert.equal(bedchartApex.code, 307);
+
+      const bedchartTarget = targets.find((t) => t.name === "bedchart");
+      assert.ok(bedchartTarget);
+      const bedchartCanonical = await probeEndpoint(bedchartTarget);
+      assert.equal(bedchartCanonical.ok, true);
+      assert.equal(bedchartCanonical.status, "up");
+      assert.equal(bedchartCanonical.code, 200);
 
       const rag = await probeEndpoint({
         name: "clinical-rag",

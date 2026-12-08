@@ -99,7 +99,7 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
     },
     {
       name: "bedchart",
-      url: "https://bedchart.com",
+      url: "https://bedchart.com/sign-in",
       expectedStatuses: [200],
     },
   ];
