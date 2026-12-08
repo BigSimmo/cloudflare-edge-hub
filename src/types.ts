@@ -85,6 +85,28 @@ export interface InboxItem {
   remote_id: string | null;
 }
 
+export type ProbeStatus = "up" | "down" | "unknown";
+
+export type ReadonlyPcCommandName =
+  | "health"
+  | "disk_free"
+  | "service_status"
+  | "rag_health"
+  | "uptime"
+  | "tunnel_status";
+
+export type ClientProfileId =
+  | "anonymous"
+  | "dot"
+  | "hermes-cloud"
+  | "openclaw"
+  | "grok"
+  | "pc-operator"
+  | "hermes-local"
+  | "antigravity-local"
+  | "claude-local"
+  | "codex-local";
+
 export interface ProbeTarget {
   name: string;
   url: string;
@@ -92,6 +114,7 @@ export interface ProbeTarget {
   expectJsonStatusOk?: boolean;
   expectJsonOk?: boolean;
   expectDeepHealth?: boolean;
+  tunneled?: boolean;
   headers?: Record<string, string>;
 }
 
@@ -99,6 +122,7 @@ export interface ProbeResult {
   target: string;
   url: string;
   ok: boolean;
+  status?: ProbeStatus;
   code: number;
   latencyMs: number;
   error: string | null;
@@ -221,6 +245,8 @@ export interface EdgeHubStateRpc {
   }>;
   getMonitorSnapshot(): Promise<MonitorRow[]>;
   recordWebhook(ev: WebhookEventRecord): Promise<void>;
+  hasWebhookEvent?(id: string): Promise<boolean>;
+  getGithubWorkflowEffectSummary?(id: string): Promise<Record<GithubWorkflowEffect, GithubWorkflowEffectStatus | null>>;
   getRecentWebhooks(limit?: number): Promise<WebhookEventRecord[]>;
   recordBackupSnapshot(meta: BackupSnapshotMeta): Promise<BackupSnapshotMeta>;
   listBackupSnapshots(limit?: number): Promise<BackupSnapshotMeta[]>;
@@ -337,6 +363,14 @@ export interface Env {
   MAIL_MCP_URL?: string;
   CLINICAL_RAG_URL?: string;
   ZOTERO_MCP_URL?: string;
+  WARD_FLOW_URL?: string;
+  COMMUNICATION_URL?: string;
+  HERMES_AGENT_HEALTH_URL?: string;
+  GROK_BOX_ROUTE_URL?: string;
+  ENABLE_READONLY_PC_CMD?: string;
+  ENABLE_GROK_BOX_ROUTE?: string;
+  GITHUB_WEBHOOK_TOKEN?: string;
+  SS_GITHUB_WEBHOOK_TOKEN?: SecretsStoreSecret;
   ACCESS_TEAM_DOMAIN: string;
   ACCESS_AUD?: string;
   AI_GATEWAY_ID: string;

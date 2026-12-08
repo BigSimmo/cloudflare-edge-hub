@@ -17,11 +17,20 @@ import { runBrowserAction, type BrowserQuickAction } from "./browser";
 import {
   deliverItemToPaperclip,
   deliverPcMailCommand,
+  evaluateCloudDeadManAlarm,
   flushPaperclipInbox,
   notifyGithubWorkflow,
   flushPcMailCommandQueue,
   runMonitorCycle,
 } from "./monitor";
+import {
+  executeReadonlyPcCommand,
+  isGrokBoxRouteEnabled,
+  isReadonlyPcCmdEnabled,
+  isToolAllowedForClient,
+  resolveClientProfile,
+  validateReadonlyPcCommand,
+} from "./clientPolicy";
 import { handleWebhook } from "./webhooks";
 import { getAiGatewayInfo, handleMcp } from "./mcp";
 import { EdgeJobWorkflow } from "./workflow";
@@ -152,6 +161,11 @@ export default {
       return jsonResponse({ ok: true, ...result });
     }
 
+    if (method === "GET" && path === "/api/monitor/deadman") {
+      const deadman = await evaluateCloudDeadManAlarm(env, { notify: false });
+      return jsonResponse({ ok: deadman.ok, deadman });
+    }
+
     const browserMatch = /^\/api\/browser\/(markdown|content|screenshot|pdf|links)$/.exec(path);
     if (browserMatch && method === "POST") {
       const body = await parseJsonObject(request);
@@ -263,6 +277,16 @@ export default {
     }
 
     if (method === "POST" && path === "/api/pc-cmd/enqueue") {
+      const clientProfile = resolveClientProfile(request);
+      if (!isToolAllowedForClient(clientProfile, "edge_pc_cmd_enqueue", env)) {
+        return jsonResponse(
+          {
+            error: "client_tool_denied",
+            detail: `Client '${clientProfile}' is not allowlisted for pc-cmd enqueue`,
+          },
+          403,
+        );
+      }
       const estop = await readEstopState(env);
       if (estop.stopped || estop.corrupt) {
         return jsonResponse(
@@ -307,6 +331,84 @@ export default {
         workflow = { id: inst.id, status: await inst.status() };
       }
       return jsonResponse({ ok: true, queued: true, item, command, flush, workflow }, 202);
+    }
+
+    if (method === "POST" && path === "/api/pc-cmd/readonly") {
+      const estopBlocked = await checkEstopHttpGate(env);
+      if (estopBlocked) return estopBlocked;
+      if (!isReadonlyPcCmdEnabled(env)) {
+        return jsonResponse(
+          {
+            error: "readonly_pc_cmd_disabled_pending_s3_access",
+            detail: "Read-only PC command endpoint remains disabled until Sitting S3 Cloudflare Access approval.",
+          },
+          403,
+        );
+      }
+      const clientProfile = resolveClientProfile(request);
+      if (!isToolAllowedForClient(clientProfile, "edge_pc_readonly_cmd", env)) {
+        return jsonResponse(
+          {
+            error: "client_tool_denied",
+            detail: `Client '${clientProfile}' is not allowlisted for read-only PC commands`,
+          },
+          403,
+        );
+      }
+      const body = await parseJsonObject(request);
+      if (!body) {
+        return jsonResponse({ error: "invalid_request", detail: "Valid JSON object required" }, 400);
+      }
+      let validated;
+      try {
+        validated = validateReadonlyPcCommand(body);
+      } catch (err) {
+        return jsonResponse(
+          { error: "invalid_readonly_pc_cmd", detail: err instanceof Error ? err.message : "Invalid command" },
+          400,
+        );
+      }
+      const result = await executeReadonlyPcCommand(env, validated.cmd, { route: "primary" });
+      return jsonResponse(result, result.ok ? 200 : 502);
+    }
+
+    if (method === "POST" && path === "/api/grok-box/route") {
+      const estopBlocked = await checkEstopHttpGate(env);
+      if (estopBlocked) return estopBlocked;
+      if (!isGrokBoxRouteEnabled(env)) {
+        return jsonResponse(
+          {
+            error: "grok_box_route_disabled_pending_s3_access",
+            detail: "2nd non-SSH Grok-box route hook is staged and disabled until Sitting S3 approval.",
+          },
+          403,
+        );
+      }
+      const clientProfile = resolveClientProfile(request);
+      if (!isToolAllowedForClient(clientProfile, "edge_pc_readonly_cmd", { ENABLE_READONLY_PC_CMD: "true" })) {
+        return jsonResponse(
+          {
+            error: "client_tool_denied",
+            detail: `Client '${clientProfile}' is not allowlisted for grok-box route`,
+          },
+          403,
+        );
+      }
+      const body = await parseJsonObject(request);
+      if (!body) {
+        return jsonResponse({ error: "invalid_request", detail: "Valid JSON object required" }, 400);
+      }
+      let validated;
+      try {
+        validated = validateReadonlyPcCommand(body);
+      } catch (err) {
+        return jsonResponse(
+          { error: "invalid_readonly_pc_cmd", detail: err instanceof Error ? err.message : "Invalid command" },
+          400,
+        );
+      }
+      const result = await executeReadonlyPcCommand(env, validated.cmd, { route: "grok-box" });
+      return jsonResponse(result, result.ok ? 200 : 502);
     }
 
     if (method === "POST" && path === "/api/pc-cmd/flush") {
@@ -601,6 +703,7 @@ export default {
             );
           }
           await runMonitorCycle(env, { flushInboxIfHealthy, notifyOnTransition: true });
+          await evaluateCloudDeadManAlarm(env, { notify: true });
         })().catch(async (err) => {
           await reportWorkerCrash(env, "josh-edge-hub", err, {
             path: "scheduled",

@@ -267,6 +267,23 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     this.storeWebhook(ev);
   }
 
+  async hasWebhookEvent(id: string): Promise<boolean> {
+    const rows = this.ctx.storage.sql
+      .exec<{ id: string }>("SELECT id FROM webhook_events WHERE id = ? LIMIT 1", id)
+      .toArray();
+    return rows.length > 0;
+  }
+
+  async getGithubWorkflowEffectSummary(
+    id: string,
+  ): Promise<Record<GithubWorkflowEffect, GithubWorkflowEffectStatus | null>> {
+    return {
+      queue: this.workflowEffect(id, "queue"),
+      telegram: this.workflowEffect(id, "telegram"),
+      paperclip: this.workflowEffect(id, "paperclip"),
+    };
+  }
+
   private storeWebhook(ev: WebhookEventRecord): void {
     this.ctx.storage.sql.exec(
       `INSERT OR IGNORE INTO webhook_events (id, received_at, source, event_type, accepted, reason, summary)

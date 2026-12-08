@@ -634,6 +634,7 @@ describe("MCP tools & tail error endpoint", () => {
         headers: {
           "content-type": "application/json",
           authorization: "Bearer test-edge-hub-token",
+          "x-edge-client-id": "pc-operator",
         },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
       }),
@@ -651,6 +652,7 @@ describe("MCP tools & tail error endpoint", () => {
         headers: {
           "content-type": "application/json",
           authorization: "Bearer test-edge-hub-token",
+          "x-edge-client-id": "pc-operator",
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
@@ -1840,7 +1842,7 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
       const gated = await worker.fetch(
         new Request(`https://edge.joshsimpson.me${path}`, {
           method: "POST",
-          headers: authHeaders,
+          headers: { ...authHeaders, "x-edge-client-id": "pc-operator" },
           body: JSON.stringify(body),
         }),
         env,
@@ -1901,6 +1903,7 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
           headers: {
             "content-type": "application/json",
             authorization: "Bearer test-edge-hub-token",
+            "x-edge-client-id": "pc-operator",
           },
           body: JSON.stringify({
             jsonrpc: "2.0",

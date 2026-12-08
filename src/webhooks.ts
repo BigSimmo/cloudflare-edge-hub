@@ -522,7 +522,18 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   const classified = classifyWebhook(typedSource, request, body);
   const githubId = typedSource === "github" && classified.accepted && !dryRun
     ? githubWorkflowCompletionId(request, body) : null;
-  const eventId = githubId ?? `wh_${typedSource}_${crypto.randomUUID()}`;
+  const rawDeliveryId =
+    (request.headers.get("x-github-delivery") || request.headers.get("x-idempotency-key") || "").trim();
+  const safeDeliveryId = rawDeliveryId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
+  const deliveryEventId = !githubId && safeDeliveryId ? `wh_${typedSource}_del_${safeDeliveryId}` : null;
+  const eventId = githubId ?? deliveryEventId ?? `wh_${typedSource}_${crypto.randomUUID()}`;
+
+  const state = getHubState(env);
+  if (deliveryEventId && classified.accepted && !dryRun && typeof state.hasWebhookEvent === "function") {
+    if (await state.hasWebhookEvent(deliveryEventId)) {
+      return jsonResponse({ ok: true, accepted: true, duplicate: true, queued: false, eventId: deliveryEventId }, 200);
+    }
+  }
 
   const safeTitle = redactSecrets(classified.title).slice(0, 200);
   const safeSummary = redactSecrets(classified.summary).slice(0, 2000);
@@ -550,7 +561,6 @@ export async function handleWebhook(request: Request, env: Env, source: string):
     reason,
     summary: (triage ? `[${triage.urgency}] ${triage.summary} | ${safeSummary}` : safeSummary).slice(0, 300),
   };
-  const state = getHubState(env);
   if (!githubId) await state.recordWebhook(webhookRecord);
 
   const writeAudit = (fallbackSummary = safeSummary) => logWebhookAudit(env, {
