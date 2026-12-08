@@ -1,0 +1,98 @@
+{
+  "portalId": "josh-estate-mcp-portal",
+  "standard": "C115",
+  "status": "staged_l2_23_l2_24_pr3",
+  "accountId": "3595a7fd319d3f70688957006273406a",
+  "accessTeamDomain": "young-star-3948.cloudflareaccess.com",
+  "plannedPortalUrl": "https://mcp-portal.joshsimpson.me",
+  "costTier": "$0_zero_trust_free_and_workers_free",
+  "authPolicy": {
+    "requireCloudflareAccess": true,
+    "allowUnauthenticated": false,
+    "unauthenticatedStatus": 403,
+    "serviceTokenPerClient": true,
+    "serviceTokenClientMappingEnvVar": "SERVICE_TOKEN_CLIENT_MAP",
+    "failClosedOnUnknownClient": true,
+    "rejectHeaderTokenConflict": true,
+    "upstreamServiceTokenOnly": true,
+    "upstreamRemoveOwnerEmailAllow": true,
+    "mfaEnforcedForInteractive": true
+  },
+  "guardrails": {
+    "readOnlyByDefault": true,
+    "phiAllowed": false,
+    "waHealthMailAllowed": false,
+    "b3DocsAllowed": false,
+    "deniedTools": [
+      "edge_pc_cmd_enqueue",
+      "patient_lookup"
+    ],
+    "blockedHosts": [
+      "prescribing.tools",
+      "www.prescribing.tools"
+    ]
+  },
+  "upstreams": [
+    {
+      "id": "a13-control",
+      "worker": "josh-mcp-control",
+      "url": "https://mcp-control.joshsimpson.me/mcp",
+      "mode": "read_only"
+    },
+    {
+      "id": "a13-comms",
+      "worker": "josh-mcp-comms",
+      "url": "https://mcp-comms.joshsimpson.me/mcp",
+      "mode": "read_only"
+    },
+    {
+      "id": "a13-broker",
+      "worker": "josh-mcp-broker",
+      "url": "https://mcp-broker.joshsimpson.me/mcp",
+      "mode": "read_only"
+    }
+  ],
+  "clientAllowlists": {
+    "dot": [
+      "control_health",
+      "control_estop_status",
+      "control_monitor_summary",
+      "comms_health",
+      "broker_health"
+    ],
+    "hermes-cloud": [
+      "control_health",
+      "control_estop_status",
+      "control_monitor_summary",
+      "control_deadman_status",
+      "control_prod_window_status",
+      "comms_health",
+      "comms_recent_webhooks",
+      "comms_watcher_snapshots",
+      "comms_crosswalk_status",
+      "broker_health",
+      "broker_route_table",
+      "broker_queue_backlog_summary",
+      "broker_workflow_effect_status"
+    ],
+    "openclaw": [
+      "control_health",
+      "control_estop_status",
+      "control_monitor_summary",
+      "control_deadman_status",
+      "comms_health",
+      "comms_crosswalk_status",
+      "broker_health",
+      "broker_route_table"
+    ],
+    "grok": [
+      "control_health",
+      "control_estop_status",
+      "comms_watcher_snapshots",
+      "broker_q75_manifest_summary"
+    ],
+    "pc-operator": [
+      "*"
+    ]
+  }
+}

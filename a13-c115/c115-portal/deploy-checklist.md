@@ -1,0 +1,117 @@
+# C115 Portal & A13 Workers — Deploy & Hardening Checklist (Zero Live Mutations in PR)
+
+- **Scope:** `L2-23` (A13 3 read-only Workers with live Edge Hub `GET` bindings) + `L2-24` (C115 MCP Server Portal strict per-client scoping)
+- **Tooling baseline:** `cf v0.15.0`, `wrangler 4.164.0+` (each Worker uses `cloudflare.config.ts`, so use `cf`, not `wrangler`)
+- **Hard lines:**
+  - Zero live deploy or Cloudflare Access mutation in PR branches; execute only after Josh's approval
+  - **$0 Free Tier only:** Workers Free (`100,000 req/day`) + Zero Trust Free (`<=50` seats)
+  - Zero PHI / WA Health mail / B3 docs; zero secrets committed or printed to stdout/logs
+  - Store Service Token secrets and Edge Hub tokens directly into 1Password vault `Agent API Keys` and Worker secret bindings
+
+---
+
+## Pre-Flight Checks (Local + Read-Only)
+
+```powershell
+# 0a. Run A13/C115 unit tests & root Edge Hub suite (must exit 0)
+Push-Location "a13-c115"; npm test; Pop-Location
+npm test
+
+# 0b. Verify Cloudflare CLI auth & $0 account tier
+cf auth whoami
+cf accounts get
+```
+
+---
+
+## Step 1 — Remove `Paperclip Owner Email Allow` from Upstream A13 Access Apps (`L2-24`)
+
+Tighten the three `Portal Upstream Auth: a13-*` Access applications (`type: "mcp"`) so they accept ONLY `A13/C115 Service Token Allow` (`c09a71d8-50c1-4649-972f-22619bb8a907`, `non_identity`) and NEVER interactive email policies (`Paperclip Owner Email Allow` `e54f040e-ce6e-44d9-8a5a-e51c24b8bdac`), preventing interactive session drift on upstream A13 Workers:
+
+```powershell
+$upstreamApps = @(
+  @{ id = "61dbd1e2-2c09-4251-ae15-7f44442a894c"; name = "Portal Upstream Auth: a13-control" },
+  @{ id = "5239f4f1-1582-45b9-87bd-30515818a6ca"; name = "Portal Upstream Auth: a13-comms" },
+  @{ id = "d89f6e35-cb22-488c-8cec-f0f9c6b230cb"; name = "Portal Upstream Auth: a13-broker" }
+)
+
+$serviceTokenPolicyId = "c09a71d8-50c1-4649-972f-22619bb8a907"
+
+foreach ($app in $upstreamApps) {
+  # Inspect current app config first
+  cf zero-trust access applications get --app-id $app.id
+  # Update policies to retain ONLY A13/C115 Service Token Allow (removing Paperclip Owner Email Allow e54f040e-ce6e-44d9-8a5a-e51c24b8bdac)
+  $body = @{
+    policies = @(@{ id = $serviceTokenPolicyId; precedence = 1 })
+  } | ConvertTo-Json -Compress
+  cf zero-trust access applications update --app-id $app.id --body $body --dry-run
+  # Remove --dry-run only on approved deploy
+}
+```
+
+---
+
+## Step 2 — Configure `SERVICE_TOKEN_CLIENT_MAP` & Upstream Worker Secrets (`L2-23` / `L2-24`)
+
+1. Populate `SERVICE_TOKEN_CLIENT_MAP` (non-secret JSON mapping `<client_id>.access` -> `dot` | `hermes-cloud` | `openclaw` | `grok` | `pc-operator`) in each Worker's deploy config/env (read public `client_id` values in memory from 1Password `Agent API Keys`; never commit secrets).
+2. Bind Worker secrets on `josh-mcp-control`, `josh-mcp-comms`, and `josh-mcp-broker` for live `GET` calls to `josh-edge-hub` (`EDGE_HUB_CF_CLIENT_ID`, `EDGE_HUB_CF_CLIENT_SECRET`, and `EDGE_HUB_TOKEN` if bearer auth is required alongside Service Binding `EDGE_HUB`):
+
+```powershell
+$workers = @("josh-mcp-control", "josh-mcp-comms", "josh-mcp-broker")
+foreach ($w in $workers) {
+  # Pipe secrets from 1Password / stdin at deploy time (never echo secret values)
+  # wrangler secret put EDGE_HUB_CF_CLIENT_ID --name $w
+  # wrangler secret put EDGE_HUB_CF_CLIENT_SECRET --name $w
+  # wrangler secret put EDGE_HUB_TOKEN --name $w
+}
+```
+
+---
+
+## Step 3 — 1-Shot `$0` Deploy of the 3 Read-Only A13 Workers (`L2-23`)
+
+```powershell
+$base = "a13-c115\workers"
+foreach ($svc in @("mcp-control", "mcp-comms", "mcp-broker")) {
+  Push-Location "$base\$svc"
+  npm install --no-audit --no-fund; if ($LASTEXITCODE -ne 0) { Pop-Location; break }
+  npx tsc --noEmit; if ($LASTEXITCODE -ne 0) { Pop-Location; break }
+  cf deploy --dry-run --tag "pr3-prep" --message "A13 read-only $svc"; if ($LASTEXITCODE -ne 0) { Pop-Location; break }
+  # On approved deploy, run without --dry-run:
+  # cf deploy --tag "l2-23-l2-24" --message "L2-23/L2-24 live Edge Hub + per-client scoping"
+  Pop-Location
+}
+```
+
+---
+
+## Step 4 — Post-Deploy Fail-Closed Verification
+
+```powershell
+# 4a. Unauthenticated requests MUST fail closed (401/403)
+foreach ($u in @(
+  "https://mcp-control.joshsimpson.me/mcp",
+  "https://mcp-comms.joshsimpson.me/mcp",
+  "https://mcp-broker.joshsimpson.me/mcp",
+  "https://mcp-portal.joshsimpson.me/mcp"
+)) {
+  $code = curl.exe -s -o NUL -w "%{http_code}" -X POST $u -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+  Write-Output "$u -> HTTP $code (expected 401 or 403)"
+}
+
+# 4b. Verify unmapped service tokens and header conflicts fail closed with HTTP 403
+# 4c. Verify per-client tools/list filtering and tools/call enforcement for dot, hermes-cloud, openclaw, grok, pc-operator
+# 4d. Verify edge_pc_cmd_enqueue & patient_lookup return HTTP 403 across all profiles
+# 4e. Verify control_estop_status, comms_recent_webhooks, and broker_queue_backlog_summary return live Edge Hub data
+```
+
+---
+
+## Step 5 — Instant Rollback
+
+```powershell
+cf mcp portals delete "josh-estate-mcp-portal"
+cf workers delete "josh-mcp-control"
+cf workers delete "josh-mcp-comms"
+cf workers delete "josh-mcp-broker"
+```

@@ -1,0 +1,9 @@
+{
+  "name": "a13-c115-prep-tests",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --import ./tests/mock-cf-deps.mjs --test tests/*.test.ts"
+  }
+}
