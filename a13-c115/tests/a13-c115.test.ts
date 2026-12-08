@@ -160,7 +160,7 @@ function makeAccessJwt(
 
 function makeMcpCallRequest(
   toolName: string,
-  opts: { token?: string | null; client?: string | null } = {},
+  opts: { token?: string | null; client?: string | null; accessClientId?: string | null } = {},
 ): Request {
   const headers = new Headers({ "content-type": "application/json" });
   if (opts.token !== null) {
@@ -168,6 +168,9 @@ function makeMcpCallRequest(
   }
   if (opts.client !== undefined && opts.client !== null) {
     headers.set("X-Portal-Client", opts.client);
+  }
+  if (opts.accessClientId !== undefined && opts.accessClientId !== null) {
+    headers.set("CF-Access-Client-Id", opts.accessClientId);
   }
   return new Request("https://mcp-control.joshsimpson.me/mcp", {
     method: "POST",
@@ -349,14 +352,14 @@ describe("2. Per-client allow-list enforcement (dot, hermes-cloud, openclaw, gro
   it("enforces per-client allow-lists inside live Worker fetch() and fails closed on unmapped .access or null identity", async () => {
     // dot can call control_health (200) but not control_deadman_status (403)
     const dotAllowed = await controlWorker.fetch(
-      makeMcpCallRequest("control_health", { client: "dot" }),
+      makeMcpCallRequest("control_health", { token: makeAccessJwt({ common_name: "dot" }) }),
       BASE_ENV,
       {} as ExecutionContext,
     );
     assert.equal(dotAllowed.status, 200);
 
     const dotDenied = await controlWorker.fetch(
-      makeMcpCallRequest("control_deadman_status", { client: "dot" }),
+      makeMcpCallRequest("control_deadman_status", { token: makeAccessJwt({ common_name: "dot" }) }),
       BASE_ENV,
       {} as ExecutionContext,
     );
@@ -364,14 +367,14 @@ describe("2. Per-client allow-list enforcement (dot, hermes-cloud, openclaw, gro
 
     // grok can call comms_watcher_snapshots (200) and broker_q75_manifest_summary (200), but not comms_health (403)
     const grokCommsAllowed = await commsWorker.fetch(
-      makeMcpCallRequest("comms_watcher_snapshots", { client: "grok" }),
+      makeMcpCallRequest("comms_watcher_snapshots", { token: makeAccessJwt({ common_name: "grok" }) }),
       BASE_ENV,
       {} as ExecutionContext,
     );
     assert.equal(grokCommsAllowed.status, 200);
 
     const grokBrokerAllowed = await brokerWorker.fetch(
-      makeMcpCallRequest("broker_q75_manifest_summary", { client: "grok" }),
+      makeMcpCallRequest("broker_q75_manifest_summary", { token: makeAccessJwt({ common_name: "grok" }) }),
       BASE_ENV,
       {} as ExecutionContext,
     );
@@ -388,14 +391,18 @@ describe("2. Per-client allow-list enforcement (dot, hermes-cloud, openclaw, gro
 
     // hermes-cloud and openclaw enforcement
     const hermesAllowed = await brokerWorker.fetch(
-      makeMcpCallRequest("broker_workflow_effect_status", { client: "hermes-cloud" }),
+      makeMcpCallRequest("broker_workflow_effect_status", {
+        token: makeAccessJwt({ common_name: "hermes-cloud" }),
+      }),
       BASE_ENV,
       {} as ExecutionContext,
     );
     assert.equal(hermesAllowed.status, 200);
 
     const openclawDenied = await brokerWorker.fetch(
-      makeMcpCallRequest("broker_workflow_effect_status", { client: "openclaw" }),
+      makeMcpCallRequest("broker_workflow_effect_status", {
+        token: makeAccessJwt({ common_name: "openclaw" }),
+      }),
       BASE_ENV,
       {} as ExecutionContext,
     );
@@ -403,7 +410,9 @@ describe("2. Per-client allow-list enforcement (dot, hermes-cloud, openclaw, gro
 
     // pc-operator can call registered read-only tools across workers
     const pcAllowed = await commsWorker.fetch(
-      makeMcpCallRequest("comms_draft_policy_status", { client: "pc-operator" }),
+      makeMcpCallRequest("comms_draft_policy_status", {
+        token: makeAccessJwt({ common_name: "pc-operator" }),
+      }),
       BASE_ENV,
       {} as ExecutionContext,
     );
@@ -411,7 +420,7 @@ describe("2. Per-client allow-list enforcement (dot, hermes-cloud, openclaw, gro
 
     // unknown client fails closed
     const unknownDenied = await controlWorker.fetch(
-      makeMcpCallRequest("control_health", { client: "rogue-client" }),
+      makeMcpCallRequest("control_health", { token: makeAccessJwt({ common_name: "rogue-client" }) }),
       BASE_ENV,
       {} as ExecutionContext,
     );
@@ -439,6 +448,21 @@ describe("2. Per-client allow-list enforcement (dot, hermes-cloud, openclaw, gro
       {} as ExecutionContext,
     );
     assert.equal(unmappedSpoofDenied.status, 403);
+    const unmappedSpoofBody = (await unmappedSpoofDenied.json()) as { error: string };
+    assert.equal(unmappedSpoofBody.error, "unknown_client_profile");
+
+    // Email JWT / null tokenProfile cannot be granted a profile via X-Portal-Client
+    const emailJwtHeaderSpoof = await controlWorker.fetch(
+      makeMcpCallRequest("control_health", {
+        token: makeAccessJwt({ email: "user@example.com", sub: "user-1" }),
+        client: "hermes-cloud",
+      }),
+      BASE_ENV,
+      {} as ExecutionContext,
+    );
+    assert.equal(emailJwtHeaderSpoof.status, 403);
+    const emailSpoofBody = (await emailJwtHeaderSpoof.json()) as { error: string };
+    assert.equal(emailSpoofBody.error, "unknown_client_profile");
 
     // Missing resolved client identity (null) MUST fail closed (403 unknown_client_profile)
     const nullIdentityDenied = await controlWorker.fetch(
@@ -495,7 +519,9 @@ describe("3. Explicit denial of edge_pc_cmd_enqueue and patient_lookup across al
       for (const tool of deniedTools) {
         for (const profile of [...KNOWN_CLIENT_PROFILES, null]) {
           const res = await entry.worker.fetch(
-            makeMcpCallRequest(tool, { client: profile }),
+            makeMcpCallRequest(tool, {
+              token: profile ? makeAccessJwt({ common_name: profile }) : makeAccessJwt({ sub: "svc-only-no-cn" }),
+            }),
             BASE_ENV,
             {} as ExecutionContext,
           );
@@ -516,8 +542,7 @@ describe("3. Explicit denial of edge_pc_cmd_enqueue and patient_lookup across al
           method: "POST",
           headers: {
             "content-type": "application/json",
-            "Cf-Access-Jwt-Assertion": makeAccessJwt(),
-            "X-Portal-Client": "pc-operator",
+            "Cf-Access-Jwt-Assertion": makeAccessJwt({ common_name: "pc-operator" }),
           },
           body: JSON.stringify([
             { jsonrpc: "2.0", id: 1, method: "tools/list" },
@@ -526,6 +551,8 @@ describe("3. Explicit denial of edge_pc_cmd_enqueue and patient_lookup across al
         });
         const batchRes = await entry.worker.fetch(batchReq, BASE_ENV, {} as ExecutionContext);
         assert.equal(batchRes.status, 403);
+        const batchBody = (await batchRes.json()) as { error: string };
+        assert.equal(batchBody.error, "tool_explicitly_denied");
       }
     }
   });
@@ -895,6 +922,89 @@ describe("7. L2-24 SERVICE_TOKEN_CLIENT_MAP, conflict fail-closed, and tools/lis
     );
     assert.equal(badMapRes.status, 403);
   });
+
+  it("never falls back to X-Portal-Client / X-Edge-Client-Id when tokenProfile is null, and enforces strict token/header match", async () => {
+    // (a1) Email JWT + X-Portal-Client: hermes-cloud -> 403 unknown_client_profile
+    const emailWithPortalHeader = await controlWorker.fetch(
+      makeMcpCallRequest("control_health", {
+        token: makeAccessJwt({ email: "josh@example.com", sub: "user-email-1" }),
+        client: "hermes-cloud",
+      }),
+      tokenMapEnv,
+      {} as ExecutionContext,
+    );
+    assert.equal(emailWithPortalHeader.status, 403);
+    assert.equal(
+      ((await emailWithPortalHeader.json()) as { error: string }).error,
+      "unknown_client_profile",
+    );
+
+    // (a2) Email JWT + X-Edge-Client-Id: hermes-cloud -> 403 unknown_client_profile
+    const emailWithEdgeHeader = await controlWorker.fetch(
+      new Request("https://mcp-control.joshsimpson.me/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "Cf-Access-Jwt-Assertion": makeAccessJwt({ email: "josh@example.com", sub: "user-email-2" }),
+          "X-Edge-Client-Id": "hermes-cloud",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "control_health", arguments: {} },
+        }),
+      }),
+      tokenMapEnv,
+      {} as ExecutionContext,
+    );
+    assert.equal(emailWithEdgeHeader.status, 403);
+    assert.equal(
+      ((await emailWithEdgeHeader.json()) as { error: string }).error,
+      "unknown_client_profile",
+    );
+
+    // (a3) Unmapped .access service token + X-Portal-Client: hermes-cloud -> 403 unknown_client_profile
+    const unmappedTokenWithHeader = await controlWorker.fetch(
+      makeMcpCallRequest("control_health", {
+        token: makeAccessJwt({ common_name: "unmapped-token-999.access" }),
+        client: "hermes-cloud",
+      }),
+      tokenMapEnv,
+      {} as ExecutionContext,
+    );
+    assert.equal(unmappedTokenWithHeader.status, 403);
+    assert.equal(
+      ((await unmappedTokenWithHeader.json()) as { error: string }).error,
+      "unknown_client_profile",
+    );
+
+    // (b) Mapped service token + matching X-Portal-Client -> 200
+    const mappedMatch = await controlWorker.fetch(
+      makeMcpCallRequest("control_health", {
+        token: makeAccessJwt({ common_name: "tok-hermes-333.access" }),
+        client: "hermes-cloud",
+      }),
+      tokenMapEnv,
+      {} as ExecutionContext,
+    );
+    assert.equal(mappedMatch.status, 200);
+
+    // (c) Mapped service token + mismatched X-Portal-Client -> 403 client_identity_conflict
+    const mappedMismatch = await controlWorker.fetch(
+      makeMcpCallRequest("control_health", {
+        token: makeAccessJwt({ common_name: "tok-hermes-333.access" }),
+        client: "pc-operator",
+      }),
+      tokenMapEnv,
+      {} as ExecutionContext,
+    );
+    assert.equal(mappedMismatch.status, 403);
+    assert.equal(
+      ((await mappedMismatch.json()) as { error: string }).error,
+      "client_identity_conflict",
+    );
+  });
 });
 
 describe("8. L2-23 Real read-only Edge Hub bindings, scrubbing, and fail-closed errors", () => {
@@ -985,7 +1095,9 @@ describe("8. L2-23 Real read-only Edge Hub bindings, scrubbing, and fail-closed 
       };
 
       const estopRes = await controlWorker.fetch(
-        makeMcpCallRequest("control_estop_status", { client: "pc-operator" }),
+        makeMcpCallRequest("control_estop_status", {
+          token: makeAccessJwt({ common_name: "pc-operator" }),
+        }),
         httpsEnv,
         {} as ExecutionContext,
       );
@@ -1001,7 +1113,9 @@ describe("8. L2-23 Real read-only Edge Hub bindings, scrubbing, and fail-closed 
       assert.equal(estopPayload.source, "/api/estop");
 
       const webhooksRes = await commsWorker.fetch(
-        makeMcpCallRequest("comms_recent_webhooks", { client: "pc-operator" }),
+        makeMcpCallRequest("comms_recent_webhooks", {
+          token: makeAccessJwt({ common_name: "pc-operator" }),
+        }),
         httpsEnv,
         {} as ExecutionContext,
       );
@@ -1013,7 +1127,9 @@ describe("8. L2-23 Real read-only Edge Hub bindings, scrubbing, and fail-closed 
       assert.ok(!webhooksText.includes("A1234567"), "UMRN must be scrubbed");
 
       const inboxRes = await brokerWorker.fetch(
-        makeMcpCallRequest("broker_queue_backlog_summary", { client: "pc-operator" }),
+        makeMcpCallRequest("broker_queue_backlog_summary", {
+          token: makeAccessJwt({ common_name: "pc-operator" }),
+        }),
         httpsEnv,
         {} as ExecutionContext,
       );
@@ -1032,7 +1148,9 @@ describe("8. L2-23 Real read-only Edge Hub bindings, scrubbing, and fail-closed 
 
       // Exercise remaining Edge Hub GET tools via Service Binding
       const deadmanRes = await controlWorker.fetch(
-        makeMcpCallRequest("control_deadman_status", { client: "pc-operator" }),
+        makeMcpCallRequest("control_deadman_status", {
+          token: makeAccessJwt({ common_name: "pc-operator" }),
+        }),
         BASE_ENV,
         {} as ExecutionContext,
       );
@@ -1043,7 +1161,9 @@ describe("8. L2-23 Real read-only Edge Hub bindings, scrubbing, and fail-closed 
       assert.equal(JSON.parse(deadmanRpc.result.content[0].text).source, "/api/monitor/deadman");
 
       const watchersRes = await commsWorker.fetch(
-        makeMcpCallRequest("comms_watcher_snapshots", { client: "grok" }),
+        makeMcpCallRequest("comms_watcher_snapshots", {
+          token: makeAccessJwt({ common_name: "grok" }),
+        }),
         BASE_ENV,
         {} as ExecutionContext,
       );
@@ -1054,7 +1174,9 @@ describe("8. L2-23 Real read-only Edge Hub bindings, scrubbing, and fail-closed 
       assert.equal(JSON.parse(watchersRpc.result.content[0].text).count, 1);
 
       const crosswalkRes = await commsWorker.fetch(
-        makeMcpCallRequest("comms_crosswalk_status", { client: "openclaw" }),
+        makeMcpCallRequest("comms_crosswalk_status", {
+          token: makeAccessJwt({ common_name: "openclaw" }),
+        }),
         BASE_ENV,
         {} as ExecutionContext,
       );
@@ -1117,7 +1239,9 @@ describe("8. L2-23 Real read-only Edge Hub bindings, scrubbing, and fail-closed 
     };
 
     const err500Res = await controlWorker.fetch(
-      makeMcpCallRequest("control_estop_status", { client: "pc-operator" }),
+      makeMcpCallRequest("control_estop_status", {
+        token: makeAccessJwt({ common_name: "pc-operator" }),
+      }),
       failEnv,
       {} as ExecutionContext,
     );
@@ -1136,7 +1260,9 @@ describe("8. L2-23 Real read-only Edge Hub bindings, scrubbing, and fail-closed 
     assert.equal(err500Payload.upstreamStatus, 500);
 
     const phiRes = await controlWorker.fetch(
-      makeMcpCallRequest("control_monitor_summary", { client: "pc-operator" }),
+      makeMcpCallRequest("control_monitor_summary", {
+        token: makeAccessJwt({ common_name: "pc-operator" }),
+      }),
       failEnv,
       {} as ExecutionContext,
     );
