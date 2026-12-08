@@ -67,7 +67,7 @@ export default defineConfig({
       }),
       TELEGRAM_CHAT_ID: bindings.text("-1003978991425"),
       TELEGRAM_APPROVAL_CHAT_ID: bindings.text("7094862245"),
-      PAPERCLIP_PUBLIC_URL: bindings.text("https://paperclip-hub.joshsimpson.workers.dev"),
+      PAPERCLIP_PUBLIC_URL: bindings.text("https://paperclip.joshsimpson.me"),
       OPENCLAW_PUBLIC_URL: bindings.text("https://joshsimpson.me"),
       CROSSWALK_RELAY_URL: bindings.text("https://openclaw-crosswalk-relay.joshsimpson.workers.dev"),
       MAIL_MCP_URL: bindings.text("https://mail-mcp.joshsimpson.me"),
