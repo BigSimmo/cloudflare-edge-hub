@@ -30,8 +30,7 @@ export type AccessValidationResult =
 
 export type ClientIdentitySource =
   | "service_token_map"
-  | "common_name"
-  | "portal_header";
+  | "common_name";
 
 export type ClientIdentityResolution =
   | { ok: true; clientId: string; source: ClientIdentitySource }
@@ -290,7 +289,8 @@ function lookupMappedServiceToken(
  * Resolves the calling client profile strictly and fail-closed.
  * - Service token common_name (`<client_id>.access`) and `CF-Access-Client-Id`
  *   resolve only via non-secret `SERVICE_TOKEN_CLIENT_MAP`.
- * - Conflicts between token identity and `X-Portal-Client` / `X-Edge-Client-Id`
+ * - `X-Portal-Client` / `X-Edge-Client-Id` never grant a client profile on their own;
+ *   conflicts between token identity and `X-Portal-Client` / `X-Edge-Client-Id`
  *   or between `claims.common_name` and `CF-Access-Client-Id` fail closed (403).
  * - Unresolved / unmapped `.access` tokens and `null` profiles fail closed (403).
  */
@@ -381,6 +381,15 @@ export function resolveClientIdentity(
   const tokenSource: ClientIdentitySource | null =
     cnProfile !== null ? cnSource : accessHeaderProfile !== null ? "service_token_map" : null;
 
+  if (tokenProfile === null) {
+    return {
+      ok: false,
+      status: 403,
+      error: "unknown_client_profile",
+      detail: "Missing resolved client identity",
+    };
+  }
+
   const rawPortalClient = request.headers.get("X-Portal-Client");
   const rawEdgeClient = request.headers.get("X-Edge-Client-Id");
   if (
@@ -407,37 +416,21 @@ export function resolveClientIdentity(
     };
   }
 
-  if (tokenProfile !== null) {
-    if (headerClient !== null && headerClient !== tokenProfile) {
-      return {
-        ok: false,
-        status: 403,
-        error: "client_identity_conflict",
-        detail: `X-Portal-Client '${headerClient}' conflicts with token identity '${tokenProfile}'`,
-      };
-    }
-    if (!Object.hasOwn(allowlists, tokenProfile)) {
-      return { ok: false, status: 403, error: "unknown_client_profile" };
-    }
+  if (headerClient !== null && headerClient !== tokenProfile) {
     return {
-      ok: true,
-      clientId: tokenProfile,
-      source: tokenSource ?? "service_token_map",
+      ok: false,
+      status: 403,
+      error: "client_identity_conflict",
+      detail: `X-Portal-Client '${headerClient}' conflicts with token identity '${tokenProfile}'`,
     };
   }
-
-  if (headerClient !== null) {
-    if (!Object.hasOwn(allowlists, headerClient)) {
-      return { ok: false, status: 403, error: "unknown_client_profile" };
-    }
-    return { ok: true, clientId: headerClient, source: "portal_header" };
+  if (!Object.hasOwn(allowlists, tokenProfile)) {
+    return { ok: false, status: 403, error: "unknown_client_profile" };
   }
-
   return {
-    ok: false,
-    status: 403,
-    error: "unknown_client_profile",
-    detail: "Missing resolved client identity",
+    ok: true,
+    clientId: tokenProfile,
+    source: tokenSource ?? "service_token_map",
   };
 }
 
