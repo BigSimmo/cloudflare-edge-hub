@@ -198,6 +198,56 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     return Number(changes.c) > 0;
   }
 
+  async drainExpiredInboxItems(options: {
+    ttlHours?: number;
+    limit?: number;
+    nowMs?: number;
+  } = {}): Promise<{ checked: number; drained: number; cutoffIso: string }> {
+    const ttlHours =
+      typeof options.ttlHours === "number" && Number.isFinite(options.ttlHours) && options.ttlHours > 0
+        ? options.ttlHours
+        : 48;
+    const limit =
+      typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit >= 1
+        ? Math.min(1000, Math.floor(options.limit))
+        : 1000;
+    const nowMs =
+      typeof options.nowMs === "number" && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+    const cutoffMs = nowMs - ttlHours * 3600 * 1000;
+    const cutoffIso = new Date(cutoffMs).toISOString();
+
+    return this.ctx.storage.transactionSync(() => {
+      const candidates = this.ctx.storage.sql
+        .exec<{ id: string; created_at: string }>(
+          `SELECT id, created_at FROM inbox_items
+           WHERE status = 'queued' AND target = 'inbox'
+           ORDER BY created_at ASC
+           LIMIT ?`,
+          limit,
+        )
+        .toArray();
+
+      const expiredIds: string[] = [];
+      for (const row of candidates) {
+        const parsed = Date.parse(row.created_at);
+        if (Number.isFinite(parsed) && parsed < cutoffMs) {
+          expiredIds.push(row.id);
+        }
+      }
+
+      for (const id of expiredIds) {
+        this.ctx.storage.sql.exec(
+          `UPDATE inbox_items
+           SET status = 'expired_ttl', last_error = COALESCE(last_error, 'expired_48h_ttl')
+           WHERE id = ? AND status = 'queued' AND target = 'inbox'`,
+          id,
+        );
+      }
+
+      return { checked: candidates.length, drained: expiredIds.length, cutoffIso };
+    });
+  }
+
   async updateMonitorResult(res: ProbeResult): Promise<{
     row: MonitorRow;
     transition: "down_alert" | "recovered_alert" | "none";

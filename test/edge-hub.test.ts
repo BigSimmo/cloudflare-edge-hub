@@ -2033,6 +2033,7 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
       const activeCycle = await runMonitorCycle(env, { flushInboxIfHealthy: true, notifyOnTransition: false });
       assert.equal(activeCycle.inboxFlush, null);
       assert.equal(activeCycle.pcCmdFlush, null);
+      assert.equal(activeCycle.inboxDrain, null);
       assert.equal(flushFetchCalls.length, 0);
       assert.equal(items.get("pcp-1")?.status, "queued");
       assert.equal(items.get("cmd-1")?.status, "queued");
@@ -2042,6 +2043,7 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
       const corruptCycle = await runMonitorCycle(env, { flushInboxIfHealthy: true, notifyOnTransition: false });
       assert.equal(corruptCycle.inboxFlush, null);
       assert.equal(corruptCycle.pcCmdFlush, null);
+      assert.equal(corruptCycle.inboxDrain, null);
       assert.equal(flushFetchCalls.length, 0);
     } finally {
       globalThis.fetch = origFetch;

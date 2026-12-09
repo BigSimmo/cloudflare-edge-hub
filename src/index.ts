@@ -15,8 +15,10 @@ import {
 import { EdgeHubState, getHubState } from "./state";
 import { runBrowserAction, type BrowserQuickAction } from "./browser";
 import {
+  INBOX_TTL_HOURS,
   deliverItemToPaperclip,
   deliverPcMailCommand,
+  drainExpiredInboxItems,
   evaluateCloudDeadManAlarm,
   flushPaperclipInbox,
   notifyGithubWorkflow,
@@ -434,6 +436,22 @@ export default {
       if (estopBlocked) return estopBlocked;
       const result = await flushPaperclipInbox(env);
       return jsonResponse({ ok: true, ...result });
+    }
+
+    if (method === "POST" && path === "/api/inbox/drain") {
+      const estopBlocked = await checkEstopHttpGate(env);
+      if (estopBlocked) return estopBlocked;
+      const body = (await parseJsonObject(request)) || {};
+      const ttlHours =
+        typeof body.ttlHours === "number" && Number.isFinite(body.ttlHours) && body.ttlHours > 0
+          ? body.ttlHours
+          : INBOX_TTL_HOURS;
+      const limit =
+        typeof body.limit === "number" && Number.isFinite(body.limit) && body.limit >= 1
+          ? Math.min(1000, Math.floor(body.limit))
+          : undefined;
+      const result = await drainExpiredInboxItems(env, ttlHours, { limit });
+      return jsonResponse({ ok: true, ttlHours, ...result });
     }
 
     const ackMatch = /^\/api\/inbox\/([^/]+)\/ack$/.exec(path);
