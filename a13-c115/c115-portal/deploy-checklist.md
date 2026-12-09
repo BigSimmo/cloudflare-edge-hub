@@ -24,9 +24,9 @@ cf accounts get
 
 ---
 
-## Step 1 — Remove `Paperclip Owner Email Allow` from Upstream A13 Access Apps (`L2-24`)
+## Step 1 — Remove `Paperclip Owner Email Allow` from Upstream A13 Access Apps (`L2-24`) — COMPLETED
 
-Tighten the three `Portal Upstream Auth: a13-*` Access applications (`type: "mcp"`) so they accept ONLY `A13/C115 Service Token Allow` (`c09a71d8-50c1-4649-972f-22619bb8a907`, `non_identity`) and NEVER interactive email policies (`Paperclip Owner Email Allow` `e54f040e-ce6e-44d9-8a5a-e51c24b8bdac`), preventing interactive session drift on upstream A13 Workers:
+> **Status:** Already completed in live Cloudflare Access. The three `Portal Upstream Auth: a13-*` Access applications (`type: "mcp"`) retain ONLY `A13/C115 Service Token Allow` (`c09a71d8-50c1-4649-972f-22619bb8a907`, `non_identity`); interactive email policy (`Paperclip Owner Email Allow` `e54f040e-ce6e-44d9-8a5a-e51c24b8bdac`) has been removed. Keep this command only for verification:
 
 ```powershell
 $upstreamApps = @(
@@ -51,18 +51,15 @@ foreach ($app in $upstreamApps) {
 
 ---
 
-## Step 2 — Configure `SERVICE_TOKEN_CLIENT_MAP` & Upstream Worker Secrets (`L2-23` / `L2-24`)
+## Step 2 — Verify `SERVICE_TOKEN_CLIENT_MAP` & Upstream Worker Secrets (`L2-23` / `L2-24`)
 
-1. Populate `SERVICE_TOKEN_CLIENT_MAP` (non-secret JSON mapping `<client_id>.access` -> `dot` | `hermes-cloud` | `openclaw` | `grok` | `pc-operator`) in each Worker's deploy config/env (read public `client_id` values in memory from 1Password `Agent API Keys`; never commit secrets).
-2. Bind Worker secrets on `josh-mcp-control`, `josh-mcp-comms`, and `josh-mcp-broker` for live `GET` calls to `josh-edge-hub` (`EDGE_HUB_CF_CLIENT_ID`, `EDGE_HUB_CF_CLIENT_SECRET`, and `EDGE_HUB_TOKEN` if bearer auth is required alongside Service Binding `EDGE_HUB`):
+1. `SERVICE_TOKEN_CLIENT_MAP` is declared as `bindings.secret()` in each Worker's `cloudflare.config.ts` so `npx cf deploy` preserves the live Worker secret (never declare it as `bindings.text("{}")` or it would overwrite the live secret with an empty plain-text binding).
+2. Verify all 4 Worker secrets (`SERVICE_TOKEN_CLIENT_MAP`, `EDGE_HUB_CF_CLIENT_ID`, `EDGE_HUB_CF_CLIENT_SECRET`, `EDGE_HUB_TOKEN`) exist on `josh-mcp-control`, `josh-mcp-comms`, and `josh-mcp-broker` via `cf` CLI (never mix `wrangler secret put` into `cf` config projects; if rotating secrets, pass an ephemeral `--secrets-file` to `npx cf deploy` or use `cf workers secrets`):
 
 ```powershell
 $workers = @("josh-mcp-control", "josh-mcp-comms", "josh-mcp-broker")
 foreach ($w in $workers) {
-  # Pipe secrets from 1Password / stdin at deploy time (never echo secret values)
-  # wrangler secret put EDGE_HUB_CF_CLIENT_ID --name $w
-  # wrangler secret put EDGE_HUB_CF_CLIENT_SECRET --name $w
-  # wrangler secret put EDGE_HUB_TOKEN --name $w
+  cf workers secrets list --worker $w
 }
 ```
 
@@ -107,11 +104,15 @@ foreach ($u in @(
 
 ---
 
-## Step 5 — Instant Rollback
+## Step 5 — Instant Rollback (Worker Version Rollback — Do NOT Delete Portal)
+
+Roll back any A13 Worker to its previous known-good version ID without deleting `josh-estate-mcp-portal` or wiping live Worker secrets:
 
 ```powershell
-cf mcp portals delete "josh-estate-mcp-portal"
-cf workers delete "josh-mcp-control"
-cf workers delete "josh-mcp-comms"
-cf workers delete "josh-mcp-broker"
+foreach ($w in @("josh-mcp-control", "josh-mcp-comms", "josh-mcp-broker")) {
+  # 1. Inspect recent versions & deployments to find the prior known-good version ID:
+  cf workers versions list --worker-id $w --per-page 5
+  # 2. Redeploy the previous version ID at 100% traffic:
+  # cf workers deployments create --worker $w --strategy percentage --versions '[{"version_id":"<PREV_VERSION_ID>","percentage":100}]'
+}
 ```
