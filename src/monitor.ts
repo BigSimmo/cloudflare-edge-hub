@@ -7,6 +7,7 @@ import { readEstopState } from "./estop";
 const PROBE_TIMEOUT_MS = 12000;
 export const DEADMAN_KV_KEY = "monitor:deadman:v1";
 export const DEADMAN_DEFAULT_MAX_STALE_MS = 15 * 60 * 1000;
+export const INBOX_TTL_HOURS = 48;
 
 /** Q79 / L8-13 hard deferral: prescribing.tools must NEVER be probed or monitored until explicitly lifted. */
 const BLOCKED_MONITOR_HOSTS = new Set(["prescribing.tools", "www.prescribing.tools"]);
@@ -573,6 +574,29 @@ export async function flushPcMailCommandQueue(env: Env): Promise<{
   return { checked: queued.length, delivered, failed };
 }
 
+export async function drainExpiredInboxItems(
+  env: Env,
+  ttlHours = INBOX_TTL_HOURS,
+  options: { limit?: number; nowMs?: number } = {},
+): Promise<{ checked: number; drained: number; cutoffIso: string }> {
+  const state = getHubState(env);
+  if (typeof state.drainExpiredInboxItems === "function") {
+    const res = await state.drainExpiredInboxItems({
+      ttlHours,
+      limit: options.limit,
+      nowMs: options.nowMs,
+    });
+    if (res.drained > 0) {
+      console.log(
+        `[inbox-ttl] Drained ${res.drained} expired inbox item(s) older than ${ttlHours}h (cutoff=${res.cutoffIso})`,
+      );
+    }
+    return res;
+  }
+  const nowMs = options.nowMs ?? Date.now();
+  return { checked: 0, drained: 0, cutoffIso: new Date(nowMs - ttlHours * 3600 * 1000).toISOString() };
+}
+
 export async function runMonitorCycle(
   env: Env,
   options: { flushInboxIfHealthy?: boolean; notifyOnTransition?: boolean } = {},
@@ -581,6 +605,7 @@ export async function runMonitorCycle(
   alertsSent: string[];
   inboxFlush: { checked: number; delivered: number; failed: number } | null;
   pcCmdFlush: { checked: number; delivered: number; failed: number } | null;
+  inboxDrain: { checked: number; drained: number; cutoffIso: string } | null;
 }> {
   const targets = await buildMonitorTargetsAsync(env);
   const results = await Promise.all(targets.map((t) => probeEndpoint(t, env)));
@@ -605,6 +630,7 @@ export async function runMonitorCycle(
 
   let inboxFlush: { checked: number; delivered: number; failed: number } | null = null;
   let pcCmdFlush: { checked: number; delivered: number; failed: number } | null = null;
+  let inboxDrain: { checked: number; drained: number; cutoffIso: string } | null = null;
   const paperclipOk = results.find((r) => r.target === "paperclip-hub")?.ok === true;
   const mailMcpOk = results.find((r) => r.target === "mail-mcp")?.ok === true;
   if (options.flushInboxIfHealthy !== false) {
@@ -614,6 +640,7 @@ export async function runMonitorCycle(
         `[estop] Skipping monitor inbox/pc-cmd flush (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
       );
     } else {
+      inboxDrain = await drainExpiredInboxItems(env, INBOX_TTL_HOURS);
       if (paperclipOk) {
         inboxFlush = await flushPaperclipInbox(env);
       }
@@ -623,5 +650,5 @@ export async function runMonitorCycle(
     }
   }
 
-  return { results, alertsSent, inboxFlush, pcCmdFlush };
+  return { results, alertsSent, inboxFlush, pcCmdFlush, inboxDrain };
 }
