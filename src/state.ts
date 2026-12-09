@@ -198,6 +198,48 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     return Number(changes.c) > 0;
   }
 
+  async pruneStaleInbox(
+    options: { maxAgeDays?: number; source?: string; includeHigh?: boolean; nowMs?: number } = {},
+  ): Promise<{ acked: number; remainingQueued: number }> {
+    const nowMs = options.nowMs ?? Date.now();
+    const maxAgeDays =
+      typeof options.maxAgeDays === "number" && Number.isFinite(options.maxAgeDays)
+        ? Math.max(0, Math.min(365, options.maxAgeDays))
+        : 7;
+    const cutoffIso = new Date(nowMs - maxAgeDays * 24 * 3600 * 1000).toISOString();
+    const priorityFilter = options.includeHigh ? "('low', 'normal', 'high')" : "('low', 'normal')";
+    const sourceFilter = typeof options.source === "string" && options.source.trim() ? options.source.trim() : null;
+
+    if (sourceFilter) {
+      this.ctx.storage.sql.exec(
+        `UPDATE inbox_items
+         SET status = 'acked'
+         WHERE status = 'queued'
+           AND target = 'inbox'
+           AND priority IN ${priorityFilter}
+           AND source = ?
+           AND created_at <= ?`,
+        sourceFilter,
+        cutoffIso,
+      );
+    } else {
+      this.ctx.storage.sql.exec(
+        `UPDATE inbox_items
+         SET status = 'acked'
+         WHERE status = 'queued'
+           AND target = 'inbox'
+           AND priority IN ${priorityFilter}
+           AND created_at <= ?`,
+        cutoffIso,
+      );
+    }
+    const acked = Number(this.ctx.storage.sql.exec<{ c: number }>("SELECT changes() AS c").one().c);
+    const remainingQueued = Number(
+      this.ctx.storage.sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM inbox_items WHERE status = 'queued'").one().c,
+    );
+    return { acked, remainingQueued };
+  }
+
   async updateMonitorResult(res: ProbeResult): Promise<{
     row: MonitorRow;
     transition: "down_alert" | "recovered_alert" | "none";

@@ -114,6 +114,7 @@ export interface ProbeTarget {
   expectJsonStatusOk?: boolean;
   expectJsonOk?: boolean;
   expectDeepHealth?: boolean;
+  expectBodyIncludes?: string;
   tunneled?: boolean;
   headers?: Record<string, string>;
 }
@@ -239,6 +240,12 @@ export interface EdgeHubStateRpc {
   markDelivered(id: string, remoteId?: string | null): Promise<boolean>;
   markAttemptFailed(id: string, errorText: string): Promise<boolean>;
   ackItem(id: string): Promise<boolean>;
+  pruneStaleInbox?(options?: {
+    maxAgeDays?: number;
+    source?: string;
+    includeHigh?: boolean;
+    nowMs?: number;
+  }): Promise<{ acked: number; remainingQueued: number }>;
   updateMonitorResult(res: ProbeResult): Promise<{
     row: MonitorRow;
     transition: "down_alert" | "recovered_alert" | "none";
@@ -328,7 +335,7 @@ export interface Env {
   EDGE_WORKFLOW: Workflow<JobPayload>;
   INTAKE_QUEUE: Queue<IntakeMessage>;
   BROWSER: BrowserRunBinding;
-  BACKUPS_KV: KVNamespace;
+  BACKUPS_KV?: KVNamespace;
   OAUTH_KV?: KVNamespace;
   BACKUPS_R2?: R2Bucket;
   OPS_DB?: D1Database;
@@ -339,6 +346,9 @@ export interface Env {
   TAIL_MONITOR?: Fetcher;
   EDGE_HUB_TOKEN: string;
   WEBHOOK_SECRET: string;
+  CF_WEBHOOK_AUTH_SECRET?: string;
+  EDGE_WEBHOOK_SECRET?: string;
+  SS_CF_WEBHOOK_AUTH_SECRET?: SecretsStoreSecret;
   TELEGRAM_BOT_TOKEN: string;
   PAPERCLIP_API_KEY: string;
   PAPERCLIP_COMPANY_ID: string;

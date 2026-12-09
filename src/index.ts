@@ -39,6 +39,7 @@ import { getEncryptedBackup, listBackups, putEncryptedBackup } from "./backups";
 import { handleIncomingEmail, ingestStructuredEmail } from "./email";
 import { handleVoiceNote } from "./voice";
 import { checkWatchers, listWatchers } from "./watchers";
+import { pruneOpsDb } from "./opsDb";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
 import { checkEstopReminderAndExpiry, readEstopState, setGlobalEstop } from "./estop";
 
@@ -436,6 +437,19 @@ export default {
       return jsonResponse({ ok: true, ...result });
     }
 
+    if (method === "POST" && path === "/api/inbox/prune") {
+      const body = (await parseJsonObject(request)) || {};
+      const maxAgeDays = typeof body.maxAgeDays === "number" ? body.maxAgeDays : 7;
+      const source = typeof body.source === "string" ? body.source : undefined;
+      const includeHigh = body.includeHigh === true;
+      const state = getHubState(env);
+      const res =
+        typeof state.pruneStaleInbox === "function"
+          ? await state.pruneStaleInbox({ maxAgeDays, source, includeHigh })
+          : { acked: 0, remainingQueued: 0 };
+      return jsonResponse({ ok: true, ...res });
+    }
+
     const ackMatch = /^\/api\/inbox\/([^/]+)\/ack$/.exec(path);
     if (ackMatch && method === "POST") {
       const id = safeDecodeUriSegment(ackMatch[1]);
@@ -673,14 +687,37 @@ export default {
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     if (controller.cron === "0 1 * * *") {
       ctx.waitUntil(
-        checkWatchers(env, { notify: true }).catch(async (err) => {
-          await reportWorkerCrash(env, "josh-edge-hub", err, {
-            path: "scheduled:watchers",
-            status: 500,
-            outcome: "exception",
-          });
-          throw err;
-        }),
+        Promise.allSettled([
+          checkWatchers(env, { notify: true }).catch(async (err) => {
+            await reportWorkerCrash(env, "josh-edge-hub", err, {
+              path: "scheduled:watchers",
+              status: 500,
+              outcome: "exception",
+            });
+            throw err;
+          }),
+          pruneOpsDb(env, { monitorRetentionDays: 30, noiseRetentionDays: 7 }).catch(async (err) => {
+            await reportWorkerCrash(env, "josh-edge-hub", err, {
+              path: "scheduled:ops_db_prune",
+              status: 500,
+              outcome: "exception",
+            });
+            throw err;
+          }),
+          (async () => {
+            const state = getHubState(env);
+            if (typeof state.pruneStaleInbox === "function") {
+              await state.pruneStaleInbox({ maxAgeDays: 7 });
+            }
+          })().catch(async (err) => {
+            await reportWorkerCrash(env, "josh-edge-hub", err, {
+              path: "scheduled:inbox_prune",
+              status: 500,
+              outcome: "exception",
+            });
+            throw err;
+          }),
+        ]),
       );
       return;
     }

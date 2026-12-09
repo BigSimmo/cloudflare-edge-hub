@@ -532,7 +532,11 @@ async function handleVoiceMessage(
     createdAt: new Date().toISOString(),
   };
 
-  await env.BACKUPS_KV.put(`tg_voice_draft:${draftId}`, JSON.stringify(draft), {
+  const draftKv = env.OAUTH_KV ?? env.BACKUPS_KV;
+  if (!draftKv) {
+    throw new Error("KV namespace unavailable for voice draft");
+  }
+  await draftKv.put(`tg_voice_draft:${draftId}`, JSON.stringify(draft), {
     expirationTtl: VOICE_DRAFT_TTL_SECONDS,
   });
 
@@ -829,8 +833,9 @@ export async function handleBotCallbackQuery(env: Env, cq: Record<string, unknow
     const verb = voiceMatch[1];
     const draftId = voiceMatch[2];
     const kvKey = `tg_voice_draft:${draftId}`;
-    const rawDraft = await env.BACKUPS_KV.get(kvKey);
-    await env.BACKUPS_KV.delete(kvKey).catch(() => {});
+    const draftKv = env.OAUTH_KV ?? env.BACKUPS_KV;
+    const rawDraft = draftKv ? await draftKv.get(kvKey) : null;
+    if (draftKv) await draftKv.delete(kvKey).catch(() => {});
 
     if (!rawDraft) {
       const { callbackAnswered, messageEdited } = await finishCallback("Draft expired", "Voice draft expired or was already used.");

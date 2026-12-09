@@ -32,9 +32,10 @@ import {
   setGlobalEstop,
 } from "../src/estop.ts";
 import { handleMcp } from "../src/mcp.ts";
-import { handleTelegramWebhook } from "../src/webhooks.ts";
+import { handleCloudflareWebhook, handleTelegramWebhook, handleWebhook } from "../src/webhooks.ts";
 import { EdgeJobWorkflow } from "../src/workflow.ts";
-import { runReadOnlyOpsQuery, validateReadOnlySelectSql } from "../src/opsDb.ts";
+import { ensureOpsSchema, pruneOpsDb, runReadOnlyOpsQuery, validateReadOnlySelectSql } from "../src/opsDb.ts";
+import { putEncryptedBackup } from "../src/backups.ts";
 import { summarizeNonClinicalTriage } from "../src/triage.ts";
 import { checkWatchers, listWatchers } from "../src/watchers.ts";
 import { createShareLink, revokeShareLink, servePublicShare } from "../src/shares.ts";
@@ -200,6 +201,27 @@ function createFakeEnv(overrides: Partial<Env> = {}) {
       if (!item) return false;
       item.status = "acked";
       return true;
+    },
+    async pruneStaleInbox(options: { maxAgeDays?: number; source?: string; includeHigh?: boolean; nowMs?: number } = {}) {
+      const nowMs = options.nowMs ?? Date.now();
+      const maxAgeDays = typeof options.maxAgeDays === "number" ? Math.max(0, Math.min(365, options.maxAgeDays)) : 7;
+      const cutoffIso = new Date(nowMs - maxAgeDays * 24 * 3600 * 1000).toISOString();
+      const allowedPriorities = options.includeHigh ? new Set(["low", "normal", "high"]) : new Set(["low", "normal"]);
+      let acked = 0;
+      for (const item of items.values()) {
+        if (
+          item.status === "queued" &&
+          item.target === "inbox" &&
+          allowedPriorities.has(item.priority) &&
+          (!options.source || item.source === options.source) &&
+          item.created_at <= cutoffIso
+        ) {
+          item.status = "acked";
+          acked += 1;
+        }
+      }
+      const remainingQueued = Array.from(items.values()).filter((i) => i.status === "queued").length;
+      return { acked, remainingQueued };
     },
     async recordWebhook(ev: unknown) {
       webhooks.push(ev);
@@ -1267,11 +1289,12 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
   });
 
   it("handles Telegram voice notes: clinical block, single-use Paperclip, Inbox, and Discard", async () => {
-    const backupsKv = createMemoryKV();
+    const oauthKv = createMemoryKV();
     let transcriptToReturn = "Patient: Jane Citizen UMRN A9988776 consult note";
     const { env, items, webhooks } = createFakeEnv({
       TELEGRAM_APPROVAL_CHAT_ID: "7094862245",
-      BACKUPS_KV: backupsKv,
+      BACKUPS_KV: undefined,
+      OAUTH_KV: oauthKv,
       SS_TELEGRAM_APPROVAL_BOT_TOKEN: { async get() { return "222:APPROVAL_BOT"; } },
       AI: {
         async run(model: string) {
@@ -1308,7 +1331,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
         env,
       );
       assert.equal(clinicalResp.status, 200);
-      assert.equal((await backupsKv.list({ prefix: "tg_voice_draft:" })).keys.length, 0);
+      assert.equal((await oauthKv.list({ prefix: "tg_voice_draft:" })).keys.length, 0);
       assert.doesNotMatch(JSON.stringify(webhooks), /A9988776/);
 
       // 2. Non-clinical voice note -> KV draft + Paperclip delivery (single-use deletes draft)
@@ -1319,7 +1342,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       );
       assert.equal(okVoice.status, 200);
       const { draftId } = (await okVoice.json()) as { draftId: string };
-      assert.ok(await backupsKv.get(`tg_voice_draft:${draftId}`));
+      assert.ok(await oauthKv.get(`tg_voice_draft:${draftId}`));
 
       const pcpTap = await handleTelegramWebhook(
         tgReq({
@@ -1333,7 +1356,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
         env,
       );
       assert.equal(pcpTap.status, 200);
-      assert.equal(await backupsKv.get(`tg_voice_draft:${draftId}`), null);
+      assert.equal(await oauthKv.get(`tg_voice_draft:${draftId}`), null);
       assert.equal(items.get(`tgvoice_${draftId}`)?.status, "delivered");
       assert.equal(items.get(`tgvoice_${draftId}`)?.remote_id, "PAP-99");
 
@@ -1374,7 +1397,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
         env,
       );
       assert.equal(discardTap.status, 200);
-      assert.equal(await backupsKv.get(`tg_voice_draft:${discardDraftId}`), null);
+      assert.equal(await oauthKv.get(`tg_voice_draft:${discardDraftId}`), null);
       assert.equal(items.has(`tgvoice_${discardDraftId}`), false);
     } finally {
       globalThis.fetch = origFetch;
@@ -2225,5 +2248,173 @@ describe("Phase A4: S1a-calibrated store_send patient filter & MCP result filter
     assert.ok(parsedBlocked.matched.includes("read_umrn_and_name"));
     assert.doesNotMatch(blockJson.result.content[0].text, /Alex Example/);
     assert.doesNotMatch(blockJson.result.content[0].text, /B2345678/);
+  });
+});
+
+describe("Lane C hardening: D1 pruning, inbox TTL, /webhooks/cloudflare, openclaw marker, R2-only backups", () => {
+  it("prunes monitor_history >30d and webhook_audit filtered_noise >7d while preserving recent/accepted rows", async () => {
+    const db = createMemoryD1();
+    const { env } = createFakeEnv({ OPS_DB: db });
+    await ensureOpsSchema(env);
+
+    const nowMs = Date.parse("2026-12-09T01:00:00.000Z");
+    const oldMon = new Date(nowMs - 35 * 24 * 3600 * 1000).toISOString();
+    const freshMon = new Date(nowMs - 2 * 24 * 3600 * 1000).toISOString();
+    const oldNoise = new Date(nowMs - 10 * 24 * 3600 * 1000).toISOString();
+    const freshNoise = new Date(nowMs - 2 * 24 * 3600 * 1000).toISOString();
+
+    await db.prepare("INSERT INTO monitor_history (checked_at, target, url, ok, code, latency_ms) VALUES (?, 't', 'https://a', 1, 200, 10)").bind(oldMon).run();
+    await db.prepare("INSERT INTO monitor_history (checked_at, target, url, ok, code, latency_ms) VALUES (?, 't', 'https://a', 1, 200, 10)").bind(freshMon).run();
+    await db.prepare("INSERT INTO webhook_audit (id, received_at, source, event_type, accepted, reason) VALUES ('n1', ?, 'github', 'check_run.created', 0, 'filtered_noise')").bind(oldNoise).run();
+    await db.prepare("INSERT INTO webhook_audit (id, received_at, source, event_type, accepted, reason) VALUES ('n2', ?, 'github', 'check_run.created', 0, 'filtered_noise')").bind(freshNoise).run();
+    await db.prepare("INSERT INTO webhook_audit (id, received_at, source, event_type, accepted, reason) VALUES ('a1', ?, 'github', 'pull_request.opened', 1, 'queued')").bind(oldNoise).run();
+
+    const pruned = await pruneOpsDb(env, { monitorRetentionDays: 30, noiseRetentionDays: 7, nowMs });
+    assert.equal(pruned.ok, true);
+    assert.equal(pruned.monitorDeleted, 1);
+    assert.equal(pruned.noiseDeleted, 1);
+
+    const remainingMon = await runReadOnlyOpsQuery(env, "SELECT COUNT(*) AS c FROM monitor_history");
+    const remainingAud = await runReadOnlyOpsQuery(env, "SELECT id FROM webhook_audit ORDER BY id");
+    assert.equal(Number(remainingMon.rows[0].c), 1);
+    assert.deepEqual(remainingAud.rows.map((r) => r.id), ["a1", "n2"]);
+  });
+
+  it("auto-acks stale low/normal inbox items via POST /api/inbox/prune without touching recent or pc-mail-cmd items", async () => {
+    const { env, items } = createFakeEnv();
+    const oldIso = new Date(Date.now() - 10 * 24 * 3600 * 1000).toISOString();
+    const recentIso = new Date().toISOString();
+    items.set("old-gh", {
+      id: "old-gh", created_at: oldIso, source: "github", title: "old pr", body: "body",
+      priority: "normal", target: "inbox", status: "queued", attempts: 0, last_error: null, delivered_at: null, remote_id: null,
+    });
+    items.set("old-pc", {
+      id: "old-pc", created_at: oldIso, source: "api", title: "pc cmd", body: "{}",
+      priority: "normal", target: "pc-mail-cmd", status: "queued", attempts: 0, last_error: null, delivered_at: null, remote_id: null,
+    });
+    items.set("fresh-gh", {
+      id: "fresh-gh", created_at: recentIso, source: "github", title: "new pr", body: "body",
+      priority: "normal", target: "inbox", status: "queued", attempts: 0, last_error: null, delivered_at: null, remote_id: null,
+    });
+
+    const resp = await worker.fetch(
+      new Request("https://edge.joshsimpson.me/api/inbox/prune", {
+        method: "POST",
+        headers: { authorization: "Bearer test-edge-hub-token", "content-type": "application/json" },
+        body: JSON.stringify({ maxAgeDays: 7 }),
+      }),
+      env,
+      {} as ExecutionContext,
+    );
+    assert.equal(resp.status, 200);
+    const data = (await resp.json()) as { ok: boolean; acked: number; remainingQueued: number };
+    assert.equal(data.ok, true);
+    assert.equal(data.acked, 1);
+    assert.equal(data.remainingQueued, 2);
+    assert.equal(items.get("old-gh")?.status, "acked");
+    assert.equal(items.get("old-pc")?.status, "queued");
+    assert.equal(items.get("fresh-gh")?.status, "queued");
+  });
+
+  it("handles POST /webhooks/cloudflare fail-closed auth, verification test POST, and alert forwarding to Telegram", async () => {
+    const db = createMemoryD1();
+    const { env, webhooks } = createFakeEnv({
+      OPS_DB: db,
+      CF_WEBHOOK_AUTH_SECRET: "cf-alert-secret-123",
+    });
+
+    const unauth = await worker.fetch(
+      new Request("https://edge.joshsimpson.me/webhooks/cloudflare", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: "Hello World! This is a test message" }),
+      }),
+      env,
+      {} as ExecutionContext,
+    );
+    assert.equal(unauth.status, 401);
+
+    const tgCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input, init) => {
+        tgCalls.push({ url: String(input), body: JSON.parse(String(init?.body || "{}")) as Record<string, unknown> });
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 99 } }), { status: 200 });
+      };
+
+      const verifyResp = await handleCloudflareWebhook(
+        new Request("https://edge.joshsimpson.me/webhooks/cloudflare", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-webhook-auth": "cf-alert-secret-123" },
+          body: JSON.stringify({ text: "Hello World! This is a test message sent from Cloudflare." }),
+        }),
+        env,
+      );
+      assert.equal(verifyResp.status, 200);
+      const verifyJson = (await verifyResp.json()) as { ok: boolean; verification: boolean };
+      assert.equal(verifyJson.ok, true);
+      assert.equal(verifyJson.verification, true);
+      assert.equal(tgCalls.length, 0);
+
+      // Alert with fallback to WEBHOOK_SECRET when CF_WEBHOOK_AUTH_SECRET is unset
+      const { env: fallbackEnv } = createFakeEnv({ OPS_DB: db, CF_WEBHOOK_AUTH_SECRET: undefined });
+      const alertResp = await handleWebhook(
+        new Request("https://edge.joshsimpson.me/webhooks/cloudflare", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-webhook-auth": "test-webhook-secret" },
+          body: JSON.stringify({
+            name: "Tunnel Disconnected",
+            text: "Tunnel pc-tunnel went unhealthy",
+            alert_type: "tunnel_health_event",
+            ts: 1796800000,
+            data: { tunnel_name: "pc-tunnel" },
+          }),
+        }),
+        fallbackEnv,
+        "cloudflare",
+      );
+      assert.equal(alertResp.status, 200);
+      const alertJson = (await alertResp.json()) as { ok: boolean; verification: boolean; alertSent: boolean };
+      assert.equal(alertJson.ok, true);
+      assert.equal(alertJson.verification, false);
+      assert.equal(alertJson.alertSent, true);
+      assert.equal(tgCalls.length, 1);
+      assert.match(String(tgCalls[0].body.text), /\[CLOUDFLARE\] Tunnel Disconnected/);
+      assert.ok(webhooks.length >= 1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("verifies openclaw-cloud body marker and enforces R2-only encrypted backups without BACKUPS_KV", async () => {
+    const { env } = createFakeEnv({ BACKUPS_KV: undefined, BACKUPS_R2: undefined });
+    const targets = buildMonitorTargets(env);
+    const oc = targets.find((t) => t.name === "openclaw-cloud");
+    assert.equal(oc?.expectBodyIncludes, "OpenClaw");
+
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => new Response("<html><title>Parked Domain</title></html>", { status: 200 });
+      const failProbe = await probeEndpoint(oc!, env);
+      assert.equal(failProbe.ok, false);
+      assert.match(failProbe.error || "", /Missing expected marker/);
+
+      globalThis.fetch = async () => new Response("<html><title>OpenClaw</title></html>", { status: 200 });
+      const okProbe = await probeEndpoint(oc!, env);
+      assert.equal(okProbe.ok, true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    await assert.rejects(
+      () =>
+        putEncryptedBackup(env, {
+          label: "test",
+          ciphertextB64: btoa("hello"),
+          ivB64: btoa("123456789012"),
+          sha256: "a".repeat(64),
+        }),
+      /BACKUPS_R2 binding is not configured/,
+    );
   });
 });
