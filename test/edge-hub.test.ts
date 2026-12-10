@@ -202,27 +202,6 @@ function createFakeEnv(overrides: Partial<Env> = {}) {
       item.status = "acked";
       return true;
     },
-    async pruneStaleInbox(options: { maxAgeDays?: number; source?: string; includeHigh?: boolean; nowMs?: number } = {}) {
-      const nowMs = options.nowMs ?? Date.now();
-      const maxAgeDays = typeof options.maxAgeDays === "number" ? Math.max(0, Math.min(365, options.maxAgeDays)) : 7;
-      const cutoffIso = new Date(nowMs - maxAgeDays * 24 * 3600 * 1000).toISOString();
-      const allowedPriorities = options.includeHigh ? new Set(["low", "normal", "high"]) : new Set(["low", "normal"]);
-      let acked = 0;
-      for (const item of items.values()) {
-        if (
-          item.status === "queued" &&
-          item.target === "inbox" &&
-          allowedPriorities.has(item.priority) &&
-          (!options.source || item.source === options.source) &&
-          item.created_at <= cutoffIso
-        ) {
-          item.status = "acked";
-          acked += 1;
-        }
-      }
-      const remainingQueued = Array.from(items.values()).filter((i) => i.status === "queued").length;
-      return { acked, remainingQueued };
-    },
     async recordWebhook(ev: unknown) {
       webhooks.push(ev);
     },
@@ -2056,6 +2035,7 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
       const activeCycle = await runMonitorCycle(env, { flushInboxIfHealthy: true, notifyOnTransition: false });
       assert.equal(activeCycle.inboxFlush, null);
       assert.equal(activeCycle.pcCmdFlush, null);
+      assert.equal(activeCycle.inboxDrain, null);
       assert.equal(flushFetchCalls.length, 0);
       assert.equal(items.get("pcp-1")?.status, "queued");
       assert.equal(items.get("cmd-1")?.status, "queued");
@@ -2065,6 +2045,7 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
       const corruptCycle = await runMonitorCycle(env, { flushInboxIfHealthy: true, notifyOnTransition: false });
       assert.equal(corruptCycle.inboxFlush, null);
       assert.equal(corruptCycle.pcCmdFlush, null);
+      assert.equal(corruptCycle.inboxDrain, null);
       assert.equal(flushFetchCalls.length, 0);
     } finally {
       globalThis.fetch = origFetch;
@@ -2280,42 +2261,6 @@ describe("Lane C hardening: D1 pruning, inbox TTL, /webhooks/cloudflare, opencla
     assert.deepEqual(remainingAud.rows.map((r) => r.id), ["a1", "n2"]);
   });
 
-  it("auto-acks stale low/normal inbox items via POST /api/inbox/prune without touching recent or pc-mail-cmd items", async () => {
-    const { env, items } = createFakeEnv();
-    const oldIso = new Date(Date.now() - 10 * 24 * 3600 * 1000).toISOString();
-    const recentIso = new Date().toISOString();
-    items.set("old-gh", {
-      id: "old-gh", created_at: oldIso, source: "github", title: "old pr", body: "body",
-      priority: "normal", target: "inbox", status: "queued", attempts: 0, last_error: null, delivered_at: null, remote_id: null,
-    });
-    items.set("old-pc", {
-      id: "old-pc", created_at: oldIso, source: "api", title: "pc cmd", body: "{}",
-      priority: "normal", target: "pc-mail-cmd", status: "queued", attempts: 0, last_error: null, delivered_at: null, remote_id: null,
-    });
-    items.set("fresh-gh", {
-      id: "fresh-gh", created_at: recentIso, source: "github", title: "new pr", body: "body",
-      priority: "normal", target: "inbox", status: "queued", attempts: 0, last_error: null, delivered_at: null, remote_id: null,
-    });
-
-    const resp = await worker.fetch(
-      new Request("https://edge.joshsimpson.me/api/inbox/prune", {
-        method: "POST",
-        headers: { authorization: "Bearer test-edge-hub-token", "content-type": "application/json" },
-        body: JSON.stringify({ maxAgeDays: 7 }),
-      }),
-      env,
-      {} as ExecutionContext,
-    );
-    assert.equal(resp.status, 200);
-    const data = (await resp.json()) as { ok: boolean; acked: number; remainingQueued: number };
-    assert.equal(data.ok, true);
-    assert.equal(data.acked, 1);
-    assert.equal(data.remainingQueued, 2);
-    assert.equal(items.get("old-gh")?.status, "acked");
-    assert.equal(items.get("old-pc")?.status, "queued");
-    assert.equal(items.get("fresh-gh")?.status, "queued");
-  });
-
   it("handles POST /webhooks/cloudflare fail-closed auth, verification test POST, and alert forwarding to Telegram", async () => {
     const db = createMemoryD1();
     const { env, webhooks } = createFakeEnv({
@@ -2381,6 +2326,39 @@ describe("Lane C hardening: D1 pruning, inbox TTL, /webhooks/cloudflare, opencla
       assert.equal(tgCalls.length, 1);
       assert.match(String(tgCalls[0].body.text), /\[CLOUDFLARE\] Tunnel Disconnected/);
       assert.ok(webhooks.length >= 1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("redacts clinical alert name from Telegram and returns 502 when Telegram forwarding fails", async () => {
+    const mk = (name: string) =>
+      new Request("https://edge.joshsimpson.me/webhooks/cloudflare", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-webhook-auth": "cf-alert-secret-123" },
+        body: JSON.stringify({ name, text: "Tunnel went unhealthy", alert_type: "tunnel_health_event" }),
+      });
+    const origFetch = globalThis.fetch;
+    try {
+      const calls: string[] = [];
+      globalThis.fetch = async (_i, init) => {
+        calls.push(String(JSON.parse(String(init?.body || "{}")).text));
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      };
+      const { env } = createFakeEnv({ OPS_DB: createMemoryD1(), CF_WEBHOOK_AUTH_SECRET: "cf-alert-secret-123" });
+      const resp = await handleWebhook(mk("Patient name: John Citizen UMRN A1234567"), env, "cloudflare");
+      assert.equal(resp.status, 200);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0], "[CLOUDFLARE] [REDACTED_CLINICAL_POLICY]");
+      assert.doesNotMatch(calls[0], /Citizen|A1234567|John/);
+
+      globalThis.fetch = async () => new Response("unavailable", { status: 503 });
+      const { env: env2 } = createFakeEnv({ OPS_DB: createMemoryD1(), CF_WEBHOOK_AUTH_SECRET: "cf-alert-secret-123" });
+      const failed = await handleWebhook(mk("Tunnel Disconnected"), env2, "cloudflare");
+      assert.equal(failed.status, 502);
+      const fj = (await failed.json()) as { ok: boolean; alertSent: boolean };
+      assert.equal(fj.ok, false);
+      assert.equal(fj.alertSent, false);
     } finally {
       globalThis.fetch = origFetch;
     }

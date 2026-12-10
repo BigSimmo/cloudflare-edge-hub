@@ -15,8 +15,10 @@ import {
 import { EdgeHubState, getHubState } from "./state";
 import { runBrowserAction, type BrowserQuickAction } from "./browser";
 import {
+  INBOX_TTL_HOURS,
   deliverItemToPaperclip,
   deliverPcMailCommand,
+  drainExpiredInboxItems,
   evaluateCloudDeadManAlarm,
   flushPaperclipInbox,
   notifyGithubWorkflow,
@@ -437,17 +439,20 @@ export default {
       return jsonResponse({ ok: true, ...result });
     }
 
-    if (method === "POST" && path === "/api/inbox/prune") {
+    if (method === "POST" && path === "/api/inbox/drain") {
+      const estopBlocked = await checkEstopHttpGate(env);
+      if (estopBlocked) return estopBlocked;
       const body = (await parseJsonObject(request)) || {};
-      const maxAgeDays = typeof body.maxAgeDays === "number" ? body.maxAgeDays : 7;
-      const source = typeof body.source === "string" ? body.source : undefined;
-      const includeHigh = body.includeHigh === true;
-      const state = getHubState(env);
-      const res =
-        typeof state.pruneStaleInbox === "function"
-          ? await state.pruneStaleInbox({ maxAgeDays, source, includeHigh })
-          : { acked: 0, remainingQueued: 0 };
-      return jsonResponse({ ok: true, ...res });
+      const ttlHours =
+        typeof body.ttlHours === "number" && Number.isFinite(body.ttlHours) && body.ttlHours > 0
+          ? body.ttlHours
+          : INBOX_TTL_HOURS;
+      const limit =
+        typeof body.limit === "number" && Number.isFinite(body.limit) && body.limit >= 1
+          ? Math.min(1000, Math.floor(body.limit))
+          : undefined;
+      const result = await drainExpiredInboxItems(env, ttlHours, { limit });
+      return jsonResponse({ ok: true, ttlHours, ...result });
     }
 
     const ackMatch = /^\/api\/inbox\/([^/]+)\/ack$/.exec(path);
@@ -699,19 +704,6 @@ export default {
           pruneOpsDb(env, { monitorRetentionDays: 30, noiseRetentionDays: 7 }).catch(async (err) => {
             await reportWorkerCrash(env, "josh-edge-hub", err, {
               path: "scheduled:ops_db_prune",
-              status: 500,
-              outcome: "exception",
-            });
-            throw err;
-          }),
-          (async () => {
-            const state = getHubState(env);
-            if (typeof state.pruneStaleInbox === "function") {
-              await state.pruneStaleInbox({ maxAgeDays: 7 });
-            }
-          })().catch(async (err) => {
-            await reportWorkerCrash(env, "josh-edge-hub", err, {
-              path: "scheduled:inbox_prune",
               status: 500,
               outcome: "exception",
             });

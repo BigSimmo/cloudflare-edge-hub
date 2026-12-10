@@ -546,36 +546,45 @@ export async function handleCloudflareWebhook(request: Request, env: Env): Promi
     : redactSecrets(rawSummary).slice(0, 2000);
 
   const state = getHubState(env);
-  await state.recordWebhook({
-    id: eventId,
-    received_at: receivedAt,
-    source: "cloudflare",
-    event_type: eventType,
-    accepted: 1,
-    reason: isVerification ? "verification_test" : "alert_forwarded",
-    summary: safeSummary.slice(0, 300),
-  });
-  await logWebhookAudit(env, {
-    id: eventId,
-    received_at: receivedAt,
-    source: "cloudflare",
-    event_type: eventType,
-    accepted: 1,
-    reason: isVerification ? "verification_test" : "alert_forwarded",
-    triage_urgency: isVerification ? "low" : "high",
-    triage_summary: safeSummary.slice(0, 200),
-  });
+  const record = async (reason: string, accepted: number) => {
+    await state.recordWebhook({
+      id: eventId,
+      received_at: receivedAt,
+      source: "cloudflare",
+      event_type: eventType,
+      accepted,
+      reason,
+      summary: safeSummary.slice(0, 300),
+    });
+    await logWebhookAudit(env, {
+      id: eventId,
+      received_at: receivedAt,
+      source: "cloudflare",
+      event_type: eventType,
+      accepted,
+      reason,
+      triage_urgency: isVerification ? "low" : "high",
+      triage_summary: safeSummary.slice(0, 200),
+    });
+  };
 
   if (isVerification) {
+    await record("verification_test", 1);
     return jsonResponse({ ok: true, accepted: true, verification: true, eventId }, 200);
   }
 
   const headerTitle = name || alertType || "Cloudflare Alert";
-  const safeMsg = matchesClinicalPolicy(`${headerTitle}\n${text}`)
-    ? `[CLOUDFLARE] ${redactSecrets(headerTitle)}\n[REDACTED_CLINICAL_POLICY]`
+  // Never echo the title/name when clinical policy matches: it may carry patient identifiers.
+  const safeMsg = matchesClinicalPolicy(`${headerTitle}\n${text}`) || matchesClinicalPolicy(rawSummary)
+    ? "[CLOUDFLARE] [REDACTED_CLINICAL_POLICY]"
     : redactSecrets(`[CLOUDFLARE] ${headerTitle}\n${text || safeSummary}`).slice(0, 3500);
   const alertSent = await sendTelegramAlert(env, safeMsg);
-  return jsonResponse({ ok: true, accepted: true, verification: false, alertSent, eventId }, 200);
+  if (!alertSent) {
+    await record("alert_forward_failed", 0);
+    return jsonResponse({ ok: false, accepted: false, verification: false, alertSent: false, eventId, error: "telegram_forward_failed" }, 502);
+  }
+  await record("alert_forwarded", 1);
+  return jsonResponse({ ok: true, accepted: true, verification: false, alertSent: true, eventId }, 200);
 }
 
 /**
