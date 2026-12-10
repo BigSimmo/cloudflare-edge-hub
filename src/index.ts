@@ -41,6 +41,7 @@ import { getEncryptedBackup, listBackups, putEncryptedBackup } from "./backups";
 import { handleIncomingEmail, ingestStructuredEmail } from "./email";
 import { handleVoiceNote } from "./voice";
 import { checkWatchers, listWatchers } from "./watchers";
+import { pruneOpsDb } from "./opsDb";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
 import { checkEstopReminderAndExpiry, readEstopState, setGlobalEstop } from "./estop";
 
@@ -691,14 +692,24 @@ export default {
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     if (controller.cron === "0 1 * * *") {
       ctx.waitUntil(
-        checkWatchers(env, { notify: true }).catch(async (err) => {
-          await reportWorkerCrash(env, "josh-edge-hub", err, {
-            path: "scheduled:watchers",
-            status: 500,
-            outcome: "exception",
-          });
-          throw err;
-        }),
+        Promise.allSettled([
+          checkWatchers(env, { notify: true }).catch(async (err) => {
+            await reportWorkerCrash(env, "josh-edge-hub", err, {
+              path: "scheduled:watchers",
+              status: 500,
+              outcome: "exception",
+            });
+            throw err;
+          }),
+          pruneOpsDb(env, { monitorRetentionDays: 30, noiseRetentionDays: 7 }).catch(async (err) => {
+            await reportWorkerCrash(env, "josh-edge-hub", err, {
+              path: "scheduled:ops_db_prune",
+              status: 500,
+              outcome: "exception",
+            });
+            throw err;
+          }),
+        ]),
       );
       return;
     }

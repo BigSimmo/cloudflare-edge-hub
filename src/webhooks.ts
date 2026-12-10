@@ -2,6 +2,7 @@ import type { Env, IntakeMessage, WebhookEventRecord } from "./types";
 import {
   PayloadTooLargeError,
   jsonResponse,
+  matchesClinicalPolicy,
   readBoundedBytes,
   redactSecrets,
   resolveSecret,
@@ -478,12 +479,123 @@ export async function handleTelegramWebhook(request: Request, env: Env): Promise
   });
 }
 
+async function resolveCloudflareWebhookSecret(env: Env): Promise<string> {
+  const dedicated = await resolveSecret(env.CF_WEBHOOK_AUTH_SECRET, env.SS_CF_WEBHOOK_AUTH_SECRET);
+  if (dedicated) return dedicated;
+  const edgeAlias = (env.EDGE_WEBHOOK_SECRET || "").trim();
+  if (edgeAlias) return edgeAlias;
+  return await resolveSecret(env.WEBHOOK_SECRET, env.SS_WEBHOOK_SECRET);
+}
+
+/**
+ * Handles Cloudflare Alerting v3 webhook notifications (`POST /webhooks/cloudflare`).
+ * Authenticates `cf-webhook-auth` header (timing-safe) against CF_WEBHOOK_AUTH_SECRET (fallback WEBHOOK_SECRET/SS_WEBHOOK_SECRET).
+ */
+export async function handleCloudflareWebhook(request: Request, env: Env): Promise<Response> {
+  const expectedSecret = await resolveCloudflareWebhookSecret(env);
+  const supplied = (request.headers.get("cf-webhook-auth") || "").trim();
+  if (!expectedSecret || !supplied || !timingSafeEqualStr(supplied, expectedSecret)) {
+    return jsonResponse({ error: "unauthorized" }, 401);
+  }
+
+  let rawBuffer: ArrayBuffer;
+  try {
+    const bounded = await readBoundedBytes(request, 131072);
+    rawBuffer = bounded.buffer.slice(bounded.byteOffset, bounded.byteOffset + bounded.byteLength) as ArrayBuffer;
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return jsonResponse({ error: "payload_too_large", detail: err.message }, 413);
+    }
+    return jsonResponse({ error: "invalid_request" }, 400);
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    const rawText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(rawBuffer);
+    const parsed: unknown = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return jsonResponse({ error: "invalid_json", detail: "Expected JSON object" }, 400);
+    }
+    body = parsed as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ error: "invalid_json" }, 400);
+  }
+
+  const name = asString(body.name);
+  const text = asString(body.text);
+  const alertType = asString(body.alert_type);
+  const ts = body.ts !== undefined && body.ts !== null ? String(body.ts).trim() : "";
+  const isVerification =
+    alertType === "real_test" ||
+    (!name && !alertType && /hello world|test message/i.test(text));
+
+  const eventId = `wh_cloudflare_${crypto.randomUUID()}`;
+  const receivedAt = new Date().toISOString();
+  const eventType = (alertType || (isVerification ? "verification_test" : "alert")).slice(0, 80);
+
+  const rawSummary = [
+    name ? `name=${name}` : "",
+    alertType ? `type=${alertType}` : "",
+    text || "Cloudflare notification",
+    ts ? `ts=${ts}` : "",
+  ]
+    .filter(Boolean)
+    .join(" | ");
+  const safeSummary = matchesClinicalPolicy(rawSummary)
+    ? "[REDACTED_CLINICAL_POLICY]"
+    : redactSecrets(rawSummary).slice(0, 2000);
+
+  const state = getHubState(env);
+  const record = async (reason: string, accepted: number) => {
+    await state.recordWebhook({
+      id: eventId,
+      received_at: receivedAt,
+      source: "cloudflare",
+      event_type: eventType,
+      accepted,
+      reason,
+      summary: safeSummary.slice(0, 300),
+    });
+    await logWebhookAudit(env, {
+      id: eventId,
+      received_at: receivedAt,
+      source: "cloudflare",
+      event_type: eventType,
+      accepted,
+      reason,
+      triage_urgency: isVerification ? "low" : "high",
+      triage_summary: safeSummary.slice(0, 200),
+    });
+  };
+
+  if (isVerification) {
+    await record("verification_test", 1);
+    return jsonResponse({ ok: true, accepted: true, verification: true, eventId }, 200);
+  }
+
+  const headerTitle = name || alertType || "Cloudflare Alert";
+  // Never echo the title/name when clinical policy matches: it may carry patient identifiers.
+  const safeMsg = matchesClinicalPolicy(`${headerTitle}\n${text}`) || matchesClinicalPolicy(rawSummary)
+    ? "[CLOUDFLARE] [REDACTED_CLINICAL_POLICY]"
+    : redactSecrets(`[CLOUDFLARE] ${headerTitle}\n${text || safeSummary}`).slice(0, 3500);
+  const alertSent = await sendTelegramAlert(env, safeMsg);
+  if (!alertSent) {
+    await record("alert_forward_failed", 0);
+    return jsonResponse({ ok: false, accepted: false, verification: false, alertSent: false, eventId, error: "telegram_forward_failed" }, 502);
+  }
+  await record("alert_forwarded", 1);
+  return jsonResponse({ ok: true, accepted: true, verification: false, alertSent: true, eventId }, 200);
+}
+
 /**
  * Authenticates, filters, logs, and optionally queues incoming webhooks from supported sources.
  */
 export async function handleWebhook(request: Request, env: Env, source: string): Promise<Response> {
   if (source === "telegram") {
     return await handleTelegramWebhook(request, env);
+  }
+  if (source === "cloudflare") {
+    return await handleCloudflareWebhook(request, env);
   }
   if (!ALLOWED_SOURCES.has(source)) {
     return jsonResponse({ error: "unsupported_source", source }, 400);
@@ -573,7 +685,12 @@ export async function handleWebhook(request: Request, env: Env, source: string):
     triage_urgency: triage?.urgency ?? classified.priority,
     triage_summary: triage?.summary ?? fallbackSummary.slice(0, 200),
   });
-  if (!githubId) await writeAudit();
+  // Skip persisting filtered_noise rows to D1 webhook_audit (emit Workers Log instead to bound D1 growth).
+  if (!githubId && classified.accepted) {
+    await writeAudit();
+  } else if (!classified.accepted) {
+    console.log(JSON.stringify({ event: "webhook_filtered_noise", source: typedSource, eventType: classified.eventType, eventId }));
+  }
 
   if (!classified.accepted) {
     return jsonResponse({ ok: true, accepted: false, reason: "filtered_noise", eventId });

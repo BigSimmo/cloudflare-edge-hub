@@ -63,6 +63,7 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
       name: "openclaw-cloud",
       url: env.OPENCLAW_PUBLIC_URL,
       expectedStatuses: [200],
+      expectBodyIncludes: "OpenClaw",
     },
     {
       name: "crosswalk-relay",
@@ -205,6 +206,17 @@ export async function probeEndpoint(target: ProbeTarget, env?: Env): Promise<Pro
       } catch {
         ok = false;
         error = "Invalid JSON health body";
+      }
+    } else if (ok && target.expectBodyIncludes) {
+      try {
+        const bodyText = await resp.text();
+        if (!bodyText.includes(target.expectBodyIncludes)) {
+          ok = false;
+          error = `Missing expected marker '${target.expectBodyIncludes}'`;
+        }
+      } catch {
+        ok = false;
+        error = "Failed to read response body";
       }
     } else {
       await resp.body?.cancel?.().catch(() => {});

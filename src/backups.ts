@@ -3,7 +3,6 @@ import { getHubState } from "./state";
 
 export const MAX_BACKUP_BYTES = 2 * 1024 * 1024; // 2 MiB ciphertext limit
 const MAX_B64_CHARS = Math.ceil((MAX_BACKUP_BYTES * 4) / 3) + 16;
-const KV_RETENTION_COUNT = 20;
 const STORAGE_PREFIX = "backups/";
 
 export interface StoredBackupPayload {
@@ -79,8 +78,10 @@ export async function putEncryptedBackup(env: Env, input: BackupUploadRequest): 
     typeof input.keyVersion === "string" && input.keyVersion.trim() ? input.keyVersion.trim().slice(0, 32) : "v1";
   const id = sanitizeBackupId(input.id);
   const createdAt = new Date().toISOString();
-  const useR2 = Boolean(env.BACKUPS_R2);
-  const backend: "r2" | "kv" = useR2 ? "r2" : "kv";
+  if (!env.BACKUPS_R2) {
+    throw new Error("BACKUPS_R2 binding is not configured");
+  }
+  const backend: "r2" = "r2";
 
   const meta: BackupSnapshotMeta = {
     id,
@@ -104,30 +105,12 @@ export async function putEncryptedBackup(env: Env, input: BackupUploadRequest): 
   });
 
   const key = storageKey(meta.id);
-  if (env.BACKUPS_R2) {
-    await env.BACKUPS_R2.put(key, blob, {
-      httpMetadata: { contentType: "application/json; charset=utf-8" },
-    });
-  } else {
-    await env.BACKUPS_KV.put(key, blob);
-  }
+  await env.BACKUPS_R2.put(key, blob, {
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+  });
 
   const state = getHubState(env);
-  const saved = await state.recordBackupSnapshot(meta);
-
-  if (!useR2) {
-    const all = await state.listBackupSnapshots(100);
-    const kvSnapshots = all.filter((s) => s.storage_backend === "kv");
-    if (kvSnapshots.length > KV_RETENTION_COUNT) {
-      const stale = kvSnapshots.slice(KV_RETENTION_COUNT);
-      for (const old of stale) {
-        await env.BACKUPS_KV.delete(storageKey(old.id)).catch(() => {});
-        await state.deleteBackupSnapshot(old.id).catch(() => {});
-      }
-    }
-  }
-
-  return saved;
+  return await state.recordBackupSnapshot(meta);
 }
 
 export async function listBackups(env: Env, limit = 20): Promise<BackupSnapshotMeta[]> {
@@ -147,7 +130,7 @@ export async function getEncryptedBackup(env: Env, id: string): Promise<StoredBa
   if (meta.storage_backend === "r2" && env.BACKUPS_R2) {
     const obj = await env.BACKUPS_R2.get(key);
     rawText = obj ? await obj.text() : null;
-  } else {
+  } else if (env.BACKUPS_KV) {
     rawText = await env.BACKUPS_KV.get(key, "text");
   }
 

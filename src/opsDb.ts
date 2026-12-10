@@ -206,3 +206,33 @@ export async function runReadOnlyOpsQuery(
   const rows = Array.isArray(res.results) ? res.results : [];
   return { ok: true, count: rows.length, limit, rows };
 }
+
+export async function pruneOpsDb(
+  env: Env,
+  options: { monitorRetentionDays?: number; noiseRetentionDays?: number; nowMs?: number } = {},
+): Promise<{ ok: boolean; monitorDeleted: number; noiseDeleted: number }> {
+  const db = await ensureOpsSchema(env);
+  if (!db) {
+    return { ok: false, monitorDeleted: 0, noiseDeleted: 0 };
+  }
+  const nowMs = options.nowMs ?? Date.now();
+  const monitorDays = Math.max(1, Math.min(365, Math.floor(options.monitorRetentionDays ?? 30)));
+  const noiseDays = Math.max(1, Math.min(90, Math.floor(options.noiseRetentionDays ?? 7)));
+  const monitorCutoff = new Date(nowMs - monitorDays * 24 * 3600 * 1000).toISOString();
+  const noiseCutoff = new Date(nowMs - noiseDays * 24 * 3600 * 1000).toISOString();
+
+  const monRes = await db
+    .prepare("DELETE FROM monitor_history WHERE checked_at < ?")
+    .bind(monitorCutoff)
+    .run();
+  const noiseRes = await db
+    .prepare("DELETE FROM webhook_audit WHERE reason = 'filtered_noise' AND received_at < ?")
+    .bind(noiseCutoff)
+    .run();
+
+  return {
+    ok: true,
+    monitorDeleted: Number(monRes.meta?.changes ?? 0),
+    noiseDeleted: Number(noiseRes.meta?.changes ?? 0),
+  };
+}
