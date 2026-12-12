@@ -2161,6 +2161,17 @@ describe("Phase A4: S1a-calibrated store_send patient filter & MCP result filter
     assert.throws(() => assertSafePublicUrl("https://ww2.health.wa.gov.au/Articles/A_E"), /Blocked destination host/);
   });
 
+  it("does not read a UUID's first group (letter + 7 digits) as a UMRN, but still blocks a real one", () => {
+    const uuidText = "Patient: Jane Citizen task d5872133-18e1-40d4-8f1f-0cc9a6d479d2 needs closing";
+    const res = checkStoreSendPatientData(uuidText);
+    assert.equal(res.reasons.includes("read_umrn_and_name"), false, `got [${res.reasons.join(", ")}]`);
+    const real = checkStoreSendPatientData("Patient: Jane Citizen | UMRN: A1234567, task d5872133-18e1-40d4-8f1f-0cc9a6d479d2");
+    assert.equal(real.blocked, true);
+    assert.ok(real.reasons.includes("read_umrn_and_name"));
+    const bare = checkStoreSendPatientData("Patient: Jane Citizen | ref d5872133 for review");
+    assert.equal(bare.blocked, true);
+  });
+
   it("blocks all synthetic S1a PHI identifiers and co-occurrence rules in strings and split objects", () => {
     const mustBlock: Array<[string, string]> = [
       ["Patient: Jane Citizen | UMRN: A1234567 — please review triage form.", "read_umrn_and_name"],
