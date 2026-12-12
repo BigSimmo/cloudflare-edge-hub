@@ -127,10 +127,31 @@ export function redactSearchSecrets(text: unknown): string {
   return out;
 }
 
+// Links and paths can arrive URL-encoded (%20, %5C, %2F, '+', even double-encoded), so each value is checked both as
+// given and decoded. Mirrors decodedForms in the local door (ai-rules mcp/search-everywhere/core.mjs).
+const ENCODED_PATH_CHARS: Record<string, string> = { "%20": " ", "%5c": "\\", "%2f": "/" };
+
+function decodedSearchForms(v: string): string[] {
+  const forms = [v];
+  let dec = v.replace(/\+/g, " ");
+  for (let i = 0; i < 3; i += 1) {
+    let next: string;
+    try {
+      next = decodeURIComponent(dec);
+    } catch {
+      next = dec.replace(/%(?:20|5c|2f)/gi, (m) => ENCODED_PATH_CHARS[m.toLowerCase()] ?? m);
+    }
+    if (next === dec) break;
+    dec = next;
+  }
+  if (dec !== v) forms.push(dec);
+  return forms;
+}
+
 export function isExcludedSearchPath(...values: Array<string | undefined | null>): boolean {
   const hay = values
     .filter((v): v is string => typeof v === "string" && v.length > 0)
-    .map((v) => v.replace(/%20/g, " "))
+    .flatMap(decodedSearchForms)
     .join("\n");
   return EXCLUDED_PATH_RES.some((re) => re.test(hay));
 }

@@ -6,6 +6,7 @@ import { setGlobalEstop } from "../src/estop.ts";
 import { isToolAllowedForClient, CLIENT_TOOL_ALLOWLISTS } from "../src/clientPolicy.ts";
 import { SEARCH_EXCLUSIONS } from "../src/searchExclusions.ts";
 import {
+  isExcludedSearchPath,
   runSearchEverywhere,
   type SearchAdapter,
   type SearchAuditLine,
@@ -103,6 +104,17 @@ describe("search_everywhere: exclusions mirror", () => {
     const re = new RegExp(SEARCH_EXCLUSIONS.excluded_path_patterns[0], "i");
     assert.ok(re.test("G:/My Drive/Health WA/Patient documents/x.pdf"));
     assert.ok(re.test("G:\\My Drive\\Health WA\\Patient documents\\x.pdf"));
+  });
+
+  it("catches URL-encoded excluded paths and links (made-up paths)", () => {
+    assert.ok(isExcludedSearchPath("https://x.example/Health%20WA%5CPatient%20documents/a.pdf"));
+    assert.ok(isExcludedSearchPath("Health+WA%2FPatient+documents%2Fa.pdf"));
+    assert.ok(isExcludedSearchPath("Health%2520WA%252FPatient%2520documents"));
+    assert.ok(isExcludedSearchPath("scans/Clinical%2DOCR%2D7.pdf"));
+    assert.ok(isExcludedSearchPath("bad %E0%A4%A health wa/patient documents"));
+    assert.ok(isExcludedSearchPath(undefined, null, "Health%20WA%5CPatient%20documents"));
+    assert.equal(isExcludedSearchPath("Health%20WA%20rosters/week.pdf"), false);
+    assert.equal(isExcludedSearchPath("bad %E0%A4%A rosters"), false);
   });
 });
 
