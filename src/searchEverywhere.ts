@@ -334,7 +334,9 @@ export async function runSearchEverywhere(
         : clip(redactSearchSecrets(raw.snippet || ""), SEARCH_EXCLUSIONS.snippet_max_chars);
       const link = raw.link ? redactSearchSecrets(String(raw.link)).slice(0, 500) : undefined;
       const id = raw.id ? redactSearchSecrets(String(raw.id)).slice(0, 200) : undefined;
-      if (checkStoreSendPatientData(`${title}\n${snippet}\n${link ?? ""}\n${id ?? ""}`).blocked) {
+      // Links and ids can carry patient details URL-encoded, so judge their decoded forms too.
+      const patientText = [title, snippet, ...[link, id].filter((v): v is string => !!v).flatMap(decodedSearchForms)].join("\n");
+      if (checkStoreSendPatientData(patientText).blocked) {
         dropped.patient += 1;
         continue;
       }

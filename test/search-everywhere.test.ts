@@ -141,6 +141,21 @@ describe("search_everywhere: filtering", () => {
     assert.equal(out.sources.mail_wa_health.count, 0);
   });
 
+  it("drops a result whose link carries patient details URL-encoded (made-up data)", async () => {
+    const { env } = createEnv();
+    const adapters = {
+      notion: async () => [
+        { title: "Clinic letter", snippet: "Follow-up booked", link: "https://example.test/doc?q=Patient%3A%20Jane%20Testperson%0AUMRN%20A1234567" },
+        { title: "Rostering notes", snippet: "Team meeting moved to Thursday", link: "https://example.test/roster" },
+      ],
+    } satisfies Record<string, SearchAdapter>;
+    const out = await runSearchEverywhere(env, { query: "notes" }, { client: "openclaw", adapters, isEstopOn: noEstop, audit: () => {} });
+    assert.equal(out.dropped.patient, 1);
+    assert.equal(out.results.length, 1);
+    assert.equal(out.results[0].title, "Rostering notes");
+    assert.ok(!JSON.stringify(out).includes("A1234567"));
+  });
+
   it("never calls cloud-excluded sources, even when named and even if an adapter exists", async () => {
     const { env } = createEnv();
     let called = 0;
