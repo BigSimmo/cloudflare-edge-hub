@@ -294,10 +294,10 @@ const S1A_OBJECT_CHUNK_MAX_CHARS = 65536;
 const S1A_OBJECT_CHUNK_OVERLAP_CHARS = 512;
 
 // S1a-calibrated WA Health WebPAS UMRN ([A-Za-z]\d{7}) and labelled UMRN/MRN/URN (5-10 digits)
-const WEBPAS_UMRN_RE = /\b[A-Z]\d{7}\b/gi;
+const WEBPAS_UMRN_RE = /\b[A-Z]\d{7}\b(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b)/gi;
 const LABELLED_UMRN_MRN_RE = /\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#-]?\s*[A-Z]?\d{5,10}\b/gi;
 const ANY_UMRN_FOR_PROXIMITY_RE =
-  /(?:\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#-]?\s*[A-Z]?\d{5,10}\b|\b[A-Z]\d{7}\b)/gi;
+  /(?:\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#-]?\s*[A-Z]?\d{5,10}\b|\b[A-Z]\d{7}\b(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b))/gi;
 
 // Patient name patterns (case-sensitive Title Case after label or SURNAME, Given)
 const PATIENT_NAME_RE =
