@@ -355,12 +355,25 @@ function isExemptGithubId(id: string): boolean {
   return true;
 }
 
+// Edge Hub's own deterministic workflow item ID (see githubWorkflowCompletionId in webhooks.ts):
+// wh_github_workflow_<repoId>_<runId>_<attempt>_completed_<conclusion>. The object filter also
+// tests a copy with "_" turned into spaces, so both separators are accepted. Only the two GitHub
+// IDs get the same exemption as a run link (isExemptGithubId), nothing wider.
+const EDGE_GITHUB_WORKFLOW_ITEM_ID_RE =
+  /\b(wh[_ ]github[_ ]workflow[_ ])(\d+)([_ ])(\d+)(?=[_ ]\d+[_ ]completed[_ ])/gi;
+
 function blankGithubRunIds(text: string): string {
-  return text.replace(GITHUB_RUN_LINK_RE, (_m, prefix: string, runId: string, rest: string) => {
-    const blankId = (id: string) => (isExemptGithubId(id) ? "ID" : id);
-    const tail = rest.replace(/\d+/g, (n) => blankId(n));
-    return `${prefix}${blankId(runId)}${tail}`;
-  });
+  const blankId = (id: string) => (isExemptGithubId(id) ? "ID" : id);
+  return text
+    .replace(GITHUB_RUN_LINK_RE, (_m, prefix: string, runId: string, rest: string) => {
+      const tail = rest.replace(/\d+/g, (n) => blankId(n));
+      return `${prefix}${blankId(runId)}${tail}`;
+    })
+    .replace(
+      EDGE_GITHUB_WORKFLOW_ITEM_ID_RE,
+      (_m, prefix: string, repoId: string, sep: string, runId: string) =>
+        `${prefix}${blankId(repoId)}${sep}${blankId(runId)}`,
+    );
 }
 
 // As in LABELLED_UMRN_MRN_SRC, every `\s*` after a label is followed by a required token, so a label followed
