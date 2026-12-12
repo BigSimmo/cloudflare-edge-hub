@@ -25,6 +25,7 @@ const BASE_READ_TOOLS = [
   "edge_workflow_status",
   "edge_ai_gateway_info",
   "edge_backups_list",
+  "edge_paperclip_backup_check",
   "edge_ops_query",
   "edge_watcher_list",
   "edge_webhook_effect_status",

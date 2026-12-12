@@ -341,6 +341,8 @@ export interface Env {
   BACKUPS_KV?: KVNamespace;
   OAUTH_KV?: KVNamespace;
   BACKUPS_R2?: R2Bucket;
+  /** Read-only use: list nightly Paperclip VM dumps for the missed-backup alarm. */
+  PAPERCLIP_BACKUPS_R2?: R2Bucket;
   OPS_DB?: D1Database;
   AI?: Ai;
   PUBLIC_RAG_SEARCH?: PublicRagSearchBinding;

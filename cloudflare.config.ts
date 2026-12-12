@@ -22,6 +22,7 @@ export default defineConfig({
       BROWSER: bindings.browser(),
       OAUTH_KV: bindings.kv({ id: "5c0e5353165a47fcb3e84cc77a621e00" }),
       BACKUPS_R2: bindings.r2({ name: "josh-edge-backups" }),
+      PAPERCLIP_BACKUPS_R2: bindings.r2({ name: "paperclip-backups" }),
       OPS_DB: bindings.d1({ id: "fc69c9a3-d747-49cc-a134-f20b766b6829" }),
       AI: bindings.ai(),
       PUBLIC_RAG_SEARCH: bindings.aiSearch({ name: "josh-public-rag" }),
