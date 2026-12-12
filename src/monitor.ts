@@ -147,7 +147,7 @@ function getServiceFetcher(targetName: string, env?: Env): Fetcher | undefined {
 }
 
 /** Route sibling Worker calls via Service Binding when available so same-account *.workers.dev fetches do not 404. */
-function fetchTarget(targetName: string, url: string, init: RequestInit, env?: Env): Promise<Response> {
+export function fetchTarget(targetName: string, url: string, init: RequestInit, env?: Env): Promise<Response> {
   const fetcher = getServiceFetcher(targetName, env);
   return fetcher ? fetcher.fetch(url, init) : fetch(url, init);
 }
