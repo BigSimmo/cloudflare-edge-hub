@@ -26,8 +26,17 @@ export function extractMainContent(raw: string): string {
     .replace(/<template[\s\S]*?<\/template>/gi, " ");
   const open = html.search(/<main[\s>]/i);
   const close = html.toLowerCase().lastIndexOf("</main>");
-  const region = open >= 0 && close > open ? html.slice(open, close) : html;
-  return region
+  if (open >= 0 && close > open) {
+    // Inside <main>, <header> and <form> are content, not chrome: HTML5/Drupal listings put each
+    // item's title in <article><header><h2>, and filtered listings sit inside a <form>. Only
+    // menus and asides (share widgets, related links) are dropped here.
+    return html
+      .slice(open, close)
+      .replace(/<(nav|aside)[\s>][\s\S]*?<\/\1>/gi, " ")
+      .replace(/<[^>]+>/g, " ");
+  }
+  // No <main>: strip the site chrome from the whole page.
+  return html
     .replace(/<(header|nav|footer|aside|form)[\s>][\s\S]*?<\/\1>/gi, " ")
     .replace(/<[^>]+>/g, " ");
 }

@@ -37,7 +37,7 @@ import { EdgeJobWorkflow } from "../src/workflow.ts";
 import { ensureOpsSchema, pruneOpsDb, runReadOnlyOpsQuery, validateReadOnlySelectSql } from "../src/opsDb.ts";
 import { putEncryptedBackup } from "../src/backups.ts";
 import { summarizeNonClinicalTriage } from "../src/triage.ts";
-import { checkWatchers, listWatchers } from "../src/watchers.ts";
+import { checkWatchers, listWatchers, normalizePageText } from "../src/watchers.ts";
 import { createShareLink, revokeShareLink, servePublicShare } from "../src/shares.ts";
 import type { Env, InboxItem } from "../src/types.ts";
 
@@ -953,6 +953,35 @@ describe("Wave 3: D1 Ops, Workers AI Triage, Voice, Watchers, and R2 Shares", ()
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it("keeps header and form content inside <main> but strips them as chrome when there is no <main>", () => {
+    const page = (title: string, item: string) => `<html><body>
+      <header><nav>Menu</nav></header>
+      <main><nav>Breadcrumb</nav>
+        <article><header><h2>${title}</h2></header><p>Summary text</p></article>
+        <form action="/search"><select><option>All</option></select><ul><li>${item}</li></ul></form>
+        <aside>Share this page</aside>
+      </main>
+      <footer>Footer</footer></body></html>`;
+    const base = normalizePageText(page("Alert title A", "Listing item A"));
+
+    // A title-only change inside <main><article><header> is detected.
+    assert.notEqual(normalizePageText(page("Alert title B", "Listing item A")), base);
+    // A list change inside a <form> in <main> is detected.
+    assert.notEqual(normalizePageText(page("Alert title A", "Listing item B")), base);
+    assert.match(base, /Alert title A/);
+    assert.match(base, /Listing item A/);
+    // Nav and aside inside <main>, and everything outside <main>, are still ignored.
+    assert.doesNotMatch(base, /Breadcrumb|Share this page|Menu|Footer/);
+
+    // Without <main>, the page's header, form, nav, aside and footer are stripped as site chrome.
+    const noMain = (headerText: string, formText: string) =>
+      `<html><body><header>${headerText}</header><form>${formText}</form>
+        <nav>Menu</nav><div><h1>Guidance</h1><p>Body text</p></div><aside>Related</aside>
+        <footer>Footer</footer></body></html>`;
+    assert.equal(normalizePageText(noMain("Banner one", "Search one")), "Guidance Body text");
+    assert.equal(normalizePageText(noMain("Banner two", "Search two")), "Guidance Body text");
   });
 
   it("creates, serves, blocks clinical, and revokes R2 expiring share links", async () => {
