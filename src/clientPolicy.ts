@@ -48,7 +48,7 @@ const MAIL_OUTLOOK_DRAFT_ONLY_TOOLS = [
   "mail_outlook_draft",
 ] as const;
 
-/** Read-only cross-source search (cloud door); allowed for the four cloud agent clients only. */
+/** Read-only cross-source search (cloud door); allowed for the four cloud agent clients and their search-only labels only. */
 const CLOUD_SEARCH_TOOLS = ["search_everywhere"] as const;
 
 const LOCAL_ONLY_TOOLS = [
@@ -84,6 +84,13 @@ export const CLIENT_TOOL_ALLOWLISTS: Record<ClientProfileId, ReadonlySet<string>
     ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
   ]),
+  // Search-only labels (Josh, 13 Dec 2026): a cloud agent can switch on search_everywhere without also gaining
+  // the Outlook draft tools or edge_pc_readonly_cmd that its full label carries. Each adds only the search tool
+  // to what an unlabelled (anonymous) caller already gets; dot-search keeps dot's narrower base set.
+  "hermes-cloud-search": new Set<string>([...GENERAL_CLOUD_TOOLS, ...CLOUD_SEARCH_TOOLS]),
+  "openclaw-search": new Set<string>([...GENERAL_CLOUD_TOOLS, ...CLOUD_SEARCH_TOOLS]),
+  "grok-search": new Set<string>([...GENERAL_CLOUD_TOOLS, ...CLOUD_SEARCH_TOOLS]),
+  "dot-search": new Set<string>([...BASE_READ_TOOLS, ...CLOUD_SEARCH_TOOLS]),
   "pc-operator": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
@@ -123,6 +130,10 @@ const CLIENT_ALIASES: Record<string, ClientProfileId> = {
   grok: "grok",
   "grok-cli": "grok",
   "grok-bot": "grok",
+  "hermes-cloud-search": "hermes-cloud-search",
+  "openclaw-search": "openclaw-search",
+  "dot-search": "dot-search",
+  "grok-search": "grok-search",
   "pc-operator": "pc-operator",
   "hermes-local": "hermes-local",
   "antigravity-local": "antigravity-local",

@@ -335,9 +335,20 @@ describe("search_everywhere: isolation, ESTOP and audit", () => {
 });
 
 describe("search_everywhere: MCP wiring and client allow-list", () => {
-  const cloudClients: ClientProfileId[] = ["hermes-cloud", "openclaw", "dot", "grok"];
+  const searchOnlyClients: ClientProfileId[] = ["hermes-cloud-search", "openclaw-search", "dot-search", "grok-search"];
+  const cloudClients: ClientProfileId[] = ["hermes-cloud", "openclaw", "dot", "grok", ...searchOnlyClients];
 
-  it("allows only hermes-cloud, openclaw, dot and grok", () => {
+  it("search-only labels add only search_everywhere to what an unlabelled caller gets (no mail, no PC command)", () => {
+    for (const c of searchOnlyClients) {
+      const extra = [...CLIENT_TOOL_ALLOWLISTS[c]].filter((t) => !CLIENT_TOOL_ALLOWLISTS.anonymous.has(t));
+      assert.deepEqual(extra, ["search_everywhere"], c);
+      for (const t of ["mail_outlook_read", "mail_outlook_search", "mail_outlook_draft", "edge_pc_readonly_cmd", "edge_pc_cmd_enqueue", "patient_lookup"]) {
+        assert.equal(CLIENT_TOOL_ALLOWLISTS[c].has(t), false, `${c} ${t}`);
+      }
+    }
+  });
+
+  it("allows only the cloud agent clients and their search-only labels", () => {
     for (const c of Object.keys(CLIENT_TOOL_ALLOWLISTS) as ClientProfileId[]) {
       assert.equal(isToolAllowedForClient(c, "search_everywhere"), cloudClients.includes(c), c);
     }
