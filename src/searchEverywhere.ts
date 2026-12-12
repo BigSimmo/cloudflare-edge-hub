@@ -129,7 +129,6 @@ export function redactSearchSecrets(text: unknown): string {
 
 // Links and paths can arrive URL-encoded (%20, %5C, %2F, '+', even double-encoded), so each value is checked both as
 // given and decoded. Mirrors decodedForms in the local door (ai-rules mcp/search-everywhere/core.mjs).
-const ENCODED_PATH_CHARS: Record<string, string> = { "%20": " ", "%5c": "\\", "%2f": "/" };
 
 function decodedSearchForms(v: string): string[] {
   const forms = [v];
@@ -139,7 +138,8 @@ function decodedSearchForms(v: string): string[] {
     try {
       next = decodeURIComponent(dec);
     } catch {
-      next = dec.replace(/%(?:20|5c|2f)/gi, (m) => ENCODED_PATH_CHARS[m.toLowerCase()] ?? m);
+      // A malformed escape anywhere makes decodeURIComponent throw, so then decode each valid %XX on its own.
+      next = dec.replace(/%([0-9a-f]{2})/gi, (_m, h: string) => String.fromCharCode(parseInt(h, 16)));
     }
     if (next === dec) break;
     dec = next;

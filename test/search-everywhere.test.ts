@@ -108,6 +108,7 @@ describe("search_everywhere: exclusions mirror", () => {
   });
 
   it("catches URL-encoded excluded paths and links (made-up paths)", () => {
+    assert.ok(isExcludedSearchPath("https://x.example/%ZZbad/Clinical%2DOCR%2D7/a.pdf"), "malformed escape elsewhere");
     assert.ok(isExcludedSearchPath("https://x.example/Health%20WA%5CPatient%20documents/a.pdf"));
     assert.ok(isExcludedSearchPath("Health+WA%2FPatient+documents%2Fa.pdf"));
     assert.ok(isExcludedSearchPath("Health%2520WA%252FPatient%2520documents"));
