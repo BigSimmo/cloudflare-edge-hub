@@ -26,6 +26,7 @@ import {
   validateReadonlyPcCommand,
 } from "./clientPolicy";
 import { resolveAccessAndBridgeAuth } from "./monitor";
+import { SEARCH_EVERYWHERE_TOOL, buildCloudSearchAdapters, runSearchEverywhere } from "./searchEverywhere";
 
 export function getAiGatewayInfo(env: Env) {
   const accountId = env.CF_ACCOUNT_ID;
@@ -410,6 +411,7 @@ const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  SEARCH_EVERYWHERE_TOOL,
   {
     name: "patient_lookup",
     description: "Local PC-operator-only patient lookup hook (strictly denied for anonymous, cloud, and Dot clients).",
@@ -438,7 +440,12 @@ function buildWorkflowParams(args: Record<string, unknown>): JobPayload {
   return validateWorkflowPayload(args);
 }
 
-async function executeTool(env: Env, name: string, args: Record<string, unknown>): Promise<unknown> {
+async function executeTool(
+  env: Env,
+  name: string,
+  args: Record<string, unknown>,
+  client: string = "anonymous",
+): Promise<unknown> {
   if (ESTOP_GATED_MCP_TOOLS.has(name)) {
     const estop = await readEstopState(env);
     if (estop.stopped || estop.corrupt) {
@@ -679,6 +686,12 @@ async function executeTool(env: Env, name: string, args: Record<string, unknown>
       return await resp.json();
     }
 
+    case "search_everywhere": {
+      // Read-only; ESTOP is checked inside (returns no results rather than an error) and audited content-free.
+      const { adapters, unavailable } = buildCloudSearchAdapters(env);
+      return await runSearchEverywhere(env, args, { client, adapters, unavailable });
+    }
+
     case "patient_lookup":
       return {
         ok: false,
@@ -780,7 +793,7 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
     }
 
     try {
-      const output = await executeTool(env, toolName, args);
+      const output = await executeTool(env, toolName, args, clientProfile);
       const rawText = typeof output === "string" ? output : JSON.stringify(output, null, 2);
       const phiCheck =
         typeof output === "string"

@@ -47,6 +47,9 @@ const MAIL_OUTLOOK_DRAFT_ONLY_TOOLS = [
   "mail_outlook_draft",
 ] as const;
 
+/** Read-only cross-source search (cloud door); allowed for the four cloud agent clients only. */
+const CLOUD_SEARCH_TOOLS = ["search_everywhere"] as const;
+
 const LOCAL_ONLY_TOOLS = [
   "edge_pc_cmd_enqueue",
   "edge_pc_readonly_cmd",
@@ -61,20 +64,23 @@ const LOCAL_ONLY_TOOLS = [
  */
 export const CLIENT_TOOL_ALLOWLISTS: Record<ClientProfileId, ReadonlySet<string>> = {
   anonymous: new Set<string>([...GENERAL_CLOUD_TOOLS]),
-  dot: new Set<string>([...BASE_READ_TOOLS, ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS]),
+  dot: new Set<string>([...BASE_READ_TOOLS, ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS, ...CLOUD_SEARCH_TOOLS]),
   "hermes-cloud": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
+    ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
   ]),
   openclaw: new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
+    ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
   ]),
   grok: new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
+    ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
   ]),
   "pc-operator": new Set<string>([

@@ -1,0 +1,544 @@
+/**
+ * search_everywhere, cloud door (design: ai-rules mcp/SEARCH-EVERYWHERE.md; local reference: mcp/search-everywhere/core.mjs).
+ *
+ * Read-only. Asks each reachable source in parallel, each with its own time limit, then filters, ranks and returns one
+ * short list. It never writes, moves, sends or deletes anything upstream.
+ *
+ * Cloud-door rules:
+ * - Cloud-excluded sources (SEARCH_EXCLUSIONS.cloud_excluded_sources) are reported `excluded` and never called.
+ * - Results whose title, link or path match an excluded path pattern are dropped and counted.
+ * - Every title + snippet passes the store/send patient filter; a blocked result is DROPPED (not masked) and counted.
+ * - Secrets are redacted from titles, snippets and links.
+ * - ESTOP on (or corrupt, fail-closed) returns no results and calls no source.
+ * - One content-free audit line per call: client, time, duration, sources asked, per-source count/status, returned,
+ *   dropped. Never the query text or any result.
+ */
+import type { Env } from "./types";
+import { checkStoreSendPatientData, redactSecrets as redactGatewaySecrets, resolveSecret } from "./security";
+import { readEstopState } from "./estop";
+import { fetchTarget, resolveAccessAndBridgeAuth } from "./monitor";
+import {
+  ALL_SEARCH_SOURCES,
+  EXCLUDED_PATH_RES,
+  SEARCH_EXCLUSIONS,
+  type SearchSourceName,
+} from "./searchExclusions";
+
+export type SearchSourceStatus = "ok" | "timeout" | "error" | "excluded" | "unavailable" | "unknown_source";
+
+export interface RawSearchItem {
+  title?: string;
+  snippet?: string;
+  date?: string | number;
+  link?: string;
+  path?: string;
+  id?: string;
+}
+
+export interface SearchResult {
+  source: string;
+  title: string;
+  snippet: string;
+  link?: string;
+  id?: string;
+  date?: string;
+}
+
+export interface SearchEverywhereOutput {
+  results: SearchResult[];
+  sources: Record<string, { status: SearchSourceStatus; count?: number; reason?: string }>;
+  dropped: { patient: number; excluded_path: number; before_since: number };
+  estop?: true;
+  note?: string;
+}
+
+export interface SearchAdapterArgs {
+  query: string;
+  limit: number;
+  since: string | null;
+}
+
+export type SearchAdapter = ((args: SearchAdapterArgs) => Promise<RawSearchItem[]>) & { timeoutMs?: number };
+
+export interface SearchAuditLine {
+  ts: string;
+  door: "cloud";
+  client: string;
+  ms: number;
+  estop?: true;
+  sources_asked: string[];
+  counts: Record<string, number | string>;
+  returned: number;
+  unknown_sources?: number;
+  dropped: { patient: number; excluded_path: number; before_since: number };
+}
+
+export interface RunSearchOptions {
+  client: string;
+  adapters?: Partial<Record<SearchSourceName, SearchAdapter>>;
+  unavailable?: Partial<Record<SearchSourceName, string>>;
+  timeoutMs?: number;
+  isEstopOn?: () => Promise<boolean>;
+  audit?: (line: SearchAuditLine) => Promise<void> | void;
+}
+
+export const SEARCH_EVERYWHERE_TOOL = {
+  name: "search_everywhere",
+  description:
+    "Read-only search across Josh's sources reachable from the cloud gateway. Returns short, filtered results (source, title, snippet, link, date); open a result with that source's own tool. DoH OneDrive and Supermemory are never searched from the cloud; results carrying patient details are dropped and counted.",
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  inputSchema: {
+    type: "object",
+    properties: {
+      query: { type: "string", maxLength: SEARCH_EXCLUSIONS.max_query_chars, description: "Plain search text (max 300 characters)" },
+      sources: {
+        type: "array",
+        items: { type: "string", enum: [...ALL_SEARCH_SOURCES] },
+        description: "Optional subset of sources to ask (default: all)",
+      },
+      since: { type: "string", description: "Optional ISO date; older results are dropped (e.g. 2026-12-01)" },
+      limit: {
+        type: "integer",
+        minimum: 1,
+        maximum: SEARCH_EXCLUSIONS.max_limit,
+        description: "Maximum results (default 20, max 50)",
+      },
+    },
+    required: ["query"],
+    additionalProperties: false,
+  },
+} as const;
+
+// Extra credential shapes from the local door's redactor, applied after the gateway's own redactSecrets.
+const EXTRA_SECRET_RES: RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+  /\b(?:sk|rk|pk)-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}/g,
+  /\b(?:ntn|secret)_[A-Za-z0-9]{20,}/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}/g,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+  /\bbearer\s+[A-Za-z0-9._~+/-]{16,}=*/gi,
+  /\b\d{8,10}:[A-Za-z0-9_-]{30,}\b/g,
+  /\bpostgres(?:ql)?:\/\/[^\s:@/]+:[^\s@/]+@/gi,
+];
+
+export function redactSearchSecrets(text: unknown): string {
+  let out = redactGatewaySecrets(String(text ?? ""));
+  for (const re of EXTRA_SECRET_RES) out = out.replace(re, "[secret removed]");
+  return out;
+}
+
+export function isExcludedSearchPath(...values: Array<string | undefined | null>): boolean {
+  const hay = values
+    .filter((v): v is string => typeof v === "string" && v.length > 0)
+    .map((v) => v.replace(/%20/g, " "))
+    .join("\n");
+  return EXCLUDED_PATH_RES.some((re) => re.test(hay));
+}
+
+function clip(text: unknown, max: number): string {
+  const t = String(text ?? "").replace(/\s+/g, " ").trim();
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+}
+
+function toIsoDate(v: unknown): string | null {
+  if (v === undefined || v === null || v === "") return null;
+  const d = new Date(v as string | number);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+export function normaliseSearchArgs(args: Record<string, unknown>): {
+  query: string;
+  limit: number;
+  since: string | null;
+  sources: string[] | null;
+} {
+  const query = typeof args.query === "string" ? args.query.trim() : "";
+  if (!query) throw new Error("query is required");
+  if (query.length > SEARCH_EXCLUSIONS.max_query_chars) {
+    throw new Error(`query is over ${SEARCH_EXCLUSIONS.max_query_chars} characters`);
+  }
+  let limit = Number.parseInt(String(args.limit ?? SEARCH_EXCLUSIONS.default_limit), 10);
+  if (!Number.isFinite(limit) || limit < 1) limit = SEARCH_EXCLUSIONS.default_limit;
+  limit = Math.min(limit, SEARCH_EXCLUSIONS.max_limit);
+  const since = args.since ? toIsoDate(args.since) : null;
+  if (args.since && !since) throw new Error("since must be a date such as 2026-12-01");
+  let rawSources: unknown = args.sources;
+  if (typeof rawSources === "string") rawSources = rawSources.split(",");
+  const sources =
+    Array.isArray(rawSources) && rawSources.length
+      ? rawSources.map((s) => String(s).trim()).filter(Boolean)
+      : null;
+  return { query, limit, since, sources: sources && sources.length ? sources : null };
+}
+
+function score(item: SearchResult, terms: string[]): number {
+  const title = item.title.toLowerCase();
+  const snip = item.snippet.toLowerCase();
+  let s = 0;
+  for (const t of terms) {
+    if (title.includes(t)) s += 3;
+    if (snip.includes(t)) s += 1;
+  }
+  if (item.date) {
+    const ageDays = (Date.now() - Date.parse(item.date)) / 86_400_000;
+    if (ageDays >= 0) s += Math.max(0, 1 - ageDays / 365);
+  }
+  return s;
+}
+
+class SearchTimeoutError extends Error {
+  constructor() {
+    super("timed out");
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise.finally(() => { if (timer !== undefined) clearTimeout(timer); }),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new SearchTimeoutError()), ms);
+    }),
+  ]);
+}
+
+async function isGatewayEstopOn(env: Env): Promise<boolean> {
+  const estop = await readEstopState(env);
+  return Boolean(estop.stopped || estop.corrupt);
+}
+
+export async function runSearchEverywhere(
+  env: Env,
+  rawArgs: Record<string, unknown>,
+  options: RunSearchOptions,
+): Promise<SearchEverywhereOutput> {
+  const started = Date.now();
+  const sources: SearchEverywhereOutput["sources"] = {};
+  const dropped = { patient: 0, excluded_path: 0, before_since: 0 };
+  const audit = options.audit ?? ((line: SearchAuditLine) => writeSearchAudit(env, line));
+  const writeAudit = async (line: SearchAuditLine) => {
+    try {
+      await audit(line);
+    } catch {
+      // Audit failure must not leak content or break the read-only search.
+    }
+  };
+
+  const estopOn = options.isEstopOn ? await options.isEstopOn() : await isGatewayEstopOn(env);
+  if (estopOn) {
+    await writeAudit({
+      ts: new Date(started).toISOString(),
+      door: "cloud",
+      client: options.client,
+      ms: Date.now() - started,
+      estop: true,
+      sources_asked: [],
+      counts: {},
+      returned: 0,
+      dropped,
+    });
+    return { results: [], sources, dropped, estop: true, note: "ESTOP is on, so nothing was searched." };
+  }
+
+  const args = normaliseSearchArgs(rawArgs);
+  const asked = args.sources ?? [...ALL_SEARCH_SOURCES];
+  const adapters = options.adapters ?? {};
+  const unavailable = options.unavailable ?? {};
+  const cloudExcluded: readonly string[] = SEARCH_EXCLUSIONS.cloud_excluded_sources;
+  const titlesOnly: readonly string[] = SEARCH_EXCLUSIONS.titles_only_sources;
+  const run: SearchSourceName[] = [];
+  for (const name of asked) {
+    if (!(ALL_SEARCH_SOURCES as readonly string[]).includes(name)) {
+      sources[name] = { status: "unknown_source" };
+      continue;
+    }
+    // Checked before the adapter lookup so an excluded source is never called, even if an adapter exists.
+    if (cloudExcluded.includes(name)) {
+      sources[name] = { status: "excluded" };
+      continue;
+    }
+    const source = name as SearchSourceName;
+    if (!adapters[source]) {
+      sources[name] = { status: "unavailable", reason: unavailable[source] || "not wired on the cloud door" };
+      continue;
+    }
+    if (!run.includes(source)) run.push(source);
+  }
+
+  const timeoutMs = options.timeoutMs ?? SEARCH_EXCLUSIONS.per_source_timeout_ms;
+  const settled = await Promise.all(
+    run.map(async (name) => {
+      const adapter = adapters[name]!;
+      try {
+        const items = await withTimeout(
+          Promise.resolve().then(() => adapter({ query: args.query, limit: args.limit, since: args.since })),
+          adapter.timeoutMs || timeoutMs,
+        );
+        return { name, items: Array.isArray(items) ? items : [] };
+      } catch (err) {
+        return {
+          name,
+          error: err instanceof SearchTimeoutError ? ("timeout" as const) : ("error" as const),
+          why: redactSearchSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
+        };
+      }
+    }),
+  );
+
+  const terms = args.query.toLowerCase().split(/\s+/).filter((t) => t.length > 1);
+  const pool: SearchResult[] = [];
+  for (const r of settled) {
+    if ("error" in r) {
+      // The reason comes from the gateway's own error text, never from upstream content; still screen it.
+      const reason = checkStoreSendPatientData(r.why ?? "").blocked ? "upstream error" : r.why;
+      sources[r.name] = { status: r.error!, reason };
+      continue;
+    }
+    let count = 0;
+    const isTitlesOnly = titlesOnly.includes(r.name);
+    for (const raw of r.items) {
+      if (!raw || typeof raw !== "object") continue;
+      if (isExcludedSearchPath(raw.title, raw.link, raw.path)) {
+        dropped.excluded_path += 1;
+        continue;
+      }
+      const date = toIsoDate(raw.date);
+      if (args.since && date && date < args.since) {
+        dropped.before_since += 1;
+        continue;
+      }
+      const title = clip(redactSearchSecrets(raw.title || "(untitled)"), SEARCH_EXCLUSIONS.title_max_chars);
+      const snippet = isTitlesOnly
+        ? ""
+        : clip(redactSearchSecrets(raw.snippet || ""), SEARCH_EXCLUSIONS.snippet_max_chars);
+      const link = raw.link ? redactSearchSecrets(String(raw.link)).slice(0, 500) : undefined;
+      const id = raw.id ? redactSearchSecrets(String(raw.id)).slice(0, 200) : undefined;
+      if (checkStoreSendPatientData(`${title}\n${snippet}\n${link ?? ""}\n${id ?? ""}`).blocked) {
+        dropped.patient += 1;
+        continue;
+      }
+      const item: SearchResult = { source: r.name, title, snippet };
+      if (link) item.link = link;
+      if (id) item.id = id;
+      if (date) item.date = date;
+      pool.push(item);
+      count += 1;
+    }
+    sources[r.name] = { status: "ok", count };
+  }
+
+  // Rank within each source, then take turns between sources (best source first) so one busy source cannot fill
+  // the whole list.
+  const bySource = new Map<string, Array<{ item: SearchResult; s: number }>>();
+  for (const item of pool) {
+    if (!bySource.has(item.source)) bySource.set(item.source, []);
+    bySource.get(item.source)!.push({ item, s: score(item, terms) });
+  }
+  const queues = [...bySource.values()]
+    .map((q) => q.sort((a, b) => b.s - a.s || String(b.item.date ?? "").localeCompare(String(a.item.date ?? ""))))
+    .sort((a, b) => b[0].s - a[0].s);
+  const results: SearchResult[] = [];
+  while (results.length < args.limit && queues.some((q) => q.length)) {
+    for (const q of queues) {
+      if (q.length && results.length < args.limit) results.push(q.shift()!.item);
+    }
+  }
+
+  await writeAudit({
+    ts: new Date(started).toISOString(),
+    door: "cloud",
+    client: options.client,
+    ms: Date.now() - started,
+    sources_asked: asked.filter((s) => (ALL_SEARCH_SOURCES as readonly string[]).includes(s)),
+    // Only known source names: an unknown name is caller-supplied text and stays out of the audit line.
+    counts: Object.fromEntries(
+      Object.entries(sources)
+        .filter(([k]) => (ALL_SEARCH_SOURCES as readonly string[]).includes(k))
+        .map(([k, v]) => [k, v.status === "ok" ? (v.count ?? 0) : v.status]),
+    ),
+    unknown_sources: asked.filter((s) => !(ALL_SEARCH_SOURCES as readonly string[]).includes(s)).length,
+    returned: results.length,
+    dropped,
+  });
+  return { results, sources, dropped };
+}
+
+const AUDIT_TTL_SECONDS = 30 * 24 * 3600;
+
+/**
+ * Writes the content-free audit line into the same `audit:` KV prefix the gateway uses for admin actions
+ * (6-field metadata schema plus search counters). Never includes the query or results.
+ */
+export async function writeSearchAudit(env: Env, line: SearchAuditLine): Promise<void> {
+  if (!env.OAUTH_KV) return;
+  const entry = {
+    timestamp: line.ts,
+    scope: "search",
+    tool_name: "search_everywhere",
+    target: line.client,
+    status: line.estop ? "estop" : "ok",
+    latency_ms: Math.max(0, line.ms),
+    door: line.door,
+    sources_asked: line.sources_asked,
+    counts: line.counts,
+    returned: line.returned,
+    unknown_sources: line.unknown_sources ?? 0,
+    dropped: line.dropped,
+  };
+  const key = `audit:${Date.now().toString().padStart(15, "0")}:${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  await env.OAUTH_KV.put(key, JSON.stringify(entry), { expirationTtl: AUDIT_TTL_SECONDS });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Adapters: only upstreams the gateway already reaches, with the credentials it already holds.
+
+/** Pulls a list of result-like objects out of a plain JSON response. */
+export function extractRecords(value: unknown): Array<Record<string, unknown>> {
+  const isObj = (x: unknown): x is Record<string, unknown> => Boolean(x) && typeof x === "object" && !Array.isArray(x);
+  if (Array.isArray(value)) return value.filter(isObj);
+  if (isObj(value)) {
+    for (const key of ["results", "items", "messages", "hits", "issues", "data", "matches", "documents", "chunks"]) {
+      const v = value[key];
+      if (Array.isArray(v)) return v.filter(isObj);
+    }
+  }
+  return [];
+}
+
+function pick(o: Record<string, unknown>, keys: string[]): unknown {
+  for (const k of keys) {
+    const v = o[k];
+    if (v !== undefined && v !== null && v !== "") return v;
+  }
+  return undefined;
+}
+
+export function genericRecord(o: Record<string, unknown>): RawSearchItem {
+  const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+  const title = pick(o, ["title", "subject", "name", "filename", "identifier", "heading"]);
+  const date = pick(o, ["date", "received", "receivedDateTime", "updatedAt", "updated_at", "createdAt", "modified_at"]);
+  const id = pick(o, ["identifier", "id", "entry_id", "message_id"]);
+  return {
+    title: typeof title === "string" ? title : "",
+    snippet: str(pick(o, ["snippet", "preview", "excerpt", "summary", "bodyPreview", "description", "text"])) ?? "",
+    date: typeof date === "string" || typeof date === "number" ? date : undefined,
+    link: str(pick(o, ["url", "link", "web_url", "webLink"])),
+    path: str(pick(o, ["path", "folder", "folder_path"])),
+    id: typeof id === "string" || typeof id === "number" ? String(id) : undefined,
+  };
+}
+
+const WA_HEALTH_MAILBOX_RE = /wa[_\s-]?health|health\.wa\.gov\.au/i;
+
+function mailboxOf(o: Record<string, unknown>): string {
+  const v = pick(o, ["mailbox", "store", "store_key", "account", "store_name", "mailbox_key"]);
+  return typeof v === "string" ? v : "";
+}
+
+/**
+ * Builds the cloud adapters from upstreams the gateway already calls:
+ * - mail: mail-mcp `/api/mail/search` (same route and auth as `mail_outlook_search`), one call shared by
+ *   `mail_personal` and `mail_wa_health`, split by each record's mailbox field (unmarked records count as personal).
+ * - paperclip: Paperclip issues list on the same host and API key used for issue delivery (GET only).
+ * - clinical_rag: the bound public RAG library (`PUBLIC_RAG_SEARCH.search`), i.e. the public tier only.
+ */
+export function buildCloudSearchAdapters(env: Env): {
+  adapters: Partial<Record<SearchSourceName, SearchAdapter>>;
+  unavailable: Partial<Record<SearchSourceName, string>>;
+} {
+  const adapters: Partial<Record<SearchSourceName, SearchAdapter>> = {};
+  const unavailable: Partial<Record<SearchSourceName, string>> = {
+    notion: "the cloud gateway has no Notion route",
+    drive: "the cloud gateway has no Drive route",
+    onedrive_personal: "the cloud gateway has no OneDrive route",
+    zotero: "the cloud gateway only health-checks Zotero; no search route",
+    notes: "the cloud gateway has no Crosswalk notes route",
+    crosswalk: "the cloud gateway only health-checks the Crosswalk relay; no search route",
+    mail_archive: "the cloud gateway has no archive-index route; mail is searched live via mail_personal and mail_wa_health",
+  };
+
+  // Mail: one shared request per search call.
+  let mailCall: Promise<Array<Record<string, unknown>>> | null = null;
+  const searchMail = (args: SearchAdapterArgs) => {
+    if (!mailCall) {
+      mailCall = (async () => {
+        const auth = await resolveAccessAndBridgeAuth(env);
+        if (!auth.mailMcpToken) throw new Error("MAIL_MCP_TOKEN not configured");
+        const baseUrl = (env.MAIL_MCP_URL || "").replace(/\/+$/, "");
+        if (!baseUrl) throw new Error("MAIL_MCP_URL not configured");
+        const headers: Record<string, string> = {
+          "content-type": "application/json; charset=utf-8",
+          authorization: `Bearer ${auth.mailMcpToken}`,
+        };
+        if (auth.accessClientId) headers["CF-Access-Client-Id"] = auth.accessClientId;
+        if (auth.accessClientSecret) headers["CF-Access-Client-Secret"] = auth.accessClientSecret;
+        const resp = await fetch(`${baseUrl}/api/mail/search`, {
+          method: "POST",
+          redirect: "manual",
+          headers,
+          body: JSON.stringify({ query: args.query, limit: Math.min(args.limit, 25) }),
+        });
+        if (!resp.ok) throw new Error(`mail-mcp HTTP ${resp.status}`);
+        return extractRecords(await resp.json());
+      })();
+    }
+    return mailCall;
+  };
+  if (env.MAIL_MCP_URL) {
+    adapters.mail_personal = async (args) =>
+      (await searchMail(args)).filter((o) => !WA_HEALTH_MAILBOX_RE.test(mailboxOf(o))).map(genericRecord);
+    adapters.mail_wa_health = async (args) =>
+      (await searchMail(args)).filter((o) => WA_HEALTH_MAILBOX_RE.test(mailboxOf(o))).map(genericRecord);
+  } else {
+    unavailable.mail_personal = "MAIL_MCP_URL not configured";
+    unavailable.mail_wa_health = "MAIL_MCP_URL not configured";
+  }
+
+  if (env.PAPERCLIP_PUBLIC_URL && env.PAPERCLIP_COMPANY_ID) {
+    adapters.paperclip = async ({ query, limit }) => {
+      const apiKey = await resolveSecret(env.PAPERCLIP_API_KEY, env.SS_PAPERCLIP_API_KEY);
+      if (!apiKey) throw new Error("Paperclip credentials not configured");
+      const baseUrl = env.PAPERCLIP_PUBLIC_URL.replace(/\/+$/, "");
+      const url = `${baseUrl}/api/companies/${encodeURIComponent(env.PAPERCLIP_COMPANY_ID.trim())}/issues?q=${encodeURIComponent(query)}`;
+      const resp = await fetchTarget(
+        "paperclip-hub",
+        url,
+        { method: "GET", redirect: "manual", headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" } },
+        env,
+      );
+      if (!resp.ok) throw new Error(`paperclip HTTP ${resp.status}`);
+      return extractRecords(await resp.json())
+        .slice(0, limit)
+        .map(genericRecord);
+    };
+  } else {
+    unavailable.paperclip = "Paperclip URL or company not configured";
+  }
+
+  if (env.PUBLIC_RAG_SEARCH) {
+    const rag = env.PUBLIC_RAG_SEARCH;
+    adapters.clinical_rag = async ({ query, limit }) => {
+      const res = await rag.search({
+        query,
+        ai_search_options: { retrieval: { max_num_results: Math.min(limit, 25), return_on_failure: true } },
+      });
+      const chunks = Array.isArray(res.chunks) ? (res.chunks as Array<Record<string, unknown>>) : [];
+      return chunks.map((c) => {
+        const item = (c.item && typeof c.item === "object" ? c.item : {}) as Record<string, unknown>;
+        const meta = (item.metadata && typeof item.metadata === "object" ? item.metadata : {}) as Record<string, unknown>;
+        const title = [meta.title, meta.doc_id, item.key, c.filename].find((v) => typeof v === "string" && v) as
+          | string
+          | undefined;
+        return {
+          title: title ?? "(untitled)",
+          snippet: typeof c.text === "string" ? c.text : "",
+          path: typeof item.key === "string" ? item.key : undefined,
+        };
+      });
+    };
+  } else {
+    unavailable.clinical_rag = "public RAG binding not configured";
+  }
+
+  return { adapters, unavailable };
+}

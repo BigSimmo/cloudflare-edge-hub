@@ -1,0 +1,349 @@
+// search_everywhere cloud door tests. All data below is made up; no real mail, clinical or patient data.
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { handleMcp } from "../src/mcp.ts";
+import { setGlobalEstop } from "../src/estop.ts";
+import { isToolAllowedForClient, CLIENT_TOOL_ALLOWLISTS } from "../src/clientPolicy.ts";
+import { SEARCH_EXCLUSIONS } from "../src/searchExclusions.ts";
+import {
+  runSearchEverywhere,
+  type SearchAdapter,
+  type SearchAuditLine,
+} from "../src/searchEverywhere.ts";
+import type { ClientProfileId, Env } from "../src/types.ts";
+
+function createMemoryKV() {
+  const store = new Map<string, string>();
+  return {
+    async get(key: string) {
+      return store.get(key) ?? null;
+    },
+    async put(key: string, value: string) {
+      store.set(key, String(value));
+    },
+    async delete(key: string) {
+      store.delete(key);
+    },
+    async list(opts?: { prefix?: string }) {
+      const prefix = opts?.prefix || "";
+      return { keys: [...store.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name })), list_complete: true, cursor: "" };
+    },
+    store,
+  };
+}
+
+function createEnv(overrides: Record<string, unknown> = {}) {
+  const kv = createMemoryKV();
+  const env = {
+    OAUTH_KV: kv,
+    EDGE_HUB_TOKEN: "search-test-token",
+    WEBHOOK_SECRET: "x",
+    TELEGRAM_BOT_TOKEN: "123456:TEST_BOT_TOKEN",
+    PAPERCLIP_API_KEY: "pcp_test_key_search",
+    PAPERCLIP_COMPANY_ID: "comp-1",
+    PAPERCLIP_PUBLIC_URL: "https://paperclip.example.test",
+    MAIL_MCP_TOKEN: "mail-test-bearer",
+    MAIL_MCP_URL: "https://mail.example.test",
+    TELEGRAM_CHAT_ID: "-1",
+    ...overrides,
+  } as unknown as Env;
+  return { env, kv };
+}
+
+const noEstop = async () => false;
+
+// Canonical values from ai-rules mcp/search-everywhere/exclusions.json (the single source of truth). If this test
+// fails, update src/searchExclusions.ts AND this copy only after the ai-rules file has changed by PR.
+const CANONICAL_EXCLUSIONS = {
+  schema_version: 1,
+  sources: [
+    "notion",
+    "drive",
+    "onedrive_personal",
+    "onedrive_doh",
+    "zotero",
+    "notes",
+    "crosswalk",
+    "paperclip",
+    "clinical_rag",
+    "mail_personal",
+    "mail_wa_health",
+    "mail_archive",
+    "supermemory",
+  ],
+  cloud_excluded_sources: ["onedrive_doh", "supermemory"],
+  excluded_path_patterns: ["health wa[\\\\/]+patient documents", "clinical-ocr-"],
+  titles_only_sources: ["onedrive_doh"],
+  snippet_max_chars: 300,
+  title_max_chars: 200,
+  per_source_timeout_ms: 8000,
+  default_limit: 20,
+  max_limit: 50,
+  max_query_chars: 300,
+};
+
+describe("search_everywhere: exclusions mirror", () => {
+  it("matches the canonical ai-rules exclusions.json values", () => {
+    assert.equal(SEARCH_EXCLUSIONS.schema_version, CANONICAL_EXCLUSIONS.schema_version);
+    assert.deepEqual(Object.keys(SEARCH_EXCLUSIONS.sources), CANONICAL_EXCLUSIONS.sources);
+    assert.deepEqual([...SEARCH_EXCLUSIONS.cloud_excluded_sources], CANONICAL_EXCLUSIONS.cloud_excluded_sources);
+    assert.deepEqual([...SEARCH_EXCLUSIONS.excluded_path_patterns], CANONICAL_EXCLUSIONS.excluded_path_patterns);
+    assert.deepEqual([...SEARCH_EXCLUSIONS.titles_only_sources], CANONICAL_EXCLUSIONS.titles_only_sources);
+    for (const k of [
+      "snippet_max_chars",
+      "title_max_chars",
+      "per_source_timeout_ms",
+      "default_limit",
+      "max_limit",
+      "max_query_chars",
+    ] as const) {
+      assert.equal(SEARCH_EXCLUSIONS[k], CANONICAL_EXCLUSIONS[k], k);
+    }
+    // The JSON pattern string must compile to a regex matching both slash styles.
+    const re = new RegExp(SEARCH_EXCLUSIONS.excluded_path_patterns[0], "i");
+    assert.ok(re.test("G:/My Drive/Health WA/Patient documents/x.pdf"));
+    assert.ok(re.test("G:\\My Drive\\Health WA\\Patient documents\\x.pdf"));
+  });
+});
+
+describe("search_everywhere: filtering", () => {
+  it("drops (not masks) a fake UMRN + name record and counts it", async () => {
+    const { env } = createEnv();
+    const adapters = {
+      notion: async () => [
+        { title: "Ward round list", snippet: "UMRN A1234567 Patient: Jane Citizen reviewed" },
+        { title: "Rostering notes", snippet: "Team meeting moved to Thursday" },
+      ],
+      mail_wa_health: async () => [{ title: "Referral", snippet: "MRN 1234567 Name: John Example, DOB: 01/02/1980" }],
+    } satisfies Record<string, SearchAdapter>;
+    const out = await runSearchEverywhere(env, { query: "notes" }, { client: "openclaw", adapters, isEstopOn: noEstop, audit: () => {} });
+    assert.equal(out.dropped.patient, 2);
+    assert.equal(out.results.length, 1);
+    assert.equal(out.results[0].title, "Rostering notes");
+    const text = JSON.stringify(out);
+    assert.ok(!text.includes("A1234567"));
+    assert.ok(!text.includes("Jane Citizen"));
+    assert.ok(!text.includes("John Example"));
+    assert.equal(out.sources.notion.status, "ok");
+    assert.equal(out.sources.notion.count, 1);
+    assert.equal(out.sources.mail_wa_health.count, 0);
+  });
+
+  it("never calls cloud-excluded sources, even when named and even if an adapter exists", async () => {
+    const { env } = createEnv();
+    let called = 0;
+    const spy: SearchAdapter = async () => {
+      called += 1;
+      return [{ title: "should never appear" }];
+    };
+    const out = await runSearchEverywhere(
+      env,
+      { query: "anything", sources: ["onedrive_doh", "supermemory", "notion", "made_up"] },
+      { client: "dot", adapters: { onedrive_doh: spy, supermemory: spy }, isEstopOn: noEstop, audit: () => {} },
+    );
+    assert.equal(called, 0);
+    assert.equal(out.sources.onedrive_doh.status, "excluded");
+    assert.equal(out.sources.supermemory.status, "excluded");
+    assert.equal(out.sources.notion.status, "unavailable");
+    assert.equal(out.sources.made_up.status, "unknown_source");
+    assert.equal(out.results.length, 0);
+  });
+
+  it("drops excluded paths (Health WA patient documents, Clinical-OCR-*) and caps title/snippet", async () => {
+    const { env } = createEnv();
+    const adapters: Record<string, SearchAdapter> = {
+      drive: async () => [
+        { title: "plan.docx", path: "G:\\My Drive\\Health WA\\Patient documents\\plan.docx" },
+        { title: "scan", link: "https://drive.example.test/Health%20WA/Patient%20documents/scan.pdf" },
+        { title: "Clinical-OCR-batch7 output.txt" },
+        { title: "x".repeat(500), snippet: "y ".repeat(400), path: "G:\\My Drive\\library\\ok.pdf" },
+      ],
+    };
+    const out = await runSearchEverywhere(env, { query: "plan" }, { client: "grok", adapters, isEstopOn: noEstop, audit: () => {} });
+    assert.equal(out.dropped.excluded_path, 3);
+    assert.equal(out.results.length, 1);
+    assert.ok(out.results[0].title.length <= SEARCH_EXCLUSIONS.title_max_chars);
+    assert.ok(out.results[0].snippet.length <= SEARCH_EXCLUSIONS.snippet_max_chars);
+    assert.ok(!("path" in out.results[0]));
+  });
+
+  it("redacts secrets, applies since, and enforces query/limit bounds", async () => {
+    const { env } = createEnv();
+    const adapters: Record<string, SearchAdapter> = {
+      paperclip: async () =>
+        Array.from({ length: 60 }, (_, i) => ({
+          title: `Task ${i}`,
+          snippet: i === 0 ? "key ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345 leaked" : "fine",
+          date: i === 1 ? "2020-01-01" : "2026-12-10",
+        })),
+    };
+    const out = await runSearchEverywhere(env, { query: "task", since: "2026-12-01", limit: 999 }, { client: "openclaw", adapters, isEstopOn: noEstop, audit: () => {} });
+    assert.equal(out.results.length, SEARCH_EXCLUSIONS.max_limit);
+    assert.equal(out.dropped.before_since, 1);
+    assert.ok(!JSON.stringify(out).includes("ghp_ABCDEFGHIJ"));
+    const def = await runSearchEverywhere(env, { query: "task" }, { client: "openclaw", adapters, isEstopOn: noEstop, audit: () => {} });
+    assert.equal(def.results.length, SEARCH_EXCLUSIONS.default_limit);
+    await assert.rejects(() => runSearchEverywhere(env, { query: "q".repeat(301) }, { client: "openclaw", adapters, isEstopOn: noEstop, audit: () => {} }));
+    await assert.rejects(() => runSearchEverywhere(env, { query: "  " }, { client: "openclaw", adapters, isEstopOn: noEstop, audit: () => {} }));
+  });
+
+  it("takes turns between sources so one busy source cannot fill the list", async () => {
+    const { env } = createEnv();
+    const many = (n: number, label: string) => async () => Array.from({ length: n }, (_, i) => ({ title: `${label} ${i}` }));
+    const out = await runSearchEverywhere(
+      env,
+      { query: "zz", limit: 6 },
+      { client: "openclaw", adapters: { notion: many(30, "notion"), paperclip: many(2, "paperclip") }, isEstopOn: noEstop, audit: () => {} },
+    );
+    assert.equal(out.results.filter((r) => r.source === "paperclip").length, 2);
+  });
+});
+
+describe("search_everywhere: isolation, ESTOP and audit", () => {
+  it("one slow source times out without blocking the others; a failing source reports error", async () => {
+    const { env } = createEnv();
+    const adapters: Record<string, SearchAdapter> = {
+      notion: () => new Promise((resolve) => setTimeout(() => resolve([{ title: "late" }]), 2_000)),
+      paperclip: async () => [{ title: "Quick result" }],
+      zotero: async () => {
+        throw new Error("upstream 503");
+      },
+    };
+    const t0 = Date.now();
+    const out = await runSearchEverywhere(env, { query: "quick" }, { client: "hermes-cloud", adapters, timeoutMs: 100, isEstopOn: noEstop, audit: () => {} });
+    assert.ok(Date.now() - t0 < 1_500, "slow source must not hold up the response");
+    assert.equal(out.sources.notion.status, "timeout");
+    assert.equal(out.sources.zotero.status, "error");
+    assert.equal(out.sources.paperclip.status, "ok");
+    assert.deepEqual(out.results.map((r) => r.title), ["Quick result"]);
+  });
+
+  it("returns nothing and calls no source when the gateway ESTOP is on", async () => {
+    const { env } = createEnv();
+    const set = await setGlobalEstop(env, { reason: "search test", setBy: "josh:cli", source: "cli" });
+    assert.equal(set.ok, true);
+    let called = 0;
+    const audits: SearchAuditLine[] = [];
+    const out = await runSearchEverywhere(
+      env,
+      { query: "anything" },
+      {
+        client: "openclaw",
+        adapters: { notion: async () => { called += 1; return [{ title: "x" }]; } },
+        audit: (l) => { audits.push(l); },
+      },
+    );
+    assert.equal(called, 0);
+    assert.equal(out.results.length, 0);
+    assert.equal(out.estop, true);
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0].estop, true);
+  });
+
+  it("writes exactly one content-free audit line (no query text, no result text) to the audit KV", async () => {
+    const { env, kv } = createEnv();
+    const query = "zebracorn unique phrase";
+    const adapters: Record<string, SearchAdapter> = {
+      notion: async () => [{ title: "Secret garden plan", snippet: "zebracorn appears here" }],
+    };
+    const out = await runSearchEverywhere(env, { query, sources: ["notion", "onedrive_doh", "zebracorn_source"] }, { client: "grok", adapters, isEstopOn: noEstop });
+    assert.equal(out.results.length, 1);
+    const auditKeys = [...kv.store.keys()].filter((k) => k.startsWith("audit:"));
+    assert.equal(auditKeys.length, 1);
+    const raw = kv.store.get(auditKeys[0])!;
+    assert.ok(!raw.toLowerCase().includes("zebracorn"));
+    assert.ok(!raw.includes("Secret garden"));
+    const line = JSON.parse(raw);
+    assert.equal(line.tool_name, "search_everywhere");
+    assert.equal(line.target, "grok");
+    assert.deepEqual(line.sources_asked, ["notion", "onedrive_doh"]);
+    assert.deepEqual(line.counts, { notion: 1, onedrive_doh: "excluded" });
+    assert.equal(line.returned, 1);
+    assert.equal(line.unknown_sources, 1);
+    assert.equal(typeof line.latency_ms, "number");
+  });
+});
+
+describe("search_everywhere: MCP wiring and client allow-list", () => {
+  const cloudClients: ClientProfileId[] = ["hermes-cloud", "openclaw", "dot", "grok"];
+
+  it("allows only hermes-cloud, openclaw, dot and grok", () => {
+    for (const c of Object.keys(CLIENT_TOOL_ALLOWLISTS) as ClientProfileId[]) {
+      assert.equal(isToolAllowedForClient(c, "search_everywhere"), cloudClients.includes(c), c);
+    }
+  });
+
+  async function call(env: Env, client: string | undefined, method: string, params?: unknown) {
+    const headers: Record<string, string> = { "content-type": "application/json", authorization: "Bearer search-test-token" };
+    if (client) headers["x-edge-client-id"] = client;
+    const resp = await handleMcp(
+      new Request("https://edge.example.test/mcp", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      }),
+      env,
+    );
+    return (await resp.json()) as any;
+  }
+
+  it("lists the tool as read-only for cloud clients and denies anonymous", async () => {
+    const { env } = createEnv();
+    for (const c of cloudClients) {
+      const list = await call(env, c, "tools/list");
+      const tool = list.result.tools.find((t: { name: string }) => t.name === "search_everywhere");
+      assert.ok(tool, c);
+      assert.equal(tool.annotations.readOnlyHint, true);
+    }
+    const anon = await call(env, undefined, "tools/list");
+    assert.equal(anon.result.tools.some((t: { name: string }) => t.name === "search_everywhere"), false);
+    const denied = await call(env, "pc-operator", "tools/call", { name: "search_everywhere", arguments: { query: "x" } });
+    assert.equal(denied.error.code, -32003);
+  });
+
+  it("end to end: mail split by mailbox, patient record dropped, excluded sources never fetched", async () => {
+    const { env } = createEnv();
+    const fetched: string[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input instanceof Request ? input.url : input);
+      fetched.push(url);
+      if (url.endsWith("/api/mail/search")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              { subject: "Roster swap", preview: "Can you cover Friday?", store: "personal", received: "2026-12-10T01:00:00Z" },
+              { subject: "Bed meeting", preview: "Moved to 9am", store: "wa_health", received: "2026-12-11T01:00:00Z" },
+              { subject: "Handover", preview: "UMRN A7654321 Patient: Mary Sample", store: "wa_health" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/issues?q=")) {
+        return new Response(JSON.stringify([{ identifier: "JOS-1", title: "Roster tooling", description: "fix" }]), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+    try {
+      const res = await call(env, "openclaw", "tools/call", {
+        name: "search_everywhere",
+        arguments: { query: "roster", sources: ["mail_personal", "mail_wa_health", "paperclip", "onedrive_doh", "supermemory", "zotero"] },
+      });
+      const out = JSON.parse(res.result.content[0].text);
+      assert.equal(out.sources.mail_personal.count, 1);
+      assert.equal(out.sources.mail_wa_health.count, 1);
+      assert.equal(out.sources.paperclip.count, 1);
+      assert.equal(out.sources.onedrive_doh.status, "excluded");
+      assert.equal(out.sources.supermemory.status, "excluded");
+      assert.equal(out.sources.zotero.status, "unavailable");
+      assert.equal(out.dropped.patient, 1);
+      assert.ok(!res.result.content[0].text.includes("Mary Sample"));
+      assert.equal(fetched.filter((u) => u.endsWith("/api/mail/search")).length, 1, "mail is fetched once per call");
+      assert.ok(fetched.every((u) => !/onedrive|supermemory/i.test(u)));
+      assert.ok(out.results.find((r: { id?: string }) => r.id === "JOS-1"));
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+});
