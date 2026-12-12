@@ -2493,6 +2493,32 @@ describe("Phase A4: S1a-calibrated store_send patient filter & MCP result filter
       assert.ok(result.reasons.includes("medicare_number"), text);
     }
 
+    // Edge Hub's own workflow item IDs carry the same GitHub run ID. One inbox item that says
+    // "Medicare" must not make another item's ID look like a Medicare number (12 Dec 2026 bug:
+    // edge_inbox_list returned blocked/medicare_number for a plain list of GitHub notices).
+    const inboxList = checkObjectStoreSendPatientData([
+      { id: "wh_github_workflow_1424276467_48919952555_1_completed_failure", title: "[github] workflow_run.failure" },
+      { id: "wh_github_del_x", title: "[github] pull_request.opened", body: "Medicare filter: fix" },
+    ]);
+    assert.equal(inboxList.blocked, false, JSON.stringify(inboxList.reasons));
+    const inboxText = checkStoreSendPatientData(
+      "medicare | wh_github_workflow_1424276467_48919952555_1_completed_failure | wh github workflow 1424276467 48919952555 1 completed failure",
+    );
+    assert.equal(inboxText.blocked, false, JSON.stringify(inboxText.reasons));
+    // Same limits as run links: a check-digit-valid 11-digit ID, a 10-digit Medicare-shaped repo ID,
+    // or a Medicare number outside the ID slots still blocks. All numbers are fake.
+    for (const text of [
+      "medicare wh_github_workflow_1424276467_29501234811_1_completed_failure",
+      "medicare wh_github_workflow_2950123456_48919952555_1_completed_failure",
+      "medicare wh_github_workflow_1424276467_48919952555_29501234561_completed_failure",
+      "medicare wh_github_workflow_1424276467_48919952555_1_completed_failure 2950 12345 1",
+      "medicare wh_github_workflow_1424276467_29501234561",
+    ]) {
+      const result = checkStoreSendPatientData(text);
+      assert.equal(result.blocked, true, text);
+      assert.ok(result.reasons.includes("medicare_number"), text);
+    }
+
     // A real-looking run link with a long (11+ digit, non-Medicare) ID passes.
     const longId = checkStoreSendPatientData(
       "Medicare canary | https://github.com/BigSimmo/ai-rules/actions/runs/48924146661/job/150470384016",
