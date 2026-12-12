@@ -14,6 +14,7 @@ import { getHubState } from "./state";
 import { renderMarkdownText } from "./browser";
 import { flushPcMailCommandQueue, runMonitorCycle } from "./monitor";
 import { listBackups } from "./backups";
+import { checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { runReadOnlyOpsQuery } from "./opsDb";
 import { checkWatchers, listWatchers } from "./watchers";
 import { createShareLink, revokeShareLink } from "./shares";
@@ -266,6 +267,16 @@ const MCP_TOOLS = [
           description: "Maximum number of backup snapshots to return (1-100)",
         },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_paperclip_backup_check",
+    description:
+      "Read-only: report the newest nightly Paperclip backup in R2 (name, upload time, size, age) and whether it is missing, late (>26h) or suspiciously small. Sends no alert; the daily schedule does that.",
+    inputSchema: {
+      type: "object",
+      properties: {},
       additionalProperties: false,
     },
   },
@@ -531,6 +542,9 @@ async function executeTool(
       const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
       return await listBackups(env, limit);
     }
+
+    case "edge_paperclip_backup_check":
+      return await checkPaperclipBackupFreshness(env, { notify: false });
 
     case "edge_pc_cmd_enqueue": {
       const cmdInput: Record<string, unknown> = { cmd: args.cmd };
