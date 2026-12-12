@@ -6,6 +6,7 @@ import { setGlobalEstop } from "../src/estop.ts";
 import { isToolAllowedForClient, CLIENT_TOOL_ALLOWLISTS } from "../src/clientPolicy.ts";
 import { SEARCH_EXCLUSIONS } from "../src/searchExclusions.ts";
 import {
+  buildCloudSearchAdapters,
   isExcludedSearchPath,
   runSearchEverywhere,
   type SearchAdapter,
@@ -154,6 +155,47 @@ describe("search_everywhere: filtering", () => {
     assert.equal(out.results.length, 1);
     assert.equal(out.results[0].title, "Rostering notes");
     assert.ok(!JSON.stringify(out).includes("A1234567"));
+  });
+
+  it("judges the whole record before clipping, so a late patient detail still drops it (made-up data)", async () => {
+    const { env } = createEnv();
+    const filler = "Routine roster discussion about weekend cover and leave. ".repeat(10);
+    const adapters = {
+      notion: async () => [{ title: "Patient: Jane Testperson", snippet: `${filler} UMRN A1234567` }],
+    } satisfies Record<string, SearchAdapter>;
+    const out = await runSearchEverywhere(env, { query: "roster" }, { client: "openclaw", adapters, isEstopOn: noEstop, audit: () => {} });
+    assert.equal(out.dropped.patient, 1);
+    assert.equal(out.results.length, 0);
+    assert.ok(!JSON.stringify(out).includes("Jane Testperson"));
+  });
+
+  it("never sends a patient-looking query to Public RAG (made-up data)", async () => {
+    const { env } = createEnv();
+    const queries: string[] = [];
+    const fakeEnv = {
+      ...env,
+      PUBLIC_RAG_SEARCH: {
+        search: async (req: { query: string }) => {
+          queries.push(req.query);
+          return { chunks: [{ text: "Lithium levels every 3 months", item: { key: "guides/lithium.pdf" } }] };
+        },
+      },
+    } as unknown as Env;
+    const { adapters } = buildCloudSearchAdapters(fakeEnv);
+    const blocked = await runSearchEverywhere(
+      fakeEnv,
+      { query: "UMRN A1234567 Jane Testperson", sources: ["clinical_rag"] },
+      { client: "openclaw", adapters, isEstopOn: noEstop, audit: () => {} },
+    );
+    assert.equal(blocked.sources.clinical_rag.status, "error");
+    assert.equal(queries.length, 0);
+    const ok = await runSearchEverywhere(
+      fakeEnv,
+      { query: "lithium monitoring", sources: ["clinical_rag"] },
+      { client: "openclaw", adapters, isEstopOn: noEstop, audit: () => {} },
+    );
+    assert.equal(ok.sources.clinical_rag.status, "ok");
+    assert.deepEqual(queries, ["lithium monitoring"]);
   });
 
   it("never calls cloud-excluded sources, even when named and even if an adapter exists", async () => {

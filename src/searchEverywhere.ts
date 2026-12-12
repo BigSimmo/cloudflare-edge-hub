@@ -14,7 +14,7 @@
  *   dropped. Never the query text or any result.
  */
 import type { Env } from "./types";
-import { checkStoreSendPatientData, redactSecrets as redactGatewaySecrets, resolveSecret } from "./security";
+import { checkStoreSendPatientData, matchesClinicalPolicy, redactSecrets as redactGatewaySecrets, resolveSecret } from "./security";
 import { readEstopState } from "./estop";
 import { fetchTarget, resolveAccessAndBridgeAuth } from "./monitor";
 import {
@@ -334,8 +334,13 @@ export async function runSearchEverywhere(
         : clip(redactSearchSecrets(raw.snippet || ""), SEARCH_EXCLUSIONS.snippet_max_chars);
       const link = raw.link ? redactSearchSecrets(String(raw.link)).slice(0, 500) : undefined;
       const id = raw.id ? redactSearchSecrets(String(raw.id)).slice(0, 200) : undefined;
-      // Links and ids can carry patient details URL-encoded, so judge their decoded forms too.
-      const patientText = [title, snippet, ...[link, id].filter((v): v is string => !!v).flatMap(decodedSearchForms)].join("\n");
+      // Judge the whole record before any cap, so clipping can't remove the evidence. Links, ids and paths
+      // can carry patient details URL-encoded, so their decoded forms are judged too.
+      const fullFields = [raw.link, raw.id, raw.path]
+        .filter((v) => v !== undefined && v !== null && v !== "")
+        .map((v) => String(v))
+        .flatMap(decodedSearchForms);
+      const patientText = [String(raw.title ?? ""), String(raw.snippet ?? ""), ...fullFields].join("\n");
       if (checkStoreSendPatientData(patientText).blocked) {
         dropped.patient += 1;
         continue;
@@ -541,6 +546,9 @@ export function buildCloudSearchAdapters(env: Env): {
   if (env.PUBLIC_RAG_SEARCH) {
     const rag = env.PUBLIC_RAG_SEARCH;
     adapters.clinical_rag = async ({ query, limit }) => {
+      // Public RAG is outside Josh's own systems: never send it a query that looks like patient details,
+      // matching the /rag bot command's input check.
+      if (matchesClinicalPolicy(query)) throw new Error("query not sent: Public RAG takes no patient details");
       const res = await rag.search({
         query,
         ai_search_options: { retrieval: { max_num_results: Math.min(limit, 25), return_on_failure: true } },
