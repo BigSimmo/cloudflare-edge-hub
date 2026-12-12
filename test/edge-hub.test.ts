@@ -897,6 +897,64 @@ describe("Wave 3: D1 Ops, Workers AI Triage, Voice, Watchers, and R2 Shares", ()
     }
   });
 
+  it("ignores site chrome changes, alerts on main-content changes, and re-baselines old hashes quietly", async () => {
+    const opsDb = createMemoryD1();
+    const { env } = createFakeEnv({ OPS_DB: opsDb });
+    const origFetch = globalThis.fetch;
+    let banner = "All systems normal";
+    let portalToken = "abc123";
+    let alertTitle = "Safety warning A";
+    const tgAlerts: string[] = [];
+
+    try {
+      globalThis.fetch = async (input, init) => {
+        const u = String(input);
+        if (u.includes("api.telegram.org")) {
+          const body = JSON.parse(String(init?.body || "{}")) as { text: string };
+          tgAlerts.push(body.text);
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+        }
+        const pad = "Safety alerts tell you about a possible risk with a medicine. ".repeat(6);
+        const html = `<html><body>
+          <div class="site-notice">${banner}</div>
+          <header><nav><a href="/portal?wctx=${portalToken}">Portal ${portalToken}</a></nav></header>
+          <main id="main-content"><h1>Safety alerts</h1><p>${pad}</p><ul><li>${alertTitle}</li></ul>
+            <aside>Share ${portalToken}</aside></main>
+          <footer>Updated ${banner}</footer></body></html>`;
+        return new Response(html, { status: 200, headers: { "content-type": "text/html" } });
+      };
+
+      // Simulate a hash stored by the previous (whole-page) format: must re-baseline without an alert.
+      await listWatchers(env); // creates and seeds the watcher table
+      await opsDb
+        .prepare("UPDATE watcher_snapshots SET content_sha256 = ? WHERE id = ?")
+        .bind("0".repeat(64), "tga-safety-alerts")
+        .run();
+      const rebase = await checkWatchers(env, { ids: ["tga-safety-alerts"], notify: true });
+      assert.equal(rebase.changed, 0);
+      assert.equal(rebase.results[0].baseline, true);
+      assert.match(String(rebase.results[0].sha256), /^v2:[0-9a-f]{64}$/);
+      assert.equal(tgAlerts.length, 0);
+
+      // Banner, menu, per-session link and footer change -> no alert.
+      banner = "Some systems are offline";
+      portalToken = "zzz999";
+      const chrome = await checkWatchers(env, { ids: ["tga-safety-alerts"], notify: true });
+      assert.equal(chrome.changed, 0);
+      assert.equal(tgAlerts.length, 0);
+
+      // A new alert in the main content -> one alert.
+      alertTitle = "Safety warning B";
+      const real = await checkWatchers(env, { ids: ["tga-safety-alerts"], notify: true });
+      assert.equal(real.changed, 1);
+      assert.equal(tgAlerts.length, 1);
+      assert.match(tgAlerts[0], /TGA Safety Alerts/);
+      assert.match(tgAlerts[0], /SHA-256: [0-9a-f]{12}\.\.\./);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
   it("creates, serves, blocks clinical, and revokes R2 expiring share links", async () => {
     const opsDb = createMemoryD1();
     const r2 = createMemoryR2();

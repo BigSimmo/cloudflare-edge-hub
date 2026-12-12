@@ -6,12 +6,35 @@ import { redactSecrets } from "./security";
 
 const WATCHER_TIMEOUT_MS = 10000;
 
-function normalizePageText(raw: string): string {
-  return raw
+/**
+ * Hash-format version. Bump when the normalisation below changes so stored hashes from the
+ * old format are silently re-baselined instead of firing a false "guideline update" alert.
+ */
+export const WATCHER_HASH_VERSION = "v2";
+
+/**
+ * Keep only the page's main content. Site chrome (menus, header and footer, site-wide notice
+ * banners, share widgets, per-session portal links) changes far more often than the guidance
+ * itself and was making the watchers report a "change" almost daily.
+ */
+export function extractMainContent(raw: string): string {
+  const html = raw
+    .replace(/<!--[\s\S]*?-->/g, " ")
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
     .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
+    .replace(/<template[\s\S]*?<\/template>/gi, " ");
+  const open = html.search(/<main[\s>]/i);
+  const close = html.toLowerCase().lastIndexOf("</main>");
+  const region = open >= 0 && close > open ? html.slice(open, close) : html;
+  return region
+    .replace(/<(header|nav|footer|aside|form)[\s>][\s\S]*?<\/\1>/gi, " ")
+    .replace(/<[^>]+>/g, " ");
+}
+
+export function normalizePageText(raw: string): string {
+  return extractMainContent(raw)
+    .replace(/&nbsp;|&#160;/gi, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 200000);
@@ -114,9 +137,10 @@ export async function checkWatchers(
     const now = new Date().toISOString();
     try {
       const fetched = await fetchWatcherContent(env, w.url);
-      const hash = await sha256Hex(fetched.text);
+      const hash = `${WATCHER_HASH_VERSION}:${await sha256Hex(fetched.text)}`;
       const snippet = redactSecrets(fetched.text.slice(0, 200));
-      const isBaseline = !w.content_sha256;
+      // A missing hash, or one stored in an older format, is a (re)baseline: record it, no alert.
+      const isBaseline = !w.content_sha256 || !w.content_sha256.startsWith(`${WATCHER_HASH_VERSION}:`);
       const changed = !isBaseline && w.content_sha256 !== hash;
       const lastChangedAt = isBaseline || changed ? now : w.last_changed_at;
 
@@ -134,7 +158,7 @@ export async function checkWatchers(
         if (options.notify !== false) {
           await sendTelegramAlert(
             env,
-            `Guideline update detected: ${w.name}\nURL: ${w.url}\nSHA-256: ${hash.slice(0, 12)}...`,
+            `Guideline update detected: ${w.name}\nURL: ${w.url}\nSHA-256: ${hash.slice(WATCHER_HASH_VERSION.length + 1, WATCHER_HASH_VERSION.length + 13)}...`,
           );
         }
       }
