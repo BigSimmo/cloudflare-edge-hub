@@ -309,10 +309,42 @@ const DOB_RE =
 const CLINICAL_DETAIL_RE =
   /\b(?:diagnos(?:is|ed)|schizophrenia|bipolar|psychosis|suicid(?:al|e)|involuntary|inpatient|admitted|discharged|prescribed|clozapine|lithium|olanzapine|risperidone|depot|MSE|mental\s+state\s+exam|risk\s+assessment|triage\s+note|discharge\s+summary|referral\s+letter)\b/gi;
 
-// GitHub Actions/check-run links carry 10-11 digit run and job IDs (e.g. /actions/runs/48924146661/job/150470384016)
-// that look like Medicare numbers. Only the Medicare rule ignores them, and only inside a github.com URL.
+// GitHub Actions/check-run links carry long numeric run, job and check-run IDs
+// (e.g. /actions/runs/48924146661/job/150470384016) that can look like Medicare numbers.
+// Only the Medicare rule ignores them, and only the ID digits themselves: the owner, repo,
+// query string and fragment stay subject to the normal Medicare rule.
+// Shapes: /<owner>/<repo>/actions/runs/<id>[/job/<id>|/attempts/<n>]...,
+//         /<owner>/<repo>/runs/<id>, /<owner>/<repo>/commit/<sha>/checks/<id>.
 const GITHUB_RUN_LINK_RE =
-  /https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:actions\/runs|runs|commit\/[0-9a-f]{7,40}\/checks)\/\d+(?:\/(?:job|attempts)\/\d+)*/gi;
+  /(https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:actions\/runs|runs|commit\/[0-9a-f]{7,40}\/checks)\/)(\d+)((?:\/(?:job|attempts)\/\d+)*)(?![\w-])/gi;
+
+// The Medicare rule matches 10 or 11 contiguous digits, so no length threshold alone can
+// separate an 11-digit GitHub ID from a Medicare number plus IRN. An ID is exempt only when it
+// is 11+ digits AND, if it is exactly 11 digits starting 2-6, it fails the Medicare check digit
+// (weights 1,3,7,9,1,3,7,9 over the first 8 digits, mod 10 = 9th digit). 10-digit IDs are never
+// exempt, and neither is any 11-digit ID that is a checksum-valid Medicare number.
+const MEDICARE_CHECK_WEIGHTS = [1, 3, 7, 9, 1, 3, 7, 9];
+
+function hasValidMedicareCheckDigit(digits: string): boolean {
+  if (!/^[2-6]\d{8}/.test(digits)) return false;
+  let sum = 0;
+  for (let i = 0; i < 8; i++) sum += Number(digits[i]) * MEDICARE_CHECK_WEIGHTS[i];
+  return sum % 10 === Number(digits[8]);
+}
+
+function isExemptGithubId(id: string): boolean {
+  if (id.length < 11) return false;
+  if (id.length === 11 && hasValidMedicareCheckDigit(id)) return false;
+  return true;
+}
+
+function blankGithubRunIds(text: string): string {
+  return text.replace(GITHUB_RUN_LINK_RE, (_m, prefix: string, runId: string, rest: string) => {
+    const blankId = (id: string) => (isExemptGithubId(id) ? "ID" : id);
+    const tail = rest.replace(/\d+/g, (n) => blankId(n));
+    return `${prefix}${blankId(runId)}${tail}`;
+  });
+}
 
 const STORE_SEND_SINGLE_PATTERNS: ReadonlyArray<{
   id: string;
@@ -398,7 +430,7 @@ export function checkStoreSendPatientData(text: string): PatientFilterResult {
     // 2. Store/send single-identifier patterns (UMRN/MRN/URN 5-10 digits, Medicare, IHI, NDIS, DVA, MHA patient ID)
     for (const rule of STORE_SEND_SINGLE_PATTERNS) {
       if (rule.requireContext && !rule.requireContext.test(candidate)) continue;
-      const tested = rule.id === "medicare_number" ? candidate.replace(GITHUB_RUN_LINK_RE, " ") : candidate;
+      const tested = rule.id === "medicare_number" ? blankGithubRunIds(candidate) : candidate;
       if (rule.regex.test(tested)) {
         addReason(rule.id);
       }
