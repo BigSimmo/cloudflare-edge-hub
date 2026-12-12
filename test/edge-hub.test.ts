@@ -2147,6 +2147,33 @@ describe("Phase A4: S1a-calibrated store_send patient filter & MCP result filter
     assert.deepEqual(allowedSingleFieldSop.reasons, []);
   });
 
+  it("does not mistake GitHub run and job IDs for Medicare numbers, but still blocks real ones nearby", () => {
+    const githubNotices = [
+      "[github] check_run.failure | Medicare filter tests | https://github.com/BigSimmo/ai-rules/actions/runs/48924146661/job/150470384016",
+      "medicare canary | https://github.com/BigSimmo/ai-rules/runs/48924146661",
+      "Medicare guard | https://github.com/BigSimmo/ai-rules/commit/c5b98f3/checks/4892414666",
+    ].join("\n");
+    const allowed = checkStoreSendPatientData(githubNotices);
+    assert.equal(allowed.blocked, false, JSON.stringify(allowed.reasons));
+
+    const allowedObject = checkObjectStoreSendPatientData([
+      { title: "[github] check_run.failure", body: "Medicare filter | https://github.com/o/r/actions/runs/48924146661" },
+      { title: "[github] workflow_run.success", body: "https://github.com/o/r/actions/runs/48924173407" },
+    ]);
+    assert.equal(allowedObject.blocked, false, JSON.stringify(allowedObject.reasons));
+
+    // A real Medicare number alongside a GitHub link is still blocked.
+    const mixed = checkStoreSendPatientData(
+      "https://github.com/o/r/actions/runs/48924146661 Medicare number: 2950 12345 1",
+    );
+    assert.equal(mixed.blocked, true);
+    assert.ok(mixed.reasons.includes("medicare_number"));
+
+    // A Medicare-shaped number in a non-GitHub URL is still blocked.
+    const otherUrl = checkStoreSendPatientData("medicare https://example.com/runs/29501234561");
+    assert.equal(otherUrl.blocked, true);
+  });
+
   it("filters synthetic PHI out of MCP tool results while passing WA Health SOP results through", async () => {
     const { env, items } = createFakeEnv();
 

@@ -309,6 +309,11 @@ const DOB_RE =
 const CLINICAL_DETAIL_RE =
   /\b(?:diagnos(?:is|ed)|schizophrenia|bipolar|psychosis|suicid(?:al|e)|involuntary|inpatient|admitted|discharged|prescribed|clozapine|lithium|olanzapine|risperidone|depot|MSE|mental\s+state\s+exam|risk\s+assessment|triage\s+note|discharge\s+summary|referral\s+letter)\b/gi;
 
+// GitHub Actions/check-run links carry 10-11 digit run and job IDs (e.g. /actions/runs/48924146661/job/150470384016)
+// that look like Medicare numbers. Only the Medicare rule ignores them, and only inside a github.com URL.
+const GITHUB_RUN_LINK_RE =
+  /https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:actions\/runs|runs|commit\/[0-9a-f]{7,40}\/checks)\/\d+(?:\/(?:job|attempts)\/\d+)*/gi;
+
 const STORE_SEND_SINGLE_PATTERNS: ReadonlyArray<{
   id: string;
   regex: RegExp;
@@ -393,7 +398,8 @@ export function checkStoreSendPatientData(text: string): PatientFilterResult {
     // 2. Store/send single-identifier patterns (UMRN/MRN/URN 5-10 digits, Medicare, IHI, NDIS, DVA, MHA patient ID)
     for (const rule of STORE_SEND_SINGLE_PATTERNS) {
       if (rule.requireContext && !rule.requireContext.test(candidate)) continue;
-      if (rule.regex.test(candidate)) {
+      const tested = rule.id === "medicare_number" ? candidate.replace(GITHUB_RUN_LINK_RE, " ") : candidate;
+      if (rule.regex.test(tested)) {
         addReason(rule.id);
       }
     }
