@@ -295,14 +295,26 @@ const S1A_OBJECT_CHUNK_OVERLAP_CHARS = 512;
 
 // S1a-calibrated WA Health WebPAS UMRN ([A-Za-z]\d{7}) and labelled UMRN/MRN/URN (5-10 digits).
 // A UUID's first group is exempt only when it starts A-F (hex) and the full 8-4-4-4-12 tail follows.
-const WEBPAS_UMRN_RE = /\b(?:[G-Z]\d{7}\b|[A-F]\d{7}\b(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b))/gi;
-const LABELLED_UMRN_MRN_RE = /\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#-]?\s*[A-Z]?\d{5,10}\b/gi;
-const ANY_UMRN_FOR_PROXIMITY_RE =
-  /(?:\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#-]?\s*[A-Z]?\d{5,10}\b|\b(?:[G-Z]\d{7}\b|[A-F]\d{7}\b(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b)))/gi;
+// A number glued straight onto a complete UUID (e.g. a Paperclip task id) with no separator still counts:
+// the edge of the number is a word boundary or the UUID itself, before or after it.
+const UUID_SRC = "[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}";
+const UUID_TAIL_SRC = "-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b";
+const ID_START_SRC = `(?:\\b|(?<=${UUID_SRC}))`;
+const ID_END_SRC = `(?:\\b|(?=${UUID_SRC}))`;
+const WEBPAS_UMRN_SRC = `${ID_START_SRC}(?:[G-Z]\\d{7}${ID_END_SRC}|[A-F]\\d{7}${ID_END_SRC}(?!${UUID_TAIL_SRC}))`;
+const LABELLED_UMRN_MRN_SRC = `\\b(?:UMRN|MRN|URN)\\s*(?:no\\.?|number|#)?\\s*[:#-]?\\s*[A-Z]?\\d{5,10}${ID_END_SRC}`;
+const WEBPAS_UMRN_RE = new RegExp(WEBPAS_UMRN_SRC, "gi");
+const LABELLED_UMRN_MRN_RE = new RegExp(LABELLED_UMRN_MRN_SRC, "gi");
+const ANY_UMRN_FOR_PROXIMITY_RE = new RegExp(`(?:${LABELLED_UMRN_MRN_SRC}|${WEBPAS_UMRN_SRC})`, "gi");
 
 // Patient name patterns (case-sensitive Title Case after label or SURNAME, Given)
 const PATIENT_NAME_RE =
   /(?:\b(?:[Pp]atient|PATIENT|[Pp]t|PT|[Nn]ame|NAME|[Cc]lient|CLIENT|[Ss]urname|SURNAME|[Gg]iven\s+[Nn]ame|[Rr][Ee])\s*[:#-]\s*[A-Z][a-z'’-]{1,24}(?:\s+[A-Z][a-z'’-]{1,24}){1,2}\b|\b[A-Z]{2,20},\s*[A-Z][a-z'’-]{1,20}\b)/g;
+
+// A lower-case name after a patient/name label ("Patient: jane citizen", "name: jane citizen"), the name
+// slot of BigSimmo/ai-rules' store_send rule `lowercase_name_plus_umrn` (sensitive-patterns.json), copied as is.
+const LOWERCASE_LABELLED_NAME_RE =
+  /\b(?:[Pp]atient(?:\s*[Nn]ame)?|PATIENT(?:\s*NAME)?|[Pp]t|PT|name|[Ss]urname|SURNAME|[Gg]iven\s+[Nn]ame|GIVEN\s+NAME)\s*[:#]+\s*[a-z\u00c0-\u024f][a-z\u00c0-\u024f'’-]{1,24}\s+[A-Za-z\u00c0-\u024f][a-z\u00c0-\u024f'’-]{1,24}(?:\s+[A-Za-z\u00c0-\u024f][a-z\u00c0-\u024f'’-]{1,24})?\b/g;
 
 const DOB_RE =
   /\b(?:DOB|D\.O\.B\.?|date\s+of\s+birth)\s*[:#-]?\s*(?:\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{4}-\d{2}-\d{2})\b/gi;
@@ -354,7 +366,7 @@ const STORE_SEND_SINGLE_PATTERNS: ReadonlyArray<{
 }> = [
   {
     id: "labelled_umrn_mrn",
-    regex: /\b(?:UMRN|MRN|URN)\s*(?:no\.?|number|#)?\s*[:#-]?\s*[A-Z]?\d{5,10}\b/i,
+    regex: new RegExp(LABELLED_UMRN_MRN_SRC, "i"),
   },
   {
     id: "medicare_number",
@@ -426,6 +438,11 @@ export function checkStoreSendPatientData(text: string): PatientFilterResult {
       hasProximityMatch(candidate, LABELLED_UMRN_MRN_RE, PATIENT_NAME_RE, S1A_PROXIMITY_CHARS)
     ) {
       addReason("read_umrn_and_name");
+    }
+
+    // 1b. A lower-case name after a patient/name label near a UMRN/MRN (ai-rules `lowercase_name_plus_umrn`)
+    if (hasProximityMatch(candidate, ANY_UMRN_FOR_PROXIMITY_RE, LOWERCASE_LABELLED_NAME_RE, S1A_PROXIMITY_CHARS)) {
+      addReason("lowercase_name_plus_umrn");
     }
 
     // 2. Store/send single-identifier patterns (UMRN/MRN/URN 5-10 digits, Medicare, IHI, NDIS, DVA, MHA patient ID)

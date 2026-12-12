@@ -2184,6 +2184,90 @@ describe("Phase A4: S1a-calibrated store_send patient filter & MCP result filter
     }
   });
 
+  it("blocks a lower-case name after a patient/name label near a bare UMRN (ai-rules lowercase_name_plus_umrn)", () => {
+    // All names and numbers are made up.
+    const mustBlock = [
+      "Patient: john smith A1234567",
+      "A1234567 Patient: jane doe",
+      "patient name: jane doe | ref b7654321",
+      "Surname: doe given jane, Z7654321 for review",
+      "Pt: jane doe\nWard 4B\nG1234567",
+    ];
+    for (const text of mustBlock) {
+      const res = checkStoreSendPatientData(text);
+      assert.equal(res.blocked, true, text);
+      assert.ok(res.reasons.includes("lowercase_name_plus_umrn"), `${text}: got [${res.reasons.join(", ")}]`);
+    }
+
+    // Split across fields: the projected key label "name" is enough.
+    const split = checkObjectStoreSendPatientData({ patient: { name: "jane doe" }, ref: { id: "A1234567" } });
+    assert.equal(split.blocked, true);
+    assert.ok(split.reasons.includes("lowercase_name_plus_umrn"));
+
+    // A labelled lower-case name with no number, or a number with no name, still passes.
+    const mustPass = [
+      "Patient: jane doe needs a follow-up call",
+      "Patient: see below for the fix",
+      "Review task A1234567 today",
+      "Patient: jane doe task d5872133-18e1-40d4-8f1f-0cc9a6d479d2",
+      "Patient: jane doe task a1234567-18ea-b0da-bf1e-ecc9a6d479d2",
+    ];
+    for (const text of mustPass) {
+      const res = checkStoreSendPatientData(text);
+      assert.equal(res.blocked, false, `${text}: got [${res.reasons.join(", ")}]`);
+    }
+  });
+
+  it("still reads a UMRN glued straight onto a UUID (no separator) as a UMRN", () => {
+    // 9f3e2a10 is not UMRN-shaped, so only the glued number can trip the rule. All values are made up.
+    const uuid = "9f3e2a10-18e1-40d4-8f1f-0cc9a6d479d2";
+    const named: Array<[string, string]> = [
+      [`Patient: Jane Citizen task A1234567${uuid}`, "read_umrn_and_name"],
+      [`Patient: Jane Citizen task ${uuid}B7654321`, "read_umrn_and_name"],
+      [`Patient: Jane Citizen task ${uuid}a1234567`, "read_umrn_and_name"],
+      [`Patient: Jane Citizen task z1234567${uuid}`, "read_umrn_and_name"],
+      [`Patient: Jane Citizen task d5872133-18e1-40d4-8f1f-0cc9a6d479d2B7654321`, "read_umrn_and_name"],
+      [`Patient: john smith ${uuid}Z1234567`, "lowercase_name_plus_umrn"],
+      [`UMRN: A1234567${uuid}`, "labelled_umrn_mrn"],
+      [`UMRN 1234567${uuid}`, "labelled_umrn_mrn"],
+    ];
+    for (const [text, reason] of named) {
+      const res = checkStoreSendPatientData(text);
+      assert.equal(res.blocked, true, text);
+      assert.ok(res.reasons.includes(reason), `${text}: expected ${reason}, got [${res.reasons.join(", ")}]`);
+    }
+
+    // Split across fields: name in one, glued id in another.
+    const split = checkObjectStoreSendPatientData({ title: "Patient: Jane Citizen", task: `${uuid}B7654321` });
+    assert.equal(split.blocked, true);
+  });
+
+  it("does not bring back the UUID false alarm: complete UUIDs, GitHub IDs and ordinary words pass", () => {
+    const mustPass = [
+      // A complete hex UUID whose first group is A-F + 7 digits, alone and next to a name.
+      "a1234567-18ea-b0da-bf1e-ecc9a6d479d2",
+      "F7654321-18EA-B0DA-BF1E-ECC9A6D479D2",
+      "Patient: Jane Citizen task a1234567-18ea-b0da-bf1e-ecc9a6d479d2 needs closing",
+      "Patient: jane doe task d5872133-18e1-40d4-8f1f-0cc9a6d479d2 needs closing",
+      "Patient: Jane Citizen tasks d5872133-18e1-40d4-8f1f-0cc9a6d479d2, 9f3e2a10-18e1-40d4-8f1f-0cc9a6d479d2",
+      "Patient: Jane Citizen paperclip_task_d5872133-18e1-40d4-8f1f-0cc9a6d479d2",
+      // A bare glued UMRN with no name nearby passes, like any bare UMRN.
+      "A12345679f3e2a10-18e1-40d4-8f1f-0cc9a6d479d2",
+      "9f3e2a10-18e1-40d4-8f1f-0cc9a6d479d2B7654321",
+      // GitHub run, job and check-run IDs and commit SHAs.
+      "Patient: Jane Citizen https://github.com/o/r/actions/runs/48924146661/job/150470384016",
+      "Patient: jane doe https://github.com/o/r/commit/c5b98f3a1b2c3d4e5f60718293a4b5c6d7e8f901/checks/48924146661",
+      "Patient: jane doe run 48924146661 job 150470384016 sha c5b98f3",
+      // Ordinary words and codes.
+      "Patient: jane doe asked about the COVID19 booster and form B12",
+      "Patient: jane doe prefers the ward 4B handover at 0730",
+    ];
+    for (const text of mustPass) {
+      const res = checkStoreSendPatientData(text);
+      assert.equal(res.blocked, false, `${text}: got [${res.reasons.join(", ")}]`);
+    }
+  });
+
   it("blocks all synthetic S1a PHI identifiers and co-occurrence rules in strings and split objects", () => {
     const mustBlock: Array<[string, string]> = [
       ["Patient: Jane Citizen | UMRN: A1234567 — please review triage form.", "read_umrn_and_name"],
