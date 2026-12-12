@@ -2268,6 +2268,107 @@ describe("Phase A4: S1a-calibrated store_send patient filter & MCP result filter
     }
   });
 
+  it("reads an MRN/UMRN/URN label glued straight after a complete UUID as a labelled number", () => {
+    // All values are made up. 9f3e2a10 is not UMRN-shaped, so only the glued label can trip the rule.
+    const uuid = "9f3e2a10-18e1-40d4-8f1f-0cc9a6d479d2";
+    const hexEnd = "9f3e2a10-18e1-40d4-8f1f-0cc9a6d4abcd";
+    const mustBlock = [
+      `${uuid}MRN 1234567`,
+      `${uuid}UMRN: 1234567`,
+      `${uuid}URN #1234567`,
+      `${hexEnd}MRN 1234567`,
+      `${hexEnd}mrn no. 1234567`,
+      `task ${uuid}MRN1234567 done`,
+    ];
+    for (const text of mustBlock) {
+      const res = checkStoreSendPatientData(text);
+      assert.equal(res.blocked, true, text);
+      assert.ok(res.reasons.includes("labelled_umrn_mrn"), `${text}: got [${res.reasons.join(", ")}]`);
+    }
+
+    // A label glued onto something that is not a complete UUID, or a UUID alone, still passes.
+    const mustPass = [
+      "a1234567-18ea-b0da-bf1e-ecc9a6d479d2",
+      `${uuid}`,
+      "18e1-40d4-8f1f-0cc9a6d479d2MRN 1234567",
+      "XMRN 1234567",
+    ];
+    for (const text of mustPass) {
+      const res = checkStoreSendPatientData(text);
+      assert.equal(res.blocked, false, `${text}: got [${res.reasons.join(", ")}]`);
+    }
+  });
+
+  it("keeps every labelled form matching after the whitespace rewrite", () => {
+    // All values are made up.
+    const mustBlock: Array<[string, string]> = [
+      ["MRN 1234567", "labelled_umrn_mrn"],
+      ["MRN1234567", "labelled_umrn_mrn"],
+      ["UMRN: A1234567", "labelled_umrn_mrn"],
+      ["UMRN no. 1234567", "labelled_umrn_mrn"],
+      ["URN number : 12345", "labelled_umrn_mrn"],
+      ["MRN # 1234567", "labelled_umrn_mrn"],
+      ["MRN #: 1234567", "labelled_umrn_mrn"],
+      ["MRN no.-1234567", "labelled_umrn_mrn"],
+      [`MRN${" ".repeat(40)}1234567`, "labelled_umrn_mrn"],
+      [`MRN no.${" ".repeat(20)}:${" ".repeat(20)}1234567`, "labelled_umrn_mrn"],
+      ["IHI no. : 800360 1234 5678 90", "ihi_number"],
+      ["IHI 8003601234567890", "ihi_number"],
+      ["NDIS participant number: 431234567", "ndis_id"],
+      ["NDIS 431234567", "ndis_id"],
+      ["DVA file no: QX123456", "dva_id"],
+      ["DVA NX123456", "dva_id"],
+      ["MHA id: AB12-3456", "mha_patient_id"],
+      ["MHA order ref - 12345678", "mha_patient_id"],
+      ["Medicare no. : 2123 45670 1", "medicare_number"],
+      ["Name: Jane Citizen DOB : 01/02/1980", "name_plus_dob"],
+      ["Name: Jane Citizen DOB01/02/1980", "name_plus_dob"],
+    ];
+    for (const [text, reason] of mustBlock) {
+      const res = checkStoreSendPatientData(text);
+      assert.equal(res.blocked, true, text);
+      assert.ok(res.reasons.includes(reason), `${text}: expected ${reason}, got [${res.reasons.join(", ")}]`);
+    }
+  });
+
+  it("stays fast on long whitespace runs and large mixed input (no catastrophic backtracking)", () => {
+    const LIMIT_MS = 1000;
+    const timed = (label: string, text: string) => {
+      const start = performance.now();
+      checkStoreSendPatientData(text);
+      const ms = performance.now() - start;
+      assert.ok(ms < LIMIT_MS, `${label}: took ${ms.toFixed(0)} ms`);
+    };
+
+    // Each label followed only by whitespace used to take seconds (cubic or quadratic in the run length).
+    const spaces = " ".repeat(50_000);
+    for (const label of [
+      "MRN",
+      "UMRN no.",
+      "URN #",
+      "IHI",
+      "NDIS participant",
+      "DVA no",
+      "MHA id",
+      "medicare no",
+      "Name: Jane Citizen DOB",
+    ]) {
+      timed(`${label} + 50,000 spaces`, `${label}${spaces}`);
+      timed(`${label} + 50,000 mixed whitespace`, `${label}${" \t\n".repeat(16_667)}`);
+    }
+
+    // 1 MB of pseudo-random digits, hex, hyphens and spaces (fixed seed, so the input is the same every run).
+    const alphabet = "0123456789abcdefABCDEF- ";
+    let seed = 12345;
+    const chars: string[] = [];
+    for (let i = 0; i < 1_000_000; i++) {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      chars.push(alphabet[(seed >>> 16) % alphabet.length]);
+    }
+    timed("1 MB mixed digits/hex/hyphens/spaces", chars.join(""));
+    timed("1 MB of repeated MRN labels and spaces", `MRN ${"1234-abcd ".repeat(3)}  `.repeat(30_000));
+  });
+
   it("blocks all synthetic S1a PHI identifiers and co-occurrence rules in strings and split objects", () => {
     const mustBlock: Array<[string, string]> = [
       ["Patient: Jane Citizen | UMRN: A1234567 — please review triage form.", "read_umrn_and_name"],

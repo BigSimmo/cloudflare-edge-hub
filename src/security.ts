@@ -301,8 +301,12 @@ const UUID_SRC = "[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0
 const UUID_TAIL_SRC = "-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b";
 const ID_START_SRC = `(?:\\b|(?<=${UUID_SRC}))`;
 const ID_END_SRC = `(?:\\b|(?=${UUID_SRC}))`;
-const WEBPAS_UMRN_SRC = `${ID_START_SRC}(?:[G-Z]\\d{7}${ID_END_SRC}|[A-F]\\d{7}${ID_END_SRC}(?!${UUID_TAIL_SRC}))`;
-const LABELLED_UMRN_MRN_SRC = `\\b(?:UMRN|MRN|URN)\\s*(?:no\\.?|number|#)?\\s*[:#-]?\\s*[A-Z]?\\d{5,10}${ID_END_SRC}`;
+// `(?=[A-Z])` only skips the UUID lookbehind where no UMRN can start; it does not change what matches.
+const WEBPAS_UMRN_SRC = `(?=[A-Z])${ID_START_SRC}(?:[G-Z]\\d{7}${ID_END_SRC}|[A-F]\\d{7}${ID_END_SRC}(?!${UUID_TAIL_SRC}))`;
+// The label may also sit glued straight after a complete UUID (`<uuid>MRN 1234567`). The `(?=[MU])` guard
+// keeps the UUID lookbehind to label starts only. Each whitespace run is followed by a required token, so the
+// optional parts cannot share whitespace and the match stays linear (no `\s*` runs back to back).
+const LABELLED_UMRN_MRN_SRC = `(?=[MU])${ID_START_SRC}(?:UMRN|MRN|URN)\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?[A-Z]?\\d{5,10}${ID_END_SRC}`;
 const WEBPAS_UMRN_RE = new RegExp(WEBPAS_UMRN_SRC, "gi");
 const LABELLED_UMRN_MRN_RE = new RegExp(LABELLED_UMRN_MRN_SRC, "gi");
 const ANY_UMRN_FOR_PROXIMITY_RE = new RegExp(`(?:${LABELLED_UMRN_MRN_SRC}|${WEBPAS_UMRN_SRC})`, "gi");
@@ -317,7 +321,7 @@ const LOWERCASE_LABELLED_NAME_RE =
   /\b(?:[Pp]atient(?:\s*[Nn]ame)?|PATIENT(?:\s*NAME)?|[Pp]t|PT|name|[Ss]urname|SURNAME|[Gg]iven\s+[Nn]ame|GIVEN\s+NAME)\s*[:#]+\s*[a-z\u00c0-\u024f][a-z\u00c0-\u024f'’-]{1,24}\s+[A-Za-z\u00c0-\u024f][a-z\u00c0-\u024f'’-]{1,24}(?:\s+[A-Za-z\u00c0-\u024f][a-z\u00c0-\u024f'’-]{1,24})?\b/g;
 
 const DOB_RE =
-  /\b(?:DOB|D\.O\.B\.?|date\s+of\s+birth)\s*[:#-]?\s*(?:\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{4}-\d{2}-\d{2})\b/gi;
+  /\b(?:DOB|D\.O\.B\.?|date\s+of\s+birth)\s*(?:[:#-]\s*)?(?:\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{4}-\d{2}-\d{2})\b/gi;
 
 const CLINICAL_DETAIL_RE =
   /\b(?:diagnos(?:is|ed)|schizophrenia|bipolar|psychosis|suicid(?:al|e)|involuntary|inpatient|admitted|discharged|prescribed|clozapine|lithium|olanzapine|risperidone|depot|MSE|mental\s+state\s+exam|risk\s+assessment|triage\s+note|discharge\s+summary|referral\s+letter)\b/gi;
@@ -359,6 +363,8 @@ function blankGithubRunIds(text: string): string {
   });
 }
 
+// As in LABELLED_UMRN_MRN_SRC, every `\s*` after a label is followed by a required token, so a label followed
+// by a long run of whitespace is rejected in linear time (back-to-back `\s*` runs backtrack polynomially).
 const STORE_SEND_SINGLE_PATTERNS: ReadonlyArray<{
   id: string;
   regex: RegExp;
@@ -370,25 +376,25 @@ const STORE_SEND_SINGLE_PATTERNS: ReadonlyArray<{
   },
   {
     id: "medicare_number",
-    regex: /\b(?:medicare(?:\s*(?:no\.?|num|number|#|id|card))?\s*[:#-]?\s*)?[2-6]\d{3}[\s-]?\d{5}[\s-]?\d(?:[\s/-]?\d)?\b/i,
+    regex: /\b(?:medicare\s*(?:(?:no\.?|num|number|#|id|card)\s*)?(?:[:#-]\s*)?)?[2-6]\d{3}[\s-]?\d{5}[\s-]?\d(?:[\s/-]?\d)?\b/i,
     requireContext: /\bmedicare\b/i,
   },
   {
     id: "ihi_number",
-    regex: /\b(?:IHI\s*(?:no\.?|number|#)?\s*[:#-]?\s*)?800360(?:[\s-]?\d{4}){2}[\s-]?\d{2}\b/i,
+    regex: /\b(?:IHI\s*(?:(?:no\.?|number|#)\s*)?(?:[:#-]\s*)?)?800360(?:[\s-]?\d{4}){2}[\s-]?\d{2}\b/i,
   },
   {
     id: "ndis_id",
-    regex: /\bNDIS\s*(?:participant\s*)?(?:no\.?|number|id|#)?\s*[:#-]?\s*\d{9}\b/i,
+    regex: /\bNDIS\s*(?:participant\s*)?(?:(?:no\.?|number|id|#)\s*)?(?:[:#-]\s*)?\d{9}\b/i,
   },
   {
     id: "dva_id",
-    regex: /\bDVA\s*(?:(?:file|card|no\.?|number|id|#)\s*){0,2}[:#-]?\s*[A-Z]{1,2}\d{5,8}[A-Z]?\b/i,
+    regex: /\bDVA\s*(?:(?:file|card|no\.?|number|id|#)\s*){0,2}(?:[:#-]\s*)?[A-Z]{1,2}\d{5,8}[A-Z]?\b/i,
   },
   {
     id: "mha_patient_id",
     regex:
-      /\b(?:MHA\s*(?:(?:id|no\.?|number|order|ref)\s*){1,2}[:#-]?\s*[A-Z0-9-]{4,14}|Form\s+(?:1[A-D]|2|3[A-D]|4[A-B]|5[A-B]|6[A-D]|7[A-D]|8[A-B]|9|10[A-B]|11[A-B])\b[^\n]{0,80}\b(?:UMRN|DOB|patient\s*name|surname)\b)/i,
+      /\b(?:MHA\s*(?:(?:id|no\.?|number|order|ref)\s*){1,2}(?:[:#-]\s*)?[A-Z0-9-]{4,14}|Form\s+(?:1[A-D]|2|3[A-D]|4[A-B]|5[A-B]|6[A-D]|7[A-D]|8[A-B]|9|10[A-B]|11[A-B])\b[^\n]{0,80}\b(?:UMRN|DOB|patient\s*name|surname)\b)/i,
   },
 ];
 
