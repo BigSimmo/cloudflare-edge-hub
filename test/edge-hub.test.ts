@@ -2172,6 +2172,18 @@ describe("Phase A4: S1a-calibrated store_send patient filter & MCP result filter
     assert.equal(bare.blocked, true);
   });
 
+  it("exempts only an A-F (hex) first letter; G-Z plus 7 digits blocks even with a UUID-shaped tail", () => {
+    for (const lead of ["a1234567", "F7654321", "d5872133"]) {
+      const res = checkStoreSendPatientData(`Patient: Jane Citizen task ${lead}-18ea-b0da-bf1e-ecc9a6d479d2 needs closing`);
+      assert.equal(res.reasons.includes("read_umrn_and_name"), false, `${lead}: got [${res.reasons.join(", ")}]`);
+    }
+    for (const lead of ["Z1234567", "g1234567"]) {
+      const res = checkStoreSendPatientData(`Patient: Jane Citizen task ${lead}-18ea-b0da-bf1e-ecc9a6d479d2 needs closing`);
+      assert.equal(res.blocked, true, lead);
+      assert.ok(res.reasons.includes("read_umrn_and_name"), `${lead}: got [${res.reasons.join(", ")}]`);
+    }
+  });
+
   it("blocks all synthetic S1a PHI identifiers and co-occurrence rules in strings and split objects", () => {
     const mustBlock: Array<[string, string]> = [
       ["Patient: Jane Citizen | UMRN: A1234567 — please review triage form.", "read_umrn_and_name"],
