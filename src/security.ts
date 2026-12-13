@@ -412,6 +412,34 @@ const STORE_SEND_SINGLE_PATTERNS: ReadonlyArray<{
   },
 ];
 
+// Is any span in `a` within `maxDistance` characters of any span in `b`? The distance between two spans is the gap
+// between them (0 when they touch or overlap), so a pair is near exactly when bStart - aEnd <= maxDistance and
+// aStart - bEnd <= maxDistance. Checking every pair is A x B (seconds on 1 MB of tool output), so instead: walk `a`
+// by end and `b` by start together, keeping the furthest end of the `b` spans that start no later than
+// aEnd + maxDistance; the current `a` span is near one of them exactly when aStart - thatEnd <= maxDistance.
+// O((A + B) log(A + B)), with the same yes/no as the pairwise check for every input.
+function anySpansWithinDistance(
+  a: ReadonlyArray<readonly [number, number]>,
+  b: ReadonlyArray<readonly [number, number]>,
+  maxDistance: number,
+): boolean {
+  if (a.length === 0 || b.length === 0) return false;
+  // The gap is never negative, so nothing is within a negative (or NaN) distance.
+  if (!(maxDistance >= 0)) return false;
+  const aByEnd = [...a].sort((x, y) => x[1] - y[1]);
+  const bByStart = [...b].sort((x, y) => x[0] - y[0]);
+  let j = 0;
+  let furthestEnd = -Infinity;
+  for (const [aStart, aEnd] of aByEnd) {
+    while (j < bByStart.length && bByStart[j][0] - aEnd <= maxDistance) {
+      if (bByStart[j][1] > furthestEnd) furthestEnd = bByStart[j][1];
+      j++;
+    }
+    if (j > 0 && aStart - furthestEnd <= maxDistance) return true;
+  }
+  return false;
+}
+
 function umrnNearWideName(text: string): boolean {
   const ga = new RegExp(ANY_UMRN_FOR_PROXIMITY_RE.source, ANY_UMRN_FOR_PROXIMITY_RE.flags);
   const umrns: Array<[number, number]> = [];
@@ -421,14 +449,7 @@ function umrnNearWideName(text: string): boolean {
     if (m.index !== undefined && (/[A-Z]/.test(m[0][0]) || /^(?:u?mrn|urn)/i.test(m[0]))) umrns.push([m.index, m.index + m[0].length]);
   }
   if (umrns.length === 0) return false;
-  const names = readWideNameSpans(text);
-  for (const [aStart, aEnd] of umrns) {
-    for (const [bStart, bEnd] of names) {
-      const dist = aEnd <= bStart ? bStart - aEnd : bEnd <= aStart ? aStart - bEnd : 0;
-      if (dist <= WIDE_NAME_PROXIMITY_CHARS) return true;
-    }
-  }
-  return false;
+  return anySpansWithinDistance(umrns, readWideNameSpans(text), WIDE_NAME_PROXIMITY_CHARS);
 }
 
 function hasProximityMatch(text: string, reA: RegExp, reB: RegExp, maxDistance = S1A_PROXIMITY_CHARS): boolean {
@@ -444,14 +465,25 @@ function hasProximityMatch(text: string, reA: RegExp, reB: RegExp, maxDistance =
     if (m.index !== undefined) spansB.push([m.index, m.index + m[0].length]);
   }
   if (spansB.length === 0) return false;
-  for (const [aStart, aEnd] of spansA) {
-    for (const [bStart, bEnd] of spansB) {
-      const dist = aEnd <= bStart ? bStart - aEnd : bEnd <= aStart ? aStart - bEnd : 0;
-      if (dist <= maxDistance) return true;
-    }
-  }
-  return false;
+  return anySpansWithinDistance(spansA, spansB, maxDistance);
 }
+
+/** Test-only: the proximity checks and the rule pairs they run with, so tests can compare them with a reference. */
+export const __proximityForTests = Object.freeze({
+  anySpansWithinDistance,
+  hasProximityMatch,
+  umrnNearWideName,
+  anyUmrnRe: ANY_UMRN_FOR_PROXIMITY_RE,
+  wideNameMaxDistance: WIDE_NAME_PROXIMITY_CHARS,
+  rules: Object.freeze([
+    { id: "any_umrn+patient_name", reA: ANY_UMRN_FOR_PROXIMITY_RE, reB: PATIENT_NAME_RE, maxDistance: S1A_PROXIMITY_CHARS },
+    { id: "webpas_umrn+patient_name", reA: WEBPAS_UMRN_RE, reB: PATIENT_NAME_RE, maxDistance: S1A_PROXIMITY_CHARS },
+    { id: "labelled_umrn+patient_name", reA: LABELLED_UMRN_MRN_RE, reB: PATIENT_NAME_RE, maxDistance: S1A_PROXIMITY_CHARS },
+    { id: "any_umrn+lowercase_name", reA: ANY_UMRN_FOR_PROXIMITY_RE, reB: LOWERCASE_LABELLED_NAME_RE, maxDistance: S1A_PROXIMITY_CHARS },
+    { id: "patient_name+dob", reA: PATIENT_NAME_RE, reB: DOB_RE, maxDistance: S1A_PROXIMITY_CHARS },
+    { id: "patient_name+clinical", reA: PATIENT_NAME_RE, reB: CLINICAL_DETAIL_RE, maxDistance: S1A_PROXIMITY_CHARS },
+  ]),
+});
 
 /**
  * S1a-calibrated store/send patient filter.
