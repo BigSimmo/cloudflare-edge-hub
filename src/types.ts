@@ -376,6 +376,8 @@ export interface Env {
   SS_TELEGRAM_WEBHOOK_SECRET?: SecretsStoreSecret;
   TELEGRAM_CHAT_ID: string;
   TELEGRAM_APPROVAL_CHAT_ID?: string;
+  /** "true" queues non-failure GitHub notices in the inbox again. Unset/anything else = webhook log only. */
+  GITHUB_NOTICES_TO_INBOX?: string;
   PAPERCLIP_PUBLIC_URL: string;
   OPENCLAW_PUBLIC_URL: string;
   CROSSWALK_RELAY_URL: string;

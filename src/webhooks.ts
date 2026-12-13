@@ -632,6 +632,10 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   const dryRun =
     (request.headers.get("x-dry-run") || "").trim().toLowerCase() === "true" || body.dry_run === true;
   const classified = classifyWebhook(typedSource, request, body);
+  // GitHub notices (PR opened, issue opened, ...) are logged only unless GITHUB_NOTICES_TO_INBOX=true.
+  // Failures and security alerts (classified priority "high") keep the queue + Telegram path.
+  const githubLogOnly = typedSource === "github" && classified.accepted && !dryRun &&
+    classified.priority !== "high" && (env.GITHUB_NOTICES_TO_INBOX || "").trim().toLowerCase() !== "true";
   const githubId = typedSource === "github" && classified.accepted && !dryRun
     ? githubWorkflowCompletionId(request, body) : null;
   const rawDeliveryId =
@@ -649,7 +653,7 @@ export async function handleWebhook(request: Request, env: Env, source: string):
 
   const safeTitle = redactSecrets(classified.title).slice(0, 200);
   const safeSummary = redactSecrets(classified.summary).slice(0, 2000);
-  const reason = !classified.accepted ? "filtered_noise" : dryRun ? "dry_run" : "queued";
+  const reason = !classified.accepted ? "filtered_noise" : dryRun ? "dry_run" : githubLogOnly ? "logged_only" : "queued";
   const receivedAt = new Date().toISOString();
 
   let triage: { urgency: IntakeMessage["priority"]; summary: string; model: string } | null = null;
@@ -660,7 +664,7 @@ export async function handleWebhook(request: Request, env: Env, source: string):
       return null;
     }
   }
-  if (classified.accepted && !githubId) {
+  if (classified.accepted && !githubId && !githubLogOnly) {
     triage = await tryTriage({ source: typedSource, title: safeTitle, text: safeSummary });
   }
 
@@ -698,6 +702,10 @@ export async function handleWebhook(request: Request, env: Env, source: string):
 
   if (dryRun) {
     return jsonResponse({ ok: true, accepted: true, dryRun: true, queued: false, eventId, triage }, 202);
+  }
+
+  if (githubLogOnly) {
+    return jsonResponse({ ok: true, accepted: true, queued: false, logOnly: true, eventId });
   }
 
   const initialItem: IntakeMessage = {

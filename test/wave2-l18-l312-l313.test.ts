@@ -372,9 +372,59 @@ describe("Wave 2 L3-12: Truthful monitors (200 only, 405=down, tunnel=unknown, d
   });
 });
 
+describe("JOSA-500: GitHub notices are logged only (GITHUB_NOTICES_TO_INBOX)", () => {
+  const prBody = JSON.stringify({
+    action: "opened",
+    repository: { full_name: "BigSimmo/cloudflare-edge-hub" },
+    pull_request: { title: "notice", html_url: "https://github.com/BigSimmo/cloudflare-edge-hub/pull/9" },
+  });
+  const checkFailBody = JSON.stringify({
+    action: "completed",
+    repository: { full_name: "BigSimmo/cloudflare-edge-hub" },
+    check_run: { name: "ci", conclusion: "failure", html_url: "https://github.com/x/y/runs/1" },
+  });
+  const mk = (event: string, payload: string, delivery: string) =>
+    new Request("https://edge.joshsimpson.me/webhooks/github", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": event,
+        "x-github-delivery": delivery,
+        "x-hub-signature-256": "sha256=" + createHmac("sha256", "wave2-webhook-secret").update(payload).digest("hex"),
+      },
+      body: payload,
+    });
+
+  it("does not queue a non-failure notice by default", async () => {
+    const { env, queued } = createWave2Env();
+    const res = await handleWebhook(mk("pull_request", prBody, "josa500-a"), env, "github");
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as { queued?: boolean; logOnly?: boolean };
+    assert.equal(json.queued, false);
+    assert.equal(json.logOnly, true);
+    assert.equal(queued.length, 0);
+  });
+
+  it("queues the notice again when GITHUB_NOTICES_TO_INBOX=true", async () => {
+    const { env, queued } = createWave2Env();
+    (env as unknown as Record<string, string>).GITHUB_NOTICES_TO_INBOX = "true";
+    const res = await handleWebhook(mk("pull_request", prBody, "josa500-b"), env, "github");
+    assert.equal(res.status, 202);
+    assert.equal(queued.length, 1);
+  });
+
+  it("still queues a check_run failure with the flag unset", async () => {
+    const { env, queued } = createWave2Env();
+    const res = await handleWebhook(mk("check_run", checkFailBody, "josa500-c"), env, "github");
+    assert.equal(res.status, 202);
+    assert.equal(queued.length, 1);
+  });
+});
+
 describe("Wave 2 L3-13: Webhook idempotency, effect-status read, and auto-redelivery helper", () => {
   it("deduplicates replayed x-github-delivery webhooks and exposes edge_webhook_effect_status", async () => {
     const { env, queued } = createWave2Env();
+    (env as unknown as Record<string, string>).GITHUB_NOTICES_TO_INBOX = "true";
     const payload = JSON.stringify({
       action: "opened",
       repository: { full_name: "BigSimmo/cloudflare-edge-hub" },
