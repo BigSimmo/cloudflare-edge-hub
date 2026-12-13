@@ -415,10 +415,10 @@ const STORE_SEND_SINGLE_PATTERNS: ReadonlyArray<{
 function umrnNearWideName(text: string): boolean {
   const ga = new RegExp(ANY_UMRN_FOR_PROXIMITY_RE.source, ANY_UMRN_FOR_PROXIMITY_RE.flags);
   const umrns: Array<[number, number]> = [];
-  // Upper-case start only: real UMRNs and labels are written in capitals, while lower-case hex such as a short git
-  // commit id ("e1234567") is not a UMRN and must not meet the broad name patterns in notices.
+  // A bare letter+7-digit id counts only with an upper-case start (real UMRNs are in capitals; lower-case hex such as
+  // a short git commit id "e1234567" is not a UMRN). A labelled UMRN/MRN/URN counts in any case ("mrn 1234567").
   for (const m of text.matchAll(ga)) {
-    if (m.index !== undefined && /[A-Z]/.test(m[0][0])) umrns.push([m.index, m.index + m[0].length]);
+    if (m.index !== undefined && (/[A-Z]/.test(m[0][0]) || /^(?:u?mrn|urn)/i.test(m[0]))) umrns.push([m.index, m.index + m[0].length]);
   }
   if (umrns.length === 0) return false;
   const names = readWideNameSpans(text);

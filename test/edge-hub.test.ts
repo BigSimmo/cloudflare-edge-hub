@@ -2178,6 +2178,8 @@ describe("Phase A4: S1a-calibrated store_send patient filter & MCP result filter
       "Voluntary referral Jane Citizen-Smith E1234567",
       "Re: Referral for Jane Citizen J1234567",
       "Re: jane citizen A1234567",
+      "Jane Citizen mrn 1234567",
+      "Jane Citizen umrn: 1234567",
     ]) {
       const res = checkStoreSendPatientData(t);
       assert.ok(res.reasons.includes("read_umrn_and_name"), `${t}: got [${res.reasons.join(", ")}]`);
