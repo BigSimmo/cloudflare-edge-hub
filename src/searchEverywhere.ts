@@ -470,6 +470,13 @@ function mailboxOf(o: Record<string, unknown>): string {
  * - paperclip: Paperclip issues list on the same host and API key used for issue delivery (GET only).
  * - clinical_rag: the bound public RAG library (`PUBLIC_RAG_SEARCH.search`), i.e. the public tier only.
  */
+/** Sources with no cloud route of their own, asked through the PC search door (never the cloud-excluded ones). */
+export const PC_DOOR_SOURCES = ["notion", "drive", "onedrive_personal", "zotero", "notes", "crosswalk", "mail_archive"] as const satisfies readonly SearchSourceName[];
+/** The PC answers slower than a cloud API (Outlook, several upstreams); 8 s cut most of them off. */
+export const PC_BRIDGE_TIMEOUT_MS = 20000;
+/** Paperclip's issue search on its 4 GB server often takes longer than 8 s. */
+export const PAPERCLIP_TIMEOUT_MS = 20000;
+
 export function buildCloudSearchAdapters(env: Env): {
   adapters: Partial<Record<SearchSourceName, SearchAdapter>>;
   unavailable: Partial<Record<SearchSourceName, string>>;
@@ -485,45 +492,81 @@ export function buildCloudSearchAdapters(env: Env): {
     mail_archive: "the cloud gateway has no archive-index route; mail is searched live via mail_personal and mail_wa_health",
   };
 
+  // Requests to the PC bridge (mail-mcp host): same route family, bearer token and Access service token as
+  // `mail_outlook_search`. No new host or exposure.
+  const bridgePost = async (path: string, body: unknown): Promise<unknown> => {
+    const auth = await resolveAccessAndBridgeAuth(env);
+    if (!auth.mailMcpToken) throw new Error("MAIL_MCP_TOKEN not configured");
+    const baseUrl = (env.MAIL_MCP_URL || "").replace(/\/+$/, "");
+    if (!baseUrl) throw new Error("MAIL_MCP_URL not configured");
+    const headers: Record<string, string> = {
+      "content-type": "application/json; charset=utf-8",
+      authorization: `Bearer ${auth.mailMcpToken}`,
+    };
+    if (auth.accessClientId) headers["CF-Access-Client-Id"] = auth.accessClientId;
+    if (auth.accessClientSecret) headers["CF-Access-Client-Secret"] = auth.accessClientSecret;
+    const resp = await fetch(`${baseUrl}${path}`, {
+      method: "POST",
+      redirect: "manual",
+      headers,
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) throw new Error(`pc bridge HTTP ${resp.status}`);
+    return resp.json();
+  };
+
   // Mail: one shared request per search call.
   let mailCall: Promise<Array<Record<string, unknown>>> | null = null;
   const searchMail = (args: SearchAdapterArgs) => {
     if (!mailCall) {
-      mailCall = (async () => {
-        const auth = await resolveAccessAndBridgeAuth(env);
-        if (!auth.mailMcpToken) throw new Error("MAIL_MCP_TOKEN not configured");
-        const baseUrl = (env.MAIL_MCP_URL || "").replace(/\/+$/, "");
-        if (!baseUrl) throw new Error("MAIL_MCP_URL not configured");
-        const headers: Record<string, string> = {
-          "content-type": "application/json; charset=utf-8",
-          authorization: `Bearer ${auth.mailMcpToken}`,
-        };
-        if (auth.accessClientId) headers["CF-Access-Client-Id"] = auth.accessClientId;
-        if (auth.accessClientSecret) headers["CF-Access-Client-Secret"] = auth.accessClientSecret;
-        const resp = await fetch(`${baseUrl}/api/mail/search`, {
-          method: "POST",
-          redirect: "manual",
-          headers,
-          body: JSON.stringify({ query: args.query, limit: Math.min(args.limit, 25) }),
-        });
-        if (!resp.ok) throw new Error(`mail-mcp HTTP ${resp.status}`);
-        return extractRecords(await resp.json());
-      })();
+      mailCall = bridgePost("/api/mail/search", { query: args.query, limit: Math.min(args.limit, 25) }).then(
+        extractRecords,
+      );
     }
     return mailCall;
   };
   if (env.MAIL_MCP_URL) {
-    adapters.mail_personal = async (args) =>
-      (await searchMail(args)).filter((o) => !WA_HEALTH_MAILBOX_RE.test(mailboxOf(o))).map(genericRecord);
-    adapters.mail_wa_health = async (args) =>
-      (await searchMail(args)).filter((o) => WA_HEALTH_MAILBOX_RE.test(mailboxOf(o))).map(genericRecord);
+    adapters.mail_personal = Object.assign(
+      async (args: SearchAdapterArgs) =>
+        (await searchMail(args)).filter((o) => !WA_HEALTH_MAILBOX_RE.test(mailboxOf(o))).map(genericRecord),
+      { timeoutMs: PC_BRIDGE_TIMEOUT_MS },
+    );
+    adapters.mail_wa_health = Object.assign(
+      async (args: SearchAdapterArgs) =>
+        (await searchMail(args)).filter((o) => WA_HEALTH_MAILBOX_RE.test(mailboxOf(o))).map(genericRecord),
+      { timeoutMs: PC_BRIDGE_TIMEOUT_MS },
+    );
+
+    // PC door (Josh, 13 Dec 2026: "diagnose and fix all failures"): sources the cloud has no route to of its own are
+    // asked through the PC's search door in one request. The PC runs them as the cloud door (its own cloud exclusions
+    // and patient drop), and every result still passes this door's filters below. Works while the PC is awake.
+    let pcCall: Promise<Array<Record<string, unknown>>> | null = null;
+    const searchPc = (args: SearchAdapterArgs) => {
+      if (!pcCall) {
+        pcCall = bridgePost("/api/search-everywhere", {
+          query: args.query,
+          limit: Math.min(args.limit, 50),
+          since: args.since ?? undefined,
+          sources: [...PC_DOOR_SOURCES],
+        }).then(extractRecords);
+      }
+      return pcCall;
+    };
+    for (const source of PC_DOOR_SOURCES) {
+      adapters[source] = Object.assign(
+        async (args: SearchAdapterArgs) =>
+          (await searchPc(args)).filter((o) => o.source === source).map(genericRecord),
+        { timeoutMs: PC_BRIDGE_TIMEOUT_MS },
+      );
+      delete unavailable[source];
+    }
   } else {
     unavailable.mail_personal = "MAIL_MCP_URL not configured";
     unavailable.mail_wa_health = "MAIL_MCP_URL not configured";
   }
 
   if (env.PAPERCLIP_PUBLIC_URL && env.PAPERCLIP_COMPANY_ID) {
-    adapters.paperclip = async ({ query, limit }) => {
+    adapters.paperclip = Object.assign(async ({ query, limit }: SearchAdapterArgs) => {
       const apiKey = await resolveSecret(env.PAPERCLIP_API_KEY, env.SS_PAPERCLIP_API_KEY);
       if (!apiKey) throw new Error("Paperclip credentials not configured");
       const baseUrl = env.PAPERCLIP_PUBLIC_URL.replace(/\/+$/, "");
@@ -538,7 +581,7 @@ export function buildCloudSearchAdapters(env: Env): {
       return extractRecords(await resp.json())
         .slice(0, limit)
         .map(genericRecord);
-    };
+    }, { timeoutMs: PAPERCLIP_TIMEOUT_MS });
   } else {
     unavailable.paperclip = "Paperclip URL or company not configured";
   }
