@@ -1,3 +1,4 @@
+import { readWideNameSpans, WIDE_NAME_PROXIMITY_CHARS } from "./patientNames";
 import type {
   ApprovalGatedAction,
   Env,
@@ -411,6 +412,25 @@ const STORE_SEND_SINGLE_PATTERNS: ReadonlyArray<{
   },
 ];
 
+function umrnNearWideName(text: string): boolean {
+  const ga = new RegExp(ANY_UMRN_FOR_PROXIMITY_RE.source, ANY_UMRN_FOR_PROXIMITY_RE.flags);
+  const umrns: Array<[number, number]> = [];
+  // A bare letter+7-digit id counts only with an upper-case start (real UMRNs are in capitals; lower-case hex such as
+  // a short git commit id "e1234567" is not a UMRN). A labelled UMRN/MRN/URN counts in any case ("mrn 1234567").
+  for (const m of text.matchAll(ga)) {
+    if (m.index !== undefined && (/[A-Z]/.test(m[0][0]) || /^(?:u?mrn|urn)/i.test(m[0]))) umrns.push([m.index, m.index + m[0].length]);
+  }
+  if (umrns.length === 0) return false;
+  const names = readWideNameSpans(text);
+  for (const [aStart, aEnd] of umrns) {
+    for (const [bStart, bEnd] of names) {
+      const dist = aEnd <= bStart ? bStart - aEnd : bEnd <= aStart ? aStart - bEnd : 0;
+      if (dist <= WIDE_NAME_PROXIMITY_CHARS) return true;
+    }
+  }
+  return false;
+}
+
 function hasProximityMatch(text: string, reA: RegExp, reB: RegExp, maxDistance = S1A_PROXIMITY_CHARS): boolean {
   const spansA: Array<[number, number]> = [];
   const spansB: Array<[number, number]> = [];
@@ -444,6 +464,10 @@ export function checkStoreSendPatientData(text: string): PatientFilterResult {
   }
 
   const variants = input.includes("_") ? [input, input.replace(/_+/g, " ")] : [input];
+  // Zero-width characters can stand in for a space ("Jane\u200bCitizen"), as in the ai-rules Paperclip views.
+  if (/[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/.test(input)) {
+    variants.push(input.replace(/[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, " "));
+  }
   const reasons: string[] = [];
   const addReason = (id: string) => {
     if (!reasons.includes(id)) reasons.push(id);
@@ -456,6 +480,13 @@ export function checkStoreSendPatientData(text: string): PatientFilterResult {
       hasProximityMatch(candidate, WEBPAS_UMRN_RE, PATIENT_NAME_RE, S1A_PROXIMITY_CHARS) ||
       hasProximityMatch(candidate, LABELLED_UMRN_MRN_RE, PATIENT_NAME_RE, S1A_PROXIMITY_CHARS)
     ) {
+      addReason("read_umrn_and_name");
+    }
+
+    // 1a. Owner rule (10 Dec 2026): a UMRN/MRN next to a likely patient name is masked, labelled or not. The
+    // labelled-name pattern above misses a plain "Jane Citizen A1234567" mail subject, so the ai-rules read tier's
+    // broad name detection is used too (200-char window). A bare UMRN with no likely name nearby still passes.
+    if (!reasons.includes("read_umrn_and_name") && umrnNearWideName(candidate)) {
       addReason("read_umrn_and_name");
     }
 
