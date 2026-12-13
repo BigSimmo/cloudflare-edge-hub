@@ -386,9 +386,23 @@ describe("search_everywhere: MCP wiring and client allow-list", () => {
     const { env } = createEnv();
     const fetched: string[] = [];
     const realFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const pcBodies: Array<{ sources: string[] }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input instanceof Request ? input.url : input);
       fetched.push(url);
+      if (url.endsWith("/api/search-everywhere")) {
+        pcBodies.push(JSON.parse(String(init?.body)));
+        return new Response(
+          JSON.stringify({
+            results: [
+              { source: "zotero", title: "Roster fatigue study", snippet: "shift work" },
+              { source: "notion", title: "Ward list", snippet: "UMRN A7654322 Patient: John Sample" },
+              { source: "supermemory", title: "should never be used", snippet: "x" },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
       if (url.endsWith("/api/mail/search")) {
         return new Response(
           JSON.stringify({
@@ -409,7 +423,7 @@ describe("search_everywhere: MCP wiring and client allow-list", () => {
     try {
       const res = await call(env, "openclaw", "tools/call", {
         name: "search_everywhere",
-        arguments: { query: "roster", sources: ["mail_personal", "mail_wa_health", "paperclip", "onedrive_doh", "supermemory", "zotero"] },
+        arguments: { query: "roster", sources: ["mail_personal", "mail_wa_health", "paperclip", "onedrive_doh", "supermemory", "zotero", "notion"] },
       });
       const out = JSON.parse(res.result.content[0].text);
       assert.equal(out.sources.mail_personal.count, 1);
@@ -417,9 +431,15 @@ describe("search_everywhere: MCP wiring and client allow-list", () => {
       assert.equal(out.sources.paperclip.count, 1);
       assert.equal(out.sources.onedrive_doh.status, "excluded");
       assert.equal(out.sources.supermemory.status, "excluded");
-      assert.equal(out.sources.zotero.status, "unavailable");
-      assert.equal(out.dropped.patient, 1);
+      // Zotero and Notion have no cloud route of their own: they are asked through the PC door, once per call.
+      assert.equal(out.sources.zotero.count, 1);
+      assert.equal(out.sources.notion.status, "ok");
+      assert.equal(pcBodies.length, 1, "PC door is asked once per call");
+      assert.ok(pcBodies[0].sources.every((s) => s !== "onedrive_doh" && s !== "supermemory"));
+      assert.equal(out.dropped.patient, 2);
       assert.ok(!res.result.content[0].text.includes("Mary Sample"));
+      assert.ok(!res.result.content[0].text.includes("John Sample"));
+      assert.ok(!res.result.content[0].text.includes("should never be used"));
       assert.equal(fetched.filter((u) => u.endsWith("/api/mail/search")).length, 1, "mail is fetched once per call");
       assert.ok(fetched.every((u) => !/onedrive|supermemory/i.test(u)));
       assert.ok(out.results.find((r: { id?: string }) => r.id === "JOS-1"));
