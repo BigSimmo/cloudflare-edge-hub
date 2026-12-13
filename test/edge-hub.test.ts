@@ -2172,6 +2172,23 @@ describe("Phase A4: S1a-calibrated store_send patient filter & MCP result filter
     assert.equal(bare.blocked, true);
   });
 
+  it("blocks an unlabelled name next to a UMRN (owner rule 10 Dec 2026), but not a bare UMRN", () => {
+    for (const t of [
+      "Jane Citizen A1234567 referral for involuntary bed.",
+      "Voluntary referral Jane Citizen-Smith E1234567",
+      "Re: Referral for Jane Citizen J1234567",
+      "Re: jane citizen A1234567",
+    ]) {
+      const res = checkStoreSendPatientData(t);
+      assert.ok(res.reasons.includes("read_umrn_and_name"), `${t}: got [${res.reasons.join(", ")}]`);
+    }
+    for (const t of ["Voluntary Referral - C1234567", "Weekend Shift A1234567", "RPH MH Bed Flow Report 13.12.26 AM", "Claude Code pushed e1234567 to main"]) {
+      assert.equal(checkStoreSendPatientData(t).blocked, false, t);
+    }
+    const uuid = checkStoreSendPatientData("Jane Citizen task d5872133-18e1-40d4-8f1f-0cc9a6d479d2 needs closing");
+    assert.equal(uuid.reasons.includes("read_umrn_and_name"), false, `got [${uuid.reasons.join(", ")}]`);
+  });
+
   it("exempts only an A-F (hex) first letter; G-Z plus 7 digits blocks even with a UUID-shaped tail", () => {
     for (const lead of ["a1234567", "F7654321", "d5872133"]) {
       const res = checkStoreSendPatientData(`Patient: Jane Citizen task ${lead}-18ea-b0da-bf1e-ecc9a6d479d2 needs closing`);

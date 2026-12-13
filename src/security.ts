@@ -1,3 +1,4 @@
+import { readWideNameSpans, WIDE_NAME_PROXIMITY_CHARS } from "./patientNames";
 import type {
   ApprovalGatedAction,
   Env,
@@ -411,6 +412,25 @@ const STORE_SEND_SINGLE_PATTERNS: ReadonlyArray<{
   },
 ];
 
+function umrnNearWideName(text: string): boolean {
+  const ga = new RegExp(ANY_UMRN_FOR_PROXIMITY_RE.source, ANY_UMRN_FOR_PROXIMITY_RE.flags);
+  const umrns: Array<[number, number]> = [];
+  // Upper-case start only: real UMRNs and labels are written in capitals, while lower-case hex such as a short git
+  // commit id ("e1234567") is not a UMRN and must not meet the broad name patterns in notices.
+  for (const m of text.matchAll(ga)) {
+    if (m.index !== undefined && /[A-Z]/.test(m[0][0])) umrns.push([m.index, m.index + m[0].length]);
+  }
+  if (umrns.length === 0) return false;
+  const names = readWideNameSpans(text);
+  for (const [aStart, aEnd] of umrns) {
+    for (const [bStart, bEnd] of names) {
+      const dist = aEnd <= bStart ? bStart - aEnd : bEnd <= aStart ? aStart - bEnd : 0;
+      if (dist <= WIDE_NAME_PROXIMITY_CHARS) return true;
+    }
+  }
+  return false;
+}
+
 function hasProximityMatch(text: string, reA: RegExp, reB: RegExp, maxDistance = S1A_PROXIMITY_CHARS): boolean {
   const spansA: Array<[number, number]> = [];
   const spansB: Array<[number, number]> = [];
@@ -456,6 +476,13 @@ export function checkStoreSendPatientData(text: string): PatientFilterResult {
       hasProximityMatch(candidate, WEBPAS_UMRN_RE, PATIENT_NAME_RE, S1A_PROXIMITY_CHARS) ||
       hasProximityMatch(candidate, LABELLED_UMRN_MRN_RE, PATIENT_NAME_RE, S1A_PROXIMITY_CHARS)
     ) {
+      addReason("read_umrn_and_name");
+    }
+
+    // 1a. Owner rule (10 Dec 2026): a UMRN/MRN next to a likely patient name is masked, labelled or not. The
+    // labelled-name pattern above misses a plain "Jane Citizen A1234567" mail subject, so the ai-rules read tier's
+    // broad name detection is used too (200-char window). A bare UMRN with no likely name nearby still passes.
+    if (!reasons.includes("read_umrn_and_name") && umrnNearWideName(candidate)) {
       addReason("read_umrn_and_name");
     }
 
