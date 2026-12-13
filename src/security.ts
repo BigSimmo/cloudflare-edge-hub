@@ -464,6 +464,10 @@ export function checkStoreSendPatientData(text: string): PatientFilterResult {
   }
 
   const variants = input.includes("_") ? [input, input.replace(/_+/g, " ")] : [input];
+  // Zero-width characters can stand in for a space ("Jane\u200bCitizen"), as in the ai-rules Paperclip views.
+  if (/[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/.test(input)) {
+    variants.push(input.replace(/[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, " "));
+  }
   const reasons: string[] = [];
   const addReason = (id: string) => {
     if (!reasons.includes(id)) reasons.push(id);
