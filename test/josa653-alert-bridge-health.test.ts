@@ -143,7 +143,7 @@ function paperclipStub(calls: Call[], agents: unknown[] = [], opts: { loseFirstC
 const REPO = { full_name: "BigSimmo/repo-a" };
 const wf = (conclusion: string, branch = "main", extra: Record<string, unknown> = {}) => ({
   action: "completed", repository: REPO,
-  workflow_run: { id: 77, name: "CI", status: "completed", conclusion, head_branch: branch, ...extra },
+  workflow_run: { id: 77, workflow_id: 5, name: "CI", status: "completed", conclusion, head_branch: branch, ...extra },
 });
 
 describe("JOSA-653 structured alert events", () => {
@@ -151,7 +151,7 @@ describe("JOSA-653 structured alert events", () => {
     const env = {} as Env;
     const fail = buildGithubAlertEvent(env, "workflow_run", wf("failure"), "gh:1")!;
     assert.equal(fail.op, "open");
-    assert.equal(fail.sourceKey, "ci:bigsimmo/repo-a:workflow_run:ci:main");
+    assert.equal(fail.sourceKey, "ci:bigsimmo/repo-a:workflow_run:wf5:main");
     const ok = buildGithubAlertEvent(env, "workflow_run", wf("success"), "gh:2")!;
     assert.equal(ok.op, "resolve");
     assert.equal(ok.sourceKey, fail.sourceKey);
@@ -182,8 +182,9 @@ describe("JOSA-653 structured alert events", () => {
 });
 
 async function seedFail(f: ReturnType<typeof createRealStateFixture>, id: string, repo = "BigSimmo/repo-a", workflow = "CI") {
-  await f.state.enqueueItem({ id, source: "github", title: `[github] workflow_run.failure on ${repo}`, body: `${workflow} | repo=${repo} | https://github.com/${repo}/actions/runs/1`, target: "inbox" });
-  f.db.prepare("INSERT INTO webhook_events (id, received_at, source, event_type, accepted, reason, summary) VALUES (?, ?, 'github', 'workflow_run.failure', 1, 'queued', 'x')").run(id, new Date().toISOString());
+  await f.state.enqueueItem({ id, source: "github", title: `[github] workflow_run.failure on ${repo}`, body: "inbox text is never trusted", target: "inbox" });
+  f.db.prepare("INSERT INTO webhook_events (id, received_at, source, event_type, accepted, reason, summary) VALUES (?, ?, 'github', 'workflow_run.failure', 1, 'queued', ?)")
+    .run(id, new Date().toISOString(), `${workflow} | repo=${repo} | https://github.com/${repo}/actions/runs/1`);
 }
 
 describe("JOSA-653 bridge", () => {
@@ -345,5 +346,125 @@ describe("JOSA-653 health", () => {
     assert.equal(r.agents.ok, false);
     assert.match(String(r.agents.error), /^[a-z_0-9]+$/);
     assert.ok(!JSON.stringify(r).includes("hunter2"));
+  });
+});
+
+describe("JOSA-653 review round 2", () => {
+  const env0 = {} as Env;
+
+  it("a concurrent run acting on a stale pending snapshot cannot replay a completed incident", async () => {
+    const f = createRealStateFixture();
+    const calls: Call[] = [];
+    (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+    (f.env as any).PAPERCLIP_SERVICE = paperclipStub(calls, []);
+    await f.state.recordAlertEvent(buildGithubAlertEvent(env0, "workflow_run", wf("failure"), "gh:1")!);
+    await f.state.recordAlertEvent(buildGithubAlertEvent(env0, "workflow_run", wf("success"), "gh:2")!);
+    const stale = await f.state.listPendingSourceHeads(10); // snapshot taken before another run finishes both
+    await bridgeInboxAlerts(f.env);
+    await bridgeInboxAlerts(f.env);
+    // the stale runner now re-reads under the lease: nothing is pending, so nothing is replayed
+    assert.equal(stale.length, 1);
+    assert.equal(await f.state.earliestPendingAlertEvent(stale[0].sourceKey), null);
+    assert.equal(calls.filter((c) => c.method === "POST" && c.path.endsWith("/issues")).length, 1);
+    assert.equal(calls.filter((c) => c.method === "PATCH").length, 1);
+  });
+
+  it("a blocked source cannot starve a healthy one behind it", async () => {
+    const f = createRealStateFixture();
+    const calls: Call[] = [];
+    (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+    const ok = paperclipStub(calls, []);
+    (f.env as any).PAPERCLIP_SERVICE = {
+      fetch: async (url: string, init: RequestInit = {}) => (/blocked/.test(String(init.body ?? "")) ? new Response("x", { status: 500 }) : (ok as any).fetch(url, init)),
+    } as unknown as Fetcher;
+    for (let i = 0; i < 500; i++) await f.state.recordAlertEvent({ eventId: `b${i}`, sourceKey: `mon:blocked`, op: "open", kind: "monitor_down", title: "blocked", detail: "blocked", priority: "high" });
+    await f.state.recordAlertEvent({ eventId: "h1", sourceKey: "mon:healthy", op: "open", kind: "monitor_down", title: "Healthy source", detail: "d", priority: "high" });
+    await bridgeInboxAlerts(f.env, { limit: 100 });
+    assert.ok(calls.some((c) => c.method === "POST" && c.body?.title === "Healthy source"));
+  });
+
+  it("an unmatched recovery does not ack the inbox row", async () => {
+    const f = createRealStateFixture();
+    await f.state.enqueueItem({ id: "u1", source: "github", title: "t", body: "b", target: "inbox" });
+    await f.state.recordAlertEvent({ eventId: "u-open", sourceKey: "ci:x", op: "open", kind: "ci_failure", title: "t", detail: "d", priority: "high", inboxItemId: "u1" });
+    await f.state.finishAlertEvent("u-open", "unmatched");
+    assert.equal(f.getRow("u1")?.status, "queued");
+    await f.state.finishAlertEvent("u-open", "done"); // already finished: no change
+    assert.equal(f.getRow("u1")?.status, "queued");
+  });
+
+  it("a monitor transition and its event commit together; a failing event write rolls the state back", async () => {
+    const f = createRealStateFixture();
+    const probe = (ok: boolean) => ({ target: "paperclip-hub", url: "https://x", ok, status: ok ? "ok" : "down", code: ok ? 200 : 0, latencyMs: 1 }) as any;
+    await f.state.updateMonitorResult(probe(false));
+    const down = await f.state.updateMonitorResult(probe(false));
+    assert.equal(down.transition, "down_alert");
+    assert.equal((await f.state.listPendingSourceHeads(10)).length, 1);
+    f.db.exec("CREATE TRIGGER boom BEFORE INSERT ON alert_events BEGIN SELECT RAISE(ABORT, 'boom'); END");
+    await assert.rejects(f.state.updateMonitorResult(probe(true)));
+    f.db.exec("DROP TRIGGER boom");
+    const up = await f.state.updateMonitorResult(probe(true));
+    assert.equal(up.transition, "recovered_alert"); // not lost: the failed attempt left state unchanged
+  });
+
+  it("legacy failures import from webhook-owned data, and a main success resolves them", async () => {
+    const f = createRealStateFixture();
+    const calls: Call[] = [];
+    (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+    (f.env as any).PAPERCLIP_SERVICE = paperclipStub(calls, []);
+    await seedFail(f, "l1");
+    await f.state.enqueueItem({ id: "forgedhook", source: "client", title: "[github] workflow_run.failure on BigSimmo/evil-ish", body: "patient MRN 1234567", target: "inbox" });
+    const r = await bridgeInboxAlerts(f.env);
+    assert.equal(r.created, 1);
+    const create = calls.find((c) => c.method === "POST" && c.path.endsWith("/issues"))!;
+    assert.ok(!/inbox text|MRN/.test(JSON.stringify(create.body)));
+    const { buildGithubAlertEvents } = await import("../src/alertEvents.ts");
+    for (const ev of buildGithubAlertEvents(env0, "workflow_run", wf("success", "master"), "gh:ok")) await f.state.recordAlertEvent(ev);
+    const r2 = await bridgeInboxAlerts(f.env);
+    assert.equal(r2.closed, 1);
+  });
+
+  it("two workflows with the same display name keep separate incidents", () => {
+    const a = buildGithubAlertEvent(env0, "workflow_run", wf("failure", "main", { workflow_id: 1 }), "gh:a")!;
+    const b = buildGithubAlertEvent(env0, "workflow_run", wf("failure", "main", { workflow_id: 2 }), "gh:b")!;
+    assert.notEqual(a.sourceKey, b.sourceKey);
+  });
+
+  it("an agent with an unknown status keeps its error timer and does not resolve an open incident", async () => {
+    const f = createRealStateFixture();
+    (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+    let agents: unknown[] = [{ id: "2", name: "claude-local", status: "error" }];
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json(agents) } as unknown as Fetcher;
+    const t0 = Date.now();
+    await collectHealth(f.env, { nowMs: t0, persist: true });
+    const open = await collectHealth(f.env, { nowMs: t0 + 31 * 60000, persist: true });
+    assert.deepEqual((await evaluateHealthAlerts(f.env, open, t0 + 31 * 60000)).raised, ["health:agent:claude-local"]);
+    agents = [{ id: "2", name: "claude-local" }]; // status missing
+    const unk = await collectHealth(f.env, { nowMs: t0 + 40 * 60000, persist: true });
+    assert.deepEqual((await evaluateHealthAlerts(f.env, unk, t0 + 40 * 60000)).resolved, []);
+    agents = [{ id: "2", name: "claude-local", status: "error" }];
+    const again = await collectHealth(f.env, { nowMs: t0 + 45 * 60000, persist: true });
+    assert.ok((again.agents.items[0].errorForMs ?? 0) >= 45 * 60000); // timer survived
+  });
+
+  it("a rejected health dependency maps to a fixed code, not exception text", async () => {
+    const f = createRealStateFixture();
+    (f.env as any).PAPERCLIP_SERVICE = paperclipStub([], []);
+    (f.state as any).getSummary = async () => { throw new Error("secret password=hunter2"); };
+    const r = await collectHealth(f.env);
+    assert.equal(r.ok, false);
+    assert.ok(!JSON.stringify(r).includes("hunter2"));
+    assert.ok(r.problems.some((p) => p.includes("health_state_unavailable")));
+  });
+
+  it("the TTL drain expires nothing when the legacy import cannot finish", async () => {
+    const f = createRealStateFixture();
+    const old = new Date(Date.now() - 72 * 3600 * 1000).toISOString();
+    await seedFail(f, "old-fail");
+    f.setCreatedAt("old-fail", old);
+    (f.state as any).listLegacyGithubInboxItems = async () => { throw new Error("boom"); };
+    const res = await drainExpiredInboxItems(f.env, 48, {});
+    assert.equal(res.drained, 0);
+    assert.equal(f.getRow("old-fail")?.status, "queued");
   });
 });

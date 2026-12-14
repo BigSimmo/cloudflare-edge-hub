@@ -1,4 +1,5 @@
-import { buildGithubAlertEvent } from "./alertEvents";
+import { buildGithubAlertEvents } from "./alertEvents";
+import { importLegacyAlertItems } from "./alertBridge";
 import type { Env, IntakeMessage, WebhookEventRecord } from "./types";
 import {
   PayloadTooLargeError,
@@ -651,8 +652,10 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   // repo/workflow/branch or alert-number keys. Built from validated fields only; never from free text.
   if (typedSource === "github" && !dryRun) {
     const ghName = (request.headers.get("x-github-event") || "").trim();
-    const alertEv = buildGithubAlertEvent(env, ghName, body, `gh:${eventId}`);
-    if (alertEv) {
+    const alertEvs = buildGithubAlertEvents(env, ghName, body, `gh:${eventId}`);
+    // A recovery must be able to match an older queued failure, so import those first.
+    if (alertEvs.some((e) => e.op === "resolve")) await importLegacyAlertItems(env).catch(() => 0);
+    for (const alertEv of alertEvs) {
       if (alertEv.op === "open" && classified.accepted) alertEv.inboxItemId = eventId;
       try {
         await state.recordAlertEvent(alertEv);

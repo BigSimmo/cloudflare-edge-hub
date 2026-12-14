@@ -85,6 +85,26 @@ function str(v: unknown): string {
   return typeof v === "string" ? v : "";
 }
 
+/** Source key shared by imported pre-structured CI notices (branch unconfirmed, display name only). */
+export function legacyCiSourceKey(repo: string, workflow: string): string {
+  return `ci-legacy:${repo}:${workflow}`.toLowerCase();
+}
+
+/**
+ * Events for a verified delivery. A main/master CI success also resolves a matching imported legacy notice
+ * (a no-op unless one is open).
+ */
+export function buildGithubAlertEvents(env: Env, ghEvent: string, body: Record<string, unknown>, eventId: string): AlertEventInput[] {
+  const ev = buildGithubAlertEvent(env, ghEvent, body, eventId);
+  if (!ev) return [];
+  if (ev.kind === "ci_failure" && ev.op === "resolve") {
+    const repo = validRepo(str(rec(body.repository)?.full_name), env);
+    const label = /^CI recovered on \S+: \S+ \/ (.+)$/.exec(ev.title)?.[1];
+    if (repo && label) return [ev, { ...ev, eventId: `${eventId}:legacy`, sourceKey: legacyCiSourceKey(repo, label) }];
+  }
+  return [ev];
+}
+
 /** Build a structured event from a signature-verified GitHub delivery. Returns null when it is not alert-relevant. */
 export function buildGithubAlertEvent(
   env: Env,
@@ -106,9 +126,15 @@ export function buildGithubAlertEvent(
     if (str(nested.status).toLowerCase() !== "completed") return null;
     const conclusion = str(nested.conclusion).toLowerCase();
     const workflow = safeLabel(event === "workflow_run" ? nested.name : event === "check_run" ? nested.name : rec(nested.app)?.name, "workflow");
+    // Stable identity: workflow_id for workflow runs; app id (+ check name) otherwise. Display names alone can collide.
+    const appId = posInt(rec(nested.app)?.id) ?? posInt(rec(suite?.app)?.id);
+    const stableId = event === "workflow_run"
+      ? (posInt(nested.workflow_id) ? `wf${posInt(nested.workflow_id)}` : null)
+      : appId ? `app${appId}${event === "check_run" ? `-${workflow}` : ""}` : null;
+    if (!stableId) return null;
     const runId = posInt(nested.id);
     const link = event === "workflow_run" && runId ? `https://github.com/${repo}/actions/runs/${runId}` : `https://github.com/${repo}/actions`;
-    const sourceKey = `ci:${repo}:${event}:${workflow}:${branch}`.toLowerCase();
+    const sourceKey = `ci:${repo}:${event}:${stableId}:${branch}`.toLowerCase();
     if (FAILURE_CONCLUSIONS.has(conclusion)) {
       return {
         eventId, sourceKey, op: "open", kind: "ci_failure", priority: "high",
@@ -173,32 +199,29 @@ export function buildMonitorAlertEvent(
 }
 
 /**
- * One-time import of webhook-origin inbox items queued before structured events existed. The item must have a
- * webhook_events row (written only after HMAC verification), so a client-supplied inbox id or title cannot qualify.
- * Only validated identifiers are carried over; the rest is a fixed template.
+ * One-time import of GitHub failures queued before structured events existed. Input is the webhook-OWNED record
+ * (webhook_events.event_type/summary, written only after HMAC verification), never the inbox row's title/body, so an
+ * API caller who can write inbox text cannot influence it. Branch is not recorded in those rows, so the event says
+ * so and uses a legacy source key that a main/master success for the same repo+workflow resolves.
  */
 export function buildLegacyGithubAlertEvent(
   env: Env,
-  item: { id: string; title: string; body: string },
+  item: { id: string; eventType: string; summary: string },
 ): AlertEventInput | null {
-  const m = /^\[github\]\s+(workflow_run|check_run|check_suite)\.(failure|timed_out|action_required)\s+on\s+(\S+)$/i.exec(item.title.trim());
+  const m = /^(workflow_run|check_run|check_suite)\.(failure|timed_out|action_required)$/i.exec(item.eventType.trim());
   if (!m) return null;
-  const repo = validRepo(m[3], env);
+  const repo = validRepo(/\brepo=([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/.exec(item.summary)?.[1], env);
   if (!repo) return null;
   const conclusion = m[2].toLowerCase();
-  const event = m[1].toLowerCase();
-  const branch = (/\bbranch=([^\s|]+)/.exec(item.body)?.[1] || "").toLowerCase();
-  if (branch && !MAIN_BRANCHES.has(branch)) return null;
-  const firstSeg = item.body.split(" | ")[0] || "";
-  const workflow = safeLabel(firstSeg.split("\n").pop() || "", "workflow");
-  const runUrl = new RegExp(`https://github\\.com/${repo.replace(/[.]/g, "\\.")}/actions/runs/(\\d{1,15})`, "i").exec(item.body);
+  const workflow = safeLabel((item.summary.split(" | ")[0] || "").replace(/^GitHub .*$/, ""), "workflow");
+  const runUrl = new RegExp(`https://github\\.com/${repo.replace(/[.]/g, "\\.")}/actions/runs/(\\d{1,15})`, "i").exec(item.summary);
   const link = runUrl ? `https://github.com/${repo}/actions/runs/${runUrl[1]}` : `https://github.com/${repo}/actions`;
   return {
     eventId: `legacy:${item.id}`.slice(0, 200),
-    sourceKey: `ci:${repo}:${event}:${workflow}:${branch || "main"}`.toLowerCase(),
+    sourceKey: legacyCiSourceKey(repo, workflow),
     op: "open", kind: "ci_failure", priority: "high",
-    title: `CI failing on ${branch || "main"}: ${repo} / ${workflow}`,
-    detail: [`Repo: ${repo}`, `Workflow: ${workflow}`, `Branch: ${branch || "main (inferred from older notice)"}`, `Conclusion: ${conclusion}`, `Link: ${link}`].join("\n"),
+    title: `CI failing (branch unconfirmed): ${repo} / ${workflow}`,
+    detail: [`Repo: ${repo}`, `Workflow: ${workflow}`, "Branch: not recorded in the older notice", `Conclusion: ${conclusion}`, `Link: ${link}`].join("\n"),
     inboxItemId: item.id,
   };
 }

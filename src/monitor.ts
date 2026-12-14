@@ -4,7 +4,6 @@ import { getHubState } from "./state";
 import { logMonitorHistory } from "./opsDb";
 import { readEstopState } from "./estop";
 import { bridgeInboxAlerts, importLegacyAlertItems, type BridgeRunResult } from "./alertBridge";
-import { buildMonitorAlertEvent } from "./alertEvents";
 import { collectHealth, evaluateHealthAlerts, type HealthAlertRun } from "./health";
 
 const PROBE_TIMEOUT_MS = 12000;
@@ -617,7 +616,13 @@ export async function drainExpiredInboxItems(
 ): Promise<{ checked: number; drained: number; protected: number; dryRun: boolean; cutoffIso: string }> {
   const state = getHubState(env);
   // Make sure queued webhook-verified failures are durable events (and so protected) before anything is drained.
-  await importLegacyAlertItems(env).catch(() => 0);
+  // If the import cannot complete, nothing is drained this run: eligible rows must not expire without a durable event.
+  let imported = true;
+  await importLegacyAlertItems(env).catch(() => { imported = false; });
+  if (!imported) {
+    const nowMs0 = options.nowMs ?? Date.now();
+    return { checked: 0, drained: 0, protected: 0, dryRun: options.dryRun === true, cutoffIso: new Date(nowMs0 - ttlHours * 3600 * 1000).toISOString() };
+  }
   if (typeof state.drainExpiredInboxItems === "function") {
     const res = await state.drainExpiredInboxItems({
       ttlHours,
@@ -661,13 +666,6 @@ export async function runMonitorCycle(
 
   for (const r of results) {
     const { row, transition } = await state.updateMonitorResult(r);
-    if (transition === "down_alert" || transition === "recovered_alert") {
-      // Structured, local, durable event for the Paperclip bridge (same source key for down and recovered).
-      const ev = buildMonitorAlertEvent(r.target, transition, row.consecutive_failures, String(Date.now()));
-      if (ev) await state.recordAlertEvent(ev, { suppressRepeatOpen: true }).catch((err) => {
-        console.log(`[alert-event] monitor record failed: ${err instanceof Error ? err.message : String(err)}`);
-      });
-    }
     if (options.notifyOnTransition !== false) {
       if (transition === "down_alert") {
         const msg = `RED: ${r.target} unreachable from Cloudflare Edge. Where: ${r.url} (code=${r.code}, err=${r.error || "timeout"}, failures=${row.consecutive_failures}).`;

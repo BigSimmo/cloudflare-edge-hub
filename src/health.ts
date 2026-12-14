@@ -15,6 +15,8 @@ export interface AgentHealth {
   name: string;
   status: string;
   error: boolean;
+  /** True only for a recognised healthy status. Unknown/unrecognised never clears a timer or resolves an incident. */
+  confirmedHealthy: boolean;
   lastHeartbeatAt: string | null;
   errorForMinutes: number | null;
   /** Raw (unrounded) time in error, used for the strict threshold comparison. */
@@ -27,7 +29,7 @@ export interface HealthReport {
   agents: { ok: boolean; error?: string; items: AgentHealth[]; inError: number };
   pc: { status: "unknown" | "ok" | "stale" | "down"; lastSeenAt: string | null; cpuPercent: number | null; reason?: string };
   backup: { ageHours: number | null; newestUploadedAt: string | null; problem: string | null; ok: boolean; stale: boolean };
-  inbox: { queued: number; overLimit: boolean };
+  inbox: { queued: number; overLimit: boolean; known: boolean };
   monitors: Array<{ target: string; status: string }>;
   problems: string[];
 }
@@ -39,6 +41,7 @@ function toIso(v: unknown): string | null {
 }
 
 const AGENT_STATUSES = new Set(["idle", "running", "active", "paused", "error", "terminated", "pending_approval", "unknown"]);
+const HEALTHY_STATUSES = new Set(["idle", "running", "active", "paused", "terminated", "pending_approval"]);
 
 function safeAgentName(raw: unknown, index: number): string {
   const s = typeof raw === "string" ? raw.trim() : "";
@@ -49,13 +52,14 @@ function safeAgentName(raw: unknown, index: number): string {
  * Remember when an agent first went into error. No TTL: the start survives until a confirmed non-error
  * status is observed, so an uninterrupted error can never reset its own timer.
  */
-async function trackErrorSince(env: Env, name: string, inError: boolean, nowMs: number, persist: boolean): Promise<number | null> {
+async function trackErrorSince(env: Env, name: string, inError: boolean, healthy: boolean, nowMs: number, persist: boolean): Promise<number | null> {
   if (!env.OAUTH_KV) return null;
   const key = `${ERROR_SINCE_KEY_PREFIX}${name.toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 60)}`;
   const raw = await env.OAUTH_KV.get(key);
   const since = raw ? Number(raw) : NaN;
   if (!inError) {
-    if (raw && persist) await env.OAUTH_KV.delete(key);
+    // Only a confirmed healthy status clears the timer; an unknown/missing status leaves it untouched.
+    if (healthy && raw && persist) await env.OAUTH_KV.delete(key);
     return null;
   }
   if (Number.isFinite(since)) return Math.max(0, nowMs - since);
@@ -69,11 +73,14 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   const persist = options.persist === true;
   const problems: string[] = [];
 
-  const [agentRes, summary, backup] = await Promise.all([
+  const [agentRes, summaryRes, backup] = await Promise.all([
     listPaperclipAgents(env),
-    getHubState(env).getSummary(),
+    getHubState(env).getSummary().then((v) => ({ ok: true as const, v }), () => ({ ok: false as const })),
     checkPaperclipBackupFreshness(env, { nowMs, notify: false }).catch(() => null),
   ]);
+  // Dependency failures surface as fixed codes only, never as exception text.
+  const summary = summaryRes.ok ? summaryRes.v : { monitors: [] as Array<{ target: string; last_ok: number; consecutive_failures: number; last_checked_at: string }>, inboxQueued: 0 };
+  if (!summaryRes.ok) problems.push("hub state unavailable (health_state_unavailable)");
 
   const items: AgentHealth[] = [];
   if (agentRes.ok) {
@@ -82,9 +89,15 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       const rawStatus = typeof a.status === "string" ? a.status.trim().toLowerCase() : "unknown";
       const status = AGENT_STATUSES.has(rawStatus) ? rawStatus : "unknown";
       const error = status === "error";
-      const errorForMs = await trackErrorSince(env, name, error, nowMs, persist);
+      const confirmedHealthy = HEALTHY_STATUSES.has(status);
+      let errorForMs: number | null = null;
+      try {
+        errorForMs = await trackErrorSince(env, name, error, confirmedHealthy, nowMs, persist);
+      } catch {
+        problems.push(`agent timer unavailable (health_timer_unavailable)`);
+      }
       items.push({
-        name, status, error, lastHeartbeatAt: toIso(a.lastHeartbeatAt),
+        name, status, error, confirmedHealthy, lastHeartbeatAt: toIso(a.lastHeartbeatAt),
         errorForMinutes: errorForMs === null ? null : Math.floor(errorForMs / 60000), errorForMs,
       });
     }
@@ -130,7 +143,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       ok: backup !== null && backupAgeMs !== null && !backupStale,
       stale: backupStale,
     },
-    inbox: { queued, overLimit },
+    inbox: { queued, overLimit, known: summaryRes.ok },
     monitors: summary.monitors.map((m) => ({ target: m.target, status: m.last_ok ? "up" : m.consecutive_failures > 0 ? "down" : "unknown" })),
     problems,
   };
@@ -154,6 +167,7 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs
 
   const checks: Array<{ key: string; bad: boolean; title: string; detail: string; recovered: string }> = [];
   for (const a of report.agents.items) {
+    if (!a.error && !a.confirmedHealthy) continue; // unknown status: no new alert, no false recovery
     checks.push({
       key: `health:agent:${a.name}`.toLowerCase(),
       bad: a.error && (a.errorForMs ?? 0) > HEALTH_AGENT_ERROR_MINUTES * 60000,
@@ -171,7 +185,7 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs
       recovered: `Newest backup is ${report.backup.ageHours}h old, back under ${HEALTH_BACKUP_MAX_AGE_HOURS}h.`,
     });
   }
-  checks.push({
+  if (report.inbox.known) checks.push({
     key: "health:backlog",
     bad: report.inbox.overLimit,
     title: "Edge Hub inbox backlog is high",

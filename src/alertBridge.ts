@@ -14,6 +14,7 @@ const BRIDGE_BATCH = 20;
 const LEASE_TTL_MS = 60_000;
 const PAGE = 50;
 const MAX_PAGES = 10;
+const PC_TIMEOUT_MS = 10_000;
 const PRUNE_AFTER_MS = 30 * 24 * 3600 * 1000;
 
 // ---------------------------------------------------------------------------------------------
@@ -40,6 +41,7 @@ async function pcFetch(ctx: PaperclipCtx, path: string, init: RequestInit = {}):
     `${ctx.baseUrl}${path}`,
     {
       ...init,
+      signal: AbortSignal.timeout(PC_TIMEOUT_MS),
       headers: {
         authorization: `Bearer ${ctx.apiKey}`,
         "content-type": "application/json; charset=utf-8",
@@ -133,10 +135,12 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
     const intentId = src.state === "creating" && src.intentId ? src.intentId : `ab_${crypto.randomUUID()}`;
     if (!(await state.saveAlertSource(ev.sourceKey, token, { state: "creating", intentId }))) return { outcome: "error", error: "lease_lost" };
     try {
+      if (!(await state.renewAlertSource(ev.sourceKey, token, LEASE_TTL_MS))) return { outcome: "error", error: "lease_lost" };
       const found = await findIssueByIntent(ctx, intentId);
       if (found === "unknown" && src.state === "creating") return { outcome: "error", error: "reconcile_unavailable" };
       let issue = found && found !== "unknown" ? found : null;
       if (!issue) {
+        if (!(await state.renewAlertSource(ev.sourceKey, token, LEASE_TTL_MS))) return { outcome: "error", error: "lease_lost" };
         const resp = await pcFetch(ctx, `/api/companies/${encodeURIComponent(ctx.companyId)}/issues`, {
           method: "POST",
           body: JSON.stringify({
@@ -167,6 +171,7 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
   // resolve
   if (src.state === "open" && src.issueId) {
     try {
+      if (!(await state.renewAlertSource(ev.sourceKey, token, LEASE_TTL_MS))) return { outcome: "error", error: "lease_lost" };
       const cur = await pcFetch(ctx, `/api/issues/${encodeURIComponent(src.issueId)}`);
       let alreadyDone = false;
       if (cur.ok) {
@@ -174,6 +179,7 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
         alreadyDone = j?.status === "done";
       } else await drop(cur);
       if (!alreadyDone) {
+        if (!(await state.renewAlertSource(ev.sourceKey, token, LEASE_TTL_MS))) return { outcome: "error", error: "lease_lost" };
         const resp = await pcFetch(ctx, `/api/issues/${encodeURIComponent(src.issueId)}`, {
           method: "PATCH",
           body: JSON.stringify({ status: "done", comment: cleanText(`Recovered: ${ev.detail}`, 500) }),
@@ -210,26 +216,27 @@ export interface BridgeRunResult {
   sources: string[];
 }
 
-/** Local-only: turn already-queued, webhook-verified GitHub failure rows into durable alert events. */
+/**
+ * Local-only: turn already-queued, webhook-verified GitHub failure rows into durable alert events. Pages by keyset until
+ * the candidates are exhausted (bounded), so non-qualifying rows can never hide qualifying ones. Throws if it cannot
+ * finish, so callers (the TTL drain) can refuse to expire rows that were not imported.
+ */
 export async function importLegacyAlertItems(env: Env): Promise<number> {
   const state = getHubState(env);
   let n = 0;
-  for (let page = 0; page < 5; page++) {
-    const rows = await state.listLegacyGithubInboxItems(100);
-    if (!rows.length) break;
-    let progressed = 0;
+  let after: { createdAt: string; id: string } | null = null;
+  for (let page = 0; page < 200; page++) {
+    const rows = await state.listLegacyGithubInboxItems(100, after);
+    if (!rows.length) return n;
     for (const row of rows) {
       const ev = buildLegacyGithubAlertEvent(env, row);
-      if (!ev) continue;
-      const r = await state.recordAlertEvent(ev);
-      if (r.inserted) {
-        n++;
-        progressed++;
-      }
+      if (ev && (await state.recordAlertEvent(ev)).inserted) n++;
     }
-    if (!progressed) break;
+    const last = rows[rows.length - 1];
+    after = { createdAt: last.createdAt, id: last.id };
+    if (rows.length < 100) return n;
   }
-  return n;
+  throw new Error("legacy_import_incomplete");
 }
 
 /**
@@ -242,22 +249,15 @@ export async function bridgeInboxAlerts(env: Env, options: { dryRun?: boolean; l
   const limit = Math.max(1, Math.min(100, options.limit ?? BRIDGE_BATCH));
   const state = getHubState(env);
   const out: BridgeRunResult = {
-    enabled, dryRun, imported: await importLegacyAlertItems(env), pending: 0, created: 0, repeats: 0, closed: 0,
+    enabled, dryRun, imported: await importLegacyAlertItems(env).catch(() => 0), pending: 0, created: 0, repeats: 0, closed: 0,
     acked: 0, failed: 0, deferred: 0, unmatched: 0, sources: [],
   };
+  await state.ackConfirmedAlertInbox().catch(() => {});
   const counts = await state.alertEventCounts();
   out.pending = counts.pending;
   out.unmatched = counts.unmatched;
   if (dryRun) {
-    const seen = new Set<string>();
-    let after = 0;
-    for (let p = 0; p < MAX_PAGES; p++) {
-      const page = await state.listPendingAlertEvents(after, PAGE);
-      if (!page.length) break;
-      for (const e of page) seen.add(e.sourceKey);
-      after = page[page.length - 1].seq;
-    }
-    out.sources = Array.from(seen).slice(0, 50);
+    out.sources = (await state.listPendingSourceHeads(50)).map((e) => e.sourceKey);
     return out;
   }
 
@@ -265,34 +265,34 @@ export async function bridgeInboxAlerts(env: Env, options: { dryRun?: boolean; l
   const blocked = new Set<string>();
   const touched = new Set<string>();
   let processed = 0;
-  let after = 0;
   const token = `tok_${crypto.randomUUID()}`;
 
-  scan: for (let p = 0; p < MAX_PAGES; p++) {
-    const page = await state.listPendingAlertEvents(after, PAGE);
-    if (!page.length) break;
-    for (const ev of page) {
-      after = Math.max(after, ev.seq);
-      if (blocked.has(ev.sourceKey)) {
-        out.deferred++;
-        continue;
-      }
+  scan: for (let round = 0; round < MAX_PAGES; round++) {
+    const heads = await state.listPendingSourceHeads(PAGE, Array.from(blocked));
+    if (!heads.length) break;
+    let progressed = false;
+    for (const head of heads) {
+      if (blocked.has(head.sourceKey)) continue;
       if (processed >= limit) break scan;
       if (!ctx) ctx = await buildCtx(env);
       if ("error" in ctx) {
         out.failed++;
-        await state.failAlertEvent(ev.eventId, `alert_bridge_${ctx.error}`);
-        blocked.add(ev.sourceKey);
+        await state.failAlertEvent(head.eventId, `alert_bridge_${ctx.error}`);
+        blocked.add(head.sourceKey);
         continue;
       }
-      const lease = await state.acquireAlertSource(ev.sourceKey, token, LEASE_TTL_MS);
+      const lease = await state.acquireAlertSource(head.sourceKey, token, LEASE_TTL_MS);
       if (!lease) {
         out.deferred++;
-        blocked.add(ev.sourceKey);
+        blocked.add(head.sourceKey);
         continue;
       }
-      processed++;
       try {
+        // Re-read under the lease: act on the source's earliest event that is STILL pending, never the page snapshot.
+        const ev = await state.earliestPendingAlertEvent(head.sourceKey);
+        if (!ev) continue;
+        processed++;
+        progressed = true;
         const res = await processEvent(ctx, ev, token);
         if (res.outcome === "error") {
           out.failed++;
@@ -312,10 +312,10 @@ export async function bridgeInboxAlerts(env: Env, options: { dryRun?: boolean; l
         await state.finishAlertEvent(ev.eventId, "done");
         if (ev.inboxItemId) out.acked++;
       } finally {
-        await state.releaseAlertSource(ev.sourceKey, token);
+        await state.releaseAlertSource(head.sourceKey, token);
       }
     }
-    if (page.length < PAGE) break;
+    if (!progressed) break;
   }
   out.sources = Array.from(touched).slice(0, 50);
   await state.pruneAlertEvents(new Date(Date.now() - PRUNE_AFTER_MS).toISOString()).catch(() => {});
