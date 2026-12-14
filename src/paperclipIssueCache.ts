@@ -40,7 +40,7 @@ function issuesFrom(value: unknown): Array<Record<string, unknown>> {
   const isObj = (x: unknown): x is Record<string, unknown> => Boolean(x) && typeof x === "object" && !Array.isArray(x);
   if (Array.isArray(value)) return value.filter(isObj);
   if (isObj(value)) {
-    for (const key of ["issues", "items", "data", "results"]) {
+    for (const key of ["issues", "items", "data", "results", "rows"]) {
       const v = value[key];
       if (Array.isArray(v)) return v.filter(isObj);
     }
@@ -101,9 +101,12 @@ export async function buildPaperclipIssueCache(env: Env, now = Date.now()): Prom
       }
       issues.push(issue);
     }
-    // A short page is the last one; a page of repeats means the server ignores offset.
-    if (rows.length < PAGE_SIZE || fresh === 0) break;
+    // An empty page is the end; a page of repeats means the server ignores offset. A short page is not trusted as the
+    // end, because a server may cap limit below PAGE_SIZE (one extra request at most).
+    if (rows.length === 0 || fresh === 0) break;
   }
+  // An empty list is far more likely a changed response shape than a company with no issues: keep the old copy.
+  if (seen.size === 0) throw new Error("paperclip returned no issues; cache not replaced");
   return { built_at: now, count: issues.length, withheld, issues };
 }
 

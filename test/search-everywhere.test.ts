@@ -566,7 +566,7 @@ describe("search_everywhere: cached Paperclip issue search (Josh, 14 Dec 2026, r
     }) as typeof fetch;
     try {
       assert.equal(await refreshPaperclipIssueCacheIfDue(env, 1_000_000), "refreshed");
-      assert.equal(seen.length, 2);
+      assert.equal(seen.length, 3);
       assert.ok(seen[0]!.includes("limit=500&offset=0"));
       const cache = await readPaperclipIssueCache(env);
       assert.equal(cache?.count, 501);
@@ -574,7 +574,7 @@ describe("search_everywhere: cached Paperclip issue search (Josh, 14 Dec 2026, r
       assert.ok(!kv.store.get(PAPERCLIP_CACHE_KEY)!.includes("Citizen"));
       // Fresh copy: no refetch within 10 minutes.
       assert.equal(await refreshPaperclipIssueCacheIfDue(env, 1_000_000 + 60_000), "fresh");
-      assert.equal(seen.length, 2);
+      assert.equal(seen.length, 3);
       // Search reads the cache (built "now" for the adapter) and never calls Paperclip.
       const fresh = JSON.parse(kv.store.get(PAPERCLIP_CACHE_KEY)!);
       fresh.built_at = Date.now();
@@ -609,6 +609,14 @@ describe("search_everywhere: cached Paperclip issue search (Josh, 14 Dec 2026, r
       const cache = await buildPaperclipIssueCache(env, 0);
       assert.equal(cache.count, 500);
       assert.equal(calls, 2);
+      globalThis.fetch = (async () => new Response(JSON.stringify({ unexpected: true }), { status: 200 })) as typeof fetch;
+      await assert.rejects(buildPaperclipIssueCache(env, 0), /no issues/);
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        calls++;
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.includes("q=")) return new Response(JSON.stringify([{ identifier: "JOSA-LIVE", title: "Live result" }]), { status: 200 });
+        return new Response("[]", { status: 200 });
+      }) as typeof fetch;
       kv.store.set(PAPERCLIP_CACHE_KEY, JSON.stringify({ ...cache, built_at: Date.now() - 2 * 60 * 60 * 1000 }));
       calls = 0;
       const { adapters } = buildCloudSearchAdapters(env);
