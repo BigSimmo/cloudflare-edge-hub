@@ -458,6 +458,9 @@ describe("search_everywhere: MCP wiring and client allow-list", () => {
       assert.equal(out.sources.notion.status, "ok");
       assert.equal(pcBodies.length, 1, "PC door is asked once per call");
       assert.ok(pcBodies[0].sources.every((s) => s !== "onedrive_doh"));
+      // Only the PC-door sources this call asked for, with room for each (14 Dec 2026).
+      assert.deepEqual([...pcBodies[0].sources].sort(), ["github", "notion", "supermemory", "zotero"]);
+      assert.equal((pcBodies[0] as unknown as { limit: number }).limit, 50);
       assert.equal(out.dropped.patient, 2);
       assert.ok(!res.result.content[0].text.includes("Mary Sample"));
       assert.ok(!res.result.content[0].text.includes("John Sample"));
