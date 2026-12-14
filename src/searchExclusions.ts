@@ -5,16 +5,16 @@
  * PR, never a setting). This file mirrors its values so the Worker carries no runtime dependency on the PC repo.
  * `test/search-everywhere.test.ts` embeds the canonical values and fails if this copy drifts.
  *
- * Cloud rules (Josh, 12 Dec 2026): DoH OneDrive and Supermemory are skipped before any request. WA Health mail and the
+ * Cloud rules (Josh, 12 Dec 2026; Supermemory and GitHub added 14 Dec 2026): DoH OneDrive is skipped before any request. WA Health mail and the
  * mail archive index are allowed on the cloud door, snippets only, with every result passed through the patient filter
  * and dropped (not masked) when blocked.
  */
 export const SEARCH_EXCLUSIONS = {
   schema_version: 1,
-  updated: "2026-12-12",
+  updated: "2026-12-14",
   sources: {
     notion: "Notion pages and data sources",
-    drive: "Google Drive (Josh's work Drive) via drive-store scan",
+    drive: "Google Drive (josh@stoicable.com: AI-Agent-Storage, library and top level) via drive-store scan",
     onedrive_personal: "Personal OneDrive (synced folder, Windows Search index)",
     onedrive_doh: "Department of Health OneDrive (synced folder, file names only)",
     zotero: "Zotero library",
@@ -25,9 +25,10 @@ export const SEARCH_EXCLUSIONS = {
     mail_personal: "Personal mailboxes (not WA Health)",
     mail_wa_health: "WA Health mailbox",
     mail_archive: "Outlook archive index (all mailboxes)",
-    supermemory: "Supermemory memories (needs the key Josh enters with set-supermemory-key.ps1)",
+    supermemory: "Supermemory memories, each hit labelled with its space (spaces are never merged)",
+    github: "GitHub (all BigSimmo repositories, private included): issues, pull requests and code, read-only",
   },
-  cloud_excluded_sources: ["onedrive_doh", "supermemory"],
+  cloud_excluded_sources: ["onedrive_doh"],
   excluded_path_patterns: ["health wa[\\\\/]+patient documents", "clinical-ocr-"],
   titles_only_sources: ["onedrive_doh"],
   snippet_max_chars: 300,

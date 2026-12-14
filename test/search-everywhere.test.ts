@@ -72,8 +72,9 @@ const CANONICAL_EXCLUSIONS = {
     "mail_wa_health",
     "mail_archive",
     "supermemory",
+    "github",
   ],
-  cloud_excluded_sources: ["onedrive_doh", "supermemory"],
+  cloud_excluded_sources: ["onedrive_doh"],
   excluded_path_patterns: ["health wa[\\\\/]+patient documents", "clinical-ocr-"],
   titles_only_sources: ["onedrive_doh"],
   snippet_max_chars: 300,
@@ -208,12 +209,11 @@ describe("search_everywhere: filtering", () => {
     };
     const out = await runSearchEverywhere(
       env,
-      { query: "anything", sources: ["onedrive_doh", "supermemory", "notion", "made_up"] },
-      { client: "dot", adapters: { onedrive_doh: spy, supermemory: spy }, isEstopOn: noEstop, audit: () => {} },
+      { query: "anything", sources: ["onedrive_doh", "notion", "made_up"] },
+      { client: "dot", adapters: { onedrive_doh: spy }, isEstopOn: noEstop, audit: () => {} },
     );
     assert.equal(called, 0);
     assert.equal(out.sources.onedrive_doh.status, "excluded");
-    assert.equal(out.sources.supermemory.status, "excluded");
     assert.equal(out.sources.notion.status, "unavailable");
     assert.equal(out.sources.made_up.status, "unknown_source");
     assert.equal(out.results.length, 0);
@@ -397,7 +397,8 @@ describe("search_everywhere: MCP wiring and client allow-list", () => {
             results: [
               { source: "zotero", title: "Roster fatigue study", snippet: "shift work" },
               { source: "notion", title: "Ward list", snippet: "UMRN A7654322 Patient: John Sample" },
-              { source: "supermemory", title: "should never be used", snippet: "x" },
+              { source: "supermemory", title: "[wardflow_design] Roster note (made-up)", snippet: "x", space: "wardflow_design" },
+              { source: "github", title: "BigSimmo/demo#1 Roster script (made-up)", snippet: "y", url: "https://github.com/BigSimmo/demo/issues/1" },
             ],
           }),
           { status: 200, headers: { "content-type": "application/json" } },
@@ -423,28 +424,72 @@ describe("search_everywhere: MCP wiring and client allow-list", () => {
     try {
       const res = await call(env, "openclaw", "tools/call", {
         name: "search_everywhere",
-        arguments: { query: "roster", sources: ["mail_personal", "mail_wa_health", "paperclip", "onedrive_doh", "supermemory", "zotero", "notion"] },
+        arguments: { query: "roster", sources: ["mail_personal", "mail_wa_health", "paperclip", "onedrive_doh", "supermemory", "github", "zotero", "notion"] },
       });
       const out = JSON.parse(res.result.content[0].text);
       assert.equal(out.sources.mail_personal.count, 1);
       assert.equal(out.sources.mail_wa_health.count, 1);
       assert.equal(out.sources.paperclip.count, 1);
       assert.equal(out.sources.onedrive_doh.status, "excluded");
-      assert.equal(out.sources.supermemory.status, "excluded");
+      // Supermemory and GitHub (14 Dec 2026) come through the PC door; each Supermemory hit names its space.
+      assert.equal(out.sources.supermemory.count, 1);
+      assert.equal(out.sources.github.count, 1);
+      assert.ok(out.results.some((r: { space?: string }) => r.space === "wardflow_design"));
       // Zotero and Notion have no cloud route of their own: they are asked through the PC door, once per call.
       assert.equal(out.sources.zotero.count, 1);
       assert.equal(out.sources.notion.status, "ok");
       assert.equal(pcBodies.length, 1, "PC door is asked once per call");
-      assert.ok(pcBodies[0].sources.every((s) => s !== "onedrive_doh" && s !== "supermemory"));
+      assert.ok(pcBodies[0].sources.every((s) => s !== "onedrive_doh"));
       assert.equal(out.dropped.patient, 2);
       assert.ok(!res.result.content[0].text.includes("Mary Sample"));
       assert.ok(!res.result.content[0].text.includes("John Sample"));
-      assert.ok(!res.result.content[0].text.includes("should never be used"));
       assert.equal(fetched.filter((u) => u.endsWith("/api/mail/search")).length, 1, "mail is fetched once per call");
-      assert.ok(fetched.every((u) => !/onedrive|supermemory/i.test(u)));
+      assert.ok(fetched.every((u) => !/onedrive/i.test(u)));
       assert.ok(out.results.find((r: { id?: string }) => r.id === "JOS-1"));
     } finally {
       globalThis.fetch = realFetch;
+    }
+  });
+});
+
+describe("search_everywhere: 14 Dec 2026 filters and RAG tier switch", () => {
+  it("until drops newer results; since and until make a date range", async () => {
+    const out = await runSearchEverywhere(
+      {} as never,
+      { query: "plan", since: "2026-12-01", until: "2026-12-10" },
+      {
+        client: "dot-search",
+        adapters: { notion: async () => [
+          { title: "plan old", date: "2026-11-20T00:00:00Z" },
+          { title: "plan in range", date: "2026-12-10T18:00:00Z" },
+          { title: "plan new", date: "2026-12-11T00:00:00Z" },
+        ] },
+        isEstopOn: noEstop,
+        audit: () => {},
+      },
+    );
+    assert.deepEqual(out.results.map((r) => r.title), ["plan in range"]);
+    assert.equal(out.dropped.before_since, 1);
+    assert.equal(out.dropped.after_until, 1);
+  });
+
+  it("private RAG library only for private-key clients and only when bound; public otherwise", async () => {
+    const asked: string[] = [];
+    const lib = (name: string) => ({
+      search: async () => { asked.push(name); return { chunks: [{ text: "made-up", item: { key: name, metadata: { title: name } } }] }; },
+    });
+    const envBoth = { PUBLIC_RAG_SEARCH: lib("public"), PRIVATE_RAG_SEARCH: lib("private") } as never;
+    const envPublic = { PUBLIC_RAG_SEARCH: lib("public") } as never;
+    for (const [env, client, want] of [
+      [envBoth, "grok-search", "private"],
+      [envBoth, "dot-search", "private"],
+      [envBoth, "anonymous", "public"],
+      [envPublic, "grok-search", "public"],
+    ] as const) {
+      asked.length = 0;
+      const { adapters } = buildCloudSearchAdapters(env, client);
+      await adapters.clinical_rag!({ query: "lithium", limit: 3, since: null });
+      assert.deepEqual(asked, [want], `${client} -> ${want}`);
     }
   });
 });

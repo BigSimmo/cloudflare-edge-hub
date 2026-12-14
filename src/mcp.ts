@@ -702,7 +702,7 @@ async function executeTool(
 
     case "search_everywhere": {
       // Read-only; ESTOP is checked inside (returns no results rather than an error) and audited content-free.
-      const { adapters, unavailable } = buildCloudSearchAdapters(env);
+      const { adapters, unavailable } = buildCloudSearchAdapters(env, client);
       return await runSearchEverywhere(env, args, { client, adapters, unavailable });
     }
 

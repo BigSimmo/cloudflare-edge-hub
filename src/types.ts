@@ -350,6 +350,8 @@ export interface Env {
   OPS_DB?: D1Database;
   AI?: Ai;
   PUBLIC_RAG_SEARCH?: PublicRagSearchBinding;
+  /** Private cloud Clinical RAG library (B1+B2; never B3). Unbound until Josh uploads it. */
+  PRIVATE_RAG_SEARCH?: PublicRagSearchBinding;
   PAPERCLIP_SERVICE?: Fetcher;
   CROSSWALK_SERVICE?: Fetcher;
   TAIL_MONITOR?: Fetcher;
