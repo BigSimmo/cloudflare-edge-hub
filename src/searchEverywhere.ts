@@ -606,12 +606,18 @@ export function buildCloudSearchAdapters(env: Env): {
       if (!apiKey) throw new Error("Paperclip credentials not configured");
       const baseUrl = env.PAPERCLIP_PUBLIC_URL.replace(/\/+$/, "");
       const url = `${baseUrl}/api/companies/${encodeURIComponent(env.PAPERCLIP_COMPANY_ID.trim())}/issues?q=${encodeURIComponent(query)}`;
-      const resp = await fetchTarget(
-        "paperclip-hub",
-        url,
-        { method: "GET", redirect: "manual", headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" } },
-        env,
-      );
+      const get = (u: string) =>
+        fetchTarget(
+          "paperclip-hub",
+          u,
+          { method: "GET", redirect: "manual", headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" } },
+          env,
+        );
+      // Ask Paperclip for only as many issues as the search returns. Without a limit it sends its whole default page
+      // with full descriptions, which on its 4 GB server ran past 20 s (Grok, 14 Dec 2026). A server that rejects the
+      // limit (older version) gets the plain query.
+      let resp = await get(`${url}&limit=${Math.max(1, Math.min(50, limit))}`);
+      if (resp.status === 400) resp = await get(url);
       if (!resp.ok) throw new Error(`paperclip HTTP ${resp.status}`);
       return extractRecords(await resp.json())
         .slice(0, limit)

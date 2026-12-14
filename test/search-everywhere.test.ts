@@ -488,3 +488,32 @@ describe("search_everywhere: GitHub excludes PsychSift (Josh, 14 Dec 2026)", () 
     assert.equal(isAllowedGithubResult({ title: "no link" }), false);
   });
 });
+
+describe("search_everywhere: Paperclip asks only for what it returns (14 Dec 2026)", () => {
+  it("sends limit, and retries without it when an older server rejects it", async () => {
+    const { env } = createEnv();
+    const seen: string[] = [];
+    const orig = globalThis.fetch;
+    let reject = false;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input instanceof Request ? input.url : input);
+      seen.push(url);
+      if (reject && url.includes("&limit=")) return new Response("bad limit", { status: 400 });
+      return new Response(JSON.stringify([{ identifier: "JOS-1", title: "Made-up issue" }]), { status: 200 });
+    }) as typeof fetch;
+    try {
+      const { adapters } = buildCloudSearchAdapters(env);
+      const out = await adapters.paperclip!({ query: "zzq", limit: 5 });
+      assert.equal(out.length, 1);
+      assert.ok(seen[0]?.includes("/issues?q=zzq&limit=5"), seen[0]);
+      seen.length = 0;
+      reject = true;
+      const again = await adapters.paperclip!({ query: "zzq", limit: 5 });
+      assert.equal(again.length, 1);
+      assert.equal(seen.length, 2);
+      assert.ok(!seen[1]?.includes("limit="));
+    } finally {
+      globalThis.fetch = orig;
+    }
+  });
+});
