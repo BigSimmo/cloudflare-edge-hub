@@ -33,6 +33,8 @@ export interface RawSearchItem {
   link?: string;
   path?: string;
   id?: string;
+  /** Supermemory only: the memory space the hit came from (spaces are never merged). */
+  space?: string;
 }
 
 export interface SearchResult {
@@ -42,12 +44,13 @@ export interface SearchResult {
   link?: string;
   id?: string;
   date?: string;
+  space?: string;
 }
 
 export interface SearchEverywhereOutput {
   results: SearchResult[];
   sources: Record<string, { status: SearchSourceStatus; count?: number; reason?: string }>;
-  dropped: { patient: number; excluded_path: number; before_since: number };
+  dropped: { patient: number; excluded_path: number; before_since: number; after_until: number };
   estop?: true;
   note?: string;
 }
@@ -56,6 +59,7 @@ export interface SearchAdapterArgs {
   query: string;
   limit: number;
   since: string | null;
+  until?: string | null;
 }
 
 export type SearchAdapter = ((args: SearchAdapterArgs) => Promise<RawSearchItem[]>) & { timeoutMs?: number };
@@ -70,7 +74,7 @@ export interface SearchAuditLine {
   counts: Record<string, number | string>;
   returned: number;
   unknown_sources?: number;
-  dropped: { patient: number; excluded_path: number; before_since: number };
+  dropped: { patient: number; excluded_path: number; before_since: number; after_until: number };
 }
 
 export interface RunSearchOptions {
@@ -85,7 +89,7 @@ export interface RunSearchOptions {
 export const SEARCH_EVERYWHERE_TOOL = {
   name: "search_everywhere",
   description:
-    "Read-only search across Josh's sources reachable from the cloud gateway. Returns short, filtered results (source, title, snippet, link, date); open a result with that source's own tool. DoH OneDrive and Supermemory are never searched from the cloud; results carrying patient details are dropped and counted.",
+    "Read-only search across Josh's sources reachable from the cloud gateway (Notion, Google Drive, OneDrive, Zotero, Crosswalk, Paperclip, Clinical RAG, mail, Supermemory, GitHub). Returns one merged list of short, filtered results (source, title, snippet, link, date; Supermemory hits name their space) plus a status for each source; filter with sources, since and until. Open a result with that source's own tool. DoH OneDrive is never searched from the cloud; results carrying patient details are dropped and counted.",
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   inputSchema: {
     type: "object",
@@ -97,6 +101,7 @@ export const SEARCH_EVERYWHERE_TOOL = {
         description: "Optional subset of sources to ask (default: all)",
       },
       since: { type: "string", description: "Optional ISO date; older results are dropped (e.g. 2026-12-01)" },
+      until: { type: "string", description: "Optional ISO date; newer results are dropped (e.g. 2026-12-31). With since, a date range." },
       limit: {
         type: "integer",
         minimum: 1,
@@ -171,6 +176,7 @@ export function normaliseSearchArgs(args: Record<string, unknown>): {
   query: string;
   limit: number;
   since: string | null;
+  until: string | null;
   sources: string[] | null;
 } {
   const query = typeof args.query === "string" ? args.query.trim() : "";
@@ -183,13 +189,20 @@ export function normaliseSearchArgs(args: Record<string, unknown>): {
   limit = Math.min(limit, SEARCH_EXCLUSIONS.max_limit);
   const since = args.since ? toIsoDate(args.since) : null;
   if (args.since && !since) throw new Error("since must be a date such as 2026-12-01");
+  // until: a date alone means the end of that day.
+  const untilRaw = typeof args.until === "string" ? args.until.trim() : args.until;
+  const until = untilRaw
+    ? toIsoDate(typeof untilRaw === "string" && /^\d{4}-\d{2}-\d{2}$/.test(untilRaw) ? `${untilRaw}T23:59:59.999Z` : untilRaw)
+    : null;
+  if (untilRaw && !until) throw new Error("until must be a date such as 2026-12-31");
+  if (since && until && until < since) throw new Error("until is before since");
   let rawSources: unknown = args.sources;
   if (typeof rawSources === "string") rawSources = rawSources.split(",");
   const sources =
     Array.isArray(rawSources) && rawSources.length
       ? rawSources.map((s) => String(s).trim()).filter(Boolean)
       : null;
-  return { query, limit, since, sources: sources && sources.length ? sources : null };
+  return { query, limit, since, until, sources: sources && sources.length ? sources : null };
 }
 
 function score(item: SearchResult, terms: string[]): number {
@@ -235,7 +248,7 @@ export async function runSearchEverywhere(
 ): Promise<SearchEverywhereOutput> {
   const started = Date.now();
   const sources: SearchEverywhereOutput["sources"] = {};
-  const dropped = { patient: 0, excluded_path: 0, before_since: 0 };
+  const dropped = { patient: 0, excluded_path: 0, before_since: 0, after_until: 0 };
   const audit = options.audit ?? ((line: SearchAuditLine) => writeSearchAudit(env, line));
   const writeAudit = async (line: SearchAuditLine) => {
     try {
@@ -292,7 +305,7 @@ export async function runSearchEverywhere(
       const adapter = adapters[name]!;
       try {
         const items = await withTimeout(
-          Promise.resolve().then(() => adapter({ query: args.query, limit: args.limit, since: args.since })),
+          Promise.resolve().then(() => adapter({ query: args.query, limit: args.limit, since: args.since, until: args.until })),
           adapter.timeoutMs || timeoutMs,
         );
         return { name, items: Array.isArray(items) ? items : [] };
@@ -328,6 +341,10 @@ export async function runSearchEverywhere(
         dropped.before_since += 1;
         continue;
       }
+      if (args.until && date && date > args.until) {
+        dropped.after_until += 1;
+        continue;
+      }
       const title = clip(redactSearchSecrets(raw.title || "(untitled)"), SEARCH_EXCLUSIONS.title_max_chars);
       const snippet = isTitlesOnly
         ? ""
@@ -349,6 +366,7 @@ export async function runSearchEverywhere(
       if (link) item.link = link;
       if (id) item.id = id;
       if (date) item.date = date;
+      if (typeof raw.space === "string" && /^[a-z0-9_-]{1,64}$/i.test(raw.space)) item.space = raw.space;
       pool.push(item);
       count += 1;
     }
@@ -453,6 +471,7 @@ export function genericRecord(o: Record<string, unknown>): RawSearchItem {
     link: str(pick(o, ["url", "link", "web_url", "webLink"])),
     path: str(pick(o, ["path", "folder", "folder_path"])),
     id: typeof id === "string" || typeof id === "number" ? String(id) : undefined,
+    space: str(o.space),
   };
 }
 
@@ -471,7 +490,7 @@ function mailboxOf(o: Record<string, unknown>): string {
  * - clinical_rag: the bound public RAG library (`PUBLIC_RAG_SEARCH.search`), i.e. the public tier only.
  */
 /** Sources with no cloud route of their own, asked through the PC search door (never the cloud-excluded ones). */
-export const PC_DOOR_SOURCES = ["notion", "drive", "onedrive_personal", "zotero", "notes", "crosswalk", "mail_archive"] as const satisfies readonly SearchSourceName[];
+export const PC_DOOR_SOURCES = ["notion", "drive", "onedrive_personal", "zotero", "notes", "crosswalk", "mail_archive", "supermemory", "github"] as const satisfies readonly SearchSourceName[];
 /** The PC answers slower than a cloud API (Outlook, several upstreams); 8 s cut most of them off. */
 export const PC_BRIDGE_TIMEOUT_MS = 20000;
 /** Paperclip's issue search on its 4 GB server often takes longer than 8 s. */
@@ -490,6 +509,8 @@ export function buildCloudSearchAdapters(env: Env): {
     notes: "the cloud gateway has no Crosswalk notes route",
     crosswalk: "the cloud gateway only health-checks the Crosswalk relay; no search route",
     mail_archive: "the cloud gateway has no archive-index route; mail is searched live via mail_personal and mail_wa_health",
+    supermemory: "Supermemory is searched through the PC door, which is not configured",
+    github: "GitHub is searched through the PC door, which is not configured",
   };
 
   // Requests to the PC bridge (mail-mcp host): same route family, bearer token and Access service token as
@@ -547,6 +568,7 @@ export function buildCloudSearchAdapters(env: Env): {
           query: args.query,
           limit: Math.min(args.limit, 50),
           since: args.since ?? undefined,
+          until: args.until ?? undefined,
           sources: [...PC_DOOR_SOURCES],
         }).then(extractRecords);
       }
@@ -586,8 +608,10 @@ export function buildCloudSearchAdapters(env: Env): {
     unavailable.paperclip = "Paperclip URL or company not configured";
   }
 
-  if (env.PUBLIC_RAG_SEARCH) {
-    const rag = env.PUBLIC_RAG_SEARCH;
+  // Clinical RAG: the public library (B1) only. The private cloud library (B1+B2) waits for Josh's upload AND an
+  // entitlement the hub can verify (a client label is caller-supplied, so it can't gate B2; PR 25 review).
+  const rag = env.PUBLIC_RAG_SEARCH;
+  if (rag) {
     adapters.clinical_rag = async ({ query, limit }) => {
       // Public RAG is outside Josh's own systems: never send it a query that looks like patient details,
       // matching the /rag bot command's input check.
