@@ -26,9 +26,11 @@ export const SEARCH_EXCLUSIONS = {
     mail_wa_health: "WA Health mailbox",
     mail_archive: "Outlook archive index (all mailboxes)",
     supermemory: "Supermemory memories, each hit labelled with its space (spaces are never merged)",
-    github: "GitHub (all BigSimmo repositories, private included): issues, pull requests and code, read-only",
+    github: "GitHub (BigSimmo repositories except PsychSift, private included): issues, pull requests and code, read-only",
   },
   cloud_excluded_sources: ["onedrive_doh"],
+  /** Josh, 14 Dec 2026: every BigSimmo repository except these. */
+  github_excluded_repos: ["BigSimmo/PsychSift"],
   excluded_path_patterns: ["health wa[\\\\/]+patient documents", "clinical-ocr-"],
   titles_only_sources: ["onedrive_doh"],
   snippet_max_chars: 300,
