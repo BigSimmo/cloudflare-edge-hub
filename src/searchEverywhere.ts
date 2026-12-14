@@ -496,6 +496,15 @@ export const PC_BRIDGE_TIMEOUT_MS = 20000;
 /** Paperclip's issue search on its 4 GB server often takes longer than 8 s. */
 export const PAPERCLIP_TIMEOUT_MS = 20000;
 
+/** A GitHub result is allowed only when its link names a repository that is not excluded (case-insensitive). */
+export function isAllowedGithubResult(o: Record<string, unknown>): boolean {
+  const link = [o.link, o.url].find((v) => typeof v === "string") as string | undefined;
+  const m = link ? /^https:\/\/github\.com\/([^/?#]+)\/([^/?#]+)/i.exec(link) : null;
+  if (!m) return false;
+  const repo = `${m[1]}/${m[2]}`.toLowerCase();
+  return !SEARCH_EXCLUSIONS.github_excluded_repos.some((r) => r.toLowerCase() === repo);
+}
+
 export function buildCloudSearchAdapters(env: Env): {
   adapters: Partial<Record<SearchSourceName, SearchAdapter>>;
   unavailable: Partial<Record<SearchSourceName, string>>;
@@ -577,7 +586,11 @@ export function buildCloudSearchAdapters(env: Env): {
     for (const source of PC_DOOR_SOURCES) {
       adapters[source] = Object.assign(
         async (args: SearchAdapterArgs) =>
-          (await searchPc(args)).filter((o) => o.source === source).map(genericRecord),
+          (await searchPc(args))
+            .filter((o) => o.source === source)
+            // Second wall behind the PC's own filter: no GitHub result from an excluded repo (PsychSift).
+            .filter((o) => source !== "github" || isAllowedGithubResult(o))
+            .map(genericRecord),
         { timeoutMs: PC_BRIDGE_TIMEOUT_MS },
       );
       delete unavailable[source];

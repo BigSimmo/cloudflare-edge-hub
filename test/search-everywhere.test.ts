@@ -6,6 +6,7 @@ import { setGlobalEstop } from "../src/estop.ts";
 import { isToolAllowedForClient, CLIENT_TOOL_ALLOWLISTS } from "../src/clientPolicy.ts";
 import { SEARCH_EXCLUSIONS } from "../src/searchExclusions.ts";
 import {
+  isAllowedGithubResult,
   buildCloudSearchAdapters,
   isExcludedSearchPath,
   runSearchEverywhere,
@@ -75,6 +76,7 @@ const CANONICAL_EXCLUSIONS = {
     "github",
   ],
   cloud_excluded_sources: ["onedrive_doh"],
+  github_excluded_repos: ["BigSimmo/PsychSift"],
   excluded_path_patterns: ["health wa[\\\\/]+patient documents", "clinical-ocr-"],
   titles_only_sources: ["onedrive_doh"],
   snippet_max_chars: 300,
@@ -90,6 +92,7 @@ describe("search_everywhere: exclusions mirror", () => {
     assert.equal(SEARCH_EXCLUSIONS.schema_version, CANONICAL_EXCLUSIONS.schema_version);
     assert.deepEqual(Object.keys(SEARCH_EXCLUSIONS.sources), CANONICAL_EXCLUSIONS.sources);
     assert.deepEqual([...SEARCH_EXCLUSIONS.cloud_excluded_sources], CANONICAL_EXCLUSIONS.cloud_excluded_sources);
+    assert.deepEqual([...SEARCH_EXCLUSIONS.github_excluded_repos], CANONICAL_EXCLUSIONS.github_excluded_repos);
     assert.deepEqual([...SEARCH_EXCLUSIONS.excluded_path_patterns], CANONICAL_EXCLUSIONS.excluded_path_patterns);
     assert.deepEqual([...SEARCH_EXCLUSIONS.titles_only_sources], CANONICAL_EXCLUSIONS.titles_only_sources);
     for (const k of [
@@ -474,4 +477,14 @@ describe("search_everywhere: 14 Dec 2026 filters", () => {
   });
 
 
+});
+
+describe("search_everywhere: GitHub excludes PsychSift (Josh, 14 Dec 2026)", () => {
+  it("drops PsychSift results and results with no GitHub repo link", () => {
+    assert.equal(isAllowedGithubResult({ link: "https://github.com/BigSimmo/demo/issues/1" }), true);
+    assert.equal(isAllowedGithubResult({ link: "https://github.com/BigSimmo/PsychSift/pull/2" }), false);
+    assert.equal(isAllowedGithubResult({ url: "https://github.com/bigsimmo/psychsift/blob/x/a.ts" }), false);
+    assert.equal(isAllowedGithubResult({ link: "https://example.com/BigSimmo/demo" }), false);
+    assert.equal(isAllowedGithubResult({ title: "no link" }), false);
+  });
 });
