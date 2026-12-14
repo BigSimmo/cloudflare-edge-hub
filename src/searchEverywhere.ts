@@ -496,15 +496,7 @@ export const PC_BRIDGE_TIMEOUT_MS = 20000;
 /** Paperclip's issue search on its 4 GB server often takes longer than 8 s. */
 export const PAPERCLIP_TIMEOUT_MS = 20000;
 
-/**
- * Callers that hold a private Clinical RAG key (Hermes Cloud, OpenClaw, Grok Bot, Dot) and so may read the private
- * cloud library (B1+B2) once it is uploaded. Everyone else gets the public library (B1). B3 is never in the cloud.
- */
-export const PRIVATE_RAG_CLIENTS: ReadonlySet<string> = new Set([
-  "hermes-cloud", "hermes-cloud-search", "openclaw", "openclaw-search", "grok", "grok-search", "dot", "dot-search",
-]);
-
-export function buildCloudSearchAdapters(env: Env, client = ""): {
+export function buildCloudSearchAdapters(env: Env): {
   adapters: Partial<Record<SearchSourceName, SearchAdapter>>;
   unavailable: Partial<Record<SearchSourceName, string>>;
 } {
@@ -616,10 +608,9 @@ export function buildCloudSearchAdapters(env: Env, client = ""): {
     unavailable.paperclip = "Paperclip URL or company not configured";
   }
 
-  // Clinical RAG (Josh, 14 Dec 2026: "the RAG system (which i will upload to cloud soon)"): when the private cloud
-  // library is bound (PRIVATE_RAG_SEARCH, B1+B2 only) a caller holding a private RAG key searches it; otherwise, and
-  // for every other caller, the public library (B1). Switching is one binding in wrangler config, no code change.
-  const rag = env.PRIVATE_RAG_SEARCH && PRIVATE_RAG_CLIENTS.has(client) ? env.PRIVATE_RAG_SEARCH : env.PUBLIC_RAG_SEARCH;
+  // Clinical RAG: the public library (B1) only. The private cloud library (B1+B2) waits for Josh's upload AND an
+  // entitlement the hub can verify (a client label is caller-supplied, so it can't gate B2; PR 25 review).
+  const rag = env.PUBLIC_RAG_SEARCH;
   if (rag) {
     adapters.clinical_rag = async ({ query, limit }) => {
       // Public RAG is outside Josh's own systems: never send it a query that looks like patient details,

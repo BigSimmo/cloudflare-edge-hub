@@ -452,7 +452,7 @@ describe("search_everywhere: MCP wiring and client allow-list", () => {
   });
 });
 
-describe("search_everywhere: 14 Dec 2026 filters and RAG tier switch", () => {
+describe("search_everywhere: 14 Dec 2026 filters", () => {
   it("until drops newer results; since and until make a date range", async () => {
     const out = await runSearchEverywhere(
       {} as never,
@@ -473,23 +473,5 @@ describe("search_everywhere: 14 Dec 2026 filters and RAG tier switch", () => {
     assert.equal(out.dropped.after_until, 1);
   });
 
-  it("private RAG library only for private-key clients and only when bound; public otherwise", async () => {
-    const asked: string[] = [];
-    const lib = (name: string) => ({
-      search: async () => { asked.push(name); return { chunks: [{ text: "made-up", item: { key: name, metadata: { title: name } } }] }; },
-    });
-    const envBoth = { PUBLIC_RAG_SEARCH: lib("public"), PRIVATE_RAG_SEARCH: lib("private") } as never;
-    const envPublic = { PUBLIC_RAG_SEARCH: lib("public") } as never;
-    for (const [env, client, want] of [
-      [envBoth, "grok-search", "private"],
-      [envBoth, "dot-search", "private"],
-      [envBoth, "anonymous", "public"],
-      [envPublic, "grok-search", "public"],
-    ] as const) {
-      asked.length = 0;
-      const { adapters } = buildCloudSearchAdapters(env, client);
-      await adapters.clinical_rag!({ query: "lithium", limit: 3, since: null });
-      assert.deepEqual(asked, [want], `${client} -> ${want}`);
-    }
-  });
+
 });
