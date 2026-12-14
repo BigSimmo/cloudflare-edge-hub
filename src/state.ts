@@ -13,7 +13,27 @@ import type {
   WebhookEventRecord,
 } from "./types";
 import { matchesClinicalPolicy, redactSecrets, validatePcMailCommand } from "./security";
-import { isProtectedFromDrain } from "./alertClassify";
+import type { AlertEventInput } from "./alertEvents";
+
+export interface AlertSourceRow {
+  sourceKey: string;
+  state: "closed" | "creating" | "open";
+  issueId: string | null;
+  identifier: string | null;
+  intentId: string | null;
+  count: number;
+  openedAt: string | null;
+  lastAt: string | null;
+}
+
+function toSourceRow(r: Record<string, SqlStorageValue>): AlertSourceRow {
+  return {
+    sourceKey: String(r.source_key), state: (r.state as AlertSourceRow["state"]) || "closed",
+    issueId: (r.issue_id as string | null) ?? null, identifier: (r.identifier as string | null) ?? null,
+    intentId: (r.intent_id as string | null) ?? null, count: Number(r.count ?? 0),
+    openedAt: (r.opened_at as string | null) ?? null, lastAt: (r.last_at as string | null) ?? null,
+  };
+}
 
 export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -69,6 +89,36 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
           updated_at_ms INTEGER NOT NULL,
           plan_started INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (id, effect)
+        );
+
+        CREATE TABLE IF NOT EXISTS alert_events (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          event_id TEXT NOT NULL UNIQUE,
+          source_key TEXT NOT NULL,
+          op TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          title TEXT NOT NULL,
+          detail TEXT NOT NULL,
+          priority TEXT NOT NULL,
+          inbox_item_id TEXT,
+          created_at TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          attempts INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_alert_events_status ON alert_events (status, seq);
+
+        CREATE TABLE IF NOT EXISTS alert_sources (
+          source_key TEXT PRIMARY KEY,
+          state TEXT NOT NULL DEFAULT 'closed',
+          issue_id TEXT,
+          identifier TEXT,
+          intent_id TEXT,
+          count INTEGER NOT NULL DEFAULT 0,
+          opened_at TEXT,
+          last_at TEXT,
+          lease_token TEXT,
+          lease_until INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS backup_snapshots (
@@ -219,29 +269,29 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     const cutoffIso = new Date(cutoffMs).toISOString();
 
     return this.ctx.storage.transactionSync(() => {
+      // Rows backing a still-pending alert event stay queued; excluded in SQL so they never consume the scan limit.
       const candidates = this.ctx.storage.sql
-        .exec<{ id: string; created_at: string; source: string; title: string; body: string }>(
-          `SELECT id, created_at, source, title, body FROM inbox_items
-           WHERE status = 'queued' AND target = 'inbox'
+        .exec<{ id: string; created_at: string }>(
+          `SELECT id, created_at FROM inbox_items
+           WHERE status = 'queued' AND target = 'inbox' AND created_at < ?
+             AND NOT EXISTS (SELECT 1 FROM alert_events e WHERE e.inbox_item_id = inbox_items.id AND e.status = 'pending')
            ORDER BY created_at ASC
            LIMIT ?`,
+          cutoffIso,
           limit,
         )
         .toArray();
-
-      const expiredIds: string[] = [];
-      let protectedCount = 0;
-      for (const row of candidates) {
-        const parsed = Date.parse(row.created_at);
-        if (Number.isFinite(parsed) && parsed < cutoffMs) {
-          // Live failures / security / monitor alerts are never drained: the Paperclip bridge owns them.
-          if (isProtectedFromDrain({ source: row.source, title: row.title, body: row.body, target: "inbox" })) {
-            protectedCount++;
-          } else {
-            expiredIds.push(row.id);
-          }
-        }
-      }
+      const protectedCount = Number(
+        this.ctx.storage.sql
+          .exec<{ c: number }>(
+            `SELECT COUNT(*) AS c FROM inbox_items
+             WHERE status = 'queued' AND target = 'inbox' AND created_at < ?
+               AND EXISTS (SELECT 1 FROM alert_events e WHERE e.inbox_item_id = inbox_items.id AND e.status = 'pending')`,
+            cutoffIso,
+          )
+          .one().c,
+      );
+      const expiredIds: string[] = candidates.map((r) => r.id);
 
       const dryRun = options.dryRun === true;
       for (const id of dryRun ? [] : expiredIds) {
@@ -255,6 +305,133 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
 
       return { checked: candidates.length, drained: expiredIds.length, protected: protectedCount, dryRun, cutoffIso };
     });
+  }
+
+  // ---- structured alert events + per-source serialization (JOSA-653) ----
+
+  /**
+   * Durable, idempotent event insert (unique event_id). A resolve is only recorded while the source's latest
+   * event is an open; `suppressRepeatOpen` additionally drops an open that repeats an already-open source.
+   */
+  async recordAlertEvent(ev: AlertEventInput, opts: { suppressRepeatOpen?: boolean } = {}): Promise<{ inserted: boolean }> {
+    return this.ctx.storage.transactionSync(() => {
+      const last = this.ctx.storage.sql
+        .exec<{ op: string }>("SELECT op FROM alert_events WHERE source_key = ? ORDER BY seq DESC LIMIT 1", ev.sourceKey)
+        .toArray()[0];
+      if (ev.op === "resolve" && last?.op !== "open") return { inserted: false };
+      if (ev.op === "open" && opts.suppressRepeatOpen && last?.op === "open") return { inserted: false };
+      this.ctx.storage.sql.exec(
+        `INSERT OR IGNORE INTO alert_events (event_id, source_key, op, kind, title, detail, priority, inbox_item_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ev.eventId, ev.sourceKey, ev.op, ev.kind, ev.title, ev.detail, ev.priority, ev.inboxItemId ?? null,
+        new Date().toISOString(),
+      );
+      const c = this.ctx.storage.sql.exec<{ c: number }>("SELECT changes() AS c").one();
+      return { inserted: Number(c.c) > 0 };
+    });
+  }
+
+  async pruneAlertEvents(olderThanIso: string): Promise<void> {
+    this.ctx.storage.sql.exec(
+      `DELETE FROM alert_events WHERE status IN ('done','unmatched') AND created_at < ?
+         AND seq NOT IN (SELECT MAX(seq) FROM alert_events GROUP BY source_key)`,
+      olderThanIso,
+    );
+  }
+
+  /** Oldest-first, stable cursor on seq. */
+  async listPendingAlertEvents(afterSeq = 0, limit = 50): Promise<Array<AlertEventInput & { seq: number; attempts: number }>> {
+    const rows = this.ctx.storage.sql
+      .exec<Record<string, SqlStorageValue>>(
+        "SELECT * FROM alert_events WHERE status = 'pending' AND seq > ? ORDER BY seq ASC LIMIT ?",
+        afterSeq,
+        Math.max(1, Math.min(200, limit)),
+      )
+      .toArray();
+    return rows.map((r) => ({
+      seq: Number(r.seq), eventId: String(r.event_id), sourceKey: String(r.source_key), op: r.op as "open" | "resolve",
+      kind: r.kind as AlertEventInput["kind"], title: String(r.title), detail: String(r.detail),
+      priority: r.priority as "high" | "medium", inboxItemId: (r.inbox_item_id as string | null) ?? null,
+      attempts: Number(r.attempts),
+    }));
+  }
+
+  async finishAlertEvent(eventId: string, status: "done" | "unmatched"): Promise<void> {
+    this.ctx.storage.sql.exec("UPDATE alert_events SET status = ?, last_error = NULL WHERE event_id = ? AND status = 'pending'", status, eventId);
+    // Ack the originating inbox row only after the remote effect is confirmed / durably recorded.
+    this.ctx.storage.sql.exec(
+      `UPDATE inbox_items SET status = 'acked'
+       WHERE status = 'queued' AND id = (SELECT inbox_item_id FROM alert_events WHERE event_id = ?)`,
+      eventId,
+    );
+  }
+
+  async failAlertEvent(eventId: string, errorText: string): Promise<void> {
+    this.ctx.storage.sql.exec(
+      "UPDATE alert_events SET attempts = attempts + 1, last_error = ? WHERE event_id = ?",
+      redactSecrets(errorText).slice(0, 200), eventId,
+    );
+  }
+
+  async alertEventCounts(): Promise<{ pending: number; unmatched: number }> {
+    const rows = this.ctx.storage.sql
+      .exec<{ status: string; c: number }>("SELECT status, COUNT(*) AS c FROM alert_events WHERE status IN ('pending','unmatched') GROUP BY status")
+      .toArray();
+    const get = (k: string) => Number(rows.find((r) => r.status === k)?.c ?? 0);
+    return { pending: get("pending"), unmatched: get("unmatched") };
+  }
+
+  /** Import already-queued, webhook-verified GitHub inbox rows as durable events. Local only; no remote effects. */
+  async listLegacyGithubInboxItems(limit = 100): Promise<Array<{ id: string; title: string; body: string }>> {
+    return this.ctx.storage.sql
+      .exec<{ id: string; title: string; body: string }>(
+        `SELECT i.id, i.title, i.body FROM inbox_items i
+         JOIN webhook_events w ON w.id = i.id AND w.source = 'github'
+         WHERE i.status = 'queued' AND i.target = 'inbox'
+           AND NOT EXISTS (SELECT 1 FROM alert_events e WHERE e.inbox_item_id = i.id)
+         ORDER BY i.created_at ASC LIMIT ?`,
+        limit,
+      )
+      .toArray();
+  }
+
+  /** Atomic lease so cron and the manual bridge never run the same source concurrently. */
+  async acquireAlertSource(sourceKey: string, token: string, ttlMs: number, nowMs = Date.now()): Promise<AlertSourceRow | null> {
+    return this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO alert_sources (source_key) VALUES (?)", sourceKey);
+      this.ctx.storage.sql.exec(
+        "UPDATE alert_sources SET lease_token = ?, lease_until = ? WHERE source_key = ? AND lease_until <= ?",
+        token, nowMs + ttlMs, sourceKey, nowMs,
+      );
+      const row = this.ctx.storage.sql
+        .exec<Record<string, SqlStorageValue>>("SELECT * FROM alert_sources WHERE source_key = ?", sourceKey)
+        .one();
+      if (row.lease_token !== token) return null;
+      return toSourceRow(row);
+    });
+  }
+
+  async saveAlertSource(sourceKey: string, token: string, patch: Partial<Omit<AlertSourceRow, "sourceKey">>): Promise<boolean> {
+    const cur = this.ctx.storage.sql
+      .exec<Record<string, SqlStorageValue>>("SELECT * FROM alert_sources WHERE source_key = ? AND lease_token = ?", sourceKey, token)
+      .toArray()[0];
+    if (!cur) return false;
+    const n = { ...toSourceRow(cur), ...patch };
+    this.ctx.storage.sql.exec(
+      `UPDATE alert_sources SET state = ?, issue_id = ?, identifier = ?, intent_id = ?, count = ?, opened_at = ?, last_at = ?
+       WHERE source_key = ? AND lease_token = ?`,
+      n.state, n.issueId, n.identifier, n.intentId, n.count, n.openedAt, n.lastAt, sourceKey, token,
+    );
+    return true;
+  }
+
+  async releaseAlertSource(sourceKey: string, token: string): Promise<void> {
+    this.ctx.storage.sql.exec("UPDATE alert_sources SET lease_token = NULL, lease_until = 0 WHERE source_key = ? AND lease_token = ?", sourceKey, token);
+  }
+
+  async getAlertSource(sourceKey: string): Promise<AlertSourceRow | null> {
+    const r = this.ctx.storage.sql.exec<Record<string, SqlStorageValue>>("SELECT * FROM alert_sources WHERE source_key = ?", sourceKey).toArray()[0];
+    return r ? toSourceRow(r) : null;
   }
 
   async updateMonitorResult(res: ProbeResult): Promise<{

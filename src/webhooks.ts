@@ -1,3 +1,4 @@
+import { buildGithubAlertEvent } from "./alertEvents";
 import type { Env, IntakeMessage, WebhookEventRecord } from "./types";
 import {
   PayloadTooLargeError,
@@ -645,6 +646,22 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   const eventId = githubId ?? deliveryEventId ?? `wh_${typedSource}_${crypto.randomUUID()}`;
 
   const state = getHubState(env);
+
+  // Structured alert event from the HMAC-verified delivery (JOSA-653): failures AND recoveries, with stable
+  // repo/workflow/branch or alert-number keys. Built from validated fields only; never from free text.
+  if (typedSource === "github" && !dryRun) {
+    const ghName = (request.headers.get("x-github-event") || "").trim();
+    const alertEv = buildGithubAlertEvent(env, ghName, body, `gh:${eventId}`);
+    if (alertEv) {
+      if (alertEv.op === "open" && classified.accepted) alertEv.inboxItemId = eventId;
+      try {
+        await state.recordAlertEvent(alertEv);
+      } catch (err) {
+        console.log(`[alert-event] record failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
   if (deliveryEventId && classified.accepted && !dryRun && typeof state.hasWebhookEvent === "function") {
     if (await state.hasWebhookEvent(deliveryEventId)) {
       return jsonResponse({ ok: true, accepted: true, duplicate: true, queued: false, eventId: deliveryEventId }, 200);

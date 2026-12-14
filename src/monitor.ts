@@ -1,9 +1,10 @@
 import type { Env, InboxItem, PcMailCommand, ProbeResult, ProbeStatus, ProbeTarget } from "./types";
-import { redactSecrets, resolveSecret, validatePcMailCommand } from "./security";
+import { matchesClinicalPolicy, redactSecrets, resolveSecret, validatePcMailCommand } from "./security";
 import { getHubState } from "./state";
 import { logMonitorHistory } from "./opsDb";
 import { readEstopState } from "./estop";
-import { bridgeInboxAlerts, type BridgeRunResult } from "./alertBridge";
+import { bridgeInboxAlerts, importLegacyAlertItems, type BridgeRunResult } from "./alertBridge";
+import { buildMonitorAlertEvent } from "./alertEvents";
 import { collectHealth, evaluateHealthAlerts, type HealthAlertRun } from "./health";
 
 const PROBE_TIMEOUT_MS = 12000;
@@ -455,6 +456,27 @@ export async function deliverItemToPaperclip(
     error: confirmed ? undefined : result.error || "paperclip_delivery_unconfirmed" };
 }
 
+/**
+ * Shared Paperclip delivery boundary (JOSA-653): email content never leaves the hub. Applies to anything already
+ * queued, whatever its age: the body is withheld and the subject only passes when it clears the clinical policy.
+ */
+function isEmailItem(item: InboxItem): boolean {
+  return item.source === "email" || item.id.startsWith("em_");
+}
+
+function paperclipTitle(item: InboxItem): string {
+  if (!isEmailItem(item)) return item.title;
+  const subject = redactSecrets(item.title || "").replace(/\s+/g, " ").trim().slice(0, 120);
+  return subject && !matchesClinicalPolicy(subject) ? `Email received: ${subject}` : "Email received (details withheld)";
+}
+
+function paperclipDescription(item: InboxItem): string {
+  if (isEmailItem(item)) {
+    return `An email was received by the Edge Hub inbox. The body is not forwarded to Paperclip; read it in the inbox.\n\n_Queued via josh-edge-hub (email, id=${item.id})_`;
+  }
+  return `${item.body}\n\n_Queued via josh-edge-hub (${item.source}, id=${item.id})_`;
+}
+
 async function createPaperclipIssue(
   env: Env,
   item: InboxItem,
@@ -477,8 +499,8 @@ async function createPaperclipIssue(
           "content-type": "application/json; charset=utf-8",
         },
         body: JSON.stringify({
-          title: item.title,
-          description: `${item.body}\n\n_Queued via josh-edge-hub (${item.source}, id=${item.id})_`,
+          title: paperclipTitle(item),
+          description: paperclipDescription(item),
           priority: item.priority === "critical" || item.priority === "high" ? "high" : "medium",
           status: "todo",
         }),
@@ -594,6 +616,8 @@ export async function drainExpiredInboxItems(
   options: { limit?: number; nowMs?: number; dryRun?: boolean } = {},
 ): Promise<{ checked: number; drained: number; protected: number; dryRun: boolean; cutoffIso: string }> {
   const state = getHubState(env);
+  // Make sure queued webhook-verified failures are durable events (and so protected) before anything is drained.
+  await importLegacyAlertItems(env).catch(() => 0);
   if (typeof state.drainExpiredInboxItems === "function") {
     const res = await state.drainExpiredInboxItems({
       ttlHours,
@@ -637,6 +661,13 @@ export async function runMonitorCycle(
 
   for (const r of results) {
     const { row, transition } = await state.updateMonitorResult(r);
+    if (transition === "down_alert" || transition === "recovered_alert") {
+      // Structured, local, durable event for the Paperclip bridge (same source key for down and recovered).
+      const ev = buildMonitorAlertEvent(r.target, transition, row.consecutive_failures, String(Date.now()));
+      if (ev) await state.recordAlertEvent(ev, { suppressRepeatOpen: true }).catch((err) => {
+        console.log(`[alert-event] monitor record failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
     if (options.notifyOnTransition !== false) {
       if (transition === "down_alert") {
         const msg = `RED: ${r.target} unreachable from Cloudflare Edge. Where: ${r.url} (code=${r.code}, err=${r.error || "timeout"}, failures=${row.consecutive_failures}).`;
@@ -665,18 +696,18 @@ export async function runMonitorCycle(
         `[estop] Skipping monitor inbox/pc-cmd flush (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
       );
     } else {
-      // Bridge alerts first so failures/security items are acked into Paperclip before the TTL drain runs.
-      alertBridge = await bridgeInboxAlerts(env).catch((err) => {
-        console.log(`[alert-bridge] failed: ${err instanceof Error ? err.message : String(err)}`);
-        return null;
-      });
-      inboxDrain = await drainExpiredInboxItems(env, INBOX_TTL_HOURS);
+      // Health transitions become events first, then the bridge drains events (oldest first), then the TTL drain.
       healthAlerts = await collectHealth(env, { persist: true })
         .then((report) => evaluateHealthAlerts(env, report))
         .catch((err) => {
           console.log(`[health-alerts] failed: ${err instanceof Error ? err.message : String(err)}`);
           return null;
         });
+      alertBridge = await bridgeInboxAlerts(env).catch((err) => {
+        console.log(`[alert-bridge] failed: ${err instanceof Error ? err.message : String(err)}`);
+        return null;
+      });
+      inboxDrain = await drainExpiredInboxItems(env, INBOX_TTL_HOURS);
       if (paperclipOk) {
         inboxFlush = await flushPaperclipInbox(env);
       }

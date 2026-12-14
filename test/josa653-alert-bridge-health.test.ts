@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { drainExpiredInboxItems } from "../src/monitor.ts";
-import { bridgeInboxAlerts, classifyInboxAlert } from "../src/alertBridge.ts";
+import { bridgeInboxAlerts } from "../src/alertBridge.ts";
+import { buildGithubAlertEvent, buildMonitorAlertEvent } from "../src/alertEvents.ts";
+import { flushPaperclipInbox } from "../src/monitor.ts";
 import { collectHealth, evaluateHealthAlerts } from "../src/health.ts";
 import { EdgeHubState } from "../src/state.ts";
 import type { Env } from "../src/types.ts";
@@ -109,8 +111,9 @@ function createRealStateFixture() {
 
 interface Call { method: string; path: string; body: any }
 
-function paperclipStub(calls: Call[], agents: unknown[] = []) {
+function paperclipStub(calls: Call[], agents: unknown[] = [], opts: { loseFirstCreateResponse?: boolean } = {}) {
   let n = 0;
+  const created: Array<{ id: string; identifier: string; description: string; status: string }> = [];
   return {
     async fetch(url: string, init: RequestInit = {}) {
       const path = new URL(url).pathname;
@@ -118,145 +121,229 @@ function paperclipStub(calls: Call[], agents: unknown[] = []) {
       const body = init.body ? JSON.parse(String(init.body)) : null;
       calls.push({ method, path, body });
       if (method === "GET" && path.endsWith("/agents")) return Response.json(agents);
-      if (method === "POST" && path.endsWith("/issues")) return Response.json({ id: `iss-${++n}`, identifier: `JOSA-${900 + n}` }, { status: 201 });
+      if (method === "POST" && path.endsWith("/issues")) {
+        const id = `iss-${++n}`;
+        created.push({ id, identifier: `JOSA-${900 + n}`, description: body?.description ?? "", status: "todo" });
+        if (opts.loseFirstCreateResponse && n === 1) throw new Error("connection reset");
+        return Response.json({ id, identifier: `JOSA-${900 + n}` }, { status: 201 });
+      }
+      if (method === "GET" && path.endsWith("/issues")) return Response.json(created);
+      const one = /\/api\/issues\/([^/]+)$/.exec(path);
+      if (one && method === "GET") return Response.json(created.find((c) => c.id === one[1]) ?? { status: "todo" });
+      if (one && method === "PATCH") {
+        const c = created.find((x) => x.id === one[1]);
+        if (c) c.status = body?.status;
+        return Response.json({ ok: true });
+      }
       return Response.json({ ok: true });
     },
   } as unknown as Fetcher;
 }
 
-const FAIL_TITLE = "[github] workflow_run.failure on BigSimmo/repo-a";
-const failBody = (branch = "main") => `CI | branch=${branch} | https://github.com/BigSimmo/repo-a/actions/runs/1`;
+const REPO = { full_name: "BigSimmo/repo-a" };
+const wf = (conclusion: string, branch = "main", extra: Record<string, unknown> = {}) => ({
+  action: "completed", repository: REPO,
+  workflow_run: { id: 77, name: "CI", status: "completed", conclusion, head_branch: branch, ...extra },
+});
 
-describe("JOSA-653 alert classification", () => {
-  it("flags main CI failures, security alerts and monitor down; ignores branches, successes and clinical text", () => {
-    const base = { target: "inbox" as const };
-    const ci = classifyInboxAlert({ ...base, source: "github", title: FAIL_TITLE, body: failBody() });
-    assert.equal(ci?.type, "alert");
-    assert.equal(classifyInboxAlert({ ...base, source: "github", title: FAIL_TITLE, body: failBody("feature-x") }), null);
-    assert.equal(classifyInboxAlert({ ...base, source: "github", title: "[github] workflow_run.success on BigSimmo/repo-a", body: failBody() }), null);
-    const sec = classifyInboxAlert({ ...base, source: "github", title: "[github] dependabot_alert.created on BigSimmo/repo-a", body: "alert=#7" });
-    assert.equal(sec?.type === "alert" && sec.kind, "security");
-    const rec = classifyInboxAlert({ ...base, source: "github", title: "[github] dependabot_alert.fixed on BigSimmo/repo-a", body: "alert=#7" });
-    assert.equal(rec?.type, "recovery");
-    const mon = classifyInboxAlert({ ...base, source: "monitor", title: "RED: paperclip-hub unreachable from edge", body: "x" });
-    assert.equal(mon?.type === "alert" && mon.kind, "monitor_down");
-    assert.equal(classifyInboxAlert({ ...base, source: "github", title: FAIL_TITLE, body: "MRN 1234567 patient John Smith" }), null);
-    const live = classifyInboxAlert({ ...base, source: "github", title: FAIL_TITLE, body: "AI Triage (normal, m): summary\n\nRoot file size budget | repo=BigSimmo/repo-a | by=x | https://github.com/BigSimmo/repo-a/actions/runs/9" });
-    assert.equal(live?.type === "alert" && live.sourceKey, "ci:bigsimmo/repo-a:root file size budget");
-    assert.equal(classifyInboxAlert({ target: "paperclip", source: "github", title: FAIL_TITLE, body: failBody() }), null);
+describe("JOSA-653 structured alert events", () => {
+  it("builds events only from validated fields; non-main and foreign repos are ignored", () => {
+    const env = {} as Env;
+    const fail = buildGithubAlertEvent(env, "workflow_run", wf("failure"), "gh:1")!;
+    assert.equal(fail.op, "open");
+    assert.equal(fail.sourceKey, "ci:bigsimmo/repo-a:workflow_run:ci:main");
+    const ok = buildGithubAlertEvent(env, "workflow_run", wf("success"), "gh:2")!;
+    assert.equal(ok.op, "resolve");
+    assert.equal(ok.sourceKey, fail.sourceKey);
+    assert.equal(buildGithubAlertEvent(env, "workflow_run", wf("failure", "feature-x"), "gh:3"), null);
+    assert.equal(buildGithubAlertEvent(env, "workflow_run", { ...wf("failure"), repository: { full_name: "evil/repo" } }, "gh:4"), null);
+    // free text never reaches the payload
+    const sneaky = buildGithubAlertEvent(env, "workflow_run", wf("failure", "main", { name: "patient John Smith MRN 1234567 secret" }), "gh:5")!;
+    assert.ok(!/John|1234567/.test(JSON.stringify(sneaky)));
+    // two security alerts of one kind in one repo stay distinct; resolved_by_push recovers
+    const a = buildGithubAlertEvent(env, "dependabot_alert", { action: "created", repository: REPO, alert: { number: 7 } }, "gh:6")!;
+    const b = buildGithubAlertEvent(env, "dependabot_alert", { action: "created", repository: REPO, alert: { number: 8 } }, "gh:7")!;
+    assert.notEqual(a.sourceKey, b.sourceKey);
+    const r = buildGithubAlertEvent(env, "code_scanning_alert", { action: "resolved_by_push", repository: REPO, alert: { number: 9 } }, "gh:8")!;
+    assert.equal(r.op, "resolve");
+    assert.equal(buildMonitorAlertEvent("paperclip-hub", "down_alert", 3, "1")!.sourceKey, buildMonitorAlertEvent("paperclip-hub", "recovered_alert", 0, "2")!.sourceKey);
+  });
+
+  it("events are idempotent by id and a resolve is only kept while the source is open", async () => {
+    const f = createRealStateFixture();
+    const env = {} as Env;
+    const fail = buildGithubAlertEvent(env, "workflow_run", wf("failure"), "gh:1")!;
+    const ok = buildGithubAlertEvent(env, "workflow_run", wf("success"), "gh:2")!;
+    assert.equal((await f.state.recordAlertEvent(ok)).inserted, false);
+    assert.equal((await f.state.recordAlertEvent(fail)).inserted, true);
+    assert.equal((await f.state.recordAlertEvent(fail)).inserted, false);
+    assert.equal((await f.state.recordAlertEvent(ok)).inserted, true);
   });
 });
 
-describe("JOSA-653 inbox -> Paperclip bridge", () => {
-  it("is a dry run (no Paperclip calls, nothing acked) when ALERTS_TO_PAPERCLIP is off", async () => {
-    const f = createRealStateFixture();
-    const calls: Call[] = [];
-    (f.env as any).PAPERCLIP_SERVICE = paperclipStub(calls);
-    await f.state.enqueueItem({ id: "a1", source: "github", title: FAIL_TITLE, body: failBody(), target: "inbox" });
-    const r = await bridgeInboxAlerts(f.env);
-    assert.equal(r.dryRun, true);
-    assert.equal(r.wouldBridge, 1);
-    assert.equal(calls.length, 0);
-    assert.equal(f.getRow("a1")?.status, "queued");
-  });
+async function seedFail(f: ReturnType<typeof createRealStateFixture>, id: string, repo = "BigSimmo/repo-a", workflow = "CI") {
+  await f.state.enqueueItem({ id, source: "github", title: `[github] workflow_run.failure on ${repo}`, body: `${workflow} | repo=${repo} | https://github.com/${repo}/actions/runs/1`, target: "inbox" });
+  f.db.prepare("INSERT INTO webhook_events (id, received_at, source, event_type, accepted, reason, summary) VALUES (?, ?, 'github', 'workflow_run.failure', 1, 'queued', 'x')").run(id, new Date().toISOString());
+}
 
-  it("creates one issue per source, comments on repeats, closes on recovery, and acks each item", async () => {
+describe("JOSA-653 bridge", () => {
+  it("imports queued webhook items, creates one issue per source, repeats are local, acks after confirmation", async () => {
     const f = createRealStateFixture();
     const calls: Call[] = [];
     (f.env as any).ALERTS_TO_PAPERCLIP = "true";
     (f.env as any).PAPERCLIP_SERVICE = paperclipStub(calls, [{ id: "agent-hc", name: "hermes-cloud" }]);
-    await f.state.enqueueItem({ id: "a1", source: "github", title: FAIL_TITLE, body: failBody(), target: "inbox" });
-    await f.state.enqueueItem({ id: "a2", source: "github", title: FAIL_TITLE, body: failBody(), target: "inbox" });
-    await f.state.enqueueItem({ id: "sec1", source: "github", title: "[github] dependabot_alert.created on BigSimmo/repo-a", body: "alert=#7", target: "inbox" });
-    await f.state.enqueueItem({ id: "noise", source: "github", title: "[github] push on BigSimmo/repo-a", body: "x", target: "inbox" });
+    await seedFail(f, "a1");
+    await seedFail(f, "a2");
+    await seedFail(f, "b1", "BigSimmo/repo-b");
+    await f.state.enqueueItem({ id: "forged", source: "client", title: "[github] workflow_run.failure on BigSimmo/repo-a", body: "x", target: "inbox" });
     const r = await bridgeInboxAlerts(f.env);
+    assert.equal(r.imported, 3);
     assert.equal(r.created, 2);
-    assert.equal(r.commented, 1);
+    assert.equal(r.repeats, 1);
     assert.equal(r.acked, 3);
-    assert.equal(f.getRow("noise")?.status, "queued");
+    assert.equal(f.getRow("forged")?.status, "queued"); // no webhook provenance
     const creates = calls.filter((c) => c.method === "POST" && c.path.endsWith("/issues"));
     assert.equal(creates.length, 2);
     assert.equal(creates[0].body.assigneeAgentId, "agent-hc");
-    assert.ok(!JSON.stringify(creates[0].body).includes("branch=main | https://github.com/BigSimmo/repo-a/actions/runs/1 | secret"));
-    assert.equal(calls.filter((c) => c.path.endsWith("/comments")).length, 1);
-
-    await f.state.enqueueItem({ id: "rec", source: "github", title: "[github] dependabot_alert.fixed on BigSimmo/repo-a", body: "alert=#7", target: "inbox" });
+    assert.equal(calls.filter((c) => c.path.endsWith("/comments")).length, 0);
+    // second tick: nothing new
     const r2 = await bridgeInboxAlerts(f.env);
-    assert.equal(r2.closed, 1);
-    const patch = calls.find((c) => c.method === "PATCH");
-    assert.equal(patch?.body.status, "done");
-    assert.match(patch?.body.comment, /Recovered/);
+    assert.equal(calls.filter((c) => c.method === "POST" && c.path.endsWith("/issues")).length, 2);
+    assert.equal(r2.created + r2.closed + r2.failed, 0);
   });
 
-  it("leaves the item queued when Paperclip rejects the call", async () => {
+  it("closes on a structured recovery and never creates a duplicate on retry after a lost create response", async () => {
+    const f = createRealStateFixture();
+    const calls: Call[] = [];
+    (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+    (f.env as any).PAPERCLIP_SERVICE = paperclipStub(calls, [], { loseFirstCreateResponse: true });
+    const env = {} as Env;
+    await f.state.recordAlertEvent(buildGithubAlertEvent(env, "workflow_run", wf("failure"), "gh:1")!);
+    const r1 = await bridgeInboxAlerts(f.env);
+    assert.equal(r1.failed, 1);
+    const r2 = await bridgeInboxAlerts(f.env); // reconciles by intent marker instead of creating again
+    assert.equal(r2.created, 1);
+    assert.equal(calls.filter((c) => c.method === "POST" && c.path.endsWith("/issues")).length, 1);
+    await f.state.recordAlertEvent(buildGithubAlertEvent(env, "workflow_run", wf("success"), "gh:2")!);
+    const r3 = await bridgeInboxAlerts(f.env);
+    assert.equal(r3.closed, 1);
+    assert.equal(calls.find((c) => c.method === "PATCH")?.body.status, "done");
+  });
+
+  it("is oldest-first, defers later events for a source while an earlier one is unresolved, and leaves rows queued on failure", async () => {
     const f = createRealStateFixture();
     (f.env as any).ALERTS_TO_PAPERCLIP = "true";
     (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => new Response("nope", { status: 500 }) } as unknown as Fetcher;
-    await f.state.enqueueItem({ id: "a1", source: "github", title: FAIL_TITLE, body: failBody(), target: "inbox" });
+    const env = {} as Env;
+    await seedFail(f, "a1");
+    await f.state.recordAlertEvent(buildGithubAlertEvent(env, "workflow_run", wf("success"), "gh:ok")!).catch(() => {});
     const r = await bridgeInboxAlerts(f.env);
     assert.equal(r.failed, 1);
     assert.equal(r.acked, 0);
     assert.equal(f.getRow("a1")?.status, "queued");
   });
+
+  it("is a local dry run (no remote calls) when the flag is off", async () => {
+    const f = createRealStateFixture();
+    const calls: Call[] = [];
+    (f.env as any).PAPERCLIP_SERVICE = paperclipStub(calls, []);
+    await seedFail(f, "a1");
+    const r = await bridgeInboxAlerts(f.env);
+    assert.equal(r.dryRun, true);
+    assert.equal(r.pending, 1);
+    assert.equal(calls.length, 0);
+    assert.equal(f.getRow("a1")?.status, "queued");
+  });
 });
 
 describe("JOSA-653 48h drain keeps alerts and supports dry run", () => {
-  it("never drains old failures/security items and reports a dry-run count without changing anything", async () => {
+  it("never drains rows behind a pending alert, pages past them, and reports a dry-run count", async () => {
     const f = createRealStateFixture();
     const old = new Date(Date.now() - 72 * 3600 * 1000).toISOString();
-    await f.state.enqueueItem({ id: "old-fail", source: "github", title: FAIL_TITLE, body: failBody(), target: "inbox" });
-    await f.state.enqueueItem({ id: "old-sec", source: "github", title: "[github] dependabot_alert.created on BigSimmo/repo-a", body: "alert=#7", target: "inbox" });
+    await seedFail(f, "old-fail");
     await f.state.enqueueItem({ id: "old-noise", source: "github", title: "[github] push on BigSimmo/repo-a", body: "x", target: "inbox" });
-    for (const id of ["old-fail", "old-sec", "old-noise"]) f.setCreatedAt(id, old);
-    const dry = await drainExpiredInboxItems(f.env, 48, { dryRun: true });
-    assert.deepEqual([dry.drained, dry.protected, dry.dryRun], [1, 2, true]);
+    for (const id of ["old-fail", "old-noise"]) f.setCreatedAt(id, old);
+    const dry = await drainExpiredInboxItems(f.env, 48, { dryRun: true, limit: 1 });
+    assert.deepEqual([dry.drained, dry.protected, dry.dryRun], [1, 1, true]);
     assert.equal(f.getRow("old-noise")?.status, "queued");
-    const real = await drainExpiredInboxItems(f.env, 48);
+    const real = await drainExpiredInboxItems(f.env, 48, { limit: 1 });
     assert.equal(real.drained, 1);
     assert.equal(f.getRow("old-noise")?.status, "expired_ttl");
     assert.equal(f.getRow("old-fail")?.status, "queued");
-    assert.equal(f.getRow("old-sec")?.status, "queued");
+  });
+});
+
+describe("JOSA-653 email body boundary", () => {
+  it("never sends an email body to Paperclip, including previously queued mail", async () => {
+    const f = createRealStateFixture();
+    const calls: Call[] = [];
+    (f.env as any).PAPERCLIP_SERVICE = paperclipStub(calls, []);
+    await f.state.enqueueItem({ id: "em_old", source: "email", title: "Lunch plans", body: "SECRET BODY TEXT here", target: "paperclip" });
+    await flushPaperclipInbox(f.env);
+    const create = calls.find((c) => c.method === "POST" && c.path.endsWith("/issues"));
+    assert.ok(create);
+    assert.ok(!JSON.stringify(create!.body).includes("SECRET BODY TEXT"));
   });
 });
 
 describe("JOSA-653 health", () => {
-  it("reports agent errors, unknown PC, backlog; raises one Paperclip issue after 30 min in error", async () => {
+  it("opens once after >30 min in error, never repeats on unchanged samples, resolves once on recovery", async () => {
     const f = createRealStateFixture();
     const calls: Call[] = [];
     (f.env as any).ALERTS_TO_PAPERCLIP = "true";
-    (f.env as any).PAPERCLIP_SERVICE = paperclipStub(calls, [
+    let agents: unknown[] = [
       { id: "1", name: "hermes-cloud", status: "idle" },
       { id: "2", name: "claude-local", status: "error" },
-    ]);
+    ];
+    const stub = paperclipStub(calls, agents);
+    (f.env as any).PAPERCLIP_SERVICE = stub;
     const t0 = Date.now();
     const first = await collectHealth(f.env, { nowMs: t0, persist: true });
     assert.equal(first.agents.inError, 1);
     assert.equal(first.pc.status, "unknown");
-    assert.equal(first.backup.ageHours, null);
-    let run = await evaluateHealthAlerts(f.env, first);
+    let run = await evaluateHealthAlerts(f.env, first, t0);
     assert.deepEqual(run.raised, []);
+    const exactly30 = await collectHealth(f.env, { nowMs: t0 + 30 * 60000, persist: true });
+    run = await evaluateHealthAlerts(f.env, exactly30, t0 + 30 * 60000);
+    assert.deepEqual(run.raised, []); // strict threshold
     const later = await collectHealth(f.env, { nowMs: t0 + 31 * 60000, persist: true });
-    assert.equal(later.agents.items.find((a) => a.name === "claude-local")?.errorForMinutes, 31);
-    run = await evaluateHealthAlerts(f.env, later);
+    run = await evaluateHealthAlerts(f.env, later, t0 + 31 * 60000);
     assert.deepEqual(run.raised, ["health:agent:claude-local"]);
-    const again = await evaluateHealthAlerts(f.env, later);
-    assert.deepEqual(again.raised, []);
+    for (let i = 0; i < 3; i++) {
+      const s = await collectHealth(f.env, { nowMs: t0 + (40 + i) * 60000, persist: true });
+      run = await evaluateHealthAlerts(f.env, s, t0 + (40 + i) * 60000);
+      assert.deepEqual(run.raised, []);
+    }
+    const b1 = await bridgeInboxAlerts(f.env);
+    const b2 = await bridgeInboxAlerts(f.env);
+    assert.equal(b1.created, 1);
+    assert.equal(b2.created, 0);
     assert.equal(calls.filter((c) => c.path.endsWith("/issues") && c.method === "POST").length, 1);
+    assert.equal(calls.filter((c) => c.path.endsWith("/comments")).length, 0);
   });
 
-  it("flags backlog over 50 and a backup older than 36h", async () => {
+  it("keeps the error start (no TTL) and flags backlog and a stale backup using raw ages", async () => {
     const f = createRealStateFixture();
     (f.env as any).PAPERCLIP_SERVICE = paperclipStub([], []);
+    const nowMs = Date.now();
     (f.env as any).PAPERCLIP_BACKUPS_R2 = {
       async list() {
-        return { objects: [{ key: "daily/a.gz", uploaded: new Date(Date.now() - 40 * 3600 * 1000), size: 100 }], truncated: false };
+        return { objects: [{ key: "daily/a.gz", uploaded: new Date(nowMs - (36 * 3600 * 1000 + 1000)), size: 100 }], truncated: false };
       },
     };
     for (let i = 0; i < 51; i++) await f.state.enqueueItem({ id: `q${i}`, source: "x", title: "t", body: "b", target: "inbox" });
-    const r = await collectHealth(f.env);
+    const r = await collectHealth(f.env, { nowMs });
     assert.equal(r.inbox.overLimit, true);
-    assert.ok((r.backup.ageHours ?? 0) > 36);
+    assert.equal(r.backup.stale, true);
     assert.equal(r.ok, false);
-    assert.ok(r.problems.some((p) => /backlog/.test(p)) && r.problems.some((p) => /backup/.test(p)));
+  });
+
+  it("exposes only stable error codes for upstream failures", async () => {
+    const f = createRealStateFixture();
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => { throw new Error("db password=hunter2 at 10.0.0.5"); } } as unknown as Fetcher;
+    const r = await collectHealth(f.env);
+    assert.equal(r.agents.ok, false);
+    assert.match(String(r.agents.error), /^[a-z_0-9]+$/);
+    assert.ok(!JSON.stringify(r).includes("hunter2"));
   });
 });

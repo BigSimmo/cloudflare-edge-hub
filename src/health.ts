@@ -1,8 +1,8 @@
 import type { Env } from "./types";
 import { getHubState } from "./state";
 import { checkPaperclipBackupFreshness } from "./paperclipBackups";
-import { listPaperclipAgents, raiseSourceAlert, resolveSourceAlert, isAlertsToPaperclipEnabled } from "./alertBridge";
-import { cleanText } from "./alertClassify";
+import { listPaperclipAgents } from "./alertBridge";
+import { isAlertsToPaperclipEnabled, type AlertEventInput } from "./alertEvents";
 
 /** Read-only health aggregate + Paperclip alert issues for sustained problems (JOSA-653). */
 
@@ -17,6 +17,8 @@ export interface AgentHealth {
   error: boolean;
   lastHeartbeatAt: string | null;
   errorForMinutes: number | null;
+  /** Raw (unrounded) time in error, used for the strict threshold comparison. */
+  errorForMs: number | null;
 }
 
 export interface HealthReport {
@@ -24,7 +26,7 @@ export interface HealthReport {
   generatedAt: string;
   agents: { ok: boolean; error?: string; items: AgentHealth[]; inError: number };
   pc: { status: "unknown" | "ok" | "stale" | "down"; lastSeenAt: string | null; cpuPercent: number | null; reason?: string };
-  backup: { ageHours: number | null; newestUploadedAt: string | null; problem: string | null; ok: boolean };
+  backup: { ageHours: number | null; newestUploadedAt: string | null; problem: string | null; ok: boolean; stale: boolean };
   inbox: { queued: number; overLimit: boolean };
   monitors: Array<{ target: string; status: string }>;
   problems: string[];
@@ -36,6 +38,17 @@ function toIso(v: unknown): string | null {
   return Number.isFinite(t) ? new Date(t).toISOString() : null;
 }
 
+const AGENT_STATUSES = new Set(["idle", "running", "active", "paused", "error", "terminated", "pending_approval", "unknown"]);
+
+function safeAgentName(raw: unknown, index: number): string {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  return /^[A-Za-z0-9][A-Za-z0-9_. -]{0,59}$/.test(s) ? s : `agent-${index + 1}`;
+}
+
+/**
+ * Remember when an agent first went into error. No TTL: the start survives until a confirmed non-error
+ * status is observed, so an uninterrupted error can never reset its own timer.
+ */
 async function trackErrorSince(env: Env, name: string, inError: boolean, nowMs: number, persist: boolean): Promise<number | null> {
   if (!env.OAUTH_KV) return null;
   const key = `${ERROR_SINCE_KEY_PREFIX}${name.toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 60)}`;
@@ -45,8 +58,8 @@ async function trackErrorSince(env: Env, name: string, inError: boolean, nowMs: 
     if (raw && persist) await env.OAUTH_KV.delete(key);
     return null;
   }
-  if (Number.isFinite(since)) return Math.max(0, Math.round((nowMs - since) / 60000));
-  if (persist) await env.OAUTH_KV.put(key, String(nowMs), { expirationTtl: 7 * 24 * 3600 });
+  if (Number.isFinite(since)) return Math.max(0, nowMs - since);
+  if (persist) await env.OAUTH_KV.put(key, String(nowMs));
   return 0;
 }
 
@@ -64,12 +77,16 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
 
   const items: AgentHealth[] = [];
   if (agentRes.ok) {
-    for (const a of agentRes.agents) {
-      const name = cleanText(String(a.name || a.id || "unknown"), 60);
-      const status = cleanText(String(a.status || "unknown"), 30).toLowerCase();
+    for (const [index, a] of agentRes.agents.entries()) {
+      const name = safeAgentName(a.name, index);
+      const rawStatus = typeof a.status === "string" ? a.status.trim().toLowerCase() : "unknown";
+      const status = AGENT_STATUSES.has(rawStatus) ? rawStatus : "unknown";
       const error = status === "error";
-      const errorForMinutes = await trackErrorSince(env, name, error, nowMs, persist);
-      items.push({ name, status, error, lastHeartbeatAt: toIso(a.lastHeartbeatAt), errorForMinutes });
+      const errorForMs = await trackErrorSince(env, name, error, nowMs, persist);
+      items.push({
+        name, status, error, lastHeartbeatAt: toIso(a.lastHeartbeatAt),
+        errorForMinutes: errorForMs === null ? null : Math.floor(errorForMs / 60000), errorForMs,
+      });
     }
   } else {
     problems.push(`agent status unavailable (${agentRes.error})`);
@@ -88,10 +105,14 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       }
     : { status: "unknown", lastSeenAt: null, cpuPercent: null, reason: "no_pc_feed_reachable_from_edge" };
 
-  const backupAge = backup?.ageHours ?? null;
+  // Raw age against the strict threshold (the rounded display value must never move the boundary).
+  const newestMs = backup?.newestUploadedAt ? Date.parse(backup.newestUploadedAt) : NaN;
+  const backupAgeMs = Number.isFinite(newestMs) ? Math.max(0, nowMs - newestMs) : null;
+  const backupAge = backupAgeMs === null ? null : Math.round((backupAgeMs / 3_600_000) * 10) / 10;
+  const backupStale = backupAgeMs !== null && backupAgeMs > HEALTH_BACKUP_MAX_AGE_HOURS * 3_600_000;
   if (backup === null) problems.push("backup check failed");
   else if (backupAge === null) problems.push(`backup age unknown (${backup.problem})`);
-  else if (backupAge > HEALTH_BACKUP_MAX_AGE_HOURS) problems.push(`newest backup ${backupAge}h old`);
+  else if (backupStale) problems.push(`newest backup ${backupAge}h old`);
 
   const queued = summary.inboxQueued;
   const overLimit = queued > HEALTH_BACKLOG_MAX;
@@ -106,7 +127,8 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       ageHours: backupAge,
       newestUploadedAt: backup?.newestUploadedAt ?? null,
       problem: backup?.problem ?? (backup === null ? "check_failed" : null),
-      ok: backup !== null && backupAge !== null && backupAge <= HEALTH_BACKUP_MAX_AGE_HOURS,
+      ok: backup !== null && backupAgeMs !== null && !backupStale,
+      stale: backupStale,
     },
     inbox: { queued, overLimit },
     monitors: summary.monitors.map((m) => ({ target: m.target, status: m.last_ok ? "up" : m.consecutive_failures > 0 ? "down" : "unknown" })),
@@ -121,8 +143,12 @@ export interface HealthAlertRun {
   errors: string[];
 }
 
-/** One Paperclip issue per sustained problem (never Telegram). Dry no-op unless ALERTS_TO_PAPERCLIP=true. */
-export async function evaluateHealthAlerts(env: Env, report: HealthReport): Promise<HealthAlertRun> {
+/**
+ * Emit one durable alert event per incident TRANSITION (ok->bad opens, bad->ok resolves). Unchanged samples add
+ * nothing, so a scheduled unhealthy sample never produces another Paperclip action. Local only; the bridge
+ * performs the remote effects. Agents that could not be observed are left untouched (no false recovery).
+ */
+export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs = Date.now()): Promise<HealthAlertRun> {
   const out: HealthAlertRun = { enabled: isAlertsToPaperclipEnabled(env), raised: [], resolved: [], errors: [] };
   if (!out.enabled) return out;
 
@@ -130,7 +156,7 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport): Prom
   for (const a of report.agents.items) {
     checks.push({
       key: `health:agent:${a.name}`.toLowerCase(),
-      bad: a.error && (a.errorForMinutes ?? 0) >= HEALTH_AGENT_ERROR_MINUTES,
+      bad: a.error && (a.errorForMs ?? 0) > HEALTH_AGENT_ERROR_MINUTES * 60000,
       title: `Agent in error: ${a.name}`,
       detail: `Paperclip agent ${a.name} has reported status=error for ${a.errorForMinutes ?? "?"} minutes (threshold ${HEALTH_AGENT_ERROR_MINUTES}).`,
       recovered: `Agent ${a.name} is no longer in error.`,
@@ -139,7 +165,7 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport): Prom
   if (report.backup.ageHours !== null) {
     checks.push({
       key: "health:backup",
-      bad: report.backup.ageHours > HEALTH_BACKUP_MAX_AGE_HOURS,
+      bad: report.backup.stale,
       title: "Paperclip backup is stale",
       detail: `Newest Paperclip backup is ${report.backup.ageHours}h old (threshold ${HEALTH_BACKUP_MAX_AGE_HOURS}h). Newest uploaded: ${report.backup.newestUploadedAt}.`,
       recovered: `Newest backup is ${report.backup.ageHours}h old, back under ${HEALTH_BACKUP_MAX_AGE_HOURS}h.`,
@@ -153,13 +179,18 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport): Prom
     recovered: `Inbox backlog is down to ${report.inbox.queued}.`,
   });
 
+  const state = getHubState(env);
   for (const c of checks) {
-    const res = c.bad
-      ? await raiseSourceAlert(env, { sourceKey: c.key, title: c.title, detail: c.detail, priority: "high" })
-      : await resolveSourceAlert(env, c.key, c.recovered);
-    if (res.action === "created") out.raised.push(c.key);
-    else if (res.action === "closed") out.resolved.push(c.key);
-    else if (res.action === "error") out.errors.push(`${c.key}: ${res.error}`);
+    const base = { sourceKey: c.key, kind: "health" as const, priority: "high" as const };
+    const ev: AlertEventInput = c.bad
+      ? { ...base, eventId: `${c.key}:open:${nowMs}`, op: "open", title: c.title, detail: c.detail }
+      : { ...base, eventId: `${c.key}:resolve:${nowMs}`, op: "resolve", title: c.title, detail: c.recovered };
+    try {
+      const r = await state.recordAlertEvent(ev, { suppressRepeatOpen: true });
+      if (r.inserted) (c.bad ? out.raised : out.resolved).push(c.key);
+    } catch {
+      out.errors.push(`${c.key}: record_failed`);
+    }
   }
   return out;
 }

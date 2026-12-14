@@ -244,6 +244,17 @@ export interface EdgeHubStateRpc {
   markDelivered(id: string, remoteId?: string | null): Promise<boolean>;
   markAttemptFailed(id: string, errorText: string): Promise<boolean>;
   ackItem(id: string): Promise<boolean>;
+  recordAlertEvent(ev: import("./alertEvents").AlertEventInput, opts?: { suppressRepeatOpen?: boolean }): Promise<{ inserted: boolean }>;
+  pruneAlertEvents(olderThanIso: string): Promise<void>;
+  listPendingAlertEvents(afterSeq?: number, limit?: number): Promise<Array<import("./alertEvents").AlertEventInput & { seq: number; attempts: number }>>;
+  finishAlertEvent(eventId: string, status: "done" | "unmatched"): Promise<void>;
+  failAlertEvent(eventId: string, errorText: string): Promise<void>;
+  alertEventCounts(): Promise<{ pending: number; unmatched: number }>;
+  listLegacyGithubInboxItems(limit?: number): Promise<Array<{ id: string; title: string; body: string }>>;
+  acquireAlertSource(sourceKey: string, token: string, ttlMs: number, nowMs?: number): Promise<import("./state").AlertSourceRow | null>;
+  saveAlertSource(sourceKey: string, token: string, patch: Partial<Omit<import("./state").AlertSourceRow, "sourceKey">>): Promise<boolean>;
+  releaseAlertSource(sourceKey: string, token: string): Promise<void>;
+  getAlertSource(sourceKey: string): Promise<import("./state").AlertSourceRow | null>;
   drainExpiredInboxItems?(options?: {
     ttlHours?: number;
     limit?: number;
