@@ -53,7 +53,9 @@ export function classifyInboxAlert(item: Pick<InboxItem, "source" | "title" | "b
     if (event === "workflow_run" || event === "check_run" || event === "check_suite") {
       if (!["failure", "timed_out", "action_required"].includes(action)) return null;
       if (branch && !MAIN_BRANCHES.has(branch)) return null; // known non-main branch: not an alert that matters
-      const workflow = cleanText(body.split(" | ")[0] || "", 80) || "unknown-workflow";
+      // Live bodies look like "AI Triage (...): summary\n\n<workflow> | repo=... | by=... | <url>": take the line holding the first " | ".
+      const firstSeg = body.split(" | ")[0] || "";
+      const workflow = cleanText(firstSeg.split("\n").pop() || "", 80) || "unknown-workflow";
       return {
         type: "alert",
         kind: "ci_failure",

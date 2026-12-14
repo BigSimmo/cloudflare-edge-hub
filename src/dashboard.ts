@@ -1,4 +1,5 @@
 import type { Env, IntakeMessage, JobPayload } from "./types";
+import { collectHealth, renderHealthHtml } from "./health";
 import {
   assertSafePublicUrl,
   jsonResponse,
@@ -1142,6 +1143,11 @@ export async function handleDashboardRoute(request: Request, env: Env, url: URL)
     const nonce = crypto.randomUUID().replace(/-/g, "");
     const resp = renderDashboardHtml(nonce, auth);
     return method === "HEAD" ? new Response(null, { status: resp.status, headers: resp.headers }) : resp;
+  }
+
+  if (method === "GET" && (path === "/dashboard/health" || path === "/dashboard-api/health")) {
+    const report = await collectHealth(env);
+    return path === "/dashboard/health" ? renderHealthHtml(report) : jsonResponse(report);
   }
 
   if (method === "GET" && path === "/dashboard-api/overview") {

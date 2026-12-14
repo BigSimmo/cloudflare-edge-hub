@@ -13,6 +13,7 @@ import type {
   WebhookEventRecord,
 } from "./types";
 import { matchesClinicalPolicy, redactSecrets, validatePcMailCommand } from "./security";
+import { isProtectedFromDrain } from "./alertClassify";
 
 export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc {
   constructor(ctx: DurableObjectState, env: Env) {

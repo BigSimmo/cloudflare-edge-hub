@@ -3,6 +3,8 @@ import { redactSecrets, resolveSecret, validatePcMailCommand } from "./security"
 import { getHubState } from "./state";
 import { logMonitorHistory } from "./opsDb";
 import { readEstopState } from "./estop";
+import { bridgeInboxAlerts, type BridgeRunResult } from "./alertBridge";
+import { collectHealth, evaluateHealthAlerts, type HealthAlertRun } from "./health";
 
 const PROBE_TIMEOUT_MS = 12000;
 export const DEADMAN_KV_KEY = "monitor:deadman:v1";
@@ -589,16 +591,17 @@ export async function flushPcMailCommandQueue(env: Env): Promise<{
 export async function drainExpiredInboxItems(
   env: Env,
   ttlHours = INBOX_TTL_HOURS,
-  options: { limit?: number; nowMs?: number } = {},
-): Promise<{ checked: number; drained: number; cutoffIso: string }> {
+  options: { limit?: number; nowMs?: number; dryRun?: boolean } = {},
+): Promise<{ checked: number; drained: number; protected: number; dryRun: boolean; cutoffIso: string }> {
   const state = getHubState(env);
   if (typeof state.drainExpiredInboxItems === "function") {
     const res = await state.drainExpiredInboxItems({
       ttlHours,
       limit: options.limit,
       nowMs: options.nowMs,
+      dryRun: options.dryRun,
     });
-    if (res.drained > 0) {
+    if (res.drained > 0 && !res.dryRun) {
       console.log(
         `[inbox-ttl] Drained ${res.drained} expired inbox item(s) older than ${ttlHours}h (cutoff=${res.cutoffIso})`,
       );
@@ -606,7 +609,13 @@ export async function drainExpiredInboxItems(
     return res;
   }
   const nowMs = options.nowMs ?? Date.now();
-  return { checked: 0, drained: 0, cutoffIso: new Date(nowMs - ttlHours * 3600 * 1000).toISOString() };
+  return {
+    checked: 0,
+    drained: 0,
+    protected: 0,
+    dryRun: options.dryRun === true,
+    cutoffIso: new Date(nowMs - ttlHours * 3600 * 1000).toISOString(),
+  };
 }
 
 export async function runMonitorCycle(
@@ -617,7 +626,9 @@ export async function runMonitorCycle(
   alertsSent: string[];
   inboxFlush: { checked: number; delivered: number; failed: number } | null;
   pcCmdFlush: { checked: number; delivered: number; failed: number } | null;
-  inboxDrain: { checked: number; drained: number; cutoffIso: string } | null;
+  inboxDrain: { checked: number; drained: number; protected: number; dryRun: boolean; cutoffIso: string } | null;
+  alertBridge: BridgeRunResult | null;
+  healthAlerts: HealthAlertRun | null;
 }> {
   const targets = await buildMonitorTargetsAsync(env);
   const results = await Promise.all(targets.map((t) => probeEndpoint(t, env)));
@@ -642,7 +653,9 @@ export async function runMonitorCycle(
 
   let inboxFlush: { checked: number; delivered: number; failed: number } | null = null;
   let pcCmdFlush: { checked: number; delivered: number; failed: number } | null = null;
-  let inboxDrain: { checked: number; drained: number; cutoffIso: string } | null = null;
+  let inboxDrain: { checked: number; drained: number; protected: number; dryRun: boolean; cutoffIso: string } | null = null;
+  let alertBridge: BridgeRunResult | null = null;
+  let healthAlerts: HealthAlertRun | null = null;
   const paperclipOk = results.find((r) => r.target === "paperclip-hub")?.ok === true;
   const mailMcpOk = results.find((r) => r.target === "mail-mcp")?.ok === true;
   if (options.flushInboxIfHealthy !== false) {
@@ -652,7 +665,18 @@ export async function runMonitorCycle(
         `[estop] Skipping monitor inbox/pc-cmd flush (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
       );
     } else {
+      // Bridge alerts first so failures/security items are acked into Paperclip before the TTL drain runs.
+      alertBridge = await bridgeInboxAlerts(env).catch((err) => {
+        console.log(`[alert-bridge] failed: ${err instanceof Error ? err.message : String(err)}`);
+        return null;
+      });
       inboxDrain = await drainExpiredInboxItems(env, INBOX_TTL_HOURS);
+      healthAlerts = await collectHealth(env, { persist: true })
+        .then((report) => evaluateHealthAlerts(env, report))
+        .catch((err) => {
+          console.log(`[health-alerts] failed: ${err instanceof Error ? err.message : String(err)}`);
+          return null;
+        });
       if (paperclipOk) {
         inboxFlush = await flushPaperclipInbox(env);
       }
@@ -662,5 +686,5 @@ export async function runMonitorCycle(
     }
   }
 
-  return { results, alertsSent, inboxFlush, pcCmdFlush, inboxDrain };
+  return { results, alertsSent, inboxFlush, pcCmdFlush, inboxDrain, alertBridge, healthAlerts };
 }

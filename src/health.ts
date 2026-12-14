@@ -1,0 +1,192 @@
+import type { Env } from "./types";
+import { getHubState } from "./state";
+import { checkPaperclipBackupFreshness } from "./paperclipBackups";
+import { listPaperclipAgents, raiseSourceAlert, resolveSourceAlert, isAlertsToPaperclipEnabled } from "./alertBridge";
+import { cleanText } from "./alertClassify";
+
+/** Read-only health aggregate + Paperclip alert issues for sustained problems (JOSA-653). */
+
+export const HEALTH_AGENT_ERROR_MINUTES = 30;
+export const HEALTH_BACKUP_MAX_AGE_HOURS = 36;
+export const HEALTH_BACKLOG_MAX = 50;
+const ERROR_SINCE_KEY_PREFIX = "health:agent_error_since:";
+
+export interface AgentHealth {
+  name: string;
+  status: string;
+  error: boolean;
+  lastHeartbeatAt: string | null;
+  errorForMinutes: number | null;
+}
+
+export interface HealthReport {
+  ok: boolean;
+  generatedAt: string;
+  agents: { ok: boolean; error?: string; items: AgentHealth[]; inError: number };
+  pc: { status: "unknown" | "ok" | "stale" | "down"; lastSeenAt: string | null; cpuPercent: number | null; reason?: string };
+  backup: { ageHours: number | null; newestUploadedAt: string | null; problem: string | null; ok: boolean };
+  inbox: { queued: number; overLimit: boolean };
+  monitors: Array<{ target: string; status: string }>;
+  problems: string[];
+}
+
+function toIso(v: unknown): string | null {
+  if (typeof v !== "string" && typeof v !== "number") return null;
+  const t = typeof v === "number" ? v : Date.parse(v);
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+}
+
+async function trackErrorSince(env: Env, name: string, inError: boolean, nowMs: number, persist: boolean): Promise<number | null> {
+  if (!env.OAUTH_KV) return null;
+  const key = `${ERROR_SINCE_KEY_PREFIX}${name.toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 60)}`;
+  const raw = await env.OAUTH_KV.get(key);
+  const since = raw ? Number(raw) : NaN;
+  if (!inError) {
+    if (raw && persist) await env.OAUTH_KV.delete(key);
+    return null;
+  }
+  if (Number.isFinite(since)) return Math.max(0, Math.round((nowMs - since) / 60000));
+  if (persist) await env.OAUTH_KV.put(key, String(nowMs), { expirationTtl: 7 * 24 * 3600 });
+  return 0;
+}
+
+/** Build the health report. `persist` lets the scheduled run record when an agent first went into error. */
+export async function collectHealth(env: Env, options: { nowMs?: number; persist?: boolean } = {}): Promise<HealthReport> {
+  const nowMs = options.nowMs ?? Date.now();
+  const persist = options.persist === true;
+  const problems: string[] = [];
+
+  const [agentRes, summary, backup] = await Promise.all([
+    listPaperclipAgents(env),
+    getHubState(env).getSummary(),
+    checkPaperclipBackupFreshness(env, { nowMs, notify: false }).catch(() => null),
+  ]);
+
+  const items: AgentHealth[] = [];
+  if (agentRes.ok) {
+    for (const a of agentRes.agents) {
+      const name = cleanText(String(a.name || a.id || "unknown"), 60);
+      const status = cleanText(String(a.status || "unknown"), 30).toLowerCase();
+      const error = status === "error";
+      const errorForMinutes = await trackErrorSince(env, name, error, nowMs, persist);
+      items.push({ name, status, error, lastHeartbeatAt: toIso(a.lastHeartbeatAt), errorForMinutes });
+    }
+  } else {
+    problems.push(`agent status unavailable (${agentRes.error})`);
+  }
+  const inError = items.filter((a) => a.error).length;
+  for (const a of items) if (a.error) problems.push(`agent ${a.name} in error${a.errorForMinutes ? ` for ${a.errorForMinutes}m` : ""}`);
+
+  // PC: no PC-monitor/watchdog feed is reachable from the edge today, so a monitor row named "pc*" is the only
+  // signal; otherwise report "unknown" rather than guess.
+  const pcRow = summary.monitors.find((m) => /^pc[-_]/i.test(m.target));
+  const pc: HealthReport["pc"] = pcRow
+    ? {
+        status: pcRow.last_ok ? "ok" : pcRow.consecutive_failures > 0 ? "down" : "unknown",
+        lastSeenAt: pcRow.last_ok ? toIso(pcRow.last_checked_at) : null,
+        cpuPercent: null,
+      }
+    : { status: "unknown", lastSeenAt: null, cpuPercent: null, reason: "no_pc_feed_reachable_from_edge" };
+
+  const backupAge = backup?.ageHours ?? null;
+  if (backup === null) problems.push("backup check failed");
+  else if (backupAge === null) problems.push(`backup age unknown (${backup.problem})`);
+  else if (backupAge > HEALTH_BACKUP_MAX_AGE_HOURS) problems.push(`newest backup ${backupAge}h old`);
+
+  const queued = summary.inboxQueued;
+  const overLimit = queued > HEALTH_BACKLOG_MAX;
+  if (overLimit) problems.push(`inbox backlog ${queued}`);
+
+  return {
+    ok: problems.length === 0,
+    generatedAt: new Date(nowMs).toISOString(),
+    agents: { ok: agentRes.ok, ...(agentRes.ok ? {} : { error: agentRes.error }), items, inError },
+    pc,
+    backup: {
+      ageHours: backupAge,
+      newestUploadedAt: backup?.newestUploadedAt ?? null,
+      problem: backup?.problem ?? (backup === null ? "check_failed" : null),
+      ok: backup !== null && backupAge !== null && backupAge <= HEALTH_BACKUP_MAX_AGE_HOURS,
+    },
+    inbox: { queued, overLimit },
+    monitors: summary.monitors.map((m) => ({ target: m.target, status: m.last_ok ? "up" : m.consecutive_failures > 0 ? "down" : "unknown" })),
+    problems,
+  };
+}
+
+export interface HealthAlertRun {
+  enabled: boolean;
+  raised: string[];
+  resolved: string[];
+  errors: string[];
+}
+
+/** One Paperclip issue per sustained problem (never Telegram). Dry no-op unless ALERTS_TO_PAPERCLIP=true. */
+export async function evaluateHealthAlerts(env: Env, report: HealthReport): Promise<HealthAlertRun> {
+  const out: HealthAlertRun = { enabled: isAlertsToPaperclipEnabled(env), raised: [], resolved: [], errors: [] };
+  if (!out.enabled) return out;
+
+  const checks: Array<{ key: string; bad: boolean; title: string; detail: string; recovered: string }> = [];
+  for (const a of report.agents.items) {
+    checks.push({
+      key: `health:agent:${a.name}`.toLowerCase(),
+      bad: a.error && (a.errorForMinutes ?? 0) >= HEALTH_AGENT_ERROR_MINUTES,
+      title: `Agent in error: ${a.name}`,
+      detail: `Paperclip agent ${a.name} has reported status=error for ${a.errorForMinutes ?? "?"} minutes (threshold ${HEALTH_AGENT_ERROR_MINUTES}).`,
+      recovered: `Agent ${a.name} is no longer in error.`,
+    });
+  }
+  if (report.backup.ageHours !== null) {
+    checks.push({
+      key: "health:backup",
+      bad: report.backup.ageHours > HEALTH_BACKUP_MAX_AGE_HOURS,
+      title: "Paperclip backup is stale",
+      detail: `Newest Paperclip backup is ${report.backup.ageHours}h old (threshold ${HEALTH_BACKUP_MAX_AGE_HOURS}h). Newest uploaded: ${report.backup.newestUploadedAt}.`,
+      recovered: `Newest backup is ${report.backup.ageHours}h old, back under ${HEALTH_BACKUP_MAX_AGE_HOURS}h.`,
+    });
+  }
+  checks.push({
+    key: "health:backlog",
+    bad: report.inbox.overLimit,
+    title: "Edge Hub inbox backlog is high",
+    detail: `${report.inbox.queued} items are queued in the Edge Hub inbox (threshold ${HEALTH_BACKLOG_MAX}).`,
+    recovered: `Inbox backlog is down to ${report.inbox.queued}.`,
+  });
+
+  for (const c of checks) {
+    const res = c.bad
+      ? await raiseSourceAlert(env, { sourceKey: c.key, title: c.title, detail: c.detail, priority: "high" })
+      : await resolveSourceAlert(env, c.key, c.recovered);
+    if (res.action === "created") out.raised.push(c.key);
+    else if (res.action === "closed") out.resolved.push(c.key);
+    else if (res.action === "error") out.errors.push(`${c.key}: ${res.error}`);
+  }
+  return out;
+}
+
+function esc(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string);
+}
+
+/** Small server-rendered, script-free read-only page. */
+export function renderHealthHtml(r: HealthReport): Response {
+  const row = (k: string, v: string, bad = false) => `<tr class="${bad ? "bad" : ""}"><th>${esc(k)}</th><td>${esc(v)}</td></tr>`;
+  const agents = r.agents.items.map((a) => row(`Agent ${a.name}`, `${a.status}${a.errorForMinutes ? ` (${a.errorForMinutes}m)` : ""}`, a.error)).join("");
+  const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Edge health</title>
+<style>body{font:15px system-ui;margin:1.5rem;max-width:42rem}h1{font-size:1.2rem}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.35rem .5rem;border-bottom:1px solid #8884}.bad td,.bad th{color:#b00020;font-weight:600}</style>
+<h1>${r.ok ? "All clear" : "Needs attention"} <small>${esc(r.generatedAt)}</small></h1>
+<table>${agents || row("Agents", r.agents.error || "none", !r.agents.ok)}
+${row("PC", `${r.pc.status}${r.pc.lastSeenAt ? ` · last seen ${r.pc.lastSeenAt}` : ""}${r.pc.cpuPercent !== null ? ` · CPU ${r.pc.cpuPercent}%` : ""}`)}
+${row("Newest backup", r.backup.ageHours === null ? `unknown (${r.backup.problem})` : `${r.backup.ageHours}h old`, !r.backup.ok)}
+${row("Inbox backlog", String(r.inbox.queued), r.inbox.overLimit)}
+${r.monitors.map((m) => row(`Monitor ${m.target}`, m.status, m.status === "down")).join("")}</table>`;
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}

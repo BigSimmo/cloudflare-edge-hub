@@ -1,4 +1,5 @@
 import type { ApprovalGatedAction, Env, JobPayload } from "./types";
+import { collectHealth } from "./health";
 import {
   assertSafePublicUrl,
   checkObjectStoreSendPatientData,
@@ -64,7 +65,7 @@ const VALID_TARGETS = new Set(["inbox", "paperclip", "pc-mail-cmd"]);
 const MCP_TOOLS = [
   {
     name: "edge_status",
-    description: "Get current edge hub summary including inbox counts, monitor states, and recent webhook events.",
+    description: "Get current edge hub summary including inbox counts, monitor states, recent webhook events, and a health block (Paperclip agent status, PC, newest backup age, inbox backlog).",
     inputSchema: {
       type: "object",
       properties: {},
@@ -469,7 +470,7 @@ async function executeTool(
   }
   switch (name) {
     case "edge_status":
-      return await getHubState(env).getSummary();
+      return { ...(await getHubState(env).getSummary()), health: await collectHealth(env) };
 
     case "edge_monitor_check":
       return await runMonitorCycle(env, { flushInboxIfHealthy: false, notifyOnTransition: false });
