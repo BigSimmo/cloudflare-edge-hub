@@ -60,6 +60,8 @@ export interface SearchAdapterArgs {
   limit: number;
   since: string | null;
   until?: string | null;
+  /** Every source this call runs, so a batched door (the PC door) asks only for these. */
+  running?: readonly SearchSourceName[];
 }
 
 export type SearchAdapter = ((args: SearchAdapterArgs) => Promise<RawSearchItem[]>) & { timeoutMs?: number };
@@ -304,7 +306,7 @@ export async function runSearchEverywhere(
       const adapter = adapters[name]!;
       try {
         const items = await withTimeout(
-          Promise.resolve().then(() => adapter({ query: args.query, limit: args.limit, since: args.since, until: args.until })),
+          Promise.resolve().then(() => adapter({ query: args.query, limit: args.limit, since: args.since, until: args.until, running: run })),
           adapter.timeoutMs || timeoutMs,
         );
         return { name, items: Array.isArray(items) ? items : [] };
@@ -572,15 +574,21 @@ export function buildCloudSearchAdapters(env: Env): {
     // PC door (Josh, 13 Dec 2026: "diagnose and fix all failures"): sources the cloud has no route to of its own are
     // asked through the PC's search door in one request. The PC runs them as the cloud door (its own cloud exclusions
     // and patient drop), and every result still passes this door's filters below. Works while the PC is awake.
+    // Only the PC-door sources this call runs are asked (14 Dec 2026: asking all twelve for one source took 11 s
+    // instead of 0.05 s), and the PC gets room for `limit` results from each of them: its limit caps the whole
+    // answer, so with one shared limit a busy source pushed another's hits out (OneDrive answered 0 on the cloud).
     let pcCall: Promise<Array<Record<string, unknown>>> | null = null;
     const searchPc = (args: SearchAdapterArgs) => {
       if (!pcCall) {
+        const pcDoor = PC_DOOR_SOURCES as readonly string[];
+        const asked = (args.running ?? PC_DOOR_SOURCES).filter((s) => pcDoor.includes(s));
+        const sources = asked.length ? asked : [...PC_DOOR_SOURCES];
         pcCall = bridgePost("/api/search-everywhere", {
           query: args.query,
-          limit: Math.min(args.limit, 50),
+          limit: Math.min(args.limit * sources.length, 50),
           since: args.since ?? undefined,
           until: args.until ?? undefined,
-          sources: [...PC_DOOR_SOURCES],
+          sources,
         }).then(extractRecords);
       }
       return pcCall;
