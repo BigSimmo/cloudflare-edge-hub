@@ -5,7 +5,8 @@
  * PR, never a setting). This file mirrors its values so the Worker carries no runtime dependency on the PC repo.
  * `test/search-everywhere.test.ts` embeds the canonical values and fails if this copy drifts.
  *
- * Cloud rules (Josh, 12 Dec 2026; Supermemory and GitHub added 14 Dec 2026): DoH OneDrive is skipped before any request. WA Health mail and the
+ * Cloud rules (Josh, 12 Dec 2026; Supermemory and GitHub added 14 Dec 2026; PC files and both Outlook calendars added
+ * 14 Dec 2026, general rules only, no WA Health-specific filter): DoH OneDrive is skipped before any request. WA Health mail and the
  * mail archive index are allowed on the cloud door, snippets only, with every result passed through the patient filter
  * and dropped (not masked) when blocked.
  */
@@ -15,7 +16,7 @@ export const SEARCH_EXCLUSIONS = {
   sources: {
     notion: "Notion pages and data sources",
     drive: "Google Drive (josh@stoicable.com: AI-Agent-Storage, library and top level) via drive-store scan",
-    onedrive_personal: "Personal OneDrive (synced folder, Windows Search index)",
+    onedrive_personal: "Personal OneDrive (synced folder, names-only index refreshed every 10 minutes)",
     onedrive_doh: "Department of Health OneDrive (synced folder, file names only)",
     zotero: "Zotero library",
     notes: "Crosswalk notes (the memory all of Josh's agents share)",
@@ -27,11 +28,26 @@ export const SEARCH_EXCLUSIONS = {
     mail_archive: "Outlook archive index (all mailboxes)",
     supermemory: "Supermemory memories, each hit labelled with its space (spaces are never merged)",
     github: "GitHub (BigSimmo repositories except PsychSift, private included): issues, pull requests and code, read-only",
+    pc_files: "Files on this PC (names-only index refreshed every 10 minutes: Documents, Desktop, Downloads, D:\\Repos). Read-only; file names and paths only; secrets and clinical folders excluded",
+    calendar_personal: "Personal Outlook calendars (subject, time and place only)",
+    calendar_wa_health: "WA Health Outlook calendar (subject, time and place only)",
   },
   cloud_excluded_sources: ["onedrive_doh"],
   /** Josh, 14 Dec 2026: every BigSimmo repository except these. */
   github_excluded_repos: ["BigSimmo/PsychSift"],
-  excluded_path_patterns: ["health wa[\\\\/]+patient documents", "clinical-ocr-"],
+  excluded_path_patterns: [
+    "health wa[\\\\/]+patient documents",
+    "clinical-ocr-",
+    "healthwa-attachments",
+    "[\\\\/]therapy(\\.|[\\\\/]|$)",
+    "^d:[\\\\/]+secrets",
+    "[\\\\/]\\.(ssh|aws|azure|gnupg|kube|docker)[\\\\/]",
+    "[\\\\/]\\.env(\\.|$)",
+    "\\.(pem|key|pfx|p12|kdbx|ovpn)$",
+    "id_(rsa|ed25519|ecdsa)",
+    "^d:[\\\\/]+repos[\\\\/]+[^\\\\/]*psychsift",
+    "^d:[\\\\/]+repos[\\\\/]+(_backups|database)([\\\\/]|$)",
+  ],
   titles_only_sources: ["onedrive_doh"],
   snippet_max_chars: 300,
   title_max_chars: 200,
