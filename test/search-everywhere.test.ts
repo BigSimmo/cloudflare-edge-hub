@@ -74,10 +74,25 @@ const CANONICAL_EXCLUSIONS = {
     "mail_archive",
     "supermemory",
     "github",
+    "pc_files",
+    "calendar_personal",
+    "calendar_wa_health",
   ],
   cloud_excluded_sources: ["onedrive_doh"],
   github_excluded_repos: ["BigSimmo/PsychSift"],
-  excluded_path_patterns: ["health wa[\\\\/]+patient documents", "clinical-ocr-"],
+  excluded_path_patterns: [
+    "health wa[\\\\/]+patient documents",
+    "clinical-ocr-",
+    "healthwa-attachments",
+    "[\\\\/]therapy(\\.|[\\\\/]|$)",
+    "^d:[\\\\/]+secrets",
+    "[\\\\/]\\.(ssh|aws|azure|gnupg|kube|docker)[\\\\/]",
+    "[\\\\/]\\.env(\\.|$)",
+    "\\.(pem|key|pfx|p12|kdbx|ovpn)$",
+    "id_(rsa|ed25519|ecdsa)",
+    "^d:[\\\\/]+repos[\\\\/]+[^\\\\/]*psychsift",
+    "^d:[\\\\/]+repos[\\\\/]+(_backups|database)([\\\\/]|$)",
+  ],
   titles_only_sources: ["onedrive_doh"],
   snippet_max_chars: 300,
   title_max_chars: 200,
@@ -515,5 +530,17 @@ describe("search_everywhere: Paperclip asks only for what it returns (14 Dec 202
     } finally {
       globalThis.fetch = orig;
     }
+  });
+});
+
+describe("search_everywhere: PC files and calendars on the cloud door (Josh, 14 Dec 2026)", () => {
+  it("asks PC files and both calendars through the PC door and keeps the full exclusion list", async () => {
+    const { PC_DOOR_SOURCES, isExcludedSearchPath } = await import("../src/searchEverywhere.ts");
+    for (const s of ["pc_files", "calendar_personal", "calendar_wa_health"]) assert.ok((PC_DOOR_SOURCES as readonly string[]).includes(s), s);
+    assert.ok(!(PC_DOOR_SOURCES as readonly string[]).includes("onedrive_doh"));
+    for (const p of ["D:\\secrets\\k.txt", "C:\\u\\.ssh\\id_ed25519", "C:\\u\\proj\\.env", "D:\\Repos\\PsychSift\\a.md", "C:\\u\\Documents\\Therapy\\n.docx"]) {
+      assert.ok(isExcludedSearchPath("a title first", p), p);
+    }
+    assert.ok(!isExcludedSearchPath("plan.md", "C:\\u\\Documents\\plan.md"));
   });
 });

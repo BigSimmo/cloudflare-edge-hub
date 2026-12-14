@@ -154,11 +154,10 @@ function decodedSearchForms(v: string): string[] {
 }
 
 export function isExcludedSearchPath(...values: Array<string | undefined | null>): boolean {
-  const hay = values
-    .filter((v): v is string => typeof v === "string" && v.length > 0)
-    .flatMap(decodedSearchForms)
-    .join("\n");
-  return EXCLUDED_PATH_RES.some((re) => re.test(hay));
+  // Each field and each decoded form is tested on its own, so a pattern anchored with ^ (D:\secrets, D:\Repos\...)
+  // still matches a path that follows a title (same fix as ai-rules PR 396).
+  const forms = values.filter((v): v is string => typeof v === "string" && v.length > 0).flatMap(decodedSearchForms);
+  return forms.some((f) => EXCLUDED_PATH_RES.some((re) => re.test(f)));
 }
 
 function clip(text: unknown, max: number): string {
@@ -490,7 +489,7 @@ function mailboxOf(o: Record<string, unknown>): string {
  * - clinical_rag: the bound public RAG library (`PUBLIC_RAG_SEARCH.search`), i.e. the public tier only.
  */
 /** Sources with no cloud route of their own, asked through the PC search door (never the cloud-excluded ones). */
-export const PC_DOOR_SOURCES = ["notion", "drive", "onedrive_personal", "zotero", "notes", "crosswalk", "mail_archive", "supermemory", "github"] as const satisfies readonly SearchSourceName[];
+export const PC_DOOR_SOURCES = ["notion", "drive", "onedrive_personal", "zotero", "notes", "crosswalk", "mail_archive", "supermemory", "github", "pc_files", "calendar_personal", "calendar_wa_health"] as const satisfies readonly SearchSourceName[];
 /** The PC answers slower than a cloud API (Outlook, several upstreams); 8 s cut most of them off. */
 export const PC_BRIDGE_TIMEOUT_MS = 20000;
 /** Paperclip's issue search on its 4 GB server often takes longer than 8 s. */
@@ -520,6 +519,9 @@ export function buildCloudSearchAdapters(env: Env): {
     mail_archive: "the cloud gateway has no archive-index route; mail is searched live via mail_personal and mail_wa_health",
     supermemory: "Supermemory is searched through the PC door, which is not configured",
     github: "GitHub is searched through the PC door, which is not configured",
+    pc_files: "PC files are searched through the PC door, which is not configured",
+    calendar_personal: "Outlook calendars are searched through the PC door, which is not configured",
+    calendar_wa_health: "Outlook calendars are searched through the PC door, which is not configured",
   };
 
   // Requests to the PC bridge (mail-mcp host): same route family, bearer token and Access service token as
