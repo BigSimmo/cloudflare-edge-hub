@@ -43,6 +43,7 @@ import { handleVoiceNote } from "./voice";
 import { checkWatchers, listWatchers } from "./watchers";
 import { pruneOpsDb } from "./opsDb";
 import { checkPaperclipBackupFreshness } from "./paperclipBackups";
+import { refreshPaperclipIssueCacheIfDue } from "./paperclipIssueCache";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
 import { checkEstopReminderAndExpiry, readEstopState, setGlobalEstop } from "./estop";
 
@@ -749,6 +750,11 @@ export default {
             outcome: "exception",
           });
           throw err;
+        }),
+        // Paperclip issue cache for search_everywhere (rebuilds at most every 10 min). A failure leaves the old copy;
+        // search falls back to the live Paperclip search once the copy is over an hour old.
+        refreshPaperclipIssueCacheIfDue(env).catch((err) => {
+          console.log(`[paperclip-cache] refresh failed: ${err instanceof Error ? err.message : String(err)}`);
         }),
       ]),
     );

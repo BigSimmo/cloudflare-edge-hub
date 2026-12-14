@@ -17,6 +17,7 @@ import type { Env } from "./types";
 import { checkStoreSendPatientData, matchesClinicalPolicy, redactSecrets as redactGatewaySecrets, resolveSecret } from "./security";
 import { readEstopState } from "./estop";
 import { fetchTarget, resolveAccessAndBridgeAuth } from "./monitor";
+import { PAPERCLIP_CACHE_MAX_AGE_MS, readPaperclipIssueCache, searchCachedIssues } from "./paperclipIssueCache";
 import {
   ALL_SEARCH_SOURCES,
   EXCLUDED_PATH_RES,
@@ -612,6 +613,13 @@ export function buildCloudSearchAdapters(env: Env): {
 
   if (env.PAPERCLIP_PUBLIC_URL && env.PAPERCLIP_COMPANY_ID) {
     adapters.paperclip = Object.assign(async ({ query, limit }: SearchAdapterArgs) => {
+      // Cached issue list first (kept fresh by the 5-minute cron): milliseconds instead of Paperclip's ~23 s search.
+      const cache = await readPaperclipIssueCache(env).catch(() => null);
+      if (cache && Date.now() - cache.built_at < PAPERCLIP_CACHE_MAX_AGE_MS) {
+        return searchCachedIssues(cache, query, limit).map((i) =>
+          genericRecord({ id: i.id, identifier: i.identifier, title: i.title, snippet: i.snippet, updatedAt: i.updatedAt }),
+        );
+      }
       const apiKey = await resolveSecret(env.PAPERCLIP_API_KEY, env.SS_PAPERCLIP_API_KEY);
       if (!apiKey) throw new Error("Paperclip credentials not configured");
       const baseUrl = env.PAPERCLIP_PUBLIC_URL.replace(/\/+$/, "");

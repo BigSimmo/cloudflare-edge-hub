@@ -547,3 +547,76 @@ describe("search_everywhere: PC files and calendars on the cloud door (Josh, 14 
     assert.ok(!isExcludedSearchPath("plan.md", "C:\\u\\Documents\\plan.md"));
   });
 });
+
+describe("search_everywhere: cached Paperclip issue search (Josh, 14 Dec 2026, rec 7)", () => {
+  it("builds the cache by pages, withholds patient-looking issues, and searches it without calling Paperclip", async () => {
+    const { refreshPaperclipIssueCacheIfDue, readPaperclipIssueCache, PAPERCLIP_CACHE_KEY } = await import("../src/paperclipIssueCache.ts");
+    const { env, kv } = createEnv();
+    const page1 = Array.from({ length: 500 }, (_, i) => ({ id: `u${i}`, identifier: `JOSA-${i}`, title: `Made-up task ${i}`, description: "routine work", updatedAt: `2026-12-${String((i % 28) + 1).padStart(2, "0")}` }));
+    const page2 = [
+      { id: "u900", identifier: "JOSA-900", title: "Speed up search cache", description: "budget for zzq widget", updatedAt: "2026-12-14" },
+      { id: "u901", identifier: "JOSA-901", title: "Review Jane Citizen", description: "UMRN A1234567 Jane Citizen", updatedAt: "2026-12-14" },
+    ];
+    const seen: string[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input instanceof Request ? input.url : input);
+      seen.push(url);
+      return new Response(JSON.stringify(url.includes("offset=0") ? page1 : url.includes("offset=500") ? page2 : []), { status: 200 });
+    }) as typeof fetch;
+    try {
+      assert.equal(await refreshPaperclipIssueCacheIfDue(env, 1_000_000), "refreshed");
+      assert.equal(seen.length, 2);
+      assert.ok(seen[0]!.includes("limit=500&offset=0"));
+      const cache = await readPaperclipIssueCache(env);
+      assert.equal(cache?.count, 501);
+      assert.equal(cache?.withheld, 1);
+      assert.ok(!kv.store.get(PAPERCLIP_CACHE_KEY)!.includes("Citizen"));
+      // Fresh copy: no refetch within 10 minutes.
+      assert.equal(await refreshPaperclipIssueCacheIfDue(env, 1_000_000 + 60_000), "fresh");
+      assert.equal(seen.length, 2);
+      // Search reads the cache (built "now" for the adapter) and never calls Paperclip.
+      const fresh = JSON.parse(kv.store.get(PAPERCLIP_CACHE_KEY)!);
+      fresh.built_at = Date.now();
+      kv.store.set(PAPERCLIP_CACHE_KEY, JSON.stringify(fresh));
+      seen.length = 0;
+      const { adapters } = buildCloudSearchAdapters(env);
+      const hits = await adapters.paperclip!({ query: "zzq widget", limit: 5 });
+      assert.equal(seen.length, 0);
+      assert.equal(hits.length, 1);
+      assert.equal(hits[0]!.title, "Speed up search cache");
+      assert.equal(hits[0]!.id, "JOSA-900");
+      const byId = await adapters.paperclip!({ query: "JOSA-12", limit: 3 });
+      assert.equal(byId[0]!.id, "JOSA-12");
+    } finally {
+      globalThis.fetch = orig;
+    }
+  });
+
+  it("stops paging when the server ignores offset, and a stale cache falls back to live search", async () => {
+    const { buildPaperclipIssueCache, PAPERCLIP_CACHE_KEY } = await import("../src/paperclipIssueCache.ts");
+    const { env, kv } = createEnv();
+    const page = Array.from({ length: 500 }, (_, i) => ({ id: `s${i}`, title: `Same ${i}` }));
+    const orig = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      calls++;
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("q=")) return new Response(JSON.stringify([{ identifier: "JOSA-LIVE", title: "Live result" }]), { status: 200 });
+      return new Response(JSON.stringify(page), { status: 200 });
+    }) as typeof fetch;
+    try {
+      const cache = await buildPaperclipIssueCache(env, 0);
+      assert.equal(cache.count, 500);
+      assert.equal(calls, 2);
+      kv.store.set(PAPERCLIP_CACHE_KEY, JSON.stringify({ ...cache, built_at: Date.now() - 2 * 60 * 60 * 1000 }));
+      calls = 0;
+      const { adapters } = buildCloudSearchAdapters(env);
+      const out = await adapters.paperclip!({ query: "anything", limit: 5 });
+      assert.equal(calls, 1);
+      assert.equal(out[0]!.title, "Live result");
+    } finally {
+      globalThis.fetch = orig;
+    }
+  });
+});
