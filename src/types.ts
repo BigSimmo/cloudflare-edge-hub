@@ -248,9 +248,12 @@ export interface EdgeHubStateRpc {
     ttlHours?: number;
     limit?: number;
     nowMs?: number;
+    dryRun?: boolean;
   }): Promise<{
     checked: number;
     drained: number;
+    protected: number;
+    dryRun: boolean;
     cutoffIso: string;
   }>;
   updateMonitorResult(res: ProbeResult): Promise<{
@@ -378,6 +381,10 @@ export interface Env {
   TELEGRAM_APPROVAL_CHAT_ID?: string;
   /** "true" queues non-failure GitHub notices in the inbox again. Unset/anything else = webhook log only. */
   GITHUB_NOTICES_TO_INBOX?: string;
+  /** "true" lets the alert bridge + health alerts create/comment/close Paperclip issues. Unset = dry-run only. */
+  ALERTS_TO_PAPERCLIP?: string;
+  /** Optional dedicated Paperclip key for the alert bridge (falls back to PAPERCLIP_API_KEY). Not set by this PR. */
+  PAPERCLIP_ALERTS_API_KEY?: string;
   PAPERCLIP_PUBLIC_URL: string;
   OPENCLAW_PUBLIC_URL: string;
   CROSSWALK_RELAY_URL: string;

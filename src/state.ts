@@ -202,7 +202,8 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     ttlHours?: number;
     limit?: number;
     nowMs?: number;
-  } = {}): Promise<{ checked: number; drained: number; cutoffIso: string }> {
+    dryRun?: boolean;
+  } = {}): Promise<{ checked: number; drained: number; protected: number; dryRun: boolean; cutoffIso: string }> {
     const ttlHours =
       typeof options.ttlHours === "number" && Number.isFinite(options.ttlHours) && options.ttlHours > 0
         ? options.ttlHours
@@ -218,8 +219,8 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
 
     return this.ctx.storage.transactionSync(() => {
       const candidates = this.ctx.storage.sql
-        .exec<{ id: string; created_at: string }>(
-          `SELECT id, created_at FROM inbox_items
+        .exec<{ id: string; created_at: string; source: string; title: string; body: string }>(
+          `SELECT id, created_at, source, title, body FROM inbox_items
            WHERE status = 'queued' AND target = 'inbox'
            ORDER BY created_at ASC
            LIMIT ?`,
@@ -228,14 +229,21 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
         .toArray();
 
       const expiredIds: string[] = [];
+      let protectedCount = 0;
       for (const row of candidates) {
         const parsed = Date.parse(row.created_at);
         if (Number.isFinite(parsed) && parsed < cutoffMs) {
-          expiredIds.push(row.id);
+          // Live failures / security / monitor alerts are never drained: the Paperclip bridge owns them.
+          if (isProtectedFromDrain({ source: row.source, title: row.title, body: row.body, target: "inbox" })) {
+            protectedCount++;
+          } else {
+            expiredIds.push(row.id);
+          }
         }
       }
 
-      for (const id of expiredIds) {
+      const dryRun = options.dryRun === true;
+      for (const id of dryRun ? [] : expiredIds) {
         this.ctx.storage.sql.exec(
           `UPDATE inbox_items
            SET status = 'expired_ttl', last_error = COALESCE(last_error, 'expired_48h_ttl')
@@ -244,7 +252,7 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
         );
       }
 
-      return { checked: candidates.length, drained: expiredIds.length, cutoffIso };
+      return { checked: candidates.length, drained: expiredIds.length, protected: protectedCount, dryRun, cutoffIso };
     });
   }
 
