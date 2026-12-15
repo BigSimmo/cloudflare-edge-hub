@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { drainExpiredInboxItems } from "../src/monitor.ts";
@@ -7,6 +8,7 @@ import { buildGithubAlertEvent, buildMonitorAlertEvent } from "../src/alertEvent
 import { flushPaperclipInbox } from "../src/monitor.ts";
 import { collectHealth, evaluateHealthAlerts } from "../src/health.ts";
 import { EdgeHubState } from "../src/state.ts";
+import { handleWebhook } from "../src/webhooks.ts";
 import type { Env } from "../src/types.ts";
 
 function createMemoryKV(): KVNamespace {
@@ -548,5 +550,83 @@ describe("JOSA-653 review round 2", () => {
     const blind = await collectHealth(f.env, { nowMs: t0 + 40 * 60000, persist: true });
     assert.equal(blind.agents.items[0].errorForMs, null);
     assert.deepEqual((await evaluateHealthAlerts(f.env, blind, t0 + 40 * 60000)).resolved, []);
+  });
+});
+
+describe("JOSA-653 review round 3", () => {
+  it("a queued failure whose webhook row was evicted BEFORE the cutover is kept for manual reconciliation, not drained", async () => {
+    const f = createRealStateFixture();
+    const old = new Date(Date.now() - 72 * 3600 * 1000).toISOString();
+    await f.state.enqueueItem({ id: "evicted-fail", source: "github", title: "[github] workflow_run.failure on BigSimmo/repo-a", body: "x", target: "inbox" });
+    await f.state.enqueueItem({ id: "evicted-sec", source: "github", title: "[github] dependabot_alert.created on BigSimmo/repo-a", body: "x", target: "inbox" });
+    await f.state.enqueueItem({ id: "old-note", source: "github", title: "[github] pull_request.opened on BigSimmo/repo-a", body: "x", target: "inbox" });
+    for (const id of ["evicted-fail", "evicted-sec", "old-note"]) f.setCreatedAt(id, old);
+    f.reinit(); // cutover with no webhook_events rows at all (all evicted)
+    assert.equal((await f.state.listPendingSourceHeads(10)).length, 0); // nothing guessed from inbox text
+    // a row with the same shape queued after the cutover is not preserved (the set is fixed at cutover)
+    await f.state.enqueueItem({ id: "post-cutover", source: "github", title: "[github] workflow_run.failure on BigSimmo/repo-a", body: "x", target: "inbox" });
+    f.setCreatedAt("post-cutover", old);
+    const dry = await drainExpiredInboxItems(f.env, 48, { dryRun: true });
+    assert.equal(dry.protected, 2);
+    const res = await drainExpiredInboxItems(f.env, 48, {});
+    assert.equal(res.drained, 2);
+    assert.equal(f.getRow("evicted-fail")?.status, "queued");
+    assert.equal(f.getRow("evicted-sec")?.status, "queued");
+    assert.equal(f.getRow("old-note")?.status, "expired_ttl");
+    assert.equal(f.getRow("post-cutover")?.status, "expired_ttl");
+    assert.equal((await bridgeInboxAlerts(f.env, { dryRun: true })).legacyUnreconciled, 2);
+    await f.state.ackItem("evicted-fail"); // manual reconciliation releases the row
+    assert.equal((await bridgeInboxAlerts(f.env, { dryRun: true })).legacyUnreconciled, 1);
+  });
+
+  it("a failed recovery event write fails the delivery so the redelivery closes the cutover failure", async () => {
+    const f = createRealStateFixture();
+    (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+    const calls: Call[] = [];
+    (f.env as any).PAPERCLIP_SERVICE = paperclipStub(calls, []);
+    await seedFail(f, "l1");
+    const payload = JSON.stringify(wf("success", "main"));
+    const mk = () => new Request("https://edge.example/webhooks/github", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json", "x-github-event": "workflow_run", "x-github-delivery": "round3-success",
+        "x-hub-signature-256": "sha256=" + createHmac("sha256", "test-webhook-secret").update(payload).digest("hex"),
+      },
+      body: payload,
+    });
+    const realRecord = f.state.recordAlertEvent.bind(f.state);
+    let failNext = true;
+    (f.state as any).recordAlertEvent = async (ev: any, o?: any) => {
+      if (failNext && /legacy/.test(ev.eventId)) { failNext = false; throw new Error("write failed"); }
+      return realRecord(ev, o);
+    };
+    const first = await handleWebhook(mk(), f.env, "github");
+    assert.equal(first.status, 503);
+    assert.equal(await f.state.hasWebhookEvent("wh_github_del_round3-success"), false); // eligible for redelivery
+    const retry = await handleWebhook(mk(), f.env, "github");
+    assert.ok(retry.status < 300);
+    const r = await bridgeInboxAlerts(f.env);
+    assert.equal(r.created, 1);
+    assert.equal(r.closed, 1);
+  });
+
+  it("a malformed error timer cannot close the issue of an agent that still reports error", async () => {
+    const f = createRealStateFixture();
+    (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json([{ id: "2", name: "claude-local", status: "error" }]) } as unknown as Fetcher;
+    const t0 = Date.now();
+    await collectHealth(f.env, { nowMs: t0, persist: true });
+    const open = await collectHealth(f.env, { nowMs: t0 + 31 * 60000, persist: true });
+    assert.deepEqual((await evaluateHealthAlerts(f.env, open, t0 + 31 * 60000)).raised, ["health:agent:claude-local"]);
+    await f.oauthKv.put("health:agent_error_since:claude-local", "not-a-number");
+    const reset = await collectHealth(f.env, { nowMs: t0 + 40 * 60000, persist: true });
+    assert.equal(reset.agents.items[0].error, true);
+    const run = await evaluateHealthAlerts(f.env, reset, t0 + 40 * 60000);
+    assert.deepEqual(run.resolved, []);
+    assert.deepEqual(run.raised, []);
+    // a confirmed healthy status still resolves
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json([{ id: "2", name: "claude-local", status: "idle" }]) } as unknown as Fetcher;
+    const ok = await collectHealth(f.env, { nowMs: t0 + 50 * 60000, persist: true });
+    assert.deepEqual((await evaluateHealthAlerts(f.env, ok, t0 + 50 * 60000)).resolved, ["health:agent:claude-local"]);
   });
 });

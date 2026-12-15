@@ -168,10 +168,13 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs
   const checks: Array<{ key: string; bad: boolean; title: string; detail: string; recovered: string }> = [];
   for (const a of report.agents.items) {
     if (!a.error && !a.confirmedHealthy) continue; // unknown status: no new alert, no false recovery
-    if (a.error && a.errorForMs === null) continue; // still in error but the timer is unreadable: no decision, no false recovery
+    // Only a confirmed healthy status may resolve. An agent still reporting error either opens (timer confirmed past
+    // the threshold) or yields no decision at all: an unreadable, malformed or reset timer can never close its issue.
+    const overThreshold = a.error && a.errorForMs !== null && a.errorForMs > HEALTH_AGENT_ERROR_MINUTES * 60000;
+    if (a.error && !overThreshold) continue;
     checks.push({
       key: `health:agent:${a.name}`.toLowerCase(),
-      bad: a.error && (a.errorForMs ?? 0) > HEALTH_AGENT_ERROR_MINUTES * 60000,
+      bad: overThreshold,
       title: `Agent in error: ${a.name}`,
       detail: `Paperclip agent ${a.name} has reported status=error for ${a.errorForMinutes ?? "?"} minutes (threshold ${HEALTH_AGENT_ERROR_MINUTES}).`,
       recovered: `Agent ${a.name} is no longer in error.`,

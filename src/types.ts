@@ -249,7 +249,7 @@ export interface EdgeHubStateRpc {
   listPendingAlertEvents(afterSeq?: number, limit?: number): Promise<Array<import("./alertEvents").AlertEventInput & { seq: number; attempts: number }>>;
   finishAlertEvent(eventId: string, status: "done" | "unmatched"): Promise<void>;
   failAlertEvent(eventId: string, errorText: string): Promise<void>;
-  alertEventCounts(): Promise<{ pending: number; unmatched: number }>;
+  alertEventCounts(): Promise<{ pending: number; unmatched: number; legacyUnreconciled: number }>;
   earliestPendingAlertEvent(sourceKey: string): Promise<(import("./alertEvents").AlertEventInput & { seq: number; attempts: number }) | null>;
   listPendingSourceHeads(limit?: number, excludeSources?: string[]): Promise<Array<import("./alertEvents").AlertEventInput & { seq: number; attempts: number }>>;
   ackConfirmedAlertInbox(): Promise<void>;

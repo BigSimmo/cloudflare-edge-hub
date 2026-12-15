@@ -15,6 +15,11 @@ import type {
 import { matchesClinicalPolicy, redactSecrets, validatePcMailCommand } from "./security";
 import { buildLegacyGithubAlertEvent, buildMonitorAlertEvent, type AlertEventInput } from "./alertEvents";
 
+/** Titles the webhook producer gives queued GitHub failure and security notices (`[github] <event>.<detail> on <repo>`). */
+const LEGACY_GITHUB_ALERT_TITLE_SQL = [
+  "workflow_run.", "check_run.", "check_suite.", "dependabot_alert", "code_scanning_alert", "secret_scanning_alert",
+].map((p) => `substr(i.title, 1, ${"[github] ".length + p.length}) = '[github] ${p}'`).join(" OR ");
+
 export interface AlertSourceRow {
   sourceKey: string;
   state: "closed" | "creating" | "open";
@@ -111,6 +116,11 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
         CREATE TABLE IF NOT EXISTS legacy_cutover (
           id INTEGER PRIMARY KEY CHECK (id = 1),
           at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS legacy_unreconciled (
+          inbox_item_id TEXT PRIMARY KEY,
+          recorded_at TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS alert_sources (
@@ -281,6 +291,7 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
           `SELECT id, created_at FROM inbox_items
            WHERE status = 'queued' AND target = 'inbox' AND created_at < ?
              AND NOT EXISTS (SELECT 1 FROM alert_events e WHERE e.inbox_item_id = inbox_items.id AND e.status = 'pending')
+             AND NOT EXISTS (SELECT 1 FROM legacy_unreconciled u WHERE u.inbox_item_id = inbox_items.id)
            ORDER BY created_at ASC
            LIMIT ?`,
           cutoffIso,
@@ -292,7 +303,8 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
           .exec<{ c: number }>(
             `SELECT COUNT(*) AS c FROM inbox_items
              WHERE status = 'queued' AND target = 'inbox' AND created_at < ?
-               AND EXISTS (SELECT 1 FROM alert_events e WHERE e.inbox_item_id = inbox_items.id AND e.status = 'pending')`,
+               AND (EXISTS (SELECT 1 FROM alert_events e WHERE e.inbox_item_id = inbox_items.id AND e.status = 'pending')
+                 OR EXISTS (SELECT 1 FROM legacy_unreconciled u WHERE u.inbox_item_id = inbox_items.id))`,
             cutoffIso,
           )
           .one().c,
@@ -348,7 +360,8 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
    */
   private migrateLegacyAlerts(): void {
     this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO legacy_cutover (id, at) VALUES (1, ?)", new Date().toISOString());
+      const cutoverAt = new Date().toISOString();
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO legacy_cutover (id, at) VALUES (1, ?)", cutoverAt);
       const c = this.ctx.storage.sql.exec<{ c: number }>("SELECT changes() AS c").one();
       if (!(Number(c.c) > 0)) return;
       let after: { createdAt: string; id: string } | null = null;
@@ -358,10 +371,22 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
           const ev = buildLegacyGithubAlertEvent(this.env, row);
           if (ev) this.insertAlertEventSync(ev);
         }
-        if (rows.length < 200) return;
+        if (rows.length < 200) break;
         const last = rows[rows.length - 1];
         after = { createdAt: last.createdAt, id: last.id };
       }
+      // Queued GitHub failure/security rows that could not become events (for example their webhook log row was
+      // evicted before the cutover, so no trusted provenance remains) are preserved for manual reconciliation:
+      // the TTL drain never expires them, and nothing is guessed from inbox text. The set is fixed at cutover, so
+      // later rows can never join it. A human ack (or any other status change) releases a row.
+      this.ctx.storage.sql.exec(
+        `INSERT OR IGNORE INTO legacy_unreconciled (inbox_item_id, recorded_at)
+         SELECT i.id, ? FROM inbox_items i
+         WHERE i.status = 'queued' AND i.target = 'inbox' AND i.source = 'github'
+           AND (${LEGACY_GITHUB_ALERT_TITLE_SQL})
+           AND NOT EXISTS (SELECT 1 FROM alert_events e WHERE e.inbox_item_id = i.id)`,
+        cutoverAt,
+      );
     });
   }
 
@@ -458,12 +483,18 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     );
   }
 
-  async alertEventCounts(): Promise<{ pending: number; unmatched: number }> {
+  async alertEventCounts(): Promise<{ pending: number; unmatched: number; legacyUnreconciled: number }> {
     const rows = this.ctx.storage.sql
       .exec<{ status: string; c: number }>("SELECT status, COUNT(*) AS c FROM alert_events WHERE status IN ('pending','unmatched') GROUP BY status")
       .toArray();
     const get = (k: string) => Number(rows.find((r) => r.status === k)?.c ?? 0);
-    return { pending: get("pending"), unmatched: get("unmatched") };
+    const legacy = this.ctx.storage.sql
+      .exec<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM legacy_unreconciled u
+         JOIN inbox_items i ON i.id = u.inbox_item_id AND i.status = 'queued'`,
+      )
+      .one();
+    return { pending: get("pending"), unmatched: get("unmatched"), legacyUnreconciled: Number(legacy.c) };
   }
 
   /**

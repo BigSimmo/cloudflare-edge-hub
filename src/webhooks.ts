@@ -657,7 +657,11 @@ export async function handleWebhook(request: Request, env: Env, source: string):
       try {
         await state.recordAlertEvent(alertEv);
       } catch (err) {
+        // Fail the delivery before anything is logged or queued, so GitHub (or the redelivery helper, which skips
+        // only deliveries with a webhook_events row) sends it again. Event IDs derive from the delivery ID, so the
+        // retry re-records idempotently. Swallowing this would lose a recovery for good.
         console.log(`[alert-event] record failed: ${err instanceof Error ? err.message : String(err)}`);
+        return jsonResponse({ ok: false, accepted: classified.accepted, queued: false, eventId, reason: "alert_event_unrecorded" }, 503);
       }
     }
   }
