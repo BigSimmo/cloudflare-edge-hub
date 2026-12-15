@@ -3,7 +3,7 @@ import { matchesClinicalPolicy, redactSecrets, resolveSecret, validatePcMailComm
 import { getHubState } from "./state";
 import { logMonitorHistory } from "./opsDb";
 import { readEstopState } from "./estop";
-import { bridgeInboxAlerts, importLegacyAlertItems, type BridgeRunResult } from "./alertBridge";
+import { bridgeInboxAlerts, type BridgeRunResult } from "./alertBridge";
 import { collectHealth, evaluateHealthAlerts, type HealthAlertRun } from "./health";
 
 const PROBE_TIMEOUT_MS = 12000;
@@ -615,14 +615,6 @@ export async function drainExpiredInboxItems(
   options: { limit?: number; nowMs?: number; dryRun?: boolean } = {},
 ): Promise<{ checked: number; drained: number; protected: number; dryRun: boolean; cutoffIso: string }> {
   const state = getHubState(env);
-  // Make sure queued webhook-verified failures are durable events (and so protected) before anything is drained.
-  // If the import cannot complete, nothing is drained this run: eligible rows must not expire without a durable event.
-  let imported = true;
-  await importLegacyAlertItems(env).catch(() => { imported = false; });
-  if (!imported) {
-    const nowMs0 = options.nowMs ?? Date.now();
-    return { checked: 0, drained: 0, protected: 0, dryRun: options.dryRun === true, cutoffIso: new Date(nowMs0 - ttlHours * 3600 * 1000).toISOString() };
-  }
   if (typeof state.drainExpiredInboxItems === "function") {
     const res = await state.drainExpiredInboxItems({
       ttlHours,

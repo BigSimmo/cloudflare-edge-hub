@@ -254,7 +254,6 @@ export interface EdgeHubStateRpc {
   listPendingSourceHeads(limit?: number, excludeSources?: string[]): Promise<Array<import("./alertEvents").AlertEventInput & { seq: number; attempts: number }>>;
   ackConfirmedAlertInbox(): Promise<void>;
   renewAlertSource(sourceKey: string, token: string, ttlMs: number): Promise<boolean>;
-  listLegacyGithubInboxItems(limit?: number, after?: { createdAt: string; id: string } | null): Promise<Array<{ id: string; eventType: string; summary: string; createdAt: string }>>;
   acquireAlertSource(sourceKey: string, token: string, ttlMs: number, nowMs?: number): Promise<import("./state").AlertSourceRow | null>;
   saveAlertSource(sourceKey: string, token: string, patch: Partial<Omit<import("./state").AlertSourceRow, "sourceKey">>): Promise<boolean>;
   releaseAlertSource(sourceKey: string, token: string): Promise<void>;

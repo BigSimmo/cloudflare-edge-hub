@@ -214,14 +214,20 @@ export function buildLegacyGithubAlertEvent(
   if (!repo) return null;
   const conclusion = m[2].toLowerCase();
   const workflow = safeLabel((item.summary.split(" | ")[0] || "").replace(/^GitHub .*$/, ""), "workflow");
+  const manual = m[1].toLowerCase() === "check_suite";
   const runUrl = new RegExp(`https://github\\.com/${repo.replace(/[.]/g, "\\.")}/actions/runs/(\\d{1,15})`, "i").exec(item.summary);
   const link = runUrl ? `https://github.com/${repo}/actions/runs/${runUrl[1]}` : `https://github.com/${repo}/actions`;
   return {
     eventId: `legacy:${item.id}`.slice(0, 200),
-    sourceKey: legacyCiSourceKey(repo, workflow),
+    // A legacy check_suite row records no app or workflow identity, so no later success can be matched to it safely:
+    // it gets its own key and is closed by hand rather than guessed at.
+    sourceKey: manual ? `ci-legacy-manual:${repo}:check_suite`.toLowerCase() : legacyCiSourceKey(repo, workflow),
     op: "open", kind: "ci_failure", priority: "high",
-    title: `CI failing (branch unconfirmed): ${repo} / ${workflow}`,
-    detail: [`Repo: ${repo}`, `Workflow: ${workflow}`, "Branch: not recorded in the older notice", `Conclusion: ${conclusion}`, `Link: ${link}`].join("\n"),
+    title: manual ? `CI check suite failing (branch and workflow unconfirmed): ${repo}` : `CI failing (branch unconfirmed): ${repo} / ${workflow}`,
+    detail: [
+      `Repo: ${repo}`, manual ? "Workflow: not recorded in the older notice" : `Workflow: ${workflow}`, "Branch: not recorded in the older notice",
+      `Conclusion: ${conclusion}`, `Link: ${link}`, ...(manual ? ["This older notice cannot be matched to a later success automatically; close it by hand once confirmed."] : []),
+    ].join("\n"),
     inboxItemId: item.id,
   };
 }

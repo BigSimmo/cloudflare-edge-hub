@@ -105,13 +105,23 @@ function createRealStateFixture() {
       | undefined;
   }
 
-  return { db, env, oauthKv, state, setCreatedAt, getRow };
+  const fixture = {
+    db, env, oauthKv, state, setCreatedAt, getRow,
+    /** Simulates the deploy-time cutover: rows queued so far (with webhook provenance) become durable legacy events. */
+    reinit() {
+      db.exec("DELETE FROM legacy_cutover");
+      state = new EdgeHubState(ctx, env);
+      fixture.state = state;
+    },
+  };
+  return fixture;
 }
 
 
 interface Call { method: string; path: string; body: any }
 
-function paperclipStub(calls: Call[], agents: unknown[] = [], opts: { loseFirstCreateResponse?: boolean } = {}) {
+function paperclipStub(calls: Call[], agents: unknown[] = [], opts: { loseFirstCreateResponse?: boolean; honourIdempotency?: boolean } = {}) {
+  const byKey = new Map<string, { id: string; identifier: string }>();
   let n = 0;
   const created: Array<{ id: string; identifier: string; description: string; status: string }> = [];
   return {
@@ -122,8 +132,11 @@ function paperclipStub(calls: Call[], agents: unknown[] = [], opts: { loseFirstC
       calls.push({ method, path, body });
       if (method === "GET" && path.endsWith("/agents")) return Response.json(agents);
       if (method === "POST" && path.endsWith("/issues")) {
+        const key = typeof body?.idempotencyKey === "string" ? body.idempotencyKey : null;
+        if (opts.honourIdempotency && key && byKey.has(key)) return Response.json(byKey.get(key), { status: 201 });
         const id = `iss-${++n}`;
         created.push({ id, identifier: `JOSA-${900 + n}`, description: body?.description ?? "", status: "todo" });
+        if (key) byKey.set(key, { id, identifier: `JOSA-${900 + n}` });
         if (opts.loseFirstCreateResponse && n === 1) throw new Error("connection reset");
         return Response.json({ id, identifier: `JOSA-${900 + n}` }, { status: 201 });
       }
@@ -181,10 +194,11 @@ describe("JOSA-653 structured alert events", () => {
   });
 });
 
-async function seedFail(f: ReturnType<typeof createRealStateFixture>, id: string, repo = "BigSimmo/repo-a", workflow = "CI") {
+async function seedFail(f: ReturnType<typeof createRealStateFixture>, id: string, repo = "BigSimmo/repo-a", workflow = "CI", eventType = "workflow_run.failure", cutover = true) {
   await f.state.enqueueItem({ id, source: "github", title: `[github] workflow_run.failure on ${repo}`, body: "inbox text is never trusted", target: "inbox" });
-  f.db.prepare("INSERT INTO webhook_events (id, received_at, source, event_type, accepted, reason, summary) VALUES (?, ?, 'github', 'workflow_run.failure', 1, 'queued', ?)")
-    .run(id, new Date().toISOString(), `${workflow} | repo=${repo} | https://github.com/${repo}/actions/runs/1`);
+  f.db.prepare("INSERT INTO webhook_events (id, received_at, source, event_type, accepted, reason, summary) VALUES (?, ?, 'github', ?, 1, 'queued', ?)")
+    .run(id, new Date().toISOString(), eventType, `${workflow} | repo=${repo} | https://github.com/${repo}/actions/runs/1`);
+  if (cutover) f.reinit();
 }
 
 describe("JOSA-653 bridge", () => {
@@ -198,7 +212,7 @@ describe("JOSA-653 bridge", () => {
     await seedFail(f, "b1", "BigSimmo/repo-b");
     await f.state.enqueueItem({ id: "forged", source: "client", title: "[github] workflow_run.failure on BigSimmo/repo-a", body: "x", target: "inbox" });
     const r = await bridgeInboxAlerts(f.env);
-    assert.equal(r.imported, 3);
+    assert.equal(r.pending, 3);
     assert.equal(r.created, 2);
     assert.equal(r.repeats, 1);
     assert.equal(r.acked, 3);
@@ -457,14 +471,82 @@ describe("JOSA-653 review round 2", () => {
     assert.ok(r.problems.some((p) => p.includes("health_state_unavailable")));
   });
 
-  it("the TTL drain expires nothing when the legacy import cannot finish", async () => {
+  it("the TTL drain keeps a cutover legacy failure even after its webhook log row is evicted", async () => {
     const f = createRealStateFixture();
     const old = new Date(Date.now() - 72 * 3600 * 1000).toISOString();
     await seedFail(f, "old-fail");
     f.setCreatedAt("old-fail", old);
-    (f.state as any).listLegacyGithubInboxItems = async () => { throw new Error("boom"); };
+    f.db.exec("DELETE FROM webhook_events");
     const res = await drainExpiredInboxItems(f.env, 48, {});
     assert.equal(res.drained, 0);
     assert.equal(f.getRow("old-fail")?.status, "queued");
+    assert.equal((await f.state.listPendingSourceHeads(10)).length, 1);
+  });
+
+  it("a timed-out create cannot duplicate: the retry carries the same idempotency key", async () => {
+    const f = createRealStateFixture();
+    const calls: Call[] = [];
+    (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+    (f.env as any).PAPERCLIP_SERVICE = paperclipStub(calls, [], { loseFirstCreateResponse: true, honourIdempotency: true });
+    await f.state.recordAlertEvent(buildGithubAlertEvent({} as Env, "workflow_run", wf("failure"), "gh:1")!);
+    await bridgeInboxAlerts(f.env);
+    // the server commits late and the search cannot see it yet
+    const realFetch = (f.env as any).PAPERCLIP_SERVICE.fetch;
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async (u: string, i: RequestInit) => (i?.method || "GET") === "GET" && /issues\?/.test(u) ? Response.json([]) : realFetch(u, i) } as unknown as Fetcher;
+    const r = await bridgeInboxAlerts(f.env);
+    const posts = calls.filter((c) => c.method === "POST" && c.path.endsWith("/issues"));
+    assert.equal(r.created + r.failed >= 1, true);
+    assert.ok(posts.length >= 1 && posts.every((p) => p.body.idempotencyKey === posts[0].body.idempotencyKey));
+    assert.equal(new Set(posts.map((p) => p.body.idempotencyKey)).size, 1);
+  });
+
+  it("a feature-branch failure queued after the cutover is never imported as a legacy alert", async () => {
+    const f = createRealStateFixture();
+    await seedFail(f, "feat-fail", "BigSimmo/repo-a", "CI", "workflow_run.failure", false); // arrives after the cutover
+    assert.equal((await f.state.listPendingSourceHeads(10)).length, 0);
+    (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+    const calls: Call[] = [];
+    (f.env as any).PAPERCLIP_SERVICE = paperclipStub(calls, []);
+    const r = await bridgeInboxAlerts(f.env);
+    assert.equal(r.created, 0);
+    assert.equal(calls.filter((c) => c.method === "POST").length, 0);
+  });
+
+  it("a recovery that arrives while nothing else has run still closes the cutover failure", async () => {
+    const f = createRealStateFixture();
+    (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+    const calls: Call[] = [];
+    (f.env as any).PAPERCLIP_SERVICE = paperclipStub(calls, []);
+    await seedFail(f, "l1");
+    const { buildGithubAlertEvents } = await import("../src/alertEvents.ts");
+    for (const ev of buildGithubAlertEvents(env0, "workflow_run", wf("success", "main"), "gh:ok")) assert.ok(typeof (await f.state.recordAlertEvent(ev)).inserted === "boolean");
+    const r = await bridgeInboxAlerts(f.env);
+    assert.equal(r.created, 1);
+    assert.equal(r.closed, 1);
+  });
+
+  it("a legacy check_suite failure is not auto-matched to an unrelated success and says so", async () => {
+    const f = createRealStateFixture();
+    await seedFail(f, "cs1", "BigSimmo/repo-a", "GitHub check_suite.failure", "check_suite.failure");
+    const heads = await f.state.listPendingSourceHeads(10);
+    assert.equal(heads.length, 1);
+    assert.ok(heads[0].sourceKey.startsWith("ci-legacy-manual:"));
+    assert.ok(/by hand/.test(heads[0].detail));
+    const ok = buildGithubAlertEvent(env0, "check_suite", { action: "completed", repository: REPO, check_suite: { id: 9, status: "completed", conclusion: "success", head_branch: "main", app: { id: 15368, name: "GitHub Actions" } } }, "gh:cs-ok")!;
+    assert.notEqual(ok.sourceKey, heads[0].sourceKey);
+  });
+
+  it("an error agent whose timer cannot be read keeps its incident open", async () => {
+    const f = createRealStateFixture();
+    (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json([{ id: "2", name: "claude-local", status: "error" }]) } as unknown as Fetcher;
+    const t0 = Date.now();
+    await collectHealth(f.env, { nowMs: t0, persist: true });
+    const open = await collectHealth(f.env, { nowMs: t0 + 31 * 60000, persist: true });
+    assert.deepEqual((await evaluateHealthAlerts(f.env, open, t0 + 31 * 60000)).raised, ["health:agent:claude-local"]);
+    (f.oauthKv as any).get = async () => { throw new Error("kv down"); };
+    const blind = await collectHealth(f.env, { nowMs: t0 + 40 * 60000, persist: true });
+    assert.equal(blind.agents.items[0].errorForMs, null);
+    assert.deepEqual((await evaluateHealthAlerts(f.env, blind, t0 + 40 * 60000)).resolved, []);
   });
 });

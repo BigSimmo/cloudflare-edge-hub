@@ -3,7 +3,7 @@ import { resolveSecret } from "./security";
 import { fetchTarget } from "./monitor";
 import { getHubState } from "./state";
 import {
-  ASSIGNEE_AGENT_NAME, buildLegacyGithubAlertEvent, cleanText, isAlertsToPaperclipEnabled, upstreamErrorCode,
+  ASSIGNEE_AGENT_NAME, cleanText, isAlertsToPaperclipEnabled, upstreamErrorCode,
 } from "./alertEvents";
 import type { AlertEventInput } from "./alertEvents";
 
@@ -148,6 +148,8 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
             description: `${ev.detail}\n\n_Raised by josh-edge-hub alert bridge (JOSA-653). One issue per problem; closed automatically on recovery._\n\n${MARKER_PREFIX} ${intentId}`,
             priority: ev.priority,
             status: "todo",
+            // Enforced atomically by Paperclip: a retry after a timed-out create replays the original issue.
+            idempotencyKey: intentId,
             ...(ctx.assigneeAgentId ? { assigneeAgentId: ctx.assigneeAgentId } : {}),
           }),
         });
@@ -204,8 +206,7 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
 export interface BridgeRunResult {
   enabled: boolean;
   dryRun: boolean;
-  imported: number;
-  pending: number;
+    pending: number;
   created: number;
   repeats: number;
   closed: number;
@@ -214,29 +215,6 @@ export interface BridgeRunResult {
   deferred: number;
   unmatched: number;
   sources: string[];
-}
-
-/**
- * Local-only: turn already-queued, webhook-verified GitHub failure rows into durable alert events. Pages by keyset until
- * the candidates are exhausted (bounded), so non-qualifying rows can never hide qualifying ones. Throws if it cannot
- * finish, so callers (the TTL drain) can refuse to expire rows that were not imported.
- */
-export async function importLegacyAlertItems(env: Env): Promise<number> {
-  const state = getHubState(env);
-  let n = 0;
-  let after: { createdAt: string; id: string } | null = null;
-  for (let page = 0; page < 200; page++) {
-    const rows = await state.listLegacyGithubInboxItems(100, after);
-    if (!rows.length) return n;
-    for (const row of rows) {
-      const ev = buildLegacyGithubAlertEvent(env, row);
-      if (ev && (await state.recordAlertEvent(ev)).inserted) n++;
-    }
-    const last = rows[rows.length - 1];
-    after = { createdAt: last.createdAt, id: last.id };
-    if (rows.length < 100) return n;
-  }
-  throw new Error("legacy_import_incomplete");
 }
 
 /**
@@ -249,7 +227,7 @@ export async function bridgeInboxAlerts(env: Env, options: { dryRun?: boolean; l
   const limit = Math.max(1, Math.min(100, options.limit ?? BRIDGE_BATCH));
   const state = getHubState(env);
   const out: BridgeRunResult = {
-    enabled, dryRun, imported: await importLegacyAlertItems(env).catch(() => 0), pending: 0, created: 0, repeats: 0, closed: 0,
+    enabled, dryRun, pending: 0, created: 0, repeats: 0, closed: 0,
     acked: 0, failed: 0, deferred: 0, unmatched: 0, sources: [],
   };
   await state.ackConfirmedAlertInbox().catch(() => {});

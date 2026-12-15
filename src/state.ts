@@ -13,7 +13,7 @@ import type {
   WebhookEventRecord,
 } from "./types";
 import { matchesClinicalPolicy, redactSecrets, validatePcMailCommand } from "./security";
-import { buildMonitorAlertEvent, type AlertEventInput } from "./alertEvents";
+import { buildLegacyGithubAlertEvent, buildMonitorAlertEvent, type AlertEventInput } from "./alertEvents";
 
 export interface AlertSourceRow {
   sourceKey: string;
@@ -108,6 +108,11 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
         );
         CREATE INDEX IF NOT EXISTS idx_alert_events_status ON alert_events (status, seq);
 
+        CREATE TABLE IF NOT EXISTS legacy_cutover (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          at TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS alert_sources (
           source_key TEXT PRIMARY KEY,
           state TEXT NOT NULL DEFAULT 'closed',
@@ -144,6 +149,7 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
         );
         CREATE INDEX IF NOT EXISTS idx_emails_time ON email_events (received_at);
       `);
+      this.migrateLegacyAlerts();
     });
   }
 
@@ -314,20 +320,48 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
    * event is an open; `suppressRepeatOpen` additionally drops an open that repeats an already-open source.
    */
   async recordAlertEvent(ev: AlertEventInput, opts: { suppressRepeatOpen?: boolean } = {}): Promise<{ inserted: boolean }> {
-    return this.ctx.storage.transactionSync(() => {
-      const last = this.ctx.storage.sql
-        .exec<{ op: string }>("SELECT op FROM alert_events WHERE source_key = ? ORDER BY seq DESC LIMIT 1", ev.sourceKey)
-        .toArray()[0];
-      if (ev.op === "resolve" && last?.op !== "open") return { inserted: false };
-      if (ev.op === "open" && opts.suppressRepeatOpen && last?.op === "open") return { inserted: false };
-      this.ctx.storage.sql.exec(
-        `INSERT OR IGNORE INTO alert_events (event_id, source_key, op, kind, title, detail, priority, inbox_item_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ev.eventId, ev.sourceKey, ev.op, ev.kind, ev.title, ev.detail, ev.priority, ev.inboxItemId ?? null,
-        new Date().toISOString(),
-      );
+    return this.ctx.storage.transactionSync(() => this.insertAlertEventSync(ev, opts));
+  }
+
+  private insertAlertEventSync(ev: AlertEventInput, opts: { suppressRepeatOpen?: boolean } = {}): { inserted: boolean } {
+    const last = this.ctx.storage.sql
+      .exec<{ op: string }>("SELECT op FROM alert_events WHERE source_key = ? ORDER BY seq DESC LIMIT 1", ev.sourceKey)
+      .toArray()[0];
+    if (ev.op === "resolve" && last?.op !== "open") return { inserted: false };
+    if (ev.op === "open" && opts.suppressRepeatOpen && last?.op === "open") return { inserted: false };
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO alert_events (event_id, source_key, op, kind, title, detail, priority, inbox_item_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ev.eventId, ev.sourceKey, ev.op, ev.kind, ev.title, ev.detail, ev.priority, ev.inboxItemId ?? null,
+      new Date().toISOString(),
+    );
+    const c = this.ctx.storage.sql.exec<{ c: number }>("SELECT changes() AS c").one();
+    return { inserted: Number(c.c) > 0 };
+  }
+
+  /**
+   * One-time, atomic cutover (runs when the state is constructed): GitHub failure rows queued BEFORE structured alert
+   * events existed become durable events in the same transaction that records the cutover. Nothing is imported later,
+   * so a transient failure cannot drop a recovery, webhook-log eviction cannot lose provenance, and a new
+   * feature-branch failure (which the structured classifier rejects) can never be imported as a legacy alert.
+   * A failure rolls the whole cutover back and it is retried on the next construction.
+   */
+  private migrateLegacyAlerts(): void {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO legacy_cutover (id, at) VALUES (1, ?)", new Date().toISOString());
       const c = this.ctx.storage.sql.exec<{ c: number }>("SELECT changes() AS c").one();
-      return { inserted: Number(c.c) > 0 };
+      if (!(Number(c.c) > 0)) return;
+      let after: { createdAt: string; id: string } | null = null;
+      for (;;) {
+        const rows = this.listLegacyGithubInboxItemsSync(200, after);
+        for (const row of rows) {
+          const ev = buildLegacyGithubAlertEvent(this.env, row);
+          if (ev) this.insertAlertEventSync(ev);
+        }
+        if (rows.length < 200) return;
+        const last = rows[rows.length - 1];
+        after = { createdAt: last.createdAt, id: last.id };
+      }
     });
   }
 
@@ -437,10 +471,10 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
    * completion. Text comes from webhook_events, not the inbox row. Keyset-paged on (created_at, id) so rows that do not
    * qualify can never hide qualifying rows behind them.
    */
-  async listLegacyGithubInboxItems(
+  private listLegacyGithubInboxItemsSync(
     limit = 100,
     after: { createdAt: string; id: string } | null = null,
-  ): Promise<Array<{ id: string; eventType: string; summary: string; createdAt: string }>> {
+  ): Array<{ id: string; eventType: string; summary: string; createdAt: string }> {
     const rows = this.ctx.storage.sql
       .exec<{ id: string; event_type: string; summary: string; created_at: string }>(
         `SELECT i.id, w.event_type, w.summary, i.created_at FROM inbox_items i

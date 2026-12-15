@@ -168,6 +168,7 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs
   const checks: Array<{ key: string; bad: boolean; title: string; detail: string; recovered: string }> = [];
   for (const a of report.agents.items) {
     if (!a.error && !a.confirmedHealthy) continue; // unknown status: no new alert, no false recovery
+    if (a.error && a.errorForMs === null) continue; // still in error but the timer is unreadable: no decision, no false recovery
     checks.push({
       key: `health:agent:${a.name}`.toLowerCase(),
       bad: a.error && (a.errorForMs ?? 0) > HEALTH_AGENT_ERROR_MINUTES * 60000,
