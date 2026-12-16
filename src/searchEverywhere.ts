@@ -92,7 +92,7 @@ export interface RunSearchOptions {
 export const SEARCH_EVERYWHERE_TOOL = {
   name: "search_everywhere",
   description:
-    "Read-only search across Josh's sources reachable from the cloud gateway (Notion, Google Drive, OneDrive, Zotero, Crosswalk, Paperclip, Clinical RAG, mail, Outlook calendars, files on Josh's PC by name, Supermemory, GitHub). Returns one merged list of short, filtered results (source, title, snippet, link, date; Supermemory hits name their space; PC and OneDrive files give name and path only) plus a status for each source; filter with sources, since and until. Open a result with that source's own tool. DoH OneDrive is never searched from the cloud; results carrying patient details are dropped and counted.",
+    "Read-only search across Josh's sources reachable from the cloud gateway (Notion, Google Drive, OneDrive, Zotero, Crosswalk, Paperclip, Clinical RAG, mail, Outlook calendars, files on Josh's PC by name, Supermemory, GitHub). Returns one merged list of short, filtered results (source, title, snippet, link, date; Supermemory hits name their space; PC and OneDrive files give name and path only) plus a status for each source; filter with sources, since and until. Open a result with that source's own tool. Cloud search excludes WA Health mail and calendars, the combined mail archive, PC file names, and DoH OneDrive; results carrying patient details are dropped and counted.",
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   inputSchema: {
     type: "object",
@@ -477,22 +477,8 @@ export function genericRecord(o: Record<string, unknown>): RawSearchItem {
   };
 }
 
-const WA_HEALTH_MAILBOX_RE = /wa[_\s-]?health|health\.wa\.gov\.au/i;
-
-function mailboxOf(o: Record<string, unknown>): string {
-  const v = pick(o, ["mailbox", "store", "store_key", "account", "store_name", "mailbox_key"]);
-  return typeof v === "string" ? v : "";
-}
-
-/**
- * Builds the cloud adapters from upstreams the gateway already calls:
- * - mail: mail-mcp `/api/mail/search` (same route and auth as `mail_outlook_search`), one call shared by
- *   `mail_personal` and `mail_wa_health`, split by each record's mailbox field (unmarked records count as personal).
- * - paperclip: Paperclip issues list on the same host and API key used for issue delivery (GET only).
- * - clinical_rag: the bound public RAG library (`PUBLIC_RAG_SEARCH.search`), i.e. the public tier only.
- */
 /** Sources with no cloud route of their own, asked through the PC search door (never the cloud-excluded ones). */
-export const PC_DOOR_SOURCES = ["notion", "drive", "onedrive_personal", "zotero", "notes", "crosswalk", "mail_archive", "supermemory", "github", "pc_files", "calendar_personal", "calendar_wa_health"] as const satisfies readonly SearchSourceName[];
+export const PC_DOOR_SOURCES = ["notion", "drive", "onedrive_personal", "zotero", "notes", "crosswalk", "mail_personal", "supermemory", "github", "calendar_personal"] as const satisfies readonly SearchSourceName[];
 /** The PC answers slower than a cloud API (Outlook, several upstreams); 8 s cut most of them off. */
 export const PC_BRIDGE_TIMEOUT_MS = 20000;
 /** Paperclip's issue search on its 4 GB server often takes longer than 8 s. */
@@ -519,12 +505,10 @@ export function buildCloudSearchAdapters(env: Env): {
     zotero: "the cloud gateway only health-checks Zotero; no search route",
     notes: "the cloud gateway has no Crosswalk notes route",
     crosswalk: "the cloud gateway only health-checks the Crosswalk relay; no search route",
-    mail_archive: "the cloud gateway has no archive-index route; mail is searched live via mail_personal and mail_wa_health",
+    mail_personal: "Personal mail is searched through the PC door, which is not configured",
     supermemory: "Supermemory is searched through the PC door, which is not configured",
     github: "GitHub is searched through the PC door, which is not configured",
-    pc_files: "PC files are searched through the PC door, which is not configured",
     calendar_personal: "Outlook calendars are searched through the PC door, which is not configured",
-    calendar_wa_health: "Outlook calendars are searched through the PC door, which is not configured",
   };
 
   // Requests to the PC bridge (mail-mcp host): same route family, bearer token and Access service token as
@@ -550,30 +534,11 @@ export function buildCloudSearchAdapters(env: Env): {
     return resp.json();
   };
 
-  // Mail: one shared request per search call.
-  let mailCall: Promise<Array<Record<string, unknown>>> | null = null;
-  const searchMail = (args: SearchAdapterArgs) => {
-    if (!mailCall) {
-      mailCall = bridgePost("/api/mail/search", { query: args.query, limit: Math.min(args.limit, 25) }).then(
-        extractRecords,
-      );
-    }
-    return mailCall;
-  };
   if (env.MAIL_MCP_URL) {
-    adapters.mail_personal = Object.assign(
-      async (args: SearchAdapterArgs) =>
-        (await searchMail(args)).filter((o) => !WA_HEALTH_MAILBOX_RE.test(mailboxOf(o))).map(genericRecord),
-      { timeoutMs: PC_BRIDGE_TIMEOUT_MS },
-    );
-    adapters.mail_wa_health = Object.assign(
-      async (args: SearchAdapterArgs) =>
-        (await searchMail(args)).filter((o) => WA_HEALTH_MAILBOX_RE.test(mailboxOf(o))).map(genericRecord),
-      { timeoutMs: PC_BRIDGE_TIMEOUT_MS },
-    );
-
     // PC door (Josh, 13 Dec 2026: "diagnose and fix all failures"): sources the cloud has no route to of its own are
-    // asked through the PC's search door in one request. The PC runs them as the cloud door (its own cloud exclusions
+    // asked through the PC's search door in one request. Its mail_personal adapter queries only
+    // known personal mailbox keys and rejects results with missing or unexpected store provenance.
+    // The PC runs them as the cloud door (its own cloud exclusions
     // and patient drop), and every result still passes this door's filters below. Works while the PC is awake.
     // Only the PC-door sources this call runs are asked (14 Dec 2026: asking all twelve for one source took 11 s
     // instead of 0.05 s), and the PC gets room for `limit` results from each of them: its limit caps the whole
@@ -606,9 +571,6 @@ export function buildCloudSearchAdapters(env: Env): {
       );
       delete unavailable[source];
     }
-  } else {
-    unavailable.mail_personal = "MAIL_MCP_URL not configured";
-    unavailable.mail_wa_health = "MAIL_MCP_URL not configured";
   }
 
   if (env.PAPERCLIP_PUBLIC_URL && env.PAPERCLIP_COMPANY_ID) {

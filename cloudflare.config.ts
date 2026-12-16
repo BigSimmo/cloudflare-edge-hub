@@ -31,6 +31,7 @@ export default defineConfig({
       TAIL_MONITOR: bindings.worker({ worker: "josh-tail-monitor" }),
       EDGE_HUB_TOKEN: bindings.secret(),
       WEBHOOK_SECRET: bindings.secret(),
+      TELEGRAM_WEBHOOK_SECRET: bindings.secret(),
       CF_WEBHOOK_AUTH_SECRET: bindings.secret(),
       TELEGRAM_BOT_TOKEN: bindings.secret(),
       PAPERCLIP_API_KEY: bindings.secret(),

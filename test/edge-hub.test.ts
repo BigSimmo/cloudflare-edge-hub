@@ -280,6 +280,7 @@ function createFakeEnv(overrides: Partial<Env> = {}) {
     OAUTH_KV: createMemoryKV(),
     EDGE_HUB_TOKEN: "test-edge-hub-token",
     WEBHOOK_SECRET: "test-webhook-secret",
+    TELEGRAM_WEBHOOK_SECRET: "test-telegram-webhook-secret",
     TELEGRAM_BOT_TOKEN: "123456:TEST_BOT_TOKEN",
     PAPERCLIP_API_KEY: "pcp_test_key",
     PAPERCLIP_COMPANY_ID: "comp-1",
@@ -437,6 +438,18 @@ describe("PC mail command queue flush", () => {
 });
 
 describe("Telegram webhook + approval workflow", () => {
+  it("rejects generic webhook credentials and fails closed without an independent Telegram secret", async () => {
+    const { env } = createFakeEnv();
+    const request = () => new Request("https://example.test/webhooks/telegram", {
+      method: "POST",
+      headers: { "x-telegram-bot-api-secret-token": "test-webhook-secret" },
+      body: "{}",
+    });
+    assert.equal((await handleTelegramWebhook(request(), env)).status, 401);
+    assert.equal((await handleTelegramWebhook(request(), { ...env, TELEGRAM_WEBHOOK_SECRET: undefined })).status, 500);
+    assert.equal((await handleTelegramWebhook(request(), { ...env, TELEGRAM_WEBHOOK_SECRET: env.WEBHOOK_SECRET })).status, 500);
+  });
+
   it("verifies secret token and exact TELEGRAM_CHAT_ID before sendEvent + answerCallbackQuery", async () => {
     const { env, sentEvents } = createFakeEnv();
     const origFetch = globalThis.fetch;
@@ -468,7 +481,7 @@ describe("Telegram webhook + approval workflow", () => {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            "x-telegram-bot-api-secret-token": "test-webhook-secret",
+            "x-telegram-bot-api-secret-token": "test-telegram-webhook-secret",
           },
           body: JSON.stringify({
             callback_query: {
@@ -490,7 +503,7 @@ describe("Telegram webhook + approval workflow", () => {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            "x-telegram-bot-api-secret-token": "test-webhook-secret",
+            "x-telegram-bot-api-secret-token": "test-telegram-webhook-secret",
           },
           body: JSON.stringify({
             callback_query: {
@@ -568,7 +581,7 @@ describe("Telegram webhook + approval workflow", () => {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            "x-telegram-bot-api-secret-token": "test-webhook-secret",
+            "x-telegram-bot-api-secret-token": "test-telegram-webhook-secret",
           },
           body: JSON.stringify({
             callback_query: {
@@ -589,7 +602,7 @@ describe("Telegram webhook + approval workflow", () => {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            "x-telegram-bot-api-secret-token": "test-webhook-secret",
+            "x-telegram-bot-api-secret-token": "test-telegram-webhook-secret",
           },
           body: JSON.stringify({
             callback_query: {
@@ -1056,7 +1069,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-telegram-bot-api-secret-token": "test-webhook-secret",
+        "x-telegram-bot-api-secret-token": "test-telegram-webhook-secret",
       },
       body: JSON.stringify(body),
     });
@@ -1625,7 +1638,7 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-telegram-bot-api-secret-token": "test-webhook-secret",
+        "x-telegram-bot-api-secret-token": "test-telegram-webhook-secret",
       },
       body: JSON.stringify(body),
     });

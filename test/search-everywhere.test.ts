@@ -78,7 +78,7 @@ const CANONICAL_EXCLUSIONS = {
     "calendar_personal",
     "calendar_wa_health",
   ],
-  cloud_excluded_sources: ["onedrive_doh"],
+  cloud_excluded_sources: ["onedrive_doh", "mail_wa_health", "calendar_wa_health", "mail_archive", "pc_files"],
   github_excluded_repos: ["BigSimmo/PsychSift"],
   excluded_path_patterns: [
     "health wa[\\\\/]+patient documents",
@@ -147,7 +147,7 @@ describe("search_everywhere: filtering", () => {
         { title: "Ward round list", snippet: "UMRN A1234567 Patient: Jane Citizen reviewed" },
         { title: "Rostering notes", snippet: "Team meeting moved to Thursday" },
       ],
-      mail_wa_health: async () => [{ title: "Referral", snippet: "MRN 1234567 Name: John Example, DOB: 01/02/1980" }],
+      mail_personal: async () => [{ title: "Referral", snippet: "MRN 1234567 Name: John Example, DOB: 01/02/1980" }],
     } satisfies Record<string, SearchAdapter>;
     const out = await runSearchEverywhere(env, { query: "notes" }, { client: "openclaw", adapters, isEstopOn: noEstop, audit: () => {} });
     assert.equal(out.dropped.patient, 2);
@@ -159,7 +159,7 @@ describe("search_everywhere: filtering", () => {
     assert.ok(!text.includes("John Example"));
     assert.equal(out.sources.notion.status, "ok");
     assert.equal(out.sources.notion.count, 1);
-    assert.equal(out.sources.mail_wa_health.count, 0);
+    assert.equal(out.sources.mail_personal.count, 0);
   });
 
   it("drops a result whose link carries patient details URL-encoded (made-up data)", async () => {
@@ -400,7 +400,7 @@ describe("search_everywhere: MCP wiring and client allow-list", () => {
     assert.equal(denied.error.code, -32003);
   });
 
-  it("end to end: mail split by mailbox, patient record dropped, excluded sources never fetched", async () => {
+  it("end to end: personal mail comes through the PC search door and excluded sources are never fetched", async () => {
     const { env } = createEnv();
     const fetched: string[] = [];
     const realFetch = globalThis.fetch;
@@ -413,22 +413,13 @@ describe("search_everywhere: MCP wiring and client allow-list", () => {
         return new Response(
           JSON.stringify({
             results: [
+              { source: "mail_personal", title: "Roster swap", snippet: "Can you cover Friday?" },
+              { source: "mail_wa_health", title: "Unexpected source marker" },
+              { title: "Missing source marker" },
               { source: "zotero", title: "Roster fatigue study", snippet: "shift work" },
               { source: "notion", title: "Ward list", snippet: "UMRN A7654322 Patient: John Sample" },
               { source: "supermemory", title: "[wardflow_design] Roster note (made-up)", snippet: "x", space: "wardflow_design" },
               { source: "github", title: "BigSimmo/demo#1 Roster script (made-up)", snippet: "y", url: "https://github.com/BigSimmo/demo/issues/1" },
-            ],
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
-      if (url.endsWith("/api/mail/search")) {
-        return new Response(
-          JSON.stringify({
-            results: [
-              { subject: "Roster swap", preview: "Can you cover Friday?", store: "personal", received: "2026-12-10T01:00:00Z" },
-              { subject: "Bed meeting", preview: "Moved to 9am", store: "wa_health", received: "2026-12-11T01:00:00Z" },
-              { subject: "Handover", preview: "UMRN A7654321 Patient: Mary Sample", store: "wa_health" },
             ],
           }),
           { status: 200, headers: { "content-type": "application/json" } },
@@ -442,13 +433,17 @@ describe("search_everywhere: MCP wiring and client allow-list", () => {
     try {
       const res = await call(env, "openclaw", "tools/call", {
         name: "search_everywhere",
-        arguments: { query: "roster", sources: ["mail_personal", "mail_wa_health", "paperclip", "onedrive_doh", "supermemory", "github", "zotero", "notion"] },
+        arguments: { query: "roster", sources: ["mail_personal", "mail_wa_health", "calendar_wa_health", "mail_archive", "pc_files", "paperclip", "onedrive_doh", "supermemory", "github", "zotero", "notion"] },
       });
       const out = JSON.parse(res.result.content[0].text);
       assert.equal(out.sources.mail_personal.count, 1);
-      assert.equal(out.sources.mail_wa_health.count, 1);
+      assert.equal(pcBodies.length, 1, "PC door is asked once per call");
+      const excluded = ["onedrive_doh", "mail_wa_health", "calendar_wa_health", "mail_archive", "pc_files"];
+      for (const source of excluded) assert.equal(out.sources[source].status, "excluded", source);
+      assert.ok(pcBodies[0].sources.every((source) => !excluded.includes(source)));
+      assert.ok(pcBodies[0].sources.includes("mail_personal"));
+      assert.ok(!fetched.some((url) => url.endsWith("/api/mail/search")));
       assert.equal(out.sources.paperclip.count, 1);
-      assert.equal(out.sources.onedrive_doh.status, "excluded");
       // Supermemory and GitHub (14 Dec 2026) come through the PC door; each Supermemory hit names its space.
       assert.equal(out.sources.supermemory.count, 1);
       assert.equal(out.sources.github.count, 1);
@@ -456,15 +451,13 @@ describe("search_everywhere: MCP wiring and client allow-list", () => {
       // Zotero and Notion have no cloud route of their own: they are asked through the PC door, once per call.
       assert.equal(out.sources.zotero.count, 1);
       assert.equal(out.sources.notion.status, "ok");
-      assert.equal(pcBodies.length, 1, "PC door is asked once per call");
-      assert.ok(pcBodies[0].sources.every((s) => s !== "onedrive_doh"));
       // Only the PC-door sources this call asked for, with room for each (14 Dec 2026).
-      assert.deepEqual([...pcBodies[0].sources].sort(), ["github", "notion", "supermemory", "zotero"]);
+      assert.deepEqual([...pcBodies[0].sources].sort(), ["github", "mail_personal", "notion", "supermemory", "zotero"]);
       assert.equal((pcBodies[0] as unknown as { limit: number }).limit, 50);
-      assert.equal(out.dropped.patient, 2);
-      assert.ok(!res.result.content[0].text.includes("Mary Sample"));
+      assert.equal(out.dropped.patient, 1);
+      assert.ok(!res.result.content[0].text.includes("Unexpected source marker"));
+      assert.ok(!res.result.content[0].text.includes("Missing source marker"));
       assert.ok(!res.result.content[0].text.includes("John Sample"));
-      assert.equal(fetched.filter((u) => u.endsWith("/api/mail/search")).length, 1, "mail is fetched once per call");
       assert.ok(fetched.every((u) => !/onedrive/i.test(u)));
       assert.ok(out.results.find((r: { id?: string }) => r.id === "JOS-1"));
     } finally {
@@ -536,10 +529,10 @@ describe("search_everywhere: Paperclip asks only for what it returns (14 Dec 202
   });
 });
 
-describe("search_everywhere: PC files and calendars on the cloud door (Josh, 14 Dec 2026)", () => {
-  it("asks PC files and both calendars through the PC door and keeps the full exclusion list", async () => {
+describe("search_everywhere: cloud and PC search boundaries", () => {
+  it("asks personal mail and calendar through the PC door and keeps the path exclusions", async () => {
     const { PC_DOOR_SOURCES, isExcludedSearchPath } = await import("../src/searchEverywhere.ts");
-    for (const s of ["pc_files", "calendar_personal", "calendar_wa_health"]) assert.ok((PC_DOOR_SOURCES as readonly string[]).includes(s), s);
+    for (const s of ["mail_personal", "calendar_personal"]) assert.ok((PC_DOOR_SOURCES as readonly string[]).includes(s), s);
     assert.ok(!(PC_DOOR_SOURCES as readonly string[]).includes("onedrive_doh"));
     for (const p of ["D:\\secrets\\k.txt", "C:\\u\\.ssh\\id_ed25519", "C:\\u\\proj\\.env", "D:\\Repos\\PsychSift\\a.md", "C:\\u\\Documents\\Therapy\\n.docx"]) {
       assert.ok(isExcludedSearchPath("a title first", p), p);

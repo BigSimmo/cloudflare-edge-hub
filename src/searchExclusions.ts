@@ -32,7 +32,7 @@ export const SEARCH_EXCLUSIONS = {
     calendar_personal: "Personal Outlook calendars (subject, time and place only)",
     calendar_wa_health: "WA Health Outlook calendar (subject, time and place only)",
   },
-  cloud_excluded_sources: ["onedrive_doh"],
+  cloud_excluded_sources: ["onedrive_doh", "mail_wa_health", "calendar_wa_health", "mail_archive", "pc_files"],
   /** Josh, 14 Dec 2026: every BigSimmo repository except these. */
   github_excluded_repos: ["BigSimmo/PsychSift"],
   excluded_path_patterns: [

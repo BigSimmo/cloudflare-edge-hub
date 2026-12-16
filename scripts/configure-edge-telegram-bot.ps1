@@ -248,9 +248,9 @@ if ($SetEdgeApprovalWebhook -and $currentWebhookUrl -and ($currentWebhookUrl -ne
 
 $webhookSecret = $null
 if ($SetEdgeApprovalWebhook) {
-  $webhookSecret = [EdgeTg.WinCred]::ReadUtf8OrUtf16('HermesSecrets/CLOUDFLARE_EDGE_WEBHOOK_SECRET')
+  $webhookSecret = [EdgeTg.WinCred]::ReadUtf8OrUtf16('HermesSecrets/TELEGRAM_WEBHOOK_SECRET')
   if (-not $webhookSecret) {
-    throw 'Missing HermesSecrets/CLOUDFLARE_EDGE_WEBHOOK_SECRET in Windows Credential Manager.'
+    throw 'Missing HermesSecrets/TELEGRAM_WEBHOOK_SECRET in Windows Credential Manager.'
   }
 }
 

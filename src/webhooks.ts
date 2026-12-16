@@ -288,11 +288,10 @@ function classifyWebhook(
 }
 
 export async function handleTelegramWebhook(request: Request, env: Env): Promise<Response> {
-  const expectedSecret =
-    (await resolveSecret(env.TELEGRAM_WEBHOOK_SECRET, env.SS_TELEGRAM_WEBHOOK_SECRET)) ||
-    (await resolveSecret(env.WEBHOOK_SECRET, env.SS_WEBHOOK_SECRET));
-  if (!expectedSecret) {
-    return jsonResponse({ error: "server_misconfigured", detail: "Telegram webhook secret not configured" }, 500);
+  const expectedSecret = await resolveSecret(env.TELEGRAM_WEBHOOK_SECRET, env.SS_TELEGRAM_WEBHOOK_SECRET);
+  const genericSecret = await resolveSecret(env.WEBHOOK_SECRET, env.SS_WEBHOOK_SECRET);
+  if (!expectedSecret || timingSafeEqualStr(expectedSecret, genericSecret)) {
+    return jsonResponse({ error: "server_misconfigured", detail: "Telegram requires a dedicated webhook secret" }, 500);
   }
 
   const suppliedSecret = (request.headers.get("x-telegram-bot-api-secret-token") || "").trim();
