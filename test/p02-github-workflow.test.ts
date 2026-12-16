@@ -359,3 +359,27 @@ test("later claimant plans only from the first admitted identity snapshot", { ti
     assert.deepEqual(f.counts(), { queue: 1, telegram: 1, paperclip: 1 });
   });
 });
+
+
+test("keyed intake retries a rejected send and deduplicates after durable acceptance", async () => {
+  const f = fixture();
+  const event = {
+    id: "synthetic-keyed-webhook", received_at: new Date().toISOString(), source: "generic",
+    event_type: "fixture", accepted: 1, reason: "queued", summary: "Synthetic fixture",
+  };
+  const item = {
+    id: event.id, source: "generic", title: "Fixture", body: "Synthetic fixture",
+    priority: "normal", target: "inbox",
+  } as const;
+  f.settings.queueFailure = "before";
+  await assert.rejects(() => f.state.queueKeyedWebhook(event, item), /queue rejected/);
+  assert.equal(await f.state.hasWebhookEvent(event.id), false);
+  f.settings.queueFailure = "";
+  assert.deepEqual(await Promise.all([
+    f.state.queueKeyedWebhook(event, item),
+    f.state.queueKeyedWebhook(event, item),
+  ]), [true, false]);
+  f.restartState();
+  assert.equal(await f.state.hasWebhookEvent(event.id), true);
+  assert.equal(await f.state.queueKeyedWebhook(event, item), false);
+});

@@ -62,6 +62,12 @@ function createWave2Env(overrides: Record<string, unknown> = {}) {
     async listItems() {
       return [];
     },
+    async queueKeyedWebhook(ev: WebhookEventRecord, item: import("../src/types.ts").IntakeMessage) {
+      if (webhookMap.has(ev.id)) return false;
+      await env.INTAKE_QUEUE.send(item);
+      webhookMap.set(ev.id, ev);
+      return true;
+    },
     async recordWebhook(ev: WebhookEventRecord) {
       webhookMap.set(ev.id, ev);
     },
@@ -174,6 +180,23 @@ describe("Wave 2 L1.8: Per-client tool allow-lists, readonly PC cmd, and Grok-bo
       const callJson = (await callResp.json()) as { error?: { code: number; message: string } };
       assert.equal(callJson.error?.code, -32003);
       assert.match(callJson.error?.message || "", /client_tool_denied/);
+
+      const genericMcp = await handleMcp(new Request("https://edge.joshsimpson.me/mcp", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: 99, method: "tools/call",
+          params: { name: "edge_inbox_enqueue", arguments: { title: "Test", body: '{"cmd":"run_catchup"}', target: "pc-mail-cmd" } },
+        }),
+      }), env);
+      assert.match((await genericMcp.text()), /edge_pc_cmd_enqueue|client_tool_denied/);
+
+      const genericHttp = await worker.fetch(new Request("https://edge.joshsimpson.me/api/inbox/enqueue", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ title: "Test", body: '{"cmd":"run_catchup"}', target: "pc-mail-cmd" }),
+      }), env, { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext);
+      assert.equal(genericHttp.status, 403);
 
       // HTTP /api/pc-cmd/enqueue also denies non-local clients with 403
       const httpResp = await worker.fetch(
@@ -415,9 +438,15 @@ describe("JOSA-500: GitHub notices are logged only (GITHUB_NOTICES_TO_INBOX)", (
 
   it("still queues a check_run failure with the flag unset", async () => {
     const { env, queued } = createWave2Env();
-    const res = await handleWebhook(mk("check_run", checkFailBody, "josa500-c"), env, "github");
-    assert.equal(res.status, 202);
-    assert.equal(queued.length, 1);
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => Response.json({ ok: true, result: { message_id: 1 } });
+      const res = await handleWebhook(mk("check_run", checkFailBody, "josa500-c"), env, "github");
+      assert.equal(res.status, 202);
+      assert.equal(queued.length, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
 
@@ -443,6 +472,13 @@ describe("Wave 2 L3-13: Webhook idempotency, effect-status read, and auto-redeli
         },
         body: payload,
       });
+
+    const send = env.INTAKE_QUEUE.send.bind(env.INTAKE_QUEUE);
+    env.INTAKE_QUEUE.send = async () => { throw new Error("queue unavailable"); };
+    const unavailable = await handleWebhook(makeReq(), env, "github");
+    assert.equal(unavailable.status, 503);
+    assert.equal(queued.length, 0);
+    env.INTAKE_QUEUE.send = send;
 
     const first = await handleWebhook(makeReq(), env, "github");
     assert.equal(first.status, 202);

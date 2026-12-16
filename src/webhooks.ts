@@ -641,7 +641,7 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   const rawDeliveryId =
     (request.headers.get("x-github-delivery") || request.headers.get("x-idempotency-key") || "").trim();
   const safeDeliveryId = rawDeliveryId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
-  const deliveryEventId = !githubId && safeDeliveryId ? `wh_${typedSource}_del_${safeDeliveryId}` : null;
+  const deliveryEventId = !githubId && !dryRun && classified.accepted && safeDeliveryId ? `wh_${typedSource}_del_${safeDeliveryId}` : null;
   const eventId = githubId ?? deliveryEventId ?? `wh_${typedSource}_${crypto.randomUUID()}`;
 
   const state = getHubState(env);
@@ -665,7 +665,7 @@ export async function handleWebhook(request: Request, env: Env, source: string):
     }
   }
 
-  if (deliveryEventId && classified.accepted && !dryRun && typeof state.hasWebhookEvent === "function") {
+  if (deliveryEventId && githubLogOnly && typeof state.hasWebhookEvent === "function") {
     if (await state.hasWebhookEvent(deliveryEventId)) {
       return jsonResponse({ ok: true, accepted: true, duplicate: true, queued: false, eventId: deliveryEventId }, 200);
     }
@@ -697,7 +697,8 @@ export async function handleWebhook(request: Request, env: Env, source: string):
     reason,
     summary: (triage ? `[${triage.urgency}] ${triage.summary} | ${safeSummary}` : safeSummary).slice(0, 300),
   };
-  if (!githubId) await state.recordWebhook(webhookRecord);
+  const queueKeyedDelivery = deliveryEventId && classified.accepted && !dryRun && !githubLogOnly;
+  if (!githubId && !queueKeyedDelivery) await state.recordWebhook(webhookRecord);
 
   const writeAudit = (fallbackSummary = safeSummary) => logWebhookAudit(env, {
     id: eventId,
@@ -710,7 +711,7 @@ export async function handleWebhook(request: Request, env: Env, source: string):
     triage_summary: triage?.summary ?? fallbackSummary.slice(0, 200),
   });
   // Skip persisting filtered_noise rows to D1 webhook_audit (emit Workers Log instead to bound D1 growth).
-  if (!githubId && classified.accepted) {
+  if (!githubId && classified.accepted && !queueKeyedDelivery) {
     await writeAudit();
   } else if (!classified.accepted) {
     console.log(JSON.stringify({ event: "webhook_filtered_noise", source: typedSource, eventType: classified.eventType, eventId }));
@@ -804,7 +805,18 @@ export async function handleWebhook(request: Request, env: Env, source: string):
       duplicate: admission.duplicate, alert }, confirmed ? 202 : 503);
   }
 
-  await env.INTAKE_QUEUE.send(item);
+  if (queueKeyedDelivery) {
+    try {
+      if (!(await state.queueKeyedWebhook(webhookRecord, item))) {
+        return jsonResponse({ ok: true, accepted: true, duplicate: true, queued: false, eventId }, 200);
+      }
+    } catch {
+      return jsonResponse({ ok: false, accepted: true, queued: false, eventId, reason: "queue_unconfirmed" }, 503);
+    }
+    await writeAudit();
+  } else {
+    await env.INTAKE_QUEUE.send(item);
+  }
   if (notify) await sendTelegramAlert(env, alertText);
 
   return jsonResponse({ ok: true, accepted: true, queued: true, eventId, triage }, 202);

@@ -707,6 +707,10 @@ export async function runMonitorCycle(
         return null;
       });
       inboxDrain = await drainExpiredInboxItems(env, INBOX_TTL_HOURS);
+      if (inboxDrain.drained > 0 && options.notifyOnTransition !== false) {
+        const message = `Edge inbox expired ${inboxDrain.drained} unacknowledged item(s) after ${INBOX_TTL_HOURS} hours. ${inboxDrain.protected} item(s) linked to pending alerts were kept.`;
+        if (await sendTelegramAlert(env, message)) alertsSent.push(message);
+      }
       if (paperclipOk) {
         inboxFlush = await flushPaperclipInbox(env);
       }

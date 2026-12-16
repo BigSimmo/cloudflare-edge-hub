@@ -1894,7 +1894,8 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
   it("exposes GET /api/estop, POST /api/estop/stop, denies POST /api/estop/go (403), and gates execution routes (423) & queue()", async () => {
     const oauthKv = createMemoryKV();
     const { env, state, items } = createFakeEnv({ OAUTH_KV: oauthKv });
-    const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+    const tasks: Promise<unknown>[] = [];
+    const ctx = { waitUntil(p: Promise<unknown>) { tasks.push(p); }, passThroughOnException() {} } as unknown as ExecutionContext;
     const authHeaders = { authorization: "Bearer test-edge-hub-token", "content-type": "application/json" };
 
     // Unauthenticated GET /api/estop -> 401
@@ -1927,15 +1928,30 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
     assert.equal(tooLong.status, 400);
 
     // POST /api/estop/stop engages global ESTOP
-    const stopResp = await worker.fetch(
-      new Request("https://edge.joshsimpson.me/api/estop/stop", {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({ reason: "Automated safety trip" }),
-      }),
-      env,
-      ctx,
-    );
+    const originalFetch = globalThis.fetch;
+    const notices: string[] = [];
+    const stopResp = await (async () => {
+      try {
+        globalThis.fetch = async (_url, init) => {
+          notices.push(String(init?.body));
+          return Response.json({ ok: true, result: { message_id: 1 } });
+        };
+        const response = await worker.fetch(
+          new Request("https://edge.joshsimpson.me/api/estop/stop", {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({ reason: "Automated safety trip" }),
+          }),
+          env,
+          ctx,
+        );
+        await Promise.all(tasks.splice(0));
+        return response;
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    })();
+    assert.ok(notices.some((notice) => notice.includes("Global ESTOP activated") && !notice.includes("Automated safety trip")));
     assert.equal(stopResp.status, 200);
     const stopJson = (await stopResp.json()) as { ok: boolean; stopped: boolean; state: { schema_version: number } };
     assert.equal(stopJson.stopped, true);
@@ -2143,6 +2159,27 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
     await restarted.requeueHeldIntake();
     assert.equal(held.size, 0);
     assert.deepEqual(sent, ["held-test"]);
+  });
+
+  it("reports counts when inbox items expire", async () => {
+    const { env, state } = createFakeEnv();
+    Object.assign(state, {
+      async drainExpiredInboxItems() {
+        return { checked: 3, drained: 2, protected: 1, dryRun: false, cutoffIso: "2026-12-01T00:00:00Z" };
+      },
+    });
+    const alerts: string[] = [];
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (url, init) => {
+        if (String(url).includes("api.telegram.org")) alerts.push(String(init?.body));
+        return Response.json({ ok: true, result: { message_id: 1 } });
+      };
+      await runMonitorCycle(env, { notifyOnTransition: true });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.ok(alerts.some((notice) => notice.includes("expired 2 unacknowledged item(s)") && notice.includes("1 item(s) linked to pending alerts were kept")));
   });
 
   it("checks the old heartbeat before refreshing it", async () => {

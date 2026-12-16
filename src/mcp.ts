@@ -60,7 +60,7 @@ interface JsonRpcRequest {
 }
 
 const VALID_PRIORITIES = new Set(["low", "normal", "high", "critical"]);
-const VALID_TARGETS = new Set(["inbox", "paperclip", "pc-mail-cmd"]);
+const VALID_TARGETS = new Set(["inbox", "paperclip"]);
 
 const MCP_TOOLS = [
   {
@@ -95,13 +95,13 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_inbox_enqueue",
-    description: "Enqueue an item into the persistent edge inbox, Paperclip delivery queue, or strictly allowlisted pc-mail-cmd queue.",
+    description: "Enqueue an item into the persistent edge inbox or Paperclip delivery queue.",
     inputSchema: {
       type: "object",
       properties: {
         title: { type: "string", description: "Short item title" },
-        body: { type: "string", description: "Item body or payload details (JSON command object for pc-mail-cmd)" },
-        target: { type: "string", enum: ["inbox", "paperclip", "pc-mail-cmd"], description: "Delivery target (default: inbox)" },
+        body: { type: "string", description: "Item body or payload details" },
+        target: { type: "string", enum: ["inbox", "paperclip"], description: "Delivery target (default: inbox)" },
         priority: {
           type: "string",
           enum: ["low", "normal", "high", "critical"],
@@ -490,13 +490,13 @@ async function executeTool(
         throw new Error("title and body must be non-empty strings");
       }
       if (args.target !== undefined && args.target !== null && (typeof args.target !== "string" || !VALID_TARGETS.has(args.target))) {
-        throw new Error("target must be 'inbox', 'paperclip', or 'pc-mail-cmd'");
+        throw new Error("target must be 'inbox' or 'paperclip'. Use edge_pc_cmd_enqueue for PC mail commands.");
       }
       if (args.priority !== undefined && args.priority !== null && (typeof args.priority !== "string" || !VALID_PRIORITIES.has(args.priority))) {
         throw new Error("priority must be one of: low, normal, high, critical");
       }
       const target =
-        typeof args.target === "string" ? (args.target as "inbox" | "paperclip" | "pc-mail-cmd") : "inbox";
+        typeof args.target === "string" ? (args.target as "inbox" | "paperclip") : "inbox";
       const priority = typeof args.priority === "string" ? args.priority : "normal";
       const source = typeof args.source === "string" && args.source.trim() ? args.source.trim() : "mcp";
       return await getHubState(env).enqueueItem({

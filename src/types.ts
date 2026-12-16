@@ -278,6 +278,7 @@ export interface EdgeHubStateRpc {
   }>;
   getMonitorSnapshot(): Promise<MonitorRow[]>;
   recordWebhook(ev: WebhookEventRecord): Promise<void>;
+  queueKeyedWebhook(ev: WebhookEventRecord, item: IntakeMessage): Promise<boolean>;
   hasWebhookEvent?(id: string): Promise<boolean>;
   getGithubWorkflowEffectSummary?(id: string): Promise<Record<GithubWorkflowEffect, GithubWorkflowEffectStatus | null>>;
   getRecentWebhooks(limit?: number): Promise<WebhookEventRecord[]>;

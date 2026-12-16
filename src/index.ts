@@ -5,7 +5,6 @@ import {
   PayloadTooLargeError,
   assertSafePublicUrl,
   jsonResponse,
-  matchesClinicalPolicy,
   parseBoundedJsonObject,
   redactSecrets,
   reportWorkerCrash,
@@ -26,6 +25,7 @@ import {
   notifyGithubWorkflow,
   flushPcMailCommandQueue,
   runMonitorCycle,
+  sendApprovalTelegramMessage,
 } from "./monitor";
 import {
   executeReadonlyPcCommand,
@@ -150,6 +150,12 @@ export default {
         const status = /durationMs/i.test(res.error) ? 400 : 500;
         return jsonResponse({ ok: false, error: "estop_set_failed", detail: res.error }, status);
       }
+      ctx.waitUntil(sendApprovalTelegramMessage(
+        env,
+        `Global ESTOP activated via the edge API (shared credential). Stop ID: ${res.state.stop_id}.`,
+      ).then((result) => {
+        if (!result.ok) console.warn("Immediate edge ESTOP alert was not delivered");
+      }).catch(() => console.warn("Immediate edge ESTOP alert failed")));
       return jsonResponse({ ok: true, stopped: true, state: res.state });
     }
 
@@ -213,14 +219,11 @@ export default {
         return jsonResponse({ error: "invalid_request", detail: "title and body are required" }, 400);
       }
 
-      if (
-        body.target !== undefined &&
-        body.target !== null &&
-        body.target !== "inbox" &&
-        body.target !== "paperclip" &&
-        body.target !== "pc-mail-cmd"
-      ) {
-        return jsonResponse({ error: "invalid_request", detail: "target must be 'inbox', 'paperclip', or 'pc-mail-cmd'" }, 400);
+      if (body.target === "pc-mail-cmd") {
+        return jsonResponse({ error: "client_tool_denied", detail: "Use /api/pc-cmd/enqueue for PC mail commands" }, 403);
+      }
+      if (body.target != null && body.target !== "inbox" && body.target !== "paperclip") {
+        return jsonResponse({ error: "invalid_request", detail: "target must be 'inbox' or 'paperclip'" }, 400);
       }
       if (
         body.priority !== undefined &&
@@ -237,33 +240,13 @@ export default {
       const source = typeof body.source === "string" && body.source.trim() ? body.source.trim() : "api";
       const priority =
         typeof body.priority === "string" ? (body.priority as IntakeMessage["priority"]) : "normal";
-      const target: IntakeMessage["target"] =
-        body.target === "paperclip" || body.target === "pc-mail-cmd" ? body.target : "inbox";
-
-      let normalizedTitle = title;
-      let normalizedBody = itemBody;
-      if (target === "pc-mail-cmd") {
-        if (matchesClinicalPolicy(`${title}\n${itemBody}`)) {
-          return jsonResponse({ error: "blocked_clinical_policy", detail: "Blocked by WA Health / clinical privacy policy" }, 400);
-        }
-        try {
-          const parsedCmd = JSON.parse(itemBody);
-          const validated = validatePcMailCommand(parsedCmd);
-          normalizedBody = JSON.stringify(validated);
-          normalizedTitle = `pc-cmd: ${validated.cmd}${validated.ref ? ` ${validated.ref}` : ""}`;
-        } catch (err) {
-          return jsonResponse(
-            { error: "invalid_pc_cmd", detail: err instanceof Error ? err.message : "Invalid pc-mail-cmd" },
-            400,
-          );
-        }
-      }
+      const target = body.target === "paperclip" ? "paperclip" : "inbox";
 
       const item = await getHubState(env).enqueueItem({
         id,
         source,
-        title: normalizedTitle,
-        body: normalizedBody,
+        title,
+        body: itemBody,
         priority,
         target,
       });

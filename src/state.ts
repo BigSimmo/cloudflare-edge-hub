@@ -694,6 +694,35 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       .toArray() as unknown as MonitorRow[];
   }
 
+  private keyedWebhookSends = new Map<string, Promise<void>>();
+
+  async queueKeyedWebhook(ev: WebhookEventRecord, item: IntakeMessage): Promise<boolean> {
+    const inFlight = this.keyedWebhookSends.get(ev.id);
+    if (inFlight) {
+      await inFlight;
+      return false;
+    }
+    const queued = this.ctx.storage.sql.exec<{ id: string }>(
+      "SELECT id FROM webhook_events WHERE id = ? AND reason = 'queued' LIMIT 1", ev.id,
+    ).toArray();
+    if (queued.length) return false;
+    const send = (async () => {
+      await this.env.INTAKE_QUEUE.send(item);
+      this.ctx.storage.transactionSync(() => {
+        this.storeWebhook(ev);
+        // A previously logged-only delivery can become queueable after configuration changes.
+        this.ctx.storage.sql.exec("UPDATE webhook_events SET reason = 'queued' WHERE id = ?", ev.id);
+      });
+    })();
+    this.keyedWebhookSends.set(ev.id, send);
+    try {
+      await send;
+      return true;
+    } finally {
+      this.keyedWebhookSends.delete(ev.id);
+    }
+  }
+
   async recordWebhook(ev: WebhookEventRecord): Promise<void> {
     this.storeWebhook(ev);
   }
