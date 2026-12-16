@@ -30,6 +30,8 @@ export default defineConfig({
       CROSSWALK_SERVICE: bindings.worker({ worker: "openclaw-crosswalk-relay" }),
       TAIL_MONITOR: bindings.worker({ worker: "josh-tail-monitor" }),
       EDGE_HUB_TOKEN: bindings.secret(),
+      // JSON object keyed by canonical client profile, with a different token for each profile.
+      EDGE_CLIENT_TOKENS: bindings.secret(),
       WEBHOOK_SECRET: bindings.secret(),
       TELEGRAM_WEBHOOK_SECRET: bindings.secret(),
       CF_WEBHOOK_AUTH_SECRET: bindings.secret(),

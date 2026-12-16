@@ -140,9 +140,9 @@ function createWave2Env(overrides: Record<string, unknown> = {}) {
 }
 
 describe("Wave 2 L1.8: Per-client tool allow-lists, readonly PC cmd, and Grok-box hook", () => {
-  it("removes edge_pc_cmd_enqueue and patient_lookup from anonymous, dot, and cloud clients", async () => {
+  it("keeps shared credentials read-only even when a privileged profile header is present", async () => {
     const { env } = createWave2Env();
-    for (const clientHeader of [undefined, "anonymous", "dot", "hermes-cloud", "openclaw", "grok"]) {
+    for (const clientHeader of [undefined, "anonymous", "dot", "hermes-cloud", "openclaw", "grok", "pc-operator"]) {
       const headers: Record<string, string> = {
         "content-type": "application/json",
         authorization: "Bearer wave2-token",
@@ -161,6 +161,7 @@ describe("Wave 2 L1.8: Per-client tool allow-lists, readonly PC cmd, and Grok-bo
       const listJson = (await listResp.json()) as { result: { tools: Array<{ name: string }> } };
       const names = listJson.result.tools.map((t) => t.name);
       assert.equal(names.includes("edge_pc_cmd_enqueue"), false, `${clientHeader ?? "no-header"} must not see edge_pc_cmd_enqueue`);
+      assert.equal(names.includes("edge_inbox_enqueue"), false, "shared credential receives base reads");
       assert.equal(names.includes("patient_lookup"), false, `${clientHeader ?? "no-header"} must not see patient_lookup`);
       assert.equal(names.includes("edge_pc_readonly_cmd"), false, "readonly PC cmd stays disabled until S3");
 
@@ -217,6 +218,31 @@ describe("Wave 2 L1.8: Per-client tool allow-lists, readonly PC cmd, and Grok-bo
     assert.equal(isToolAllowedForClient("dot", "mail_outlook_draft", env), true);
     assert.equal(isToolAllowedForClient("dot", "mail_outlook_send", env), false);
     assert.equal(isToolAllowedForClient("dot", "edge_pc_cmd_enqueue", env), false);
+  });
+
+  it("requires a credential on status and MCP entry points", async () => {
+    const { env } = createWave2Env({
+      EDGE_CLIENT_TOKENS: JSON.stringify({ dot: "fixture-dot" }),
+    });
+    const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+    for (const path of ["/api/status", "/mcp"]) {
+      const response = await worker.fetch(new Request(`https://edge.example.test${path}`, {
+        method: path === "/mcp" ? "POST" : "GET",
+      }), env, ctx);
+      assert.equal(response.status, 401);
+    }
+  });
+
+  it("keeps scoped client credentials out of legacy REST writes", async () => {
+    const { env } = createWave2Env({
+      EDGE_CLIENT_TOKENS: JSON.stringify({ dot: "fixture-dot" }),
+    });
+    const response = await worker.fetch(new Request("https://edge.example.test/api/inbox/enqueue", {
+      method: "POST",
+      headers: { authorization: "Bearer fixture-dot" },
+    }), env, { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext);
+    assert.equal(response.status, 403);
+    assert.equal((await response.json() as { error: string }).error, "client_route_denied");
   });
 
   it("keeps readonly PC cmd and Grok-box route disabled until S3, and enforces 20s allowlist when enabled", async () => {

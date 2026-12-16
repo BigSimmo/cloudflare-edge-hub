@@ -8,7 +8,6 @@ import {
   parseBoundedJsonObject,
   redactSecrets,
   reportWorkerCrash,
-  requireResolvedBearerAuth,
   safeDecodeUriSegment,
   validatePcMailCommand,
   validateWorkflowPayload,
@@ -32,7 +31,7 @@ import {
   isGrokBoxRouteEnabled,
   isReadonlyPcCmdEnabled,
   isToolAllowedForClient,
-  resolveClientProfile,
+  authenticateEdgeClient,
   validateReadonlyPcCommand,
 } from "./clientPolicy";
 import { handleWebhook } from "./webhooks";
@@ -107,11 +106,17 @@ export default {
       return await handleDashboardRoute(request, env, url);
     }
 
-    const authError = await requireResolvedBearerAuth(request, env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN);
-    if (authError) return authError;
-
     if (path === "/mcp") {
       return await handleMcp(request, env);
+    }
+
+    const auth = await authenticateEdgeClient(request, env);
+    if (auth instanceof Response) return auth;
+    const { profile: clientProfile } = auth;
+    if (!auth.legacy && !(method === "POST" && [
+      "/api/pc-cmd/enqueue", "/api/pc-cmd/readonly", "/api/grok-box/route", "/api/estop/stop",
+    ].includes(path)) && !(method === "GET" && ["/api/status", "/api/estop"].includes(path))) {
+      return jsonResponse({ error: "client_route_denied" }, 403);
     }
 
     if (method === "POST" && path === "/api/test-tail-error") {
@@ -142,7 +147,7 @@ export default {
       const durationMs = typeof body.durationMs === "number" ? body.durationMs : undefined;
       const res = await setGlobalEstop(env, {
         reason,
-        setBy: "edge-api:token",
+        setBy: auth.legacy ? "edge-api:token" : `edge-api:${clientProfile}`,
         source: "edge-api",
         durationMs,
       });
@@ -267,7 +272,6 @@ export default {
     }
 
     if (method === "POST" && path === "/api/pc-cmd/enqueue") {
-      const clientProfile = resolveClientProfile(request);
       if (!isToolAllowedForClient(clientProfile, "edge_pc_cmd_enqueue", env)) {
         return jsonResponse(
           {
@@ -335,7 +339,6 @@ export default {
           403,
         );
       }
-      const clientProfile = resolveClientProfile(request);
       if (!isToolAllowedForClient(clientProfile, "edge_pc_readonly_cmd", env)) {
         return jsonResponse(
           {
@@ -374,7 +377,6 @@ export default {
           403,
         );
       }
-      const clientProfile = resolveClientProfile(request);
       if (!isToolAllowedForClient(clientProfile, "edge_pc_readonly_cmd", { ENABLE_READONLY_PC_CMD: "true" })) {
         return jsonResponse(
           {

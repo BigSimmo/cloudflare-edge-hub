@@ -5,6 +5,7 @@ export interface EdgeHubServiceBinding {
 export interface GuardEnv {
   EDGE_HUB_URL: string;
   ACCESS_TEAM_DOMAIN: string;
+  ACCESS_AUD?: string;
   READ_ONLY_MODE: string;
   SERVICE_TOKEN_CLIENT_MAP?: string;
   EDGE_HUB?: EdgeHubServiceBinding;
@@ -110,27 +111,42 @@ export const CLIENT_ALLOWLISTS: Record<string, readonly string[]> = {
   "pc-operator": ["*"],
 };
 
-const ALLOWED_ACCESS_ALGS = new Set([
-  "RS256",
-  "RS384",
-  "RS512",
-  "ES256",
-  "ES384",
-  "ES512",
-  "PS256",
-  "EdDSA",
-]);
+const ACCESS_KEY_TTL_MS = 5 * 60_000;
+const accessKeys = new Map<string, { expiresAt: number; keys: Promise<Array<JsonWebKey & { kid?: string }>> }>();
 
-function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
-  if (!/^[A-Za-z0-9_-]+$/.test(segment)) {
-    return null;
-  }
+function fetchAccessKeys(teamDomain: string) {
+  const now = Date.now();
+  const cached = accessKeys.get(teamDomain);
+  if (cached && cached.expiresAt > now) return cached.keys;
+
+  const keys = (async () => {
+    const response = await fetch(`https://${teamDomain}/cdn-cgi/access/certs`, {
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) throw new Error("Access key lookup failed");
+    const body = (await response.json()) as { keys?: Array<JsonWebKey & { kid?: string }> };
+    if (!Array.isArray(body.keys) || !body.keys.length) throw new Error("Access keys missing");
+    return body.keys;
+  })();
+  accessKeys.set(teamDomain, { expiresAt: now + ACCESS_KEY_TTL_MS, keys });
+  void keys.catch(() => {
+    if (accessKeys.get(teamDomain)?.keys === keys) accessKeys.delete(teamDomain);
+  });
+  return keys;
+}
+
+function decodeBase64Url(segment: string): Uint8Array<ArrayBuffer> {
+  if (!/^[A-Za-z0-9_-]+$/.test(segment)) throw new Error("Invalid base64url");
   const padded =
     segment.replace(/-/g, "+").replace(/_/g, "/") +
     "=".repeat((4 - (segment.length % 4)) % 4);
+  return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
+}
+
+function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
   try {
-    const raw = atob(padded);
-    const bytes = Uint8Array.from(raw, (c) => c.charCodeAt(0));
+    const bytes = decodeBase64Url(segment);
     const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return null;
@@ -142,14 +158,14 @@ function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
 }
 
 /**
- * Fail-closed structural and claim validation for Cloudflare Access JWT assertions.
- * Cryptographic signature verification also runs at the Cloudflare Access edge.
+ * Validate Cloudflare Access assertions before using signed claims for authorization.
  */
-export function validateCfAccessJwtAssertion(
+export async function validateCfAccessJwtAssertion(
   token: string | null,
   expectedTeamDomain: string,
+  expectedAudience: string | undefined,
   nowSeconds: number = Math.floor(Date.now() / 1000),
-): AccessValidationResult {
+): Promise<AccessValidationResult> {
   const trimmed = token?.trim() ?? "";
   if (!trimmed) {
     return { ok: false, status: 403, error: "cloudflare_access_required" };
@@ -171,8 +187,7 @@ export function validateCfAccessJwtAssertion(
     return { ok: false, status: 401, error: "invalid_access_jwt" };
   }
 
-  const alg = typeof header.alg === "string" ? header.alg.trim() : "";
-  if (!ALLOWED_ACCESS_ALGS.has(alg)) {
+  if (header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid) {
     return { ok: false, status: 401, error: "invalid_access_jwt_alg" };
   }
 
@@ -184,9 +199,8 @@ export function validateCfAccessJwtAssertion(
   }
 
   if (
-    typeof payload.nbf === "number" &&
-    Number.isFinite(payload.nbf) &&
-    payload.nbf > nowSeconds
+    payload.nbf !== undefined &&
+    (typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf) || payload.nbf > nowSeconds)
   ) {
     return { ok: false, status: 401, error: "not_yet_valid_access_jwt" };
   }
@@ -203,15 +217,35 @@ export function validateCfAccessJwtAssertion(
     .replace(/^https?:\/\//i, "")
     .replace(/\/+$/, "")
     .toLowerCase();
-  const rawIss =
-    typeof payload.iss === "string"
-      ? payload.iss.trim().replace(/\/+$/, "").toLowerCase()
-      : "";
-  if (normalizedDomain && rawIss !== `https://${normalizedDomain}`) {
+  const audience = expectedAudience?.trim();
+  if (!/^[a-z0-9-]+\.cloudflareaccess\.com$/.test(normalizedDomain) || !audience) {
+    return { ok: false, status: 403, error: "access_verification_unconfigured" };
+  }
+  if (payload.iss !== `https://${normalizedDomain}`) {
     return { ok: false, status: 403, error: "untrusted_access_issuer" };
   }
+  const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+  if (!audiences.includes(audience)) {
+    return { ok: false, status: 403, error: "untrusted_access_audience" };
+  }
 
-  return { ok: true, claims: payload as AccessJwtClaims };
+  try {
+    const key = (await fetchAccessKeys(normalizedDomain)).find(
+      (candidate) => candidate?.kid === header.kid && candidate.kty === "RSA",
+    );
+    if (key) {
+      const algorithm = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
+      const imported = await crypto.subtle.importKey("jwk", key, algorithm, false, ["verify"]);
+      const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+      if (await crypto.subtle.verify(algorithm, imported, decodeBase64Url(sigB64), signingInput)) {
+        return { ok: true, claims: payload as AccessJwtClaims };
+      }
+    }
+  } catch {
+    return { ok: false, status: 401, error: "invalid_access_jwt_signature" };
+  }
+
+  return { ok: false, status: 401, error: "invalid_access_jwt_signature" };
 }
 
 export function isAlwaysDeniedTool(toolName: string): boolean {
@@ -287,8 +321,8 @@ function lookupMappedServiceToken(
 
 /**
  * Resolves the calling client profile strictly and fail-closed.
- * - Service token common_name (`<client_id>.access`) and `CF-Access-Client-Id`
- *   resolve only via non-secret `SERVICE_TOKEN_CLIENT_MAP`.
+ * - Signed service token common_name (`<client_id>.access`) resolves via
+ *   non-secret `SERVICE_TOKEN_CLIENT_MAP`. The client ID header corroborates it.
  * - `X-Portal-Client` / `X-Edge-Client-Id` never grant a client profile on their own;
  *   conflicts between token identity and `X-Portal-Client` / `X-Edge-Client-Id`
  *   or between `claims.common_name` and `CF-Access-Client-Id` fail closed (403).
@@ -350,7 +384,7 @@ export function resolveClientIdentity(
   }
 
   if (rawCommonName && rawAccessClientId) {
-    if (cnIsServiceToken && rawCommonName !== rawAccessClientId) {
+    if (cnIsServiceToken && rawCommonName.replace(/\.access$/, "") !== rawAccessClientId.replace(/\.access$/, "")) {
       return {
         ok: false,
         status: 403,
@@ -377,9 +411,7 @@ export function resolveClientIdentity(
     };
   }
 
-  const tokenProfile = cnProfile ?? accessHeaderProfile;
-  const tokenSource: ClientIdentitySource | null =
-    cnProfile !== null ? cnSource : accessHeaderProfile !== null ? "service_token_map" : null;
+  const tokenProfile = cnProfile;
 
   if (tokenProfile === null) {
     return {
@@ -430,7 +462,7 @@ export function resolveClientIdentity(
   return {
     ok: true,
     clientId: tokenProfile,
-    source: tokenSource ?? "service_token_map",
+    source: cnSource ?? "service_token_map",
   };
 }
 
@@ -455,9 +487,10 @@ export async function authorizeMcpRequest(
     };
   }
 
-  const access = validateCfAccessJwtAssertion(
+  const access = await validateCfAccessJwtAssertion(
     request.headers.get("Cf-Access-Jwt-Assertion"),
     env.ACCESS_TEAM_DOMAIN,
+    env.ACCESS_AUD,
   );
   if (!access.ok) {
     return {

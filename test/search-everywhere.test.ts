@@ -356,10 +356,10 @@ describe("search_everywhere: MCP wiring and client allow-list", () => {
   const searchOnlyClients: ClientProfileId[] = ["hermes-cloud-search", "openclaw-search", "dot-search", "grok-search"];
   const cloudClients: ClientProfileId[] = ["hermes-cloud", "openclaw", "dot", "grok", ...searchOnlyClients];
 
-  it("search-only labels add only search_everywhere to what an unlabelled caller gets (no mail, no PC command)", () => {
+  it("search-only profiles keep ordinary tools and search without mail or PC commands", () => {
     for (const c of searchOnlyClients) {
-      const extra = [...CLIENT_TOOL_ALLOWLISTS[c]].filter((t) => !CLIENT_TOOL_ALLOWLISTS.anonymous.has(t));
-      assert.deepEqual(extra, ["search_everywhere"], c);
+      assert.equal(CLIENT_TOOL_ALLOWLISTS[c].has("search_everywhere"), true, c);
+      for (const tool of CLIENT_TOOL_ALLOWLISTS.anonymous) assert.ok(CLIENT_TOOL_ALLOWLISTS[c].has(tool));
       for (const t of ["mail_outlook_read", "mail_outlook_search", "mail_outlook_draft", "edge_pc_readonly_cmd", "edge_pc_cmd_enqueue", "patient_lookup"]) {
         assert.equal(CLIENT_TOOL_ALLOWLISTS[c].has(t), false, `${c} ${t}`);
       }
@@ -374,14 +374,17 @@ describe("search_everywhere: MCP wiring and client allow-list", () => {
 
   async function call(env: Env, client: string | undefined, method: string, params?: unknown) {
     const headers: Record<string, string> = { "content-type": "application/json", authorization: "Bearer search-test-token" };
-    if (client) headers["x-edge-client-id"] = client;
+    if (client) headers.authorization = `Bearer fixture-${client}`;
+    const EDGE_CLIENT_TOKENS = JSON.stringify(Object.fromEntries(
+      [...cloudClients, "pc-operator"].map((profile) => [profile, `fixture-${profile}`]),
+    ));
     const resp = await handleMcp(
       new Request("https://edge.example.test/mcp", {
         method: "POST",
         headers,
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
       }),
-      env,
+      { ...env, EDGE_CLIENT_TOKENS },
     );
     return (await resp.json()) as any;
   }

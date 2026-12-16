@@ -374,6 +374,7 @@ export interface Env {
   CROSSWALK_SERVICE?: Fetcher;
   TAIL_MONITOR?: Fetcher;
   EDGE_HUB_TOKEN: string;
+  EDGE_CLIENT_TOKENS?: string;
   WEBHOOK_SECRET: string;
   CF_WEBHOOK_AUTH_SECRET?: string;
   EDGE_WEBHOOK_SECRET?: string;

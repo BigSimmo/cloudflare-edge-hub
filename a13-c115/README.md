@@ -7,9 +7,11 @@
 ## Hard Lines Enforced
 
 1. **Read-only by default (`D13` / `L1.15`):** Every registered MCP tool across `mcp-control`, `mcp-comms`, and `mcp-broker` is strictly read-only (`readOnlyHint: true`, `destructiveHint: false`). `edge-client.ts` enforces strict HTTP `GET`-only requests against an explicit allowlist of `josh-edge-hub` routes.
-2. **Cloudflare Access & Client Scoping Fail-Closed:** Every Worker rejects missing/invalid `Cf-Access-Jwt-Assertion` headers (`401`/`403`), resolves client profiles via non-secret `SERVICE_TOKEN_CLIENT_MAP` (`claims.common_name` / `CF-Access-Client-Id`), rejects token/header conflicts (`403`), fails closed on unresolved/unmapped `.access` tokens (`403 unknown_client_profile`), filters `tools/list` per resolved client, and enforces `tools/call` + `ALWAYS_DENIED_TOOLS` (`edge_pc_cmd_enqueue`, `patient_lookup`).
+2. **Cloudflare Access & Client Scoping Fail-Closed:** Every Worker rejects missing/invalid `Cf-Access-Jwt-Assertion` headers (`401`/`403`), verifies the RS256 signature and the Worker’s application audience, resolves service-token profiles from signed `claims.common_name` via non-secret `SERVICE_TOKEN_CLIENT_MAP`, rejects token/header conflicts (`403`), fails closed on unresolved/unmapped `.access` tokens (`403 unknown_client_profile`), filters `tools/list` per resolved client, and enforces `tools/call` + `ALWAYS_DENIED_TOOLS` (`edge_pc_cmd_enqueue`, `patient_lookup`).
 3. **Zero PHI / Zero Secrets / Zero WA Health Mail / Zero B3:** `edge-client.ts` scrubs secrets and S1a-calibrated PHI patterns from upstream Edge Hub payloads and fails closed (`502`) on split/co-occurring PHI.
 4. **PC-Dependent Tools Stay on PC:** Outlook Draft-Only (`:8742`), local Clinical RAG (`:8748` / `:8746`), and Zotero (`:8744`) remain on the PC.
+
+Set each Worker’s `ACCESS_AUD` to its Cloudflare Access application audience before deployment. Access identity must be present in the signed assertion. The unauthenticated `GET /health` response stays limited to service status.
 
 ## Layout
 

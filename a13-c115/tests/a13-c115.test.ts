@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -124,9 +125,21 @@ const DEFAULT_MOCK_EDGE_HUB = makeMockEdgeHub({
   },
 });
 
+const signingKeys = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const untrustedKeys = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const accessTeam = "synthetic-team.cloudflareaccess.com";
+const networkFetch = globalThis.fetch;
+globalThis.fetch = (input, init) =>
+  String(input) === `https://${accessTeam}/cdn-cgi/access/certs`
+    ? Promise.resolve(Response.json({
+        keys: [{ ...signingKeys.publicKey.export({ format: "jwk" }), kid: "test-kid" }],
+      }))
+    : networkFetch(input, init);
+
 const BASE_ENV: GuardEnv = {
   EDGE_HUB_URL: "https://edge.joshsimpson.me",
-  ACCESS_TEAM_DOMAIN: "young-star-3948.cloudflareaccess.com",
+  ACCESS_TEAM_DOMAIN: accessTeam,
+  ACCESS_AUD: "test-aud-tag",
   READ_ONLY_MODE: "true",
   EDGE_HUB: DEFAULT_MOCK_EDGE_HUB.binding,
 };
@@ -144,18 +157,20 @@ function toBase64Url(input: unknown): string {
 function makeAccessJwt(
   payloadOverrides: Record<string, unknown> = {},
   headerOverrides: Record<string, unknown> = {},
+  signingKey: KeyObject = signingKeys.privateKey,
 ): string {
   const now = Math.floor(Date.now() / 1000);
   const header = { alg: "RS256", typ: "JWT", kid: "test-kid", ...headerOverrides };
   const payload = {
-    iss: "https://young-star-3948.cloudflareaccess.com",
+    iss: `https://${accessTeam}`,
     sub: "svc-token-subject-1",
     aud: ["test-aud-tag"],
     exp: now + 3600,
     iat: now - 10,
     ...payloadOverrides,
   };
-  return `${toBase64Url(header)}.${toBase64Url(payload)}.c2lnbmF0dXJlLXN0dWI`;
+  const input = `${toBase64Url(header)}.${toBase64Url(payload)}`;
+  return `${input}.${sign("sha256", Buffer.from(input), signingKey).toString("base64url")}`;
 }
 
 function makeMcpCallRequest(
@@ -242,6 +257,16 @@ describe("1. Fail-closed Cf-Access-Jwt-Assertion enforcement (401/403)", () => {
         statuses: [401],
       },
       {
+        label: "wrong audience",
+        token: makeAccessJwt({ aud: "another-worker" }),
+        statuses: [403],
+      },
+      {
+        label: "wrong signing key",
+        token: makeAccessJwt({}, {}, untrustedKeys.privateKey),
+        statuses: [401],
+      },
+      {
         label: "wrong issuer",
         token: makeAccessJwt({ iss: "https://attacker.example.com" }),
         statuses: [403],
@@ -268,10 +293,20 @@ describe("1. Fail-closed Cf-Access-Jwt-Assertion enforcement (401/403)", () => {
     }
   });
 
-  it("accepts a valid structural RS256 Access JWT for tools/list", async () => {
-    const valid = validateCfAccessJwtAssertion(
+  it("requires a configured audience even for a valid signature", async () => {
+    const result = await validateCfAccessJwtAssertion(
       makeAccessJwt({ common_name: "dot" }),
       BASE_ENV.ACCESS_TEAM_DOMAIN,
+      undefined,
+    );
+    assert.deepEqual(result, { ok: false, status: 403, error: "access_verification_unconfigured" });
+  });
+
+  it("accepts a signed and audience-bound RS256 Access JWT for tools/list", async () => {
+    const valid = await validateCfAccessJwtAssertion(
+      makeAccessJwt({ common_name: "dot" }),
+      BASE_ENV.ACCESS_TEAM_DOMAIN,
+      BASE_ENV.ACCESS_AUD,
     );
     assert.equal(valid.ok, true);
 
@@ -836,7 +871,7 @@ describe("7. L2-24 SERVICE_TOKEN_CLIENT_MAP, conflict fail-closed, and tools/lis
         method: "POST",
         headers: {
           "content-type": "application/json",
-          "Cf-Access-Jwt-Assertion": makeAccessJwt({ sub: "svc-grok" }),
+          "Cf-Access-Jwt-Assertion": makeAccessJwt({ sub: "svc-grok", common_name: "tok-grok-222.access" }),
           "CF-Access-Client-Id": "tok-grok-222.access",
         },
         body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
@@ -1088,7 +1123,8 @@ describe("8. L2-23 Real read-only Edge Hub bindings, scrubbing, and fail-closed 
     try {
       const httpsEnv: GuardEnv = {
         EDGE_HUB_URL: "https://edge.joshsimpson.me",
-        ACCESS_TEAM_DOMAIN: "young-star-3948.cloudflareaccess.com",
+        ACCESS_TEAM_DOMAIN: accessTeam,
+  ACCESS_AUD: "test-aud-tag",
         READ_ONLY_MODE: "true",
         EDGE_HUB_CF_CLIENT_ID: "edge-client-id.access",
         EDGE_HUB_CF_CLIENT_SECRET: "edge-client-secret-value",
@@ -1288,7 +1324,8 @@ describe("8. L2-23 Real read-only Edge Hub bindings, scrubbing, and fail-closed 
     const noAuth = await fetchEdgeHubGet(
       {
         EDGE_HUB_URL: "https://edge.joshsimpson.me",
-        ACCESS_TEAM_DOMAIN: "young-star-3948.cloudflareaccess.com",
+        ACCESS_TEAM_DOMAIN: accessTeam,
+  ACCESS_AUD: "test-aud-tag",
         READ_ONLY_MODE: "true",
       },
       "/api/estop",

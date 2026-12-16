@@ -284,6 +284,7 @@ function createFakeEnv(overrides: Partial<Env> = {}) {
     BACKUPS_KV: {},
     OAUTH_KV: createMemoryKV(),
     EDGE_HUB_TOKEN: "test-edge-hub-token",
+    EDGE_CLIENT_TOKENS: JSON.stringify({ "pc-operator": "synthetic-operator-token", openclaw: "synthetic-openclaw-token" }),
     WEBHOOK_SECRET: "test-webhook-secret",
     TELEGRAM_WEBHOOK_SECRET: "test-telegram-webhook-secret",
     TELEGRAM_BOT_TOKEN: "123456:TEST_BOT_TOKEN",
@@ -652,8 +653,7 @@ describe("MCP tools & tail error endpoint", () => {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          authorization: "Bearer test-edge-hub-token",
-          "x-edge-client-id": "pc-operator",
+          authorization: "Bearer synthetic-operator-token",
         },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
       }),
@@ -670,8 +670,7 @@ describe("MCP tools & tail error endpoint", () => {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          authorization: "Bearer test-edge-hub-token",
-          "x-edge-client-id": "pc-operator",
+          authorization: "Bearer synthetic-operator-token",
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
@@ -693,7 +692,7 @@ describe("MCP tools & tail error endpoint", () => {
         method: "POST",
         headers: {
           "content-type": "application/json",
-          authorization: "Bearer test-edge-hub-token",
+          authorization: "Bearer synthetic-operator-token",
         },
         body: JSON.stringify({
           jsonrpc: "2.0",
@@ -1063,7 +1062,7 @@ describe("Wave 3: D1 Ops, Workers AI Triage, Voice, Watchers, and R2 Shares", ()
         method: "POST",
         headers: {
           "content-type": "application/json",
-          authorization: "Bearer test-edge-hub-token",
+          authorization: "Bearer synthetic-openclaw-token",
         },
         body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" }),
       }),
@@ -1980,7 +1979,9 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
       const gated = await worker.fetch(
         new Request(`https://edge.joshsimpson.me${path}`, {
           method: "POST",
-          headers: { ...authHeaders, "x-edge-client-id": "pc-operator" },
+          headers: path === "/api/pc-cmd/enqueue"
+            ? { ...authHeaders, authorization: "Bearer synthetic-operator-token" }
+            : authHeaders,
           body: JSON.stringify(body),
         }),
         env,
@@ -2050,8 +2051,7 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: "Bearer test-edge-hub-token",
-            "x-edge-client-id": "pc-operator",
+            authorization: "Bearer synthetic-operator-token",
           },
           body: JSON.stringify({
             jsonrpc: "2.0",

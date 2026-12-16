@@ -7,7 +7,6 @@ import {
   jsonResponse,
   matchesClinicalPolicy,
   redactSecrets,
-  requireResolvedBearerAuth,
   validatePcMailCommand,
   validateWorkflowPayload,
 } from "./security";
@@ -24,7 +23,7 @@ import {
   executeReadonlyPcCommand,
   isReadonlyPcCmdEnabled,
   isToolAllowedForClient,
-  resolveClientProfile,
+  authenticateEdgeClient,
   validateReadonlyPcCommand,
 } from "./clientPolicy";
 import { resolveAccessAndBridgeAuth } from "./monitor";
@@ -720,8 +719,9 @@ async function executeTool(
 }
 
 export async function handleMcp(request: Request, env: Env): Promise<Response> {
-  const authError = await requireResolvedBearerAuth(request, env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN);
-  if (authError) return authError;
+  const auth = await authenticateEdgeClient(request, env);
+  if (auth instanceof Response) return auth;
+  const { profile: clientProfile } = auth;
 
   if (request.method !== "POST") {
     return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "POST" });
@@ -759,8 +759,6 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
   if (body.method === "ping") {
     return jsonResponse({ jsonrpc: "2.0", id, result: {} });
   }
-
-  const clientProfile = resolveClientProfile(request);
 
   if (body.method === "tools/list") {
     const allowedTools = MCP_TOOLS.filter((t) => isToolAllowedForClient(clientProfile, t.name, env));

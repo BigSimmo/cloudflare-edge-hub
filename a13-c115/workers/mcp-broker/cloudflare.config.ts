@@ -14,6 +14,7 @@ export default defineConfig({
       EDGE_HUB: bindings.worker({ worker: "josh-edge-hub" }),
       EDGE_HUB_URL: bindings.text("https://edge.joshsimpson.me"),
       ACCESS_TEAM_DOMAIN: bindings.text("young-star-3948.cloudflareaccess.com"),
+      ACCESS_AUD: bindings.secret(), // Set to the Access application audience before deployment.
       READ_ONLY_MODE: bindings.text("true"),
       SERVICE_TOKEN_CLIENT_MAP: bindings.secret(),
       EDGE_HUB_CF_CLIENT_ID: bindings.secret(),
