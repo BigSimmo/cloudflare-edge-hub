@@ -756,8 +756,12 @@ export default {
               `[estop] Scheduled monitor cycle running with flush disabled (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
             );
           }
-          await runMonitorCycle(env, { flushInboxIfHealthy, notifyOnTransition: true });
-          await evaluateCloudDeadManAlarm(env, { notify: true });
+          if (flushInboxIfHealthy) {
+            await getHubState(env).requeueHeldIntake().catch((err) => {
+              console.error("Held intake replay failed");
+            });
+          }
+          await runMonitorCycle(env, { flushInboxIfHealthy, notifyOnTransition: true, scheduledHeartbeat: true });
         })().catch(async (err) => {
           await reportWorkerCrash(env, "josh-edge-hub", err, {
             path: "scheduled",
@@ -781,7 +785,8 @@ export default {
     for (const msg of batch.messages) {
       try {
         if ((estop.stopped || estop.corrupt) && !msg.body.dryRun) {
-          msg.retry();
+          await state.holdIntake(msg.body);
+          msg.ack();
           continue;
         }
         const item = await state.enqueueItem(msg.body);
@@ -805,9 +810,12 @@ export default {
         }
         msg.ack();
       } catch (err) {
-        const safeErr = redactSecrets(err instanceof Error ? err.message : String(err));
-        console.error("Queue message processing failed", msg.id, safeErr);
-        const crashPromise = reportWorkerCrash(env, "josh-edge-hub", err, {
+        const heldByEstop = estop.stopped || estop.corrupt;
+        const message = err instanceof Error ? err.message : String(err);
+        const discarded = /clinical privacy policy|pc-mail-cmd|cmd must be one of|requires ref|does not accept/i.test(message);
+        const safeError = heldByEstop ? new Error("Held intake could not be stored") : err;
+        console.error("Queue message processing failed", msg.id, redactSecrets(String(safeError)));
+        const crashPromise = reportWorkerCrash(env, "josh-edge-hub", safeError, {
           path: `queue:${batch.queue || "josh-edge-intake"}`,
           status: 500,
           outcome: "exception",
@@ -817,10 +825,10 @@ export default {
         } else {
           await crashPromise;
         }
-        if (/clinical privacy policy|pc-mail-cmd|cmd must be one of|requires ref|does not accept/i.test(safeErr)) {
+        if (discarded) {
           msg.ack();
         } else {
-          msg.retry();
+          msg.retry({ delaySeconds: heldByEstop ? 60 : undefined });
         }
       }
     }

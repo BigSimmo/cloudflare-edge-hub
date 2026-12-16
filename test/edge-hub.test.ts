@@ -10,6 +10,7 @@ import {
   getApprovalTelegramToken,
   probeEndpoint,
   runMonitorCycle,
+  DEADMAN_KV_KEY,
   sendApprovalTelegramMessage,
   sendTelegramAlert,
 } from "../src/monitor.ts";
@@ -33,6 +34,7 @@ import {
 } from "../src/estop.ts";
 import { handleMcp } from "../src/mcp.ts";
 import { handleCloudflareWebhook, handleTelegramWebhook, handleWebhook } from "../src/webhooks.ts";
+import { EdgeHubState } from "../src/state.ts";
 import { EdgeJobWorkflow } from "../src/workflow.ts";
 import { ensureOpsSchema, pruneOpsDb, runReadOnlyOpsQuery, validateReadOnlySelectSql } from "../src/opsDb.ts";
 import { putEncryptedBackup } from "../src/backups.ts";
@@ -145,7 +147,10 @@ function createFakeEnv(overrides: Partial<Env> = {}) {
   const createdWorkflows: Array<{ id: string; params: unknown }> = [];
   const queuedIntake: unknown[] = [];
 
+  const heldIntake = new Map<string, import("../src/types.ts").IntakeMessage>();
   const stateStub = {
+    async holdIntake(message: import("../src/types.ts").IntakeMessage) { heldIntake.set(message.id, message); },
+    async requeueHeldIntake() {},
     async enqueueItem(input: Partial<InboxItem> & { id: string; source: string; title: string; body: string }) {
       const target =
         input.target === "paperclip" || input.target === "pc-mail-cmd" ? input.target : "inbox";
@@ -300,7 +305,7 @@ function createFakeEnv(overrides: Partial<Env> = {}) {
     ...overrides,
   } as unknown as Env;
 
-  return { env, items, webhooks, sentEvents, createdWorkflows, queuedIntake };
+  return { env, state: stateStub, items, webhooks, sentEvents, createdWorkflows, queuedIntake };
 }
 
 describe("validatePcMailCommand", () => {
@@ -1014,6 +1019,21 @@ describe("Wave 3: D1 Ops, Workers AI Triage, Voice, Watchers, and R2 Shares", ()
       () => createShareLink(env, { filename: "summary.md", content: "Patient: Jane Citizen, DOB: 14/03/1988" }),
       /clinical privacy policy/,
     );
+
+    await assert.rejects(
+      () => createShareLink(env, { filename: "attachment.bin", content_base64: "/wAB" }),
+      /screenable UTF-8 text/,
+    );
+    await assert.rejects(
+      () => createShareLink(env, { filename: "notes.txt", content_base64: btoa("%PDF-1.7\nstream") }),
+      /screenable UTF-8 text/,
+    );
+    await assert.rejects(
+      () => createShareLink(env, { filename: "attachment.bin", content_base64: btoa("WA Health UMRN A1234567") }),
+      /clinical privacy policy/,
+    );
+    const encoded = await createShareLink(env, { filename: "encoded.txt", content_base64: btoa("Routine notes") });
+    assert.equal(await (await servePublicShare(env, encoded.token)).text(), "Routine notes");
 
     const created = await createShareLink(env, {
       filename: "ops-checklist.txt",
@@ -1873,7 +1893,7 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
 
   it("exposes GET /api/estop, POST /api/estop/stop, denies POST /api/estop/go (403), and gates execution routes (423) & queue()", async () => {
     const oauthKv = createMemoryKV();
-    const { env } = createFakeEnv({ OAUTH_KV: oauthKv });
+    const { env, state, items } = createFakeEnv({ OAUTH_KV: oauthKv });
     const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
     const authHeaders = { authorization: "Bearer test-edge-hub-token", "content-type": "application/json" };
 
@@ -1953,7 +1973,7 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
       assert.equal(gated.status, 423, `Expected 423 on ${path} while ESTOP active`);
     }
 
-    // queue() defers delivery (calls retry(), not ack()) while ESTOP is active
+    // queue() parks before acknowledging and skips execution during ESTOP
     let acked = 0;
     let retried = 0;
     await worker.queue(
@@ -1971,8 +1991,18 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
       env,
       ctx,
     );
-    assert.equal(acked, 0);
-    assert.equal(retried, 1);
+    assert.equal(acked, 1);
+    assert.equal(retried, 0);
+    assert.equal(items.size, 0);
+    state.holdIntake = async () => { throw new Error("storage unavailable"); };
+    let delay: number | undefined;
+    await worker.queue({ queue: "josh-edge-intake", messages: [{
+      id: "q-2", body: { id: "i-2", source: "test", title: "Held", body: "Synthetic" },
+      ack() { acked += 1; },
+      retry(options: { delaySeconds: number }) { delay = options.delaySeconds; },
+    }] } as unknown as MessageBatch<import("../src/types.ts").IntakeMessage>, env, ctx);
+    assert.equal(acked, 1);
+    assert.equal(delay, 60);
 
     // After human release, /api/workflows/run succeeds again (202)
     await releaseGlobalEstop(env, { releasedBy: "josh:telegram:7094862245", source: "telegram" });
@@ -2074,6 +2104,69 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
       const json = (await resp.json()) as { error: string };
       assert.equal(json.error, "estop_corrupt_stop");
     }
+  });
+
+  it("retains a held item across restart and replays only after ESTOP releases", async () => {
+    const { env } = createFakeEnv();
+    const held = new Map<string, unknown>();
+    let fails = true;
+    const sent: string[] = [];
+    env.INTAKE_QUEUE.send = async (message) => {
+      if (fails) throw new Error("queue unavailable");
+      sent.push(message.id);
+    };
+    const kvStorage = {
+      async put(key: string, value: unknown) { held.set(key, structuredClone(value)); },
+      async list() { return structuredClone(held); },
+      async get(key: string) { return structuredClone(held.get(key)); },
+      async delete(key: string) { return held.delete(key); },
+    };
+    const context = {
+      blockConcurrencyWhile() {},
+      storage: { ...kvStorage, transaction: (fn: (txn: typeof kvStorage) => unknown) => fn(kvStorage) },
+    } as unknown as DurableObjectState;
+    await setGlobalEstop(env, { reason: "Test hold", setBy: "test", source: "cli" });
+    await new EdgeHubState(context, env).holdIntake({
+      id: "held-test", source: "test", target: "inbox", title: "Synthetic", body: "Test payload", priority: "normal",
+    });
+    await assert.rejects(() => new EdgeHubState(context, env).holdIntake({
+      id: "blocked-test", source: "test", target: "inbox", title: "WA Health UMRN A1234567", body: "Test payload", priority: "normal",
+    }), /clinical privacy policy/);
+    const restarted = new EdgeHubState(context, env);
+    await restarted.requeueHeldIntake();
+    assert.equal(held.size, 1);
+    assert.deepEqual(sent, []);
+    await releaseGlobalEstop(env, { releasedBy: "test", source: "telegram" });
+    await assert.rejects(() => restarted.requeueHeldIntake(), /queue unavailable/);
+    assert.equal(held.size, 1);
+    fails = false;
+    await restarted.requeueHeldIntake();
+    assert.equal(held.size, 0);
+    assert.deepEqual(sent, ["held-test"]);
+  });
+
+  it("checks the old heartbeat before refreshing it", async () => {
+    const kv = createMemoryKV();
+    const { env } = createFakeEnv({ OAUTH_KV: kv });
+    const stale = Date.now() - 30 * 60 * 1000;
+    await kv.put(DEADMAN_KV_KEY, JSON.stringify({ last_seen_ms: stale, last_seen_at: new Date(stale).toISOString(), source: "test", alerted: false }));
+    const alerts: string[] = [];
+    const realFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (url, options) => {
+        if (String(url).includes("api.telegram.org")) {
+          alerts.push(String(options?.body));
+          const prior = JSON.parse((await kv.get(DEADMAN_KV_KEY))!);
+          assert.equal(prior.last_seen_ms, stale);
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      };
+      await runMonitorCycle(env, { flushInboxIfHealthy: false, notifyOnTransition: true, scheduledHeartbeat: true });
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    assert.ok(alerts.some((message) => message.includes("Cloud dead-man alarm triggered")));
+    assert.ok(JSON.parse((await kv.get(DEADMAN_KV_KEY))!).last_seen_ms > stale);
   });
 
   it("skips Paperclip and PC-mail queue flushes in runMonitorCycle when ESTOP is active or corrupt", async () => {

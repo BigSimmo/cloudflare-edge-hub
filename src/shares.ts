@@ -96,17 +96,21 @@ export async function createShareLink(env: Env, input: CreateShareInput) {
   const contentType =
     typeof input.content_type === "string" && input.content_type.trim()
       ? input.content_type.trim().slice(0, 120)
-      : hasText
-        ? "text/plain; charset=utf-8"
-        : "application/octet-stream";
+      : "text/plain; charset=utf-8";
 
-  if (hasText || isTextContentType(contentType, safeFilename)) {
-    const decodedText = hasText
-      ? input.content!
-      : new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(bytes);
-    if (matchesClinicalPolicy(decodedText)) {
-      throw new Error("Blocked by WA Health / clinical privacy policy");
-    }
+  let decodedText: string;
+  try {
+    decodedText = hasText ? input.content! : new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+  } catch {
+    throw new Error("Public shares require screenable UTF-8 text");
+  }
+  if ((!isTextContentType(contentType, safeFilename) && input.content_type)
+      || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(decodedText)
+      || /^\s*%PDF-/i.test(decodedText)) {
+    throw new Error("Public shares require screenable UTF-8 text");
+  }
+  if (matchesClinicalPolicy(decodedText)) {
+    throw new Error("Blocked by WA Health / clinical privacy policy");
   }
 
   const rawTtl =

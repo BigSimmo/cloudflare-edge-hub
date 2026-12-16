@@ -641,7 +641,7 @@ export async function drainExpiredInboxItems(
 
 export async function runMonitorCycle(
   env: Env,
-  options: { flushInboxIfHealthy?: boolean; notifyOnTransition?: boolean } = {},
+  options: { flushInboxIfHealthy?: boolean; notifyOnTransition?: boolean; scheduledHeartbeat?: boolean } = {},
 ): Promise<{
   results: ProbeResult[];
   alertsSent: string[];
@@ -651,6 +651,11 @@ export async function runMonitorCycle(
   alertBridge: BridgeRunResult | null;
   healthAlerts: HealthAlertRun | null;
 }> {
+  if (options.scheduledHeartbeat) {
+    await evaluateCloudDeadManAlarm(env, { notify: true }).catch((err) => {
+      console.error("Dead-man evaluation failed", redactSecrets(String(err)));
+    });
+  }
   const targets = await buildMonitorTargetsAsync(env);
   const results = await Promise.all(targets.map((t) => probeEndpoint(t, env)));
   const state = getHubState(env);
@@ -670,7 +675,11 @@ export async function runMonitorCycle(
   }
 
   await logMonitorHistory(env, results);
-  await recordCloudHeartbeat(env, "monitor-cycle").catch(() => {});
+  if (options.scheduledHeartbeat) {
+    await recordCloudHeartbeat(env).catch((err) => {
+      console.error("Heartbeat update failed", redactSecrets(String(err)));
+    });
+  }
 
   let inboxFlush: { checked: number; delivered: number; failed: number } | null = null;
   let pcCmdFlush: { checked: number; delivered: number; failed: number } | null = null;

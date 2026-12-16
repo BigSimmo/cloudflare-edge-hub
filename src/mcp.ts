@@ -327,7 +327,7 @@ const MCP_TOOLS = [
       properties: {
         filename: { type: "string", description: "Download filename" },
         content: { type: "string", description: "UTF-8 text content (provide content or content_base64)" },
-        content_base64: { type: "string", description: "Base64-encoded binary/text content" },
+        content_base64: { type: "string", description: "Base64-encoded UTF-8 text" },
         content_type: { type: "string", description: "MIME content-type" },
         ttlHours: { type: "integer", minimum: 1, maximum: 72, description: "Expiry TTL in hours (1-72, default 24)" },
       },

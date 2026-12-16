@@ -87,7 +87,7 @@ export default defineConfig({
     triggers: [
       triggers.scheduled({ schedule: "*/5 * * * *" }),
       triggers.scheduled({ schedule: "0 1 * * *" }),
-      triggers.queue({ name: "josh-edge-intake", maxBatchSize: 10, maxBatchTimeout: 5, maxRetries: 3 }),
+      triggers.queue({ name: "josh-edge-intake", maxBatchSize: 10, maxBatchTimeout: 5, maxRetries: 3, deadLetterQueue: "josh-edge-intake-dead-letter" }),
     ],
   },
 });

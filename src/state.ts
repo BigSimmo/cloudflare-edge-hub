@@ -12,6 +12,7 @@ import type {
   ProbeResult,
   WebhookEventRecord,
 } from "./types";
+import { readEstopState } from "./estop";
 import { matchesClinicalPolicy, redactSecrets, validatePcMailCommand } from "./security";
 import { buildLegacyGithubAlertEvent, buildMonitorAlertEvent, type AlertEventInput } from "./alertEvents";
 
@@ -161,6 +162,47 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       `);
       this.migrateLegacyAlerts();
     });
+  }
+
+  async holdIntake(message: IntakeMessage): Promise<void> {
+    const originalAlert = message.githubWorkflowAlert;
+    if (matchesClinicalPolicy([message.id, message.source, message.title, message.body, originalAlert].join("\n"))) {
+      throw new Error("Blocked by WA Health / clinical privacy policy");
+    }
+    const screened: IntakeMessage = {
+      id: message.id,
+      source: redactSecrets(message.source).slice(0, 64),
+      title: redactSecrets(message.title).slice(0, 200),
+      body: redactSecrets(message.body).slice(0, 4000),
+      target: message.target,
+      priority: message.priority,
+      githubWorkflowCompletion: message.githubWorkflowCompletion === true,
+      githubWorkflowAlert: originalAlert ? redactSecrets(originalAlert).slice(0, 4000) : undefined,
+    };
+    const held = { revision: crypto.randomUUID(), message: screened };
+    await this.ctx.storage.put(`held-intake:${message.id}`, held);
+  }
+
+  private replayingIntake = false;
+
+  async requeueHeldIntake(): Promise<void> {
+    if (this.replayingIntake) return;
+    this.replayingIntake = true;
+    try {
+      const held = await this.ctx.storage.list<{ revision: string; message: IntakeMessage }>({ prefix: "held-intake:", limit: 20 });
+      for (const [key, entry] of held) {
+        const estop = await readEstopState(this.env);
+        if (estop.stopped || estop.corrupt) return;
+        await this.env.INTAKE_QUEUE.send(entry.message);
+        // A concurrent re-hold after another ESTOP must survive this replay.
+        await this.ctx.storage.transaction(async (txn) => {
+          const current = await txn.get<typeof entry>(key);
+          if (current?.revision === entry.revision) await txn.delete(key);
+        });
+      }
+    } finally {
+      this.replayingIntake = false;
+    }
   }
 
   async enqueueItem(

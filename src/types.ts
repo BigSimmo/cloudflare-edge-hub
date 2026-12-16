@@ -223,6 +223,8 @@ export type GithubWorkflowEffect = "queue" | "telegram" | "paperclip";
 export type GithubWorkflowEffectStatus = "pending" | "sending" | "sent" | "uncertain" | "not_required";
 
 export interface EdgeHubStateRpc {
+  holdIntake(message: IntakeMessage): Promise<void>;
+  requeueHeldIntake(): Promise<void>;
   getGithubWorkflowEffect(id: string, effect: GithubWorkflowEffect): Promise<GithubWorkflowEffectStatus | null>;
   admitGithubWorkflow(ev: WebhookEventRecord, message: IntakeMessage): Promise<{ duplicate: boolean; message: IntakeMessage | null }>;
   getUnresolvedGithubWorkflowEffects(id: string): Promise<{
