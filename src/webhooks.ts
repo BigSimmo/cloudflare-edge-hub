@@ -1,3 +1,4 @@
+import { buildGithubAlertEvents } from "./alertEvents";
 import type { Env, IntakeMessage, WebhookEventRecord } from "./types";
 import {
   PayloadTooLargeError,
@@ -645,6 +646,26 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   const eventId = githubId ?? deliveryEventId ?? `wh_${typedSource}_${crypto.randomUUID()}`;
 
   const state = getHubState(env);
+
+  // Structured alert event from the HMAC-verified delivery (JOSA-653): failures AND recoveries, with stable
+  // repo/workflow/branch or alert-number keys. Built from validated fields only; never from free text.
+  if (typedSource === "github" && !dryRun) {
+    const ghName = (request.headers.get("x-github-event") || "").trim();
+    const alertEvs = buildGithubAlertEvents(env, ghName, body, `gh:${eventId}`);
+    for (const alertEv of alertEvs) {
+      if (alertEv.op === "open" && classified.accepted) alertEv.inboxItemId = eventId;
+      try {
+        await state.recordAlertEvent(alertEv);
+      } catch (err) {
+        // Fail the delivery before anything is logged or queued, so GitHub (or the redelivery helper, which skips
+        // only deliveries with a webhook_events row) sends it again. Event IDs derive from the delivery ID, so the
+        // retry re-records idempotently. Swallowing this would lose a recovery for good.
+        console.log(`[alert-event] record failed: ${err instanceof Error ? err.message : String(err)}`);
+        return jsonResponse({ ok: false, accepted: classified.accepted, queued: false, eventId, reason: "alert_event_unrecorded" }, 503);
+      }
+    }
+  }
+
   if (deliveryEventId && classified.accepted && !dryRun && typeof state.hasWebhookEvent === "function") {
     if (await state.hasWebhookEvent(deliveryEventId)) {
       return jsonResponse({ ok: true, accepted: true, duplicate: true, queued: false, eventId: deliveryEventId }, 200);

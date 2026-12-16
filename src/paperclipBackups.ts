@@ -133,7 +133,7 @@ export async function checkPaperclipBackupFreshness(
       result.ageHours = Math.round(((nowMs - newest.uploadedMs) / 3_600_000) * 10) / 10;
       const previous = objects.slice(1, 1 + RECENT_WINDOW);
       result.recentMaxSizeBytes = previous.length ? Math.max(...previous.map((o) => o.size)) : null;
-      if (result.ageHours > maxAgeHours) {
+      if (nowMs - newest.uploadedMs > maxAgeHours * 3_600_000) {
         result.problem = "stale";
       } else if (
         result.recentMaxSizeBytes !== null &&

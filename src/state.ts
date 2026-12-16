@@ -13,6 +13,32 @@ import type {
   WebhookEventRecord,
 } from "./types";
 import { matchesClinicalPolicy, redactSecrets, validatePcMailCommand } from "./security";
+import { buildLegacyGithubAlertEvent, buildMonitorAlertEvent, type AlertEventInput } from "./alertEvents";
+
+/** Titles the webhook producer gives queued GitHub failure and security notices (`[github] <event>.<detail> on <repo>`). */
+const LEGACY_GITHUB_ALERT_TITLE_SQL = [
+  "workflow_run.", "check_run.", "check_suite.", "dependabot_alert", "code_scanning_alert", "secret_scanning_alert",
+].map((p) => `substr(i.title, 1, ${"[github] ".length + p.length}) = '[github] ${p}'`).join(" OR ");
+
+export interface AlertSourceRow {
+  sourceKey: string;
+  state: "closed" | "creating" | "open";
+  issueId: string | null;
+  identifier: string | null;
+  intentId: string | null;
+  count: number;
+  openedAt: string | null;
+  lastAt: string | null;
+}
+
+function toSourceRow(r: Record<string, SqlStorageValue>): AlertSourceRow {
+  return {
+    sourceKey: String(r.source_key), state: (r.state as AlertSourceRow["state"]) || "closed",
+    issueId: (r.issue_id as string | null) ?? null, identifier: (r.identifier as string | null) ?? null,
+    intentId: (r.intent_id as string | null) ?? null, count: Number(r.count ?? 0),
+    openedAt: (r.opened_at as string | null) ?? null, lastAt: (r.last_at as string | null) ?? null,
+  };
+}
 
 export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -70,6 +96,46 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
           PRIMARY KEY (id, effect)
         );
 
+        CREATE TABLE IF NOT EXISTS alert_events (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          event_id TEXT NOT NULL UNIQUE,
+          source_key TEXT NOT NULL,
+          op TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          title TEXT NOT NULL,
+          detail TEXT NOT NULL,
+          priority TEXT NOT NULL,
+          inbox_item_id TEXT,
+          created_at TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          attempts INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_alert_events_status ON alert_events (status, seq);
+
+        CREATE TABLE IF NOT EXISTS legacy_cutover (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS legacy_unreconciled (
+          inbox_item_id TEXT PRIMARY KEY,
+          recorded_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS alert_sources (
+          source_key TEXT PRIMARY KEY,
+          state TEXT NOT NULL DEFAULT 'closed',
+          issue_id TEXT,
+          identifier TEXT,
+          intent_id TEXT,
+          count INTEGER NOT NULL DEFAULT 0,
+          opened_at TEXT,
+          last_at TEXT,
+          lease_token TEXT,
+          lease_until INTEGER NOT NULL DEFAULT 0
+        );
+
         CREATE TABLE IF NOT EXISTS backup_snapshots (
           id TEXT PRIMARY KEY,
           label TEXT NOT NULL,
@@ -93,6 +159,7 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
         );
         CREATE INDEX IF NOT EXISTS idx_emails_time ON email_events (received_at);
       `);
+      this.migrateLegacyAlerts();
     });
   }
 
@@ -202,7 +269,8 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     ttlHours?: number;
     limit?: number;
     nowMs?: number;
-  } = {}): Promise<{ checked: number; drained: number; cutoffIso: string }> {
+    dryRun?: boolean;
+  } = {}): Promise<{ checked: number; drained: number; protected: number; dryRun: boolean; cutoffIso: string }> {
     const ttlHours =
       typeof options.ttlHours === "number" && Number.isFinite(options.ttlHours) && options.ttlHours > 0
         ? options.ttlHours
@@ -217,25 +285,34 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     const cutoffIso = new Date(cutoffMs).toISOString();
 
     return this.ctx.storage.transactionSync(() => {
+      // Rows backing a still-pending alert event stay queued; excluded in SQL so they never consume the scan limit.
       const candidates = this.ctx.storage.sql
         .exec<{ id: string; created_at: string }>(
           `SELECT id, created_at FROM inbox_items
-           WHERE status = 'queued' AND target = 'inbox'
+           WHERE status = 'queued' AND target = 'inbox' AND created_at < ?
+             AND NOT EXISTS (SELECT 1 FROM alert_events e WHERE e.inbox_item_id = inbox_items.id AND e.status = 'pending')
+             AND NOT EXISTS (SELECT 1 FROM legacy_unreconciled u WHERE u.inbox_item_id = inbox_items.id)
            ORDER BY created_at ASC
            LIMIT ?`,
+          cutoffIso,
           limit,
         )
         .toArray();
+      const protectedCount = Number(
+        this.ctx.storage.sql
+          .exec<{ c: number }>(
+            `SELECT COUNT(*) AS c FROM inbox_items
+             WHERE status = 'queued' AND target = 'inbox' AND created_at < ?
+               AND (EXISTS (SELECT 1 FROM alert_events e WHERE e.inbox_item_id = inbox_items.id AND e.status = 'pending')
+                 OR EXISTS (SELECT 1 FROM legacy_unreconciled u WHERE u.inbox_item_id = inbox_items.id))`,
+            cutoffIso,
+          )
+          .one().c,
+      );
+      const expiredIds: string[] = candidates.map((r) => r.id);
 
-      const expiredIds: string[] = [];
-      for (const row of candidates) {
-        const parsed = Date.parse(row.created_at);
-        if (Number.isFinite(parsed) && parsed < cutoffMs) {
-          expiredIds.push(row.id);
-        }
-      }
-
-      for (const id of expiredIds) {
+      const dryRun = options.dryRun === true;
+      for (const id of dryRun ? [] : expiredIds) {
         this.ctx.storage.sql.exec(
           `UPDATE inbox_items
            SET status = 'expired_ttl', last_error = COALESCE(last_error, 'expired_48h_ttl')
@@ -244,8 +321,253 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
         );
       }
 
-      return { checked: candidates.length, drained: expiredIds.length, cutoffIso };
+      return { checked: candidates.length, drained: expiredIds.length, protected: protectedCount, dryRun, cutoffIso };
     });
+  }
+
+  // ---- structured alert events + per-source serialization (JOSA-653) ----
+
+  /**
+   * Durable, idempotent event insert (unique event_id). A resolve is only recorded while the source's latest
+   * event is an open; `suppressRepeatOpen` additionally drops an open that repeats an already-open source.
+   */
+  async recordAlertEvent(ev: AlertEventInput, opts: { suppressRepeatOpen?: boolean } = {}): Promise<{ inserted: boolean }> {
+    return this.ctx.storage.transactionSync(() => this.insertAlertEventSync(ev, opts));
+  }
+
+  private insertAlertEventSync(ev: AlertEventInput, opts: { suppressRepeatOpen?: boolean } = {}): { inserted: boolean } {
+    const last = this.ctx.storage.sql
+      .exec<{ op: string }>("SELECT op FROM alert_events WHERE source_key = ? ORDER BY seq DESC LIMIT 1", ev.sourceKey)
+      .toArray()[0];
+    if (ev.op === "resolve" && last?.op !== "open") return { inserted: false };
+    if (ev.op === "open" && opts.suppressRepeatOpen && last?.op === "open") return { inserted: false };
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO alert_events (event_id, source_key, op, kind, title, detail, priority, inbox_item_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ev.eventId, ev.sourceKey, ev.op, ev.kind, ev.title, ev.detail, ev.priority, ev.inboxItemId ?? null,
+      new Date().toISOString(),
+    );
+    const c = this.ctx.storage.sql.exec<{ c: number }>("SELECT changes() AS c").one();
+    return { inserted: Number(c.c) > 0 };
+  }
+
+  /**
+   * One-time, atomic cutover (runs when the state is constructed): GitHub failure rows queued BEFORE structured alert
+   * events existed become durable events in the same transaction that records the cutover. Nothing is imported later,
+   * so a transient failure cannot drop a recovery, webhook-log eviction cannot lose provenance, and a new
+   * feature-branch failure (which the structured classifier rejects) can never be imported as a legacy alert.
+   * A failure rolls the whole cutover back and it is retried on the next construction.
+   */
+  private migrateLegacyAlerts(): void {
+    this.ctx.storage.transactionSync(() => {
+      const cutoverAt = new Date().toISOString();
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO legacy_cutover (id, at) VALUES (1, ?)", cutoverAt);
+      const c = this.ctx.storage.sql.exec<{ c: number }>("SELECT changes() AS c").one();
+      if (!(Number(c.c) > 0)) return;
+      let after: { createdAt: string; id: string } | null = null;
+      for (;;) {
+        const rows = this.listLegacyGithubInboxItemsSync(200, after);
+        for (const row of rows) {
+          const ev = buildLegacyGithubAlertEvent(this.env, row);
+          if (ev) this.insertAlertEventSync(ev);
+        }
+        if (rows.length < 200) break;
+        const last = rows[rows.length - 1];
+        after = { createdAt: last.createdAt, id: last.id };
+      }
+      // Queued GitHub failure/security rows that could not become events (for example their webhook log row was
+      // evicted before the cutover, so no trusted provenance remains) are preserved for manual reconciliation:
+      // the TTL drain never expires them, and nothing is guessed from inbox text. The set is fixed at cutover, so
+      // later rows can never join it. A human ack (or any other status change) releases a row.
+      this.ctx.storage.sql.exec(
+        `INSERT OR IGNORE INTO legacy_unreconciled (inbox_item_id, recorded_at)
+         SELECT i.id, ? FROM inbox_items i
+         WHERE i.status = 'queued' AND i.target = 'inbox' AND i.source = 'github'
+           AND (${LEGACY_GITHUB_ALERT_TITLE_SQL})
+           AND NOT EXISTS (SELECT 1 FROM alert_events e WHERE e.inbox_item_id = i.id)`,
+        cutoverAt,
+      );
+    });
+  }
+
+  async pruneAlertEvents(olderThanIso: string): Promise<void> {
+    this.ctx.storage.sql.exec(
+      `DELETE FROM alert_events WHERE status IN ('done','unmatched') AND created_at < ?
+         AND seq NOT IN (SELECT MAX(seq) FROM alert_events GROUP BY source_key)`,
+      olderThanIso,
+    );
+  }
+
+  /** Oldest-first, stable cursor on seq. */
+  async listPendingAlertEvents(afterSeq = 0, limit = 50): Promise<Array<AlertEventInput & { seq: number; attempts: number }>> {
+    const rows = this.ctx.storage.sql
+      .exec<Record<string, SqlStorageValue>>(
+        "SELECT * FROM alert_events WHERE status = 'pending' AND seq > ? ORDER BY seq ASC LIMIT ?",
+        afterSeq,
+        Math.max(1, Math.min(200, limit)),
+      )
+      .toArray();
+    return rows.map((r) => ({
+      seq: Number(r.seq), eventId: String(r.event_id), sourceKey: String(r.source_key), op: r.op as "open" | "resolve",
+      kind: r.kind as AlertEventInput["kind"], title: String(r.title), detail: String(r.detail),
+      priority: r.priority as "high" | "medium", inboxItemId: (r.inbox_item_id as string | null) ?? null,
+      attempts: Number(r.attempts),
+    }));
+  }
+
+  async finishAlertEvent(eventId: string, status: "done" | "unmatched"): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("UPDATE alert_events SET status = ?, last_error = NULL WHERE event_id = ? AND status = 'pending'", status, eventId);
+      // Ack the originating inbox row ONLY after remote success is confirmed. An unmatched event leaves it queued.
+      if (status === "done") {
+        this.ctx.storage.sql.exec(
+          `UPDATE inbox_items SET status = 'acked'
+           WHERE status = 'queued' AND id = (SELECT inbox_item_id FROM alert_events WHERE event_id = ? AND status = 'done')`,
+          eventId,
+        );
+      }
+    });
+  }
+
+  /**
+   * The earliest still-pending event for a source, read AFTER the lease is held. Callers act on this row, never on a
+   * stale page snapshot, so a concurrent run that already finished an event cannot be replayed.
+   */
+  async earliestPendingAlertEvent(sourceKey: string): Promise<(AlertEventInput & { seq: number; attempts: number }) | null> {
+    const r = this.ctx.storage.sql
+      .exec<Record<string, SqlStorageValue>>("SELECT * FROM alert_events WHERE source_key = ? AND status = 'pending' ORDER BY seq ASC LIMIT 1", sourceKey)
+      .toArray()[0];
+    return r ? this.toAlertEvent(r) : null;
+  }
+
+  /**
+   * One head (earliest pending) event per source, least-retried sources first, so a source that keeps failing cannot
+   * keep healthy sources out of the scan.
+   */
+  async listPendingSourceHeads(limit = 50, excludeSources: string[] = []): Promise<Array<AlertEventInput & { seq: number; attempts: number }>> {
+    const ex = excludeSources.slice(0, 200);
+    const where = ex.length ? ` AND e.source_key NOT IN (${ex.map(() => "?").join(",")})` : "";
+    const rows = this.ctx.storage.sql
+      .exec<Record<string, SqlStorageValue>>(
+        `SELECT e.* FROM alert_events e
+         WHERE e.status = 'pending'${where}
+           AND e.seq = (SELECT MIN(seq) FROM alert_events WHERE source_key = e.source_key AND status = 'pending')
+         ORDER BY e.attempts ASC, e.seq ASC LIMIT ?`,
+        ...ex, Math.max(1, Math.min(200, limit)),
+      )
+      .toArray();
+    return rows.map((r) => this.toAlertEvent(r));
+  }
+
+  private toAlertEvent(r: Record<string, SqlStorageValue>): AlertEventInput & { seq: number; attempts: number } {
+    return {
+      seq: Number(r.seq), eventId: String(r.event_id), sourceKey: String(r.source_key), op: r.op as "open" | "resolve",
+      kind: r.kind as AlertEventInput["kind"], title: String(r.title), detail: String(r.detail),
+      priority: r.priority as "high" | "medium", inboxItemId: (r.inbox_item_id as string | null) ?? null,
+      attempts: Number(r.attempts),
+    };
+  }
+
+  /** Ack inbox rows whose alert event was confirmed done before the row was inserted (ordering race). */
+  async ackConfirmedAlertInbox(): Promise<void> {
+    this.ctx.storage.sql.exec(
+      `UPDATE inbox_items SET status = 'acked'
+       WHERE status = 'queued' AND id IN (SELECT inbox_item_id FROM alert_events WHERE status = 'done' AND inbox_item_id IS NOT NULL)`,
+    );
+  }
+
+  async failAlertEvent(eventId: string, errorText: string): Promise<void> {
+    this.ctx.storage.sql.exec(
+      "UPDATE alert_events SET attempts = attempts + 1, last_error = ? WHERE event_id = ?",
+      redactSecrets(errorText).slice(0, 200), eventId,
+    );
+  }
+
+  async alertEventCounts(): Promise<{ pending: number; unmatched: number; legacyUnreconciled: number }> {
+    const rows = this.ctx.storage.sql
+      .exec<{ status: string; c: number }>("SELECT status, COUNT(*) AS c FROM alert_events WHERE status IN ('pending','unmatched') GROUP BY status")
+      .toArray();
+    const get = (k: string) => Number(rows.find((r) => r.status === k)?.c ?? 0);
+    const legacy = this.ctx.storage.sql
+      .exec<{ c: number }>(
+        `SELECT COUNT(*) AS c FROM legacy_unreconciled u
+         JOIN inbox_items i ON i.id = u.inbox_item_id AND i.status = 'queued'`,
+      )
+      .one();
+    return { pending: get("pending"), unmatched: get("unmatched"), legacyUnreconciled: Number(legacy.c) };
+  }
+
+  /**
+   * Queued GitHub failure rows whose webhook record (HMAC-verified, hub-written) is a failed workflow/check
+   * completion. Text comes from webhook_events, not the inbox row. Keyset-paged on (created_at, id) so rows that do not
+   * qualify can never hide qualifying rows behind them.
+   */
+  private listLegacyGithubInboxItemsSync(
+    limit = 100,
+    after: { createdAt: string; id: string } | null = null,
+  ): Array<{ id: string; eventType: string; summary: string; createdAt: string }> {
+    const rows = this.ctx.storage.sql
+      .exec<{ id: string; event_type: string; summary: string; created_at: string }>(
+        `SELECT i.id, w.event_type, w.summary, i.created_at FROM inbox_items i
+         JOIN webhook_events w ON w.id = i.id AND w.source = 'github' AND w.accepted = 1
+         WHERE i.status = 'queued' AND i.target = 'inbox'
+           AND (w.event_type LIKE 'workflow_run.%' OR w.event_type LIKE 'check_run.%' OR w.event_type LIKE 'check_suite.%')
+           AND NOT EXISTS (SELECT 1 FROM alert_events e WHERE e.inbox_item_id = i.id)
+           AND (? IS NULL OR i.created_at > ? OR (i.created_at = ? AND i.id > ?))
+         ORDER BY i.created_at ASC, i.id ASC LIMIT ?`,
+        after?.createdAt ?? null, after?.createdAt ?? null, after?.createdAt ?? null, after?.id ?? null, limit,
+      )
+      .toArray();
+    return rows.map((r) => ({ id: r.id, eventType: r.event_type, summary: r.summary, createdAt: r.created_at }));
+  }
+
+  /** Atomic lease so cron and the manual bridge never run the same source concurrently. */
+  async acquireAlertSource(sourceKey: string, token: string, ttlMs: number, nowMs = Date.now()): Promise<AlertSourceRow | null> {
+    return this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO alert_sources (source_key) VALUES (?)", sourceKey);
+      this.ctx.storage.sql.exec(
+        "UPDATE alert_sources SET lease_token = ?, lease_until = ? WHERE source_key = ? AND lease_until <= ?",
+        token, nowMs + ttlMs, sourceKey, nowMs,
+      );
+      const row = this.ctx.storage.sql
+        .exec<Record<string, SqlStorageValue>>("SELECT * FROM alert_sources WHERE source_key = ?", sourceKey)
+        .one();
+      if (row.lease_token !== token) return null;
+      return toSourceRow(row);
+    });
+  }
+
+  async saveAlertSource(sourceKey: string, token: string, patch: Partial<Omit<AlertSourceRow, "sourceKey">>): Promise<boolean> {
+    const cur = this.ctx.storage.sql
+      .exec<Record<string, SqlStorageValue>>("SELECT * FROM alert_sources WHERE source_key = ? AND lease_token = ? AND lease_until > ?", sourceKey, token, Date.now())
+      .toArray()[0];
+    if (!cur) return false;
+    const n = { ...toSourceRow(cur), ...patch };
+    this.ctx.storage.sql.exec(
+      `UPDATE alert_sources SET state = ?, issue_id = ?, identifier = ?, intent_id = ?, count = ?, opened_at = ?, last_at = ?
+       WHERE source_key = ? AND lease_token = ?`,
+      n.state, n.issueId, n.identifier, n.intentId, n.count, n.openedAt, n.lastAt, sourceKey, token,
+    );
+    return true;
+  }
+
+  /** Extend a lease this token still holds (and that has not lapsed). False means ownership was lost: stop. */
+  async renewAlertSource(sourceKey: string, token: string, ttlMs: number): Promise<boolean> {
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      "UPDATE alert_sources SET lease_until = ? WHERE source_key = ? AND lease_token = ? AND lease_until > ?",
+      now + ttlMs, sourceKey, token, now,
+    );
+    return Number(this.ctx.storage.sql.exec<{ c: number }>("SELECT changes() AS c").one().c) > 0;
+  }
+
+  async releaseAlertSource(sourceKey: string, token: string): Promise<void> {
+    this.ctx.storage.sql.exec("UPDATE alert_sources SET lease_token = NULL, lease_until = 0 WHERE source_key = ? AND lease_token = ?", sourceKey, token);
+  }
+
+  async getAlertSource(sourceKey: string): Promise<AlertSourceRow | null> {
+    const r = this.ctx.storage.sql.exec<Record<string, SqlStorageValue>>("SELECT * FROM alert_sources WHERE source_key = ?", sourceKey).toArray()[0];
+    return r ? toSourceRow(r) : null;
   }
 
   async updateMonitorResult(res: ProbeResult): Promise<{
@@ -281,6 +603,12 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       last_error: res.error ? redactSecrets(res.error).slice(0, 240) : null,
     };
 
+    return this.ctx.storage.transactionSync(() => this.persistMonitorRow(res, row, transition));
+  }
+
+  private persistMonitorRow(
+    res: ProbeResult, row: MonitorRow, transition: "down_alert" | "recovered_alert" | "none",
+  ): { row: MonitorRow; transition: "down_alert" | "recovered_alert" | "none" } {
     this.ctx.storage.sql.exec(
       `INSERT INTO monitor_state (target, url, last_ok, last_code, last_latency_ms, consecutive_failures, alerted_down, last_checked_at, last_error)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -303,7 +631,18 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       row.last_checked_at,
       row.last_error,
     );
-
+    // The transition and its durable alert event commit together: a failed event write rolls the state back, so the
+    // next probe re-detects the transition instead of losing it.
+    if (transition !== "none") {
+      const ev = buildMonitorAlertEvent(res.target, transition, row.consecutive_failures, String(Date.now()));
+      if (ev) {
+        this.ctx.storage.sql.exec(
+          `INSERT OR IGNORE INTO alert_events (event_id, source_key, op, kind, title, detail, priority, inbox_item_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+          ev.eventId, ev.sourceKey, ev.op, ev.kind, ev.title, ev.detail, ev.priority, new Date().toISOString(),
+        );
+      }
+    }
     return { row, transition };
   }
 

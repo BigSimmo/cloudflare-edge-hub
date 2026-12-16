@@ -244,13 +244,30 @@ export interface EdgeHubStateRpc {
   markDelivered(id: string, remoteId?: string | null): Promise<boolean>;
   markAttemptFailed(id: string, errorText: string): Promise<boolean>;
   ackItem(id: string): Promise<boolean>;
+  recordAlertEvent(ev: import("./alertEvents").AlertEventInput, opts?: { suppressRepeatOpen?: boolean }): Promise<{ inserted: boolean }>;
+  pruneAlertEvents(olderThanIso: string): Promise<void>;
+  listPendingAlertEvents(afterSeq?: number, limit?: number): Promise<Array<import("./alertEvents").AlertEventInput & { seq: number; attempts: number }>>;
+  finishAlertEvent(eventId: string, status: "done" | "unmatched"): Promise<void>;
+  failAlertEvent(eventId: string, errorText: string): Promise<void>;
+  alertEventCounts(): Promise<{ pending: number; unmatched: number; legacyUnreconciled: number }>;
+  earliestPendingAlertEvent(sourceKey: string): Promise<(import("./alertEvents").AlertEventInput & { seq: number; attempts: number }) | null>;
+  listPendingSourceHeads(limit?: number, excludeSources?: string[]): Promise<Array<import("./alertEvents").AlertEventInput & { seq: number; attempts: number }>>;
+  ackConfirmedAlertInbox(): Promise<void>;
+  renewAlertSource(sourceKey: string, token: string, ttlMs: number): Promise<boolean>;
+  acquireAlertSource(sourceKey: string, token: string, ttlMs: number, nowMs?: number): Promise<import("./state").AlertSourceRow | null>;
+  saveAlertSource(sourceKey: string, token: string, patch: Partial<Omit<import("./state").AlertSourceRow, "sourceKey">>): Promise<boolean>;
+  releaseAlertSource(sourceKey: string, token: string): Promise<void>;
+  getAlertSource(sourceKey: string): Promise<import("./state").AlertSourceRow | null>;
   drainExpiredInboxItems?(options?: {
     ttlHours?: number;
     limit?: number;
     nowMs?: number;
+    dryRun?: boolean;
   }): Promise<{
     checked: number;
     drained: number;
+    protected: number;
+    dryRun: boolean;
     cutoffIso: string;
   }>;
   updateMonitorResult(res: ProbeResult): Promise<{
@@ -378,6 +395,10 @@ export interface Env {
   TELEGRAM_APPROVAL_CHAT_ID?: string;
   /** "true" queues non-failure GitHub notices in the inbox again. Unset/anything else = webhook log only. */
   GITHUB_NOTICES_TO_INBOX?: string;
+  /** "true" lets the alert bridge + health alerts create/comment/close Paperclip issues. Unset = dry-run only. */
+  ALERTS_TO_PAPERCLIP?: string;
+  /** Optional dedicated Paperclip key for the alert bridge (falls back to PAPERCLIP_API_KEY). Not set by this PR. */
+  PAPERCLIP_ALERTS_API_KEY?: string;
   PAPERCLIP_PUBLIC_URL: string;
   OPENCLAW_PUBLIC_URL: string;
   CROSSWALK_RELAY_URL: string;

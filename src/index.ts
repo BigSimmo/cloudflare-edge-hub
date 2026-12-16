@@ -1,4 +1,6 @@
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
+import { bridgeInboxAlerts } from "./alertBridge";
+import { collectHealth } from "./health";
 import {
   PayloadTooLargeError,
   assertSafePublicUrl,
@@ -101,7 +103,7 @@ export default {
       return Response.redirect(new URL("/dashboard", url).toString(), 302);
     }
 
-    if (path === "/dashboard" || path === "/dashboard/" || path.startsWith("/dashboard-api/")) {
+    if (path === "/dashboard" || path === "/dashboard/" || path === "/dashboard/health" || path.startsWith("/dashboard-api/")) {
       return await handleDashboardRoute(request, env, url);
     }
 
@@ -453,8 +455,21 @@ export default {
         typeof body.limit === "number" && Number.isFinite(body.limit) && body.limit >= 1
           ? Math.min(1000, Math.floor(body.limit))
           : undefined;
-      const result = await drainExpiredInboxItems(env, ttlHours, { limit });
+      const dryRun = body.dryRun === true;
+      const result = await drainExpiredInboxItems(env, ttlHours, { limit, dryRun });
       return jsonResponse({ ok: true, ttlHours, ...result });
+    }
+
+    if (method === "POST" && path === "/api/inbox/bridge") {
+      const estopBlocked = await checkEstopHttpGate(env);
+      if (estopBlocked) return estopBlocked;
+      const body = (await parseJsonObject(request)) || {};
+      const result = await bridgeInboxAlerts(env, { dryRun: body.dryRun === true });
+      return jsonResponse({ ok: true, ...result });
+    }
+
+    if (method === "GET" && path === "/api/health") {
+      return jsonResponse(await collectHealth(env));
     }
 
     const ackMatch = /^\/api\/inbox\/([^/]+)\/ack$/.exec(path);
