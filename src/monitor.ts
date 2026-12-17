@@ -68,11 +68,6 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
       expectBodyIncludes: "OpenClaw",
     },
     {
-      name: "crosswalk-relay",
-      url: env.CROSSWALK_RELAY_URL,
-      expectedStatuses: [200],
-    },
-    {
       name: "mail-mcp",
       url: `${mailMcpBase}/health/deep`,
       expectedStatuses: [200],
@@ -109,6 +104,7 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
   ];
 
   const optionalTargets: Array<{ name: string; url?: string; expectJsonOk?: boolean }> = [
+    { name: "crosswalk-relay", url: env.CROSSWALK_RELAY_URL },
     { name: "ward-flow", url: env.WARD_FLOW_URL },
     { name: "communication", url: env.COMMUNICATION_URL },
     { name: "hermes-agent", url: env.HERMES_AGENT_HEALTH_URL, expectJsonOk: true },

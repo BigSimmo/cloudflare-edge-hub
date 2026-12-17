@@ -401,7 +401,7 @@ export interface Env {
   PAPERCLIP_ALERTS_API_KEY?: string;
   PAPERCLIP_PUBLIC_URL: string;
   OPENCLAW_PUBLIC_URL: string;
-  CROSSWALK_RELAY_URL: string;
+  CROSSWALK_RELAY_URL?: string;
   MAIL_MCP_URL?: string;
   CLINICAL_RAG_URL?: string;
   ZOTERO_MCP_URL?: string;
