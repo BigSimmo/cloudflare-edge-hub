@@ -149,6 +149,13 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   };
 }
 
+// Internal evidence only. The caller must authenticate the source, reject replays
+// and supply server timestamps. Never populate this from a health request or probe.
+type DailyPcReports = Partial<Record<"alerts" | "estate", {
+  enrolledAtMs: number;
+  lastSuccessMs: number | null; // null means enrolled but no successful report yet
+}>>;
+
 export interface HealthAlertRun {
   enabled: boolean;
   raised: string[];
@@ -161,7 +168,9 @@ export interface HealthAlertRun {
  * nothing, so a scheduled unhealthy sample never produces another Paperclip action. Local only; the bridge
  * performs the remote effects. Agents that could not be observed are left untouched (no false recovery).
  */
-export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs = Date.now()): Promise<HealthAlertRun> {
+export async function evaluateHealthAlerts(
+  env: Env, report: HealthReport, nowMs = Date.now(), dailyReports: DailyPcReports = {},
+): Promise<HealthAlertRun> {
   const out: HealthAlertRun = { enabled: isAlertsToPaperclipEnabled(env), raised: [], resolved: [], errors: [] };
   if (!out.enabled) return out;
 
@@ -196,6 +205,30 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs
     detail: `${report.inbox.queued} items are queued in the Edge Hub inbox (threshold ${HEALTH_BACKLOG_MAX}).`,
     recovered: `Inbox backlog is down to ${report.inbox.queued}.`,
   });
+
+  // Both jobs are daily. Two hours of grace covers ordinary scheduling delays.
+  for (const source of ["alerts", "estate"] as const) {
+    const evidence = dailyReports[source];
+    if (evidence === undefined) continue; // not enrolled or no observation
+    const key = `health:pc-report:${source}`;
+    const { enrolledAtMs, lastSuccessMs } = evidence ?? {};
+    if (!Number.isSafeInteger(nowMs) || !Number.isSafeInteger(enrolledAtMs) ||
+        enrolledAtMs <= 0 || enrolledAtMs > nowMs ||
+        (lastSuccessMs !== null && (!Number.isSafeInteger(lastSuccessMs) ||
+          lastSuccessMs < enrolledAtMs || lastSuccessMs > nowMs))) {
+      out.errors.push(`${key}: invalid_evidence`);
+      continue;
+    }
+    const overdue = nowMs - (lastSuccessMs ?? enrolledAtMs) > 26 * 60 * 60 * 1000;
+    // A grace period is not proof of recovery.
+    if (!overdue && lastSuccessMs === null) continue;
+    checks.push({
+      key, bad: overdue,
+      title: `Daily PC ${source} report overdue`,
+      detail: `No verified PC ${source} report for more than 26 hours.`,
+      recovered: `A current PC ${source} report was verified.`,
+    });
+  }
 
   const state = getHubState(env);
   for (const c of checks) {

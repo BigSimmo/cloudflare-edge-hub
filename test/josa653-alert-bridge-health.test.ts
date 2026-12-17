@@ -630,3 +630,54 @@ describe("JOSA-653 review round 3", () => {
     assert.deepEqual((await evaluateHealthAlerts(f.env, ok, t0 + 50 * 60000)).resolved, ["health:agent:claude-local"]);
   });
 });
+
+describe("daily PC report evidence", () => {
+  const start = 1_800_000_000_000;
+  const deadline = start + 26 * 3_600_000;
+  const pending = { enrolledAtMs: start, lastSuccessMs: null };
+  const sample = {
+    agents: { items: [] }, backup: { ageHours: null }, inbox: { known: false },
+    pc: { status: "ok", lastSeenAt: new Date(deadline).toISOString() },
+  } as Awaited<ReturnType<typeof collectHealth>>;
+
+  it("keeps the two clocks distinct and suppresses duplicate incidents", async () => {
+    const { env } = createRealStateFixture();
+    env.ALERTS_TO_PAPERCLIP = "true";
+    const reports = { alerts: pending, estate: { ...pending, lastSuccessMs: start + 1 } };
+    assert.deepEqual((await evaluateHealthAlerts(env, sample, deadline, reports)).raised, []);
+    const first = await evaluateHealthAlerts(env, sample, deadline + 1, reports);
+    assert.deepEqual(first.raised, ["health:pc-report:alerts"]);
+    const second = await evaluateHealthAlerts(env, sample, deadline + 2, reports);
+    assert.deepEqual(second.raised, ["health:pc-report:estate"]);
+    assert.deepEqual((await evaluateHealthAlerts(env, sample, deadline + 3, reports)).raised, []);
+    const recovered = { alerts: { ...pending, lastSuccessMs: deadline + 4 } };
+    assert.deepEqual((await evaluateHealthAlerts(env, sample, deadline + 4, recovered)).resolved, ["health:pc-report:alerts"]);
+    assert.deepEqual((await evaluateHealthAlerts(env, sample, deadline + 5, recovered)).resolved, []);
+  });
+
+  it("never resolves on missing, malformed, future, pre-enrolment or waiting evidence", async () => {
+    const { env } = createRealStateFixture();
+    env.ALERTS_TO_PAPERCLIP = "true";
+    const overdue = { estate: pending };
+    await evaluateHealthAlerts(env, sample, deadline + 1, overdue);
+    assert.deepEqual((await evaluateHealthAlerts(env, sample, deadline + 2)).resolved, []);
+    const waiting = { estate: { ...pending, enrolledAtMs: deadline } };
+    assert.deepEqual((await evaluateHealthAlerts(env, sample, deadline + 3, waiting)).resolved, []);
+    for (const lastSuccessMs of [NaN, Infinity, start - 1, deadline + 500, start + 0.5, undefined, "bad"]) {
+      const result = await evaluateHealthAlerts(env, sample, deadline + 4, {
+        estate: { ...pending, lastSuccessMs: lastSuccessMs as number },
+      });
+      assert.deepEqual(result.errors, ["health:pc-report:estate: invalid_evidence"]);
+      assert.deepEqual(result.resolved, []);
+    }
+    assert.deepEqual((await evaluateHealthAlerts(env, sample, deadline + 5, overdue)).raised, []);
+  });
+
+  it("leaves disabled alerting disabled", async () => {
+    const { env } = createRealStateFixture();
+    env.ALERTS_TO_PAPERCLIP = "false";
+    const result = await evaluateHealthAlerts(env, sample, deadline + 1, { alerts: pending });
+    assert.equal(result.enabled, false);
+    assert.deepEqual(result.raised, []);
+  });
+});
