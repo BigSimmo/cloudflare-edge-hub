@@ -656,20 +656,18 @@ export async function handleWebhook(request: Request, env: Env, source: string):
       try {
         await state.recordAlertEvent(alertEv);
       } catch (err) {
-        // Fail the delivery before anything is logged or queued, so GitHub (or the redelivery helper, which skips
-        // only deliveries with a webhook_events row) sends it again. Event IDs derive from the delivery ID, so the
-        // retry re-records idempotently. Swallowing this would lose a recovery for good.
+        // Keep the delivery eligible for redelivery until the alert has been recorded.
+        // Event IDs derive from the delivery ID, so retries are idempotent.
         console.log(`[alert-event] record failed: ${err instanceof Error ? err.message : String(err)}`);
         return jsonResponse({ ok: false, accepted: classified.accepted, queued: false, eventId, reason: "alert_event_unrecorded" }, 503);
       }
     }
   }
 
-  if (deliveryEventId && githubLogOnly && typeof state.hasWebhookEvent === "function") {
-    if (await state.hasWebhookEvent(deliveryEventId)) {
-      return jsonResponse({ ok: true, accepted: true, duplicate: true, queued: false, eventId: deliveryEventId }, 200);
-    }
+  if (deliveryEventId && await state.hasWebhookEvent?.(deliveryEventId, !githubLogOnly)) {
+    return jsonResponse({ ok: true, accepted: true, duplicate: true, queued: false, eventId }, 200);
   }
+  const durableDelivery = Boolean(githubId || (deliveryEventId && !githubLogOnly));
 
   const safeTitle = redactSecrets(classified.title).slice(0, 200);
   const safeSummary = redactSecrets(classified.summary).slice(0, 2000);
@@ -684,7 +682,7 @@ export async function handleWebhook(request: Request, env: Env, source: string):
       return null;
     }
   }
-  if (classified.accepted && !githubId && !githubLogOnly) {
+  if (classified.accepted && !durableDelivery && !githubLogOnly) {
     triage = await tryTriage({ source: typedSource, title: safeTitle, text: safeSummary });
   }
 
@@ -697,8 +695,7 @@ export async function handleWebhook(request: Request, env: Env, source: string):
     reason,
     summary: (triage ? `[${triage.urgency}] ${triage.summary} | ${safeSummary}` : safeSummary).slice(0, 300),
   };
-  const queueKeyedDelivery = deliveryEventId && classified.accepted && !dryRun && !githubLogOnly;
-  if (!githubId && !queueKeyedDelivery) await state.recordWebhook(webhookRecord);
+  if (!durableDelivery) await state.recordWebhook(webhookRecord);
 
   const writeAudit = (fallbackSummary = safeSummary) => logWebhookAudit(env, {
     id: eventId,
@@ -711,7 +708,7 @@ export async function handleWebhook(request: Request, env: Env, source: string):
     triage_summary: triage?.summary ?? fallbackSummary.slice(0, 200),
   });
   // Skip persisting filtered_noise rows to D1 webhook_audit (emit Workers Log instead to bound D1 growth).
-  if (!githubId && classified.accepted && !queueKeyedDelivery) {
+  if (classified.accepted && !durableDelivery) {
     await writeAudit();
   } else if (!classified.accepted) {
     console.log(JSON.stringify({ event: "webhook_filtered_noise", source: typedSource, eventType: classified.eventType, eventId }));
@@ -745,30 +742,55 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   }
 
   const { item, notify, alertText } = buildDispatch(triage, initialItem);
-  if (githubId) {
+  // All stable delivery IDs use the original workflow ledger, including consumer-side receipts.
+  if (durableDelivery) {
+    // Non-workflow retries must supply the same redacted content. Store only its digest,
+    // the first destination, and priority. The queue receives the actual message.
+    let digest: string | null = null;
+    if (deliveryEventId) {
+      const content = new TextEncoder().encode(JSON.stringify([safeTitle, safeSummary]));
+      const hash = await crypto.subtle.digest("SHA-256", content);
+      digest = btoa(String.fromCharCode(...new Uint8Array(hash)));
+    }
+    function queueRecord(message: IntakeMessage): IntakeMessage {
+      if (!digest) return message;
+      return {
+        id: eventId, source: typedSource, title: "", body: digest, priority: message.priority,
+        target: message.target, githubWorkflowAlert: message.githubWorkflowAlert ? "required" : undefined,
+      };
+    }
     let admission: { duplicate: boolean; message: IntakeMessage | null };
     let ownsQueueAttempt = false;
     let auditSummary = safeSummary;
     try {
-      admission = await state.admitGithubWorkflow(webhookRecord, {
-        ...item, githubWorkflowCompletion: true, githubWorkflowAlert: notify ? alertText : undefined,
-      });
+      admission = await state.admitGithubWorkflow(
+        digest ? { ...webhookRecord, summary: "", event_type: "keyed_delivery" } : webhookRecord,
+        queueRecord({ ...item, githubWorkflowCompletion: true, githubWorkflowAlert: notify ? alertText : undefined }),
+      );
+      if (digest && admission.message && admission.message.body !== digest) {
+        return jsonResponse({ ok: false, queued: false, eventId, reason: "delivery_content_changed" }, 409);
+      }
+      // A concurrent sender can finish between admission and claim. Only the actual owner may notify.
+      if (digest) admission.message = null;
       const claim = await state.claimGithubWorkflowEffect(eventId, "queue");
       if (claim.token) {
         ownsQueueAttempt = true;
         try {
           if (!claim.message) throw new Error("Queue retry message is unavailable");
-          admission.message = claim.message;
-          auditSummary = claim.message.body;
-          if (claim.plan) {
-            const original = claim.message;
-            triage = await tryTriage({ source: original.source, title: original.title, text: original.body });
+          if (digest && claim.message.body !== digest) throw new Error("Delivery content changed");
+          const original = digest
+            ? { ...initialItem, target: claim.message.target, priority: claim.message.priority }
+            : claim.message;
+          auditSummary = original.body;
+          admission.message = original;
+          if (claim.plan || digest) {
+            if (claim.plan) triage = await tryTriage({ source: original.source, title: original.title, text: original.body });
             const plan = buildDispatch(triage, original);
             const message: IntakeMessage = {
               ...plan.item, githubWorkflowCompletion: true,
               githubWorkflowAlert: plan.notify ? plan.alertText : undefined,
             };
-            if (!await state.saveGithubWorkflowPlan(eventId, claim.token, message)) {
+            if (!await state.saveGithubWorkflowPlan(eventId, claim.token, queueRecord(message))) {
               throw new Error("Queue planning claim expired");
             }
             admission.message = message;
@@ -785,7 +807,7 @@ export async function handleWebhook(request: Request, env: Env, source: string):
         throw new Error("Queue admission unconfirmed");
       }
     } catch {
-      if (ownsQueueAttempt) await writeAudit(auditSummary);
+      if (ownsQueueAttempt && githubId) await writeAudit(auditSummary);
       return jsonResponse({ ok: false, accepted: true, queued: false, eventId, reason: "queue_admission_unconfirmed" }, 503);
     }
     if (ownsQueueAttempt) await writeAudit(auditSummary);
@@ -805,18 +827,7 @@ export async function handleWebhook(request: Request, env: Env, source: string):
       duplicate: admission.duplicate, alert }, confirmed ? 202 : 503);
   }
 
-  if (queueKeyedDelivery) {
-    try {
-      if (!(await state.queueKeyedWebhook(webhookRecord, item))) {
-        return jsonResponse({ ok: true, accepted: true, duplicate: true, queued: false, eventId }, 200);
-      }
-    } catch {
-      return jsonResponse({ ok: false, accepted: true, queued: false, eventId, reason: "queue_unconfirmed" }, 503);
-    }
-    await writeAudit();
-  } else {
-    await env.INTAKE_QUEUE.send(item);
-  }
+  await env.INTAKE_QUEUE.send(item);
   if (notify) await sendTelegramAlert(env, alertText);
 
   return jsonResponse({ ok: true, accepted: true, queued: true, eventId, triage }, 202);

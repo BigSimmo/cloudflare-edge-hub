@@ -42,6 +42,7 @@ function createWave2Env(overrides: Record<string, unknown> = {}) {
   const webhookMap = new Map<string, WebhookEventRecord>();
   const queued: unknown[] = [];
 
+  const pending = new Map<string, { event: WebhookEventRecord; message: import("../src/types.ts").IntakeMessage }>();
   const stateStub = {
     async enqueueItem(input: Record<string, unknown>) {
       return {
@@ -62,12 +63,18 @@ function createWave2Env(overrides: Record<string, unknown> = {}) {
     async listItems() {
       return [];
     },
-    async queueKeyedWebhook(ev: WebhookEventRecord, item: import("../src/types.ts").IntakeMessage) {
-      if (webhookMap.has(ev.id)) return false;
-      await env.INTAKE_QUEUE.send(item);
-      webhookMap.set(ev.id, ev);
-      return true;
+    async admitGithubWorkflow(event: WebhookEventRecord, message: import("../src/types.ts").IntakeMessage) {
+      pending.set(event.id, { event, message });
+      return { duplicate: false, message };
     },
+    async claimGithubWorkflowEffect(id: string) {
+      return { token: "fixture", message: pending.get(id)?.message };
+    },
+    async saveGithubWorkflowPlan() { return true; },
+    async finishGithubWorkflowEffect(id: string, effect: string, _token: string, status: string) {
+      if (effect === "queue" && status === "sent") webhookMap.set(id, pending.get(id)!.event);
+    },
+    async getGithubWorkflowEffect() { return "not_required"; },
     async recordWebhook(ev: WebhookEventRecord) {
       webhookMap.set(ev.id, ev);
     },

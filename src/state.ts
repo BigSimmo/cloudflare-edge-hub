@@ -694,44 +694,18 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       .toArray() as unknown as MonitorRow[];
   }
 
-  private keyedWebhookSends = new Map<string, Promise<void>>();
-
-  async queueKeyedWebhook(ev: WebhookEventRecord, item: IntakeMessage): Promise<boolean> {
-    const inFlight = this.keyedWebhookSends.get(ev.id);
-    if (inFlight) {
-      await inFlight;
-      return false;
-    }
-    const queued = this.ctx.storage.sql.exec<{ id: string }>(
-      "SELECT id FROM webhook_events WHERE id = ? AND reason = 'queued' LIMIT 1", ev.id,
-    ).toArray();
-    if (queued.length) return false;
-    const send = (async () => {
-      await this.env.INTAKE_QUEUE.send(item);
-      this.ctx.storage.transactionSync(() => {
-        this.storeWebhook(ev);
-        // A previously logged-only delivery can become queueable after configuration changes.
-        this.ctx.storage.sql.exec("UPDATE webhook_events SET reason = 'queued' WHERE id = ?", ev.id);
-      });
-    })();
-    this.keyedWebhookSends.set(ev.id, send);
-    try {
-      await send;
-      return true;
-    } finally {
-      this.keyedWebhookSends.delete(ev.id);
-    }
-  }
-
   async recordWebhook(ev: WebhookEventRecord): Promise<void> {
     this.storeWebhook(ev);
   }
 
-  async hasWebhookEvent(id: string): Promise<boolean> {
-    const rows = this.ctx.storage.sql
-      .exec<{ id: string }>("SELECT id FROM webhook_events WHERE id = ? LIMIT 1", id)
-      .toArray();
-    return rows.length > 0;
+  async hasWebhookEvent(id: string, queuedOnly = false): Promise<boolean> {
+    // The effect survives the 100-entry activity log. A pending claim must remain redeliverable.
+    const status = this.workflowEffect(id, "queue");
+    if (status) return status === "sent";
+    const row = this.ctx.storage.sql.exec<{ reason: string }>(
+      "SELECT reason FROM webhook_events WHERE id = ? LIMIT 1", id,
+    ).toArray()[0];
+    return !!row && (!queuedOnly || row.reason === "queued");
   }
 
   async getGithubWorkflowEffectSummary(
@@ -784,6 +758,10 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
         message: previous.message_json === null ? null : JSON.parse(previous.message_json) as IntakeMessage,
       };
       this.storeWebhook({ ...ev, reason: "queue_admission_unconfirmed" });
+      // A notice previously logged without queueing may now be enabled.
+      this.ctx.storage.sql.exec(
+        "UPDATE webhook_events SET reason = 'queue_admission_unconfirmed' WHERE id = ? AND reason = 'logged_only'", ev.id,
+      );
       const now = Date.now();
       this.ctx.storage.sql.exec(
         `INSERT INTO github_workflow_effects (id, effect, status, message_json, updated_at_ms)

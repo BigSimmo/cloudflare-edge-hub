@@ -438,7 +438,7 @@ export async function deliverItemToPaperclip(
   env: Env,
   item: InboxItem,
 ): Promise<{ delivered: boolean; remoteId?: string; error?: string; effectRecorded?: boolean }> {
-  if (!item.id.startsWith("wh_github_workflow_")) return createPaperclipIssue(env, item);
+  if (!/^wh_(?:github_workflow|(?:github|generic|sentry|railway)_del)_/.test(item.id)) return createPaperclipIssue(env, item);
   const state = getHubState(env);
   if (!(await state.getGithubWorkflowEffect(item.id, "paperclip"))) return createPaperclipIssue(env, item);
   const { token } = await state.claimGithubWorkflowEffect(item.id, "paperclip");

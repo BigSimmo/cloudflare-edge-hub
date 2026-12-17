@@ -361,25 +361,96 @@ test("later claimant plans only from the first admitted identity snapshot", { ti
 });
 
 
-test("keyed intake retries a rejected send and deduplicates after durable acceptance", async () => {
-  const f = fixture();
-  const event = {
-    id: "synthetic-keyed-webhook", received_at: new Date().toISOString(), source: "generic",
-    event_type: "fixture", accepted: 1, reason: "queued", summary: "Synthetic fixture",
-  };
-  const item = {
-    id: event.id, source: "generic", title: "Fixture", body: "Synthetic fixture",
-    priority: "normal", target: "inbox",
-  } as const;
-  f.settings.queueFailure = "before";
-  await assert.rejects(() => f.state.queueKeyedWebhook(event, item), /queue rejected/);
-  assert.equal(await f.state.hasWebhookEvent(event.id), false);
-  f.settings.queueFailure = "";
-  assert.deepEqual(await Promise.all([
-    f.state.queueKeyedWebhook(event, item),
-    f.state.queueKeyedWebhook(event, item),
-  ]), [true, false]);
-  f.restartState();
-  assert.equal(await f.state.hasWebhookEvent(event.id), true);
-  assert.equal(await f.state.queueKeyedWebhook(event, item), false);
+function keyedRequest(target = "paperclip", title = "Synthetic failure") {
+  return new Request("https://fixture.invalid/webhooks/railway", {
+    method: "POST",
+    headers: { "x-edge-secret": secret, "x-idempotency-key": "fixture-replay" },
+    body: JSON.stringify({ title, status: "FAILED", target }),
+  });
+}
+
+test("keyed queue rejection preserves original route and remains eligible for redelivery", async () => {
+  await withFixture(async (f) => {
+    f.settings.queueFailure = "before";
+    const result = await handleWebhook(keyedRequest(), f.env, "railway");
+    assert.equal(result.status, 503);
+    const { eventId } = await result.json();
+    f.restartState();
+    assert.equal(await f.state.hasWebhookEvent(eventId), false);
+    assert.equal(await f.state.getGithubWorkflowEffect(eventId, "queue"), "pending");
+    const receipt = JSON.parse(String(f.savedMessage(eventId)));
+    assert.equal(receipt.title, "");
+    assert.match(receipt.body, /^[A-Za-z0-9+/]{43}=$/);
+    assert.equal(receipt.githubWorkflowAlert, "required");
+    assert.equal((await f.state.getRecentWebhooks())[0].summary, "");
+    f.settings.queueFailure = "";
+    assert.equal((await handleWebhook(keyedRequest("inbox", "Changed"), f.env, "railway")).status, 409);
+    assert.equal(f.stored.length, 0);
+    const retry = await handleWebhook(keyedRequest("inbox"), f.env, "railway");
+    assert.equal(retry.status, 202);
+    assert.equal(f.stored[0].target, "paperclip");
+    assert.match(f.stored[0].body, /Synthetic failure/);
+    assert.match(f.stored[0].githubWorkflowAlert ?? "", /Synthetic failure/);
+    assert.equal(f.savedMessage(eventId), null);
+    assert.equal(f.triageCalls(), 1);
+    assert.equal(await f.state.hasWebhookEvent(eventId), true);
+  });
+});
+
+test("keyed receipt survives acknowledgement loss, restart and recent webhook log eviction", async () => {
+  await withFixture(async (f) => {
+    f.settings.queueFailure = "after";
+    const failed = await handleWebhook(keyedRequest(), f.env, "railway");
+    assert.equal(failed.status, 503);
+    const { eventId } = await failed.json();
+    f.settings.queueFailure = "";
+    await consume(f.env, f.stored[0]);
+    for (let i = 0; i < 101; i++) {
+      await f.state.recordWebhook({
+        id: "rotated-" + i, received_at: new Date(Date.now() + 60_000).toISOString(),
+        source: "generic", event_type: "fixture", accepted: 1, reason: "queued", summary: "Synthetic",
+      });
+    }
+    f.restartState();
+    assert.equal((await f.state.getRecentWebhooks(100)).some(event => event.id === eventId), false);
+    assert.equal(await f.state.hasWebhookEvent(eventId), true);
+    assert.equal(f.savedMessage(eventId), null);
+    const replay = await handleWebhook(keyedRequest(), f.env, "railway");
+    assert.equal(replay.status, 200);
+    assert.equal((await replay.json()).duplicate, true);
+    assert.deepEqual(f.counts(), { queue: 1, telegram: 1, paperclip: 1 });
+  });
+});
+
+test("two accepted copies of a keyed message share one set of external sends", async () => {
+  await withFixture(async (f) => {
+    f.settings.queueFailure = "after";
+    assert.equal((await handleWebhook(keyedRequest(), f.env, "railway")).status, 503);
+    f.settings.queueFailure = "";
+    f.restartState();
+    const retries = await Promise.all(Array.from({ length: 5 }, () => handleWebhook(keyedRequest(), f.env, "railway")));
+    assert.ok(retries.some(response => response.status === 202));
+    assert.equal(f.stored.length, 2);
+    await Promise.all(f.stored.map(message => consume(f.env, message)));
+    assert.deepEqual(f.counts(), { queue: 2, telegram: 1, paperclip: 1 });
+    assert.equal(f.triageCalls(), 1);
+  });
+});
+
+test("legacy keyed receipts suppress sends while logged-only records can still be admitted", async () => {
+  await withFixture(async (f) => {
+    const event = {
+      id: "wh_railway_del_fixture-replay", received_at: new Date().toISOString(), source: "railway",
+      event_type: "fixture", accepted: 1, reason: "queued", summary: "Synthetic fixture",
+    };
+    await f.state.recordWebhook(event);
+    assert.equal((await handleWebhook(keyedRequest(), f.env, "railway")).status, 200);
+    assert.equal(f.stored.length, 0);
+    const req = keyedRequest();
+    req.headers.set("x-idempotency-key", "logged");
+    await f.state.recordWebhook({ ...event, id: "wh_railway_del_logged", reason: "logged_only" });
+    assert.equal((await handleWebhook(req, f.env, "railway")).status, 202);
+    assert.equal(f.stored.length, 1);
+    assert.equal((await f.state.getRecentWebhooks()).find(row => row.id === "wh_railway_del_logged")?.reason, "queued");
+  });
 });

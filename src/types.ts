@@ -37,6 +37,7 @@ export interface BrowserRunBinding {
 }
 
 export interface IntakeMessage {
+  // Keep the original queue wire format for all webhooks using the durable effect ledger.
   githubWorkflowAlert?: string;
   githubWorkflowCompletion?: boolean;
   id: string;
@@ -278,8 +279,7 @@ export interface EdgeHubStateRpc {
   }>;
   getMonitorSnapshot(): Promise<MonitorRow[]>;
   recordWebhook(ev: WebhookEventRecord): Promise<void>;
-  queueKeyedWebhook(ev: WebhookEventRecord, item: IntakeMessage): Promise<boolean>;
-  hasWebhookEvent?(id: string): Promise<boolean>;
+  hasWebhookEvent?(id: string, queuedOnly?: boolean): Promise<boolean>;
   getGithubWorkflowEffectSummary?(id: string): Promise<Record<GithubWorkflowEffect, GithubWorkflowEffectStatus | null>>;
   getRecentWebhooks(limit?: number): Promise<WebhookEventRecord[]>;
   recordBackupSnapshot(meta: BackupSnapshotMeta): Promise<BackupSnapshotMeta>;
