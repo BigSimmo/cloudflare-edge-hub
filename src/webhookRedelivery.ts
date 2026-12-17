@@ -1,9 +1,23 @@
-import type { Env } from "./types";
+import type { EdgeHubStateRpc, Env } from "./types";
 import { readEstopState } from "./estop";
 import { getHubState } from "./state";
 import { redactSecrets, resolveSecret } from "./security";
 
 export const GITHUB_REDELIVERY_DAILY_CAP = 10;
+
+/** Only the lookup for pre-migration receipts uses the lossy, unversioned key. */
+export async function resolveWebhookDelivery(
+  state: EdgeHubStateRpc, source: string, key: string, queuedOnly = false,
+): Promise<{ id: string; duplicate: boolean }> {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+  const digest = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+  // The versioned suffix exceeds the old 64-character cap, keeping the two ID spaces separate.
+  const prefix = `wh_${source}_del_`;
+  const id = `${prefix}v2_${digest}`;
+  if (await state.hasWebhookEvent?.(id, queuedOnly)) return { id, duplicate: true };
+  const legacy = key.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
+  return { id, duplicate: Boolean(legacy && await state.hasWebhookEvent?.(prefix + legacy, queuedOnly)) };
+}
 
 export interface GithubHookDelivery {
   id: number;
@@ -139,12 +153,9 @@ export async function redeliverFailedGithubWebhooks(
   for (const delivery of failed) {
     if (redelivered.length >= cap) break;
     const guid = (delivery.guid || "").trim();
-    if (guid && typeof state.hasWebhookEvent === "function") {
-      const normalized = guid.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
-      if (normalized && (await state.hasWebhookEvent(`wh_github_del_${normalized}`))) {
-        skippedAlreadyProcessed++;
-        continue;
-      }
+    if (guid && (await resolveWebhookDelivery(state, "github", guid)).duplicate) {
+      skippedAlreadyProcessed++;
+      continue;
     }
     if (dryRun) {
       redelivered.push(delivery.id);

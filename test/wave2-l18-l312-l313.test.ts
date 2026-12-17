@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import worker from "../src/index.ts";
 import { handleMcp } from "../src/mcp.ts";
 import { handleWebhook } from "../src/webhooks.ts";
@@ -568,6 +568,9 @@ describe("Wave 2 L3-13: Webhook idempotency, effect-status read, and auto-redeli
       summary: "done",
     });
 
+    const digest = createHash("sha256").update("new:receipt").digest("hex");
+    const id = "wh_github_del_v2_" + digest;
+    webhookMap.set(id, { ...webhookMap.get("wh_github_del_already-done")!, id });
     const redeliveredPosts: string[] = [];
     const fakeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
       const u = String(url);
@@ -578,6 +581,7 @@ describe("Wave 2 L3-13: Webhook idempotency, effect-status read, and auto-redeli
       return Response.json([
         { id: 101, guid: "ok-200", delivered_at: "2026-12-08T00:00:00Z", redelivery: false, status_code: 200, event: "push" },
         { id: 102, guid: "already-done", delivered_at: "2026-12-08T00:01:00Z", redelivery: false, status_code: 503, event: "pull_request" },
+        { id: 104, guid: "new:receipt", delivered_at: "2026-12-08T00:02:00Z", redelivery: false, status_code: 503, event: "issues" },
         { id: 103, guid: "needs-retry", delivered_at: "2026-12-08T00:02:00Z", redelivery: false, status_code: 502, event: "workflow_run" },
       ]);
     }) as typeof fetch;
@@ -590,8 +594,8 @@ describe("Wave 2 L3-13: Webhook idempotency, effect-status read, and auto-redeli
       fetcher: fakeFetch,
     });
     assert.equal(liveRes.ok, true);
-    assert.equal(liveRes.failedFound, 2);
-    assert.equal(liveRes.skippedAlreadyProcessed, 1);
+    assert.equal(liveRes.failedFound, 3);
+    assert.equal(liveRes.skippedAlreadyProcessed, 2);
     assert.deepEqual(liveRes.redelivered, [103]);
     assert.equal(redeliveredPosts.length, 1);
 

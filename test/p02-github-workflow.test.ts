@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import worker from "../src/index.ts";
@@ -77,6 +77,7 @@ function fixture() {
   return {
     get state() { return state; },
     restartState() { state = new EdgeHubState(ctx, env); },
+    receipts: () => db.prepare("SELECT id, message_json FROM github_workflow_effects").all(),
     savedMessage(id: string) {
       return db.prepare("SELECT message_json FROM github_workflow_effects WHERE id = ? AND effect = 'queue'")
         .get(id)?.message_json;
@@ -379,6 +380,7 @@ test("keyed queue rejection preserves original route and remains eligible for re
     assert.equal(await f.state.hasWebhookEvent(eventId), false);
     assert.equal(await f.state.getGithubWorkflowEffect(eventId, "queue"), "pending");
     const receipt = JSON.parse(String(f.savedMessage(eventId)));
+    assert.equal(JSON.stringify(f.receipts()).includes("fixture-replay"), false);
     assert.equal(receipt.title, "");
     assert.match(receipt.body, /^[A-Za-z0-9+/]{43}=$/);
     assert.equal(receipt.githubWorkflowAlert, "required");
@@ -449,8 +451,33 @@ test("legacy keyed receipts suppress sends while logged-only records can still b
     const req = keyedRequest();
     req.headers.set("x-idempotency-key", "logged");
     await f.state.recordWebhook({ ...event, id: "wh_railway_del_logged", reason: "logged_only" });
-    assert.equal((await handleWebhook(req, f.env, "railway")).status, 202);
+    const accepted = await handleWebhook(req, f.env, "railway");
+    assert.equal(accepted.status, 202);
+    const { eventId } = await accepted.json();
+    assert.notEqual(eventId, "wh_railway_del_logged");
     assert.equal(f.stored.length, 1);
-    assert.equal((await f.state.getRecentWebhooks()).find(row => row.id === "wh_railway_del_logged")?.reason, "queued");
+    assert.equal((await f.state.getRecentWebhooks()).find(row => row.id === eventId)?.reason, "queued");
+  });
+});
+
+test("keyed receipts use the entire delivery key and never store its raw header", async () => {
+  await withFixture(async (f) => {
+    const prefix = "opaque-".repeat(11);
+    const keys = ["job:42", "job.42", "job42", "!!!", prefix + "a", prefix + "b"];
+    for (const key of keys) {
+      const request = keyedRequest();
+      request.headers.set("x-idempotency-key", key);
+      const eventId = "wh_railway_del_v2_" + createHash("sha256").update(key).digest("hex");
+      const replay = request.clone();
+      const response = await handleWebhook(request, f.env, "railway");
+      assert.equal(response.status, 202);
+      assert.equal((await response.json()).eventId, eventId);
+      assert.equal(f.stored.at(-1)?.id, eventId);
+      f.restartState();
+      assert.equal((await handleWebhook(replay, f.env, "railway")).status, 200);
+    }
+    assert.equal(f.stored.length, keys.length);
+    const records = JSON.stringify([f.receipts(), await f.state.getRecentWebhooks(), f.stored]);
+    for (const key of keys) assert.equal(records.includes(key), false);
   });
 });

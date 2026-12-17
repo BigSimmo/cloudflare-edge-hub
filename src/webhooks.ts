@@ -11,6 +11,7 @@ import {
   verifyHmacSha256,
 } from "./security";
 import { getHubState } from "./state";
+import { resolveWebhookDelivery } from "./webhookRedelivery";
 import { answerTelegramCallback, editApprovalTelegramMessage, getApprovalTelegramChatId, notifyGithubWorkflow, sendTelegramAlert } from "./monitor";
 import { logWebhookAudit } from "./opsDb";
 import { summarizeNonClinicalTriage } from "./triage";
@@ -640,11 +641,14 @@ export async function handleWebhook(request: Request, env: Env, source: string):
     ? githubWorkflowCompletionId(request, body) : null;
   const rawDeliveryId =
     (request.headers.get("x-github-delivery") || request.headers.get("x-idempotency-key") || "").trim();
-  const safeDeliveryId = rawDeliveryId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
-  const deliveryEventId = !githubId && !dryRun && classified.accepted && safeDeliveryId ? `wh_${typedSource}_del_${safeDeliveryId}` : null;
-  const eventId = githubId ?? deliveryEventId ?? `wh_${typedSource}_${crypto.randomUUID()}`;
-
   const state = getHubState(env);
+  const delivery = !githubId && !dryRun && classified.accepted && rawDeliveryId
+    ? await resolveWebhookDelivery(state, typedSource, rawDeliveryId, !githubLogOnly) : null;
+  const deliveryEventId = delivery?.id;
+  const eventId = githubId ?? deliveryEventId ?? `wh_${typedSource}_${crypto.randomUUID()}`;
+  if (delivery?.duplicate) {
+    return jsonResponse({ ok: true, accepted: true, duplicate: true, queued: false, eventId }, 200);
+  }
 
   // Structured alert event from the HMAC-verified delivery (JOSA-653): failures AND recoveries, with stable
   // repo/workflow/branch or alert-number keys. Built from validated fields only; never from free text.
@@ -664,9 +668,6 @@ export async function handleWebhook(request: Request, env: Env, source: string):
     }
   }
 
-  if (deliveryEventId && await state.hasWebhookEvent?.(deliveryEventId, !githubLogOnly)) {
-    return jsonResponse({ ok: true, accepted: true, duplicate: true, queued: false, eventId }, 200);
-  }
   const durableDelivery = Boolean(githubId || (deliveryEventId && !githubLogOnly));
 
   const safeTitle = redactSecrets(classified.title).slice(0, 200);
