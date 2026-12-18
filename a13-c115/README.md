@@ -2,7 +2,7 @@
 
 - **Status:** PR `#3` ready for review (`L2-23` live read-only Edge Hub `GET` bindings + `L2-24` fail-closed per-client scoping).
 - **Standard:** Stateless `createMcpHandler` (`agents/mcp` + `@modelcontextprotocol/sdk`), zero deprecated `McpAgent`.
-- **Pinned Tooling Baseline:** `cf v0.15.0` / `wrangler 4.164.0+`.
+- **Tooling baseline** — From this directory run `npm ci --ignore-scripts --no-audit --no-fund` once, then `npm run typecheck --workspaces`. The three Workers share this lockfile and use the root project’s pinned tool versions.
 
 ## Hard Lines Enforced
 

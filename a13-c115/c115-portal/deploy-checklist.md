@@ -68,10 +68,10 @@ foreach ($w in $workers) {
 ## Step 3 — 1-Shot `$0` Deploy of the 3 Read-Only A13 Workers (`L2-23`)
 
 ```powershell
+npm ci --prefix a13-c115 --ignore-scripts --no-audit --no-fund; if ($LASTEXITCODE -ne 0) { throw "Worker dependency installation failed" }
 $base = "a13-c115\workers"
 foreach ($svc in @("mcp-control", "mcp-comms", "mcp-broker")) {
   Push-Location "$base\$svc"
-  npm install --no-audit --no-fund; if ($LASTEXITCODE -ne 0) { Pop-Location; break }
   npx tsc --noEmit; if ($LASTEXITCODE -ne 0) { Pop-Location; break }
   cf deploy --dry-run --tag "pr3-prep" --message "A13 read-only $svc"; if ($LASTEXITCODE -ne 0) { Pop-Location; break }
   # On approved deploy, run without --dry-run:

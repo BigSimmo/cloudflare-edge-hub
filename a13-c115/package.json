@@ -5,5 +5,10 @@
   "type": "module",
   "scripts": {
     "test": "node --import ./tests/mock-cf-deps.mjs --test tests/*.test.ts"
-  }
+  },
+  "workspaces": [
+    "workers/mcp-broker",
+    "workers/mcp-comms",
+    "workers/mcp-control"
+  ]
 }
