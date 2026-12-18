@@ -758,7 +758,7 @@ async function executeTool(
 }
 
 export async function handleMcp(request: Request, env: Env): Promise<Response> {
-  const authError = await requireResolvedBearerAuth(request, env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN);
+  const authError = await requireResolvedBearerAuth(request, env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN, env.EDGE_HUB_TOKEN_NEXT);
   if (authError) return authError;
 
   if (request.method !== "POST") {

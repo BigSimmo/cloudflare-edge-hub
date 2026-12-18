@@ -378,6 +378,8 @@ export interface Env {
   CROSSWALK_SERVICE?: Fetcher;
   TAIL_MONITOR?: Fetcher;
   EDGE_HUB_TOKEN: string;
+  /** Optional second accepted bearer during a token rotation grace window. Unset = current behaviour. */
+  EDGE_HUB_TOKEN_NEXT?: string;
   WEBHOOK_SECRET: string;
   CF_WEBHOOK_AUTH_SECRET?: string;
   EDGE_WEBHOOK_SECRET?: string;

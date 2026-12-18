@@ -204,7 +204,11 @@ async function verifyBearerFallback(request: Request, env: Env): Promise<Dashboa
   const authHeader = (request.headers.get("authorization") || "").trim();
   const match = /^Bearer\s+(.+)$/i.exec(authHeader);
   if (!match) return null;
-  if (!timingSafeEqualStr(match[1].trim(), expectedToken)) return null;
+  const supplied = match[1].trim();
+  const nextToken = (env.EDGE_HUB_TOKEN_NEXT || "").trim();
+  const matchesCurrent = timingSafeEqualStr(supplied, expectedToken);
+  const matchesNext = nextToken.length > 0 && timingSafeEqualStr(supplied, nextToken);
+  if (!(matchesCurrent || matchesNext)) return null;
   return { ok: true, via: "bearer", user: "bearer-token" };
 }
 
