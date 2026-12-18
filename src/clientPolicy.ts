@@ -126,7 +126,8 @@ export async function authenticateEdgeClient(
   env: Env,
 ): Promise<{ profile: ClientProfileId; legacy: boolean } | Response> {
   const legacyToken = await resolveSecret(env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN);
-  const legacyError = requireBearerAuth(request, legacyToken);
+  const nextLegacyToken = env.EDGE_HUB_TOKEN_NEXT?.trim() ?? "";
+  const legacyError = requireBearerAuth(request, legacyToken, nextLegacyToken);
   if (!legacyError) return { profile: "anonymous", legacy: true };
   if (!env.EDGE_CLIENT_TOKENS) return legacyError;
 
@@ -141,7 +142,7 @@ export async function authenticateEdgeClient(
   }
 
   const bearer = /^Bearer\s+(.+)$/i.exec(request.headers.get("authorization")?.trim() ?? "")?.[1].trim();
-  const seen = new Set<string>([legacyToken]);
+  const seen = new Set<string>([legacyToken, nextLegacyToken]);
   let profile: ClientProfileId | undefined;
   for (const [id, token] of Object.entries(configured)) {
     if (id === "anonymous" || !Object.hasOwn(CLIENT_TOOL_ALLOWLISTS, id) ||

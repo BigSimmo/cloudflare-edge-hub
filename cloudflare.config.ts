@@ -32,6 +32,8 @@ export default defineConfig({
       EDGE_HUB_TOKEN: bindings.secret(),
       // JSON object keyed by canonical client profile, with a different token for each profile.
       EDGE_CLIENT_TOKENS: bindings.secret(),
+      // Optional second accepted bearer during token rotation (PR #40). Unset = current behaviour.
+      EDGE_HUB_TOKEN_NEXT: bindings.secret(),
       WEBHOOK_SECRET: bindings.secret(),
       TELEGRAM_WEBHOOK_SECRET: bindings.secret(),
       CF_WEBHOOK_AUTH_SECRET: bindings.secret(),
