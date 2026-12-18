@@ -27,7 +27,6 @@ export default defineConfig({
       AI: bindings.ai(),
       PUBLIC_RAG_SEARCH: bindings.aiSearch({ name: "josh-public-rag" }),
       PAPERCLIP_SERVICE: bindings.worker({ worker: "paperclip-hub" }),
-      CROSSWALK_SERVICE: bindings.worker({ worker: "openclaw-crosswalk-relay" }),
       TAIL_MONITOR: bindings.worker({ worker: "josh-tail-monitor" }),
       EDGE_HUB_TOKEN: bindings.secret(),
       WEBHOOK_SECRET: bindings.secret(),
