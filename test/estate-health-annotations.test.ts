@@ -3,7 +3,9 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { handleMcp } from "../src/mcp.ts";
 import { EdgeHubState } from "../src/state.ts";
-import { classifyMonitor } from "../src/estateHealth.ts";
+import { handleDashboardRoute } from "../src/dashboard.ts";
+import { collectHealth, renderHealthHtml } from "../src/health.ts";
+import { buildEstateHealthSummary, classifyMonitor, observedMonitorStatus } from "../src/estateHealth.ts";
 import { CLIENT_TOOL_ALLOWLISTS } from "../src/clientPolicy.ts";
 import type { Env } from "../src/types.ts";
 
@@ -172,6 +174,93 @@ describe("estate_health_summary", () => {
     assert.equal(classifyMonitor({ last_ok: 0, consecutive_failures: 1 }), "degraded");
     assert.equal(classifyMonitor({ last_ok: 0, consecutive_failures: 2 }), "down");
     assert.equal(classifyMonitor({ last_ok: 0, consecutive_failures: 0 }), "unknown");
+  });
+
+  it("does not count an old relay result as current availability or latency", async () => {
+    const { env, state } = createRealStateFixture();
+    const nowMs = Date.parse("2026-12-18T03:10:00Z");
+    const current = new Date(nowMs - 60_000).toISOString();
+    const sample = (target: string, at: string, ms: number) => ({
+      target, last_ok: 1, last_code: 200, last_latency_ms: ms, consecutive_failures: 0, last_checked_at: at,
+    });
+    const monitors = [
+      ...Array.from({ length: 7 }, (_, i) => sample("service-" + i, current, 20)),
+      sample("crosswalk-relay", "2026-12-17T22:15:30Z", 800),
+    ];
+    const original = await state.getSummary();
+    (state as unknown as { getSummary: () => Promise<unknown> }).getSummary = async () => ({ ...original, monitors });
+    const report = await buildEstateHealthSummary(env, { nowMs });
+    assert.equal(report.status, "ok");
+    assert.equal(report.ok, true);
+    assert.equal(report.monitors.total, 8);
+    assert.equal(report.monitors.active, 7);
+    assert.equal(report.monitors.retired, 1);
+    assert.equal(report.monitors.up, 7);
+    assert.equal(report.monitors.down, 0);
+    assert.equal(report.monitors.stale, 0);
+    assert.equal(report.monitors.maxLatencyMs, 20);
+    assert.equal(report.monitors.targets.at(-1)?.status, "retired");
+    assert.equal(report.monitors.targets.at(-1)?.lastCode, 200);
+
+    monitors[0].last_checked_at = "2026-12-17T22:15:30Z";
+    const overdue = await buildEstateHealthSummary(env, { nowMs });
+    assert.equal(overdue.status, "degraded");
+    assert.equal(overdue.monitors.stale, 1);
+    assert.deepEqual(overdue.problems, ["monitor service-0 stale"]);
+    const health = await collectHealth(env, { nowMs });
+    assert.equal(health.monitors.at(-1)?.status, "retired");
+    assert.equal(health.monitors[0].status, "stale");
+    assert.equal(health.ok, false);
+    assert.ok(health.problems.includes("monitor service-0 stale"));
+    assert.match(await renderHealthHtml(health).text(), /Monitor service-0[^\n]*stale/);
+    monitors.splice(0, 7);
+    monitors[0].last_checked_at = current;
+    monitors[0].last_ok = 0;
+    monitors[0].consecutive_failures = 10;
+    const archived = await buildEstateHealthSummary(env, { nowMs });
+    assert.equal(archived.status, "empty");
+    assert.equal(archived.monitors.active, 0);
+    assert.equal(archived.monitors.maxLatencyMs, null);
+    assert.deepEqual(archived.problems, []);
+  });
+
+  it("agrees on stale PC and retired observations across the dashboard and read-only health routes", async () => {
+    const { env, state } = createRealStateFixture();
+    const original = await state.getSummary();
+    const row = {
+      last_ok: 1, last_code: 200, last_latency_ms: 30,
+      consecutive_failures: 0, last_checked_at: new Date(Date.now() - 3_600_000).toISOString(),
+    };
+    const monitors = [{ ...row, target: "pc-watch" }, { ...row, target: "crosswalk-relay" }];
+    (state as unknown as { getSummary: () => Promise<unknown> }).getSummary = async () => ({ ...original, monitors });
+    const get = (path: string) => {
+      const url = new URL(path, "https://test.invalid");
+      const req = new Request(url, { headers: { authorization: "Bearer " + env.EDGE_HUB_TOKEN } });
+      return handleDashboardRoute(req, env, url);
+    };
+    const overview = await get("/dashboard-api/overview");
+    assert.equal(overview.status, 200);
+    const body = await overview.json() as { summary: { monitors: { observedStatus: string }[] } };
+    assert.deepEqual(body.summary.monitors.map(m => m.observedStatus), ["stale", "retired"]);
+    const report = await get("/dashboard-api/health");
+    assert.equal(report.status, 200);
+    const health = await report.json() as { pc: { status: string }, monitors: { status: string }[] };
+    assert.deepEqual(health.monitors.map(m => m.status), ["stale", "retired"]);
+    assert.equal(health.pc.status, "stale");
+    const html = await get("/dashboard/health");
+    assert.equal(html.status, 200);
+    const markup = await html.text();
+    assert.match(markup, /Monitor pc-watch[^\n]*stale/);
+    assert.match(markup, /Monitor crosswalk-relay[^\n]*retired/);
+  });
+
+  it("distinguishes stale evidence, future timestamps and a current outage", () => {
+    const now = Date.parse("2026-12-18T03:10:00Z");
+    const failure = { last_ok: 0, consecutive_failures: 2 };
+    const check = (time: string) => observedMonitorStatus({ ...failure, last_checked_at: time }, now);
+    assert.equal(check("2026-12-18T02:55:00.000Z"), "down");
+    assert.equal(check("2026-12-18T02:54:59.999Z"), "stale");
+    for (const value of ["", "0", "invalid", "2026-12-18T03:11:00Z"]) assert.equal(check(value), "unknown");
   });
 
   it("empty state: no monitors and no inbox items", async () => {

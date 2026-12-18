@@ -1,6 +1,8 @@
 import type { Env, MonitorRow } from "./types";
 import { getHubState } from "./state";
 import { HEALTH_BACKLOG_MAX } from "./health";
+import { observedMonitorStatus, type MonitorHealthStatus } from "./monitorStatus";
+export { classifyMonitor, observedMonitorStatus, type MonitorHealthStatus } from "./monitorStatus";
 
 /**
  * estate_health_summary: strictly read-only Edge Hub health snapshot built only from stored state
@@ -8,18 +10,20 @@ import { HEALTH_BACKLOG_MAX } from "./health";
  * and never writes (unlike edge_status, which also calls Paperclip/R2, and edge_monitor_check, which probes and records).
  */
 
-export type MonitorHealthStatus = "up" | "degraded" | "down" | "unknown";
-
 export interface EstateHealthSummary {
   ok: boolean;
   status: "ok" | "degraded" | "down" | "empty" | "unavailable";
   generatedAt: string;
   monitors: {
+    /** Stored rows include historical targets. Active excludes retired rows. */
     total: number;
+    active: number;
+    retired: number;
     up: number;
     degraded: number;
     down: number;
     unknown: number;
+    stale: number;
     maxLatencyMs: number | null;
     avgLatencyMs: number | null;
     targets: Array<{
@@ -59,25 +63,14 @@ export interface EstateHealthSummary {
   problems: string[];
 }
 
-/**
- * Stored monitor classification, matching the monitor's own alerting rule: a target is only alerted
- * down after 2 consecutive failures, so a single failure is reported as degraded.
- */
-export function classifyMonitor(row: Pick<MonitorRow, "last_ok" | "consecutive_failures">): MonitorHealthStatus {
-  if (row.last_ok) return "up";
-  const failures = Number(row.consecutive_failures) || 0;
-  if (failures >= 2) return "down";
-  if (failures === 1) return "degraded";
-  return "unknown";
-}
-
 function safeTarget(raw: unknown): string {
   const s = typeof raw === "string" ? raw.trim() : "";
   return /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/.test(s) ? s : "unknown-target";
 }
 
 export async function buildEstateHealthSummary(env: Env, options: { nowMs?: number } = {}): Promise<EstateHealthSummary> {
-  const generatedAt = new Date(options.nowMs ?? Date.now()).toISOString();
+  const nowMs = options.nowMs ?? Date.now();
+  const generatedAt = new Date(nowMs).toISOString();
   const problems: string[] = [];
   const state = getHubState(env);
 
@@ -93,20 +86,26 @@ export async function buildEstateHealthSummary(env: Env, options: { nowMs?: numb
 
   const targets = (monitorsRaw ?? []).map((m) => ({
     target: safeTarget(m.target),
-    status: classifyMonitor(m),
+    status: observedMonitorStatus(m, nowMs),
     latencyMs: Number(m.last_latency_ms) || 0,
     lastCode: Number(m.last_code) || 0,
     consecutiveFailures: Number(m.consecutive_failures) || 0,
     lastCheckedAt: typeof m.last_checked_at === "string" ? m.last_checked_at : null,
   }));
   const count = (s: MonitorHealthStatus) => targets.filter((t) => t.status === s).length;
-  const latencies = targets.map((t) => t.latencyMs);
+  const latencies = targets
+    .filter((t) => t.status === "up" || t.status === "down" || t.status === "degraded")
+    .map((t) => t.latencyMs);
+  const retired = count("retired");
   const monitors: EstateHealthSummary["monitors"] = {
     total: targets.length,
+    active: targets.length - retired,
+    retired,
     up: count("up"),
     degraded: count("degraded"),
     down: count("down"),
     unknown: count("unknown"),
+    stale: count("stale"),
     maxLatencyMs: latencies.length ? Math.max(...latencies) : null,
     avgLatencyMs: latencies.length ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : null,
     targets,
@@ -187,6 +186,7 @@ export async function buildEstateHealthSummary(env: Env, options: { nowMs?: numb
   for (const t of targets) {
     if (t.status === "down") problems.push("monitor " + t.target + " down (" + t.consecutiveFailures + " consecutive failures)");
     else if (t.status === "degraded") problems.push("monitor " + t.target + " degraded (1 failure)");
+    else if (t.status === "stale" || t.status === "unknown") problems.push("monitor " + t.target + " " + t.status);
   }
   if (inbox.overBacklogLimit) problems.push("inbox backlog " + inbox.queued);
   if ((inbox.queuedWithFailedAttempts ?? 0) > 0) problems.push(inbox.queuedWithFailedAttempts + " queued inbox items with failed delivery attempts");
@@ -194,8 +194,8 @@ export async function buildEstateHealthSummary(env: Env, options: { nowMs?: numb
   let status: EstateHealthSummary["status"];
   if (monitorsRaw === null) status = "unavailable";
   else if (monitors.down > 0) status = "down";
-  else if (monitors.total === 0 && (inbox.total ?? 0) === 0) status = "empty";
   else if (problems.length > 0) status = "degraded";
+  else if (monitors.active === 0 && (inbox.total ?? 0) === 0) status = "empty";
   else status = "ok";
 
   return {
