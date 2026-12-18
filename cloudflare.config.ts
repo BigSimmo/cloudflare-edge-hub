@@ -18,6 +18,7 @@ export default defineConfig({
         class_name: "EdgeJobWorkflow",
         script_name: "josh-edge-hub",
       },
+      RECOVERY_QUEUE: bindings.queue({ name: "josh-edge-intake-failed" }),
       INTAKE_QUEUE: bindings.queue({ name: "josh-edge-intake" }),
       BROWSER: bindings.browser(),
       OAUTH_KV: bindings.kv({ id: "5c0e5353165a47fcb3e84cc77a621e00" }),

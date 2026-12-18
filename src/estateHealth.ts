@@ -209,7 +209,7 @@ export async function buildEstateHealthSummary(env: Env, options: { nowMs?: numb
       intake: "josh-edge-intake",
       deadLetter: "josh-edge-intake-failed",
       depthAvailable: false,
-      note: "Cloudflare Queues do not expose depth to a Worker binding; check queue depth/dead-letter backlog with the Cloudflare API or dashboard.",
+      note: "This stored snapshot excludes live Cloudflare queue metrics. Check queue depth and dead-letter backlog with the Cloudflare API or dashboard.",
     },
     problems,
   };

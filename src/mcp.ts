@@ -448,7 +448,7 @@ const MCP_TOOLS = [
   {
     name: "estate_health_summary",
     description:
-      "Read-only snapshot of Edge Hub health from stored state (no probes, no writes): monitor statuses from the last monitor cycle (total/up/degraded/down/unknown, latency, consecutive failures), edge inbox depth by status and target (queued/pending, delivered, acked, expired), alert-event backlog, and a timestamp. Cloudflare Queue depth (josh-edge-intake / josh-edge-intake-failed dead-letter) is not readable from the Worker and is reported as unavailable.",
+      "Read-only snapshot of Edge Hub health from stored state (no probes, no writes): monitor statuses from the last monitor cycle (total/up/degraded/down/unknown, latency, consecutive failures), edge inbox depth by status and target (queued/pending, delivered, acked, expired), alert-event backlog, and a timestamp. This stored snapshot reports Cloudflare queue depth as unavailable.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",

@@ -2,7 +2,7 @@ import type { Env } from "./types";
 import { getHubState } from "./state";
 import { checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { listPaperclipAgents } from "./alertBridge";
-import { isAlertsToPaperclipEnabled, type AlertEventInput } from "./alertEvents";
+import { isHealthOnly, isAlertsToPaperclipEnabled, type AlertEventInput } from "./alertEvents";
 
 /** Read-only health aggregate + Paperclip alert issues for sustained problems (JOSA-653). */
 
@@ -144,7 +144,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       stale: backupStale,
     },
     inbox: { queued, overLimit, known: summaryRes.ok },
-    monitors: summary.monitors.map((m) => ({ target: m.target, status: m.last_ok ? "up" : m.consecutive_failures > 0 ? "down" : "unknown" })),
+    monitors: summary.monitors.map((m) => ({ target: m.target, status: m.last_ok ? "up" : m.consecutive_failures >= (isHealthOnly(env) ? 2 : 1) ? "down" : "unknown" })),
     problems,
   };
 }
@@ -189,7 +189,10 @@ export async function evaluateHealthAlerts(
       recovered: `Agent ${a.name} is no longer in error.`,
     });
   }
-  if (report.backup.ageHours !== null) {
+  if (isHealthOnly(env) && report.backup.ageHours === null) {
+    checks.push({ key: "health:backup", bad: true, title: "Paperclip backup freshness unknown",
+      detail: "Verify backup access and latest upload.", recovered: "" });
+  } else if (report.backup.ageHours !== null) {
     checks.push({
       key: "health:backup",
       bad: report.backup.stale,
@@ -206,6 +209,30 @@ export async function evaluateHealthAlerts(
     recovered: `Inbox backlog is down to ${report.inbox.queued}.`,
   });
 
+  if (isHealthOnly(env)) {
+    let count: number | undefined;
+    try { count = (await env.RECOVERY_QUEUE?.metrics())?.backlogCount; } catch { /* report unavailable below */ }
+    const known = typeof count === "number" && Number.isSafeInteger(count) && count >= 0;
+    checks.push({
+      key: "queue-metrics", bad: !known, title: "Cloudflare recovery queue metrics unavailable",
+      detail: "Verify the recovery queue binding and metrics access.", recovered: "Queue counts available again.",
+    });
+    if (known) checks.push({
+      key: "queue", bad: (count ?? 0) > 0, title: "Cloudflare intake recovery required",
+      detail: `${count} failed jobs. Investigate before 24-hour expiry. Do not replay automatically.`,
+      recovered: "Recovery queue empty. Check for expiry before assuming delivery.",
+    });
+    for (const { target, status } of report.monitors) {
+      if (target === "crosswalk-relay" || !/^[a-z0-9-]{1,60}$/.test(target) || !["down", "up"].includes(status)) continue;
+      checks.push({
+        key: `monitor:${target}`, bad: status === "down", title: `Cloudflare health - monitor - ${target}`,
+        detail: "Edge Hub reports this monitor down.", recovered: "The monitor is up again.",
+      });
+    }
+    for (const c of checks) c.key = "cloud-health:" + c.key;
+  }
+
+  // Keep authenticated PC report evidence in its own alert namespace.
   // Both jobs are daily. Two hours of grace covers ordinary scheduling delays.
   for (const source of ["alerts", "estate"] as const) {
     const evidence = dailyReports[source];

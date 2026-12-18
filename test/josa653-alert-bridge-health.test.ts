@@ -681,3 +681,98 @@ describe("daily PC report evidence", () => {
     assert.deepEqual(result.raised, []);
   });
 });
+
+describe("JOSA-779 cloud health", () => {
+  async function fixture() {
+    const f = createRealStateFixture();
+    const calls: Call[] = [];
+    f.env.ALERTS_TO_PAPERCLIP = "health-only";
+    f.env.PAPERCLIP_ALERTS_API_KEY = "alerts-test-only";
+    f.env.PAPERCLIP_SERVICE = paperclipStub(calls, [{ id: "agent-hc", name: "hermes-cloud" }]);
+    const report = await collectHealth(f.env);
+    calls.length = 0; // Exclude the fixture collection GET.
+    report.backup.ageHours = 1;
+    report.backup.stale = false;
+    let now = Date.now();
+    async function sample(count?: number) {
+      f.env.RECOVERY_QUEUE = { metrics: async () => {
+        if (count === undefined) throw new Error("unavailable");
+        return { backlogCount: count };
+      }} as Env["RECOVERY_QUEUE"];
+      const run = await evaluateHealthAlerts(f.env, report, ++now);
+      assert.deepEqual(run.errors, []);
+      return run;
+    }
+    return { f, calls, report, sample };
+  }
+
+  it("creates once with PC absent, ignores historical failures and never treats expiry as proof", async () => {
+    const { f, calls, sample } = await fixture();
+    await seedFail(f, "historic");
+    assert.deepEqual((await sample(2)).raised, ["cloud-health:queue"]);
+    assert.equal((await bridgeInboxAlerts(f.env)).created, 1);
+    await sample(1);
+    await bridgeInboxAlerts(f.env);
+    assert.deepEqual((await sample()).resolved, []);
+    await sample(0);
+    await bridgeInboxAlerts(f.env);
+    await sample(2);
+    assert.equal((await bridgeInboxAlerts(f.env)).repeats, 1);
+    const writes = calls.filter(c => c.method !== "GET");
+    assert.equal(writes.filter(c => c.body?.title === "Cloudflare intake recovery required").length, 1);
+    assert.ok(writes.every(c => c.method === "POST" && c.body.assigneeAgentId === "agent-hc"));
+    assert.equal((await f.state.listPendingSourceHeads()).length, 1);
+  });
+
+  it("keeps daily PC evidence outside the cloud incident namespace", async () => {
+    const { f, calls, report } = await fixture();
+    const now = 1_800_000_000_000;
+    f.env.RECOVERY_QUEUE = {
+      metrics: async () => ({ backlogCount: 1 }),
+    } as Env["RECOVERY_QUEUE"];
+    const run = await evaluateHealthAlerts(f.env, report, now, {
+      alerts: { enrolledAtMs: now - 27 * 3_600_000, lastSuccessMs: null },
+    });
+    assert.deepEqual(run.raised, ["cloud-health:queue", "health:pc-report:alerts"]);
+    assert.equal((await bridgeInboxAlerts(f.env)).created, 1);
+    assert.deepEqual(calls.filter(c => c.method === "POST").map(c => c.body.title),
+      ["Cloudflare intake recovery required"]);
+    assert.deepEqual((await f.state.listPendingSourceHeads()).map(e => e.sourceKey),
+      ["health:pc-report:alerts"]);
+  });
+
+  it("blocks reused credentials and never repeats an ambiguous POST", async () => {
+    const { f, calls, sample } = await fixture();
+    await sample(1);
+    for (const key of ["", f.env.PAPERCLIP_API_KEY]) {
+      f.env.PAPERCLIP_ALERTS_API_KEY = key;
+      await bridgeInboxAlerts(f.env);
+    }
+    assert.equal(calls.length, 0);
+    f.env.PAPERCLIP_ALERTS_API_KEY = "dedicated-test";
+    const service = f.env.PAPERCLIP_SERVICE!;
+    let attempts = 0;
+    f.env.PAPERCLIP_SERVICE = { fetch: async (url: string, init: RequestInit) => {
+      if (init.method === "POST") {
+        attempts++;
+        return Response.json({ id: "queued" }, { status: 202 });
+      }
+      return service.fetch(url, init);
+    }} as unknown as Fetcher;
+    for (let i = 0; i < 2; i++) assert.equal((await bridgeInboxAlerts(f.env)).failed, 1);
+    assert.equal(attempts, 1);
+  });
+
+  it("retains incidents without a service binding or assigned agent", async () => {
+    const { f, calls, sample, report } = await fixture();
+    report.backup.ageHours = null;
+    report.monitors = [{target: "mail-mcp", status: "down"}, {target: "crosswalk-relay", status: "down"}];
+    assert.equal((await sample(0)).raised.length, 2);
+    f.env.PAPERCLIP_SERVICE = undefined;
+    await bridgeInboxAlerts(f.env);
+    f.env.PAPERCLIP_SERVICE = paperclipStub(calls, []);
+    await bridgeInboxAlerts(f.env);
+    assert.ok(calls.every(c => c.method === "GET"));
+    assert.equal((await f.state.listPendingSourceHeads()).length, 2);
+  });
+});
