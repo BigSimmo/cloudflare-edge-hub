@@ -30,6 +30,8 @@ export default defineConfig({
       PAPERCLIP_SERVICE: bindings.worker({ worker: "paperclip-hub" }),
       TAIL_MONITOR: bindings.worker({ worker: "josh-tail-monitor" }),
       EDGE_HUB_TOKEN: bindings.secret(),
+      // Optional second accepted bearer during token rotation (PR #40). Unset = current behaviour.
+      EDGE_HUB_TOKEN_NEXT: bindings.secret(),
       WEBHOOK_SECRET: bindings.secret(),
       CF_WEBHOOK_AUTH_SECRET: bindings.secret(),
       TELEGRAM_BOT_TOKEN: bindings.secret(),
