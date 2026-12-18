@@ -962,6 +962,43 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       .toArray() as unknown as EmailEventRow[];
   }
 
+  /** Read-only counts of inbox_items grouped by status and by target (for estate_health_summary). */
+  async getInboxCounts(): Promise<{
+    byStatus: Record<string, number>;
+    byTarget: Record<string, Record<string, number>>;
+    queuedWithFailedAttempts: number;
+    oldestQueuedAt: string | null;
+    total: number;
+  }> {
+    const rows = this.ctx.storage.sql
+      .exec<{ status: string; target: string; c: number }>(
+        "SELECT status, target, COUNT(*) AS c FROM inbox_items GROUP BY status, target",
+      )
+      .toArray();
+    const byStatus: Record<string, number> = {};
+    const byTarget: Record<string, Record<string, number>> = {};
+    let total = 0;
+    for (const r of rows) {
+      const c = Number(r.c);
+      total += c;
+      byStatus[r.status] = (byStatus[r.status] ?? 0) + c;
+      (byTarget[r.target] ??= {})[r.status] = ((byTarget[r.target] ?? {})[r.status] ?? 0) + c;
+    }
+    const failed = this.ctx.storage.sql
+      .exec<{ c: number }>("SELECT COUNT(*) AS c FROM inbox_items WHERE status = 'queued' AND attempts > 0")
+      .one();
+    const oldest = this.ctx.storage.sql
+      .exec<{ t: string | null }>("SELECT MIN(created_at) AS t FROM inbox_items WHERE status = 'queued'")
+      .one();
+    return {
+      byStatus,
+      byTarget,
+      queuedWithFailedAttempts: Number(failed?.c ?? 0),
+      oldestQueuedAt: oldest?.t ?? null,
+      total,
+    };
+  }
+
   async getSummary(): Promise<{
     inboxQueued: number;
     inboxDelivered: number;

@@ -27,7 +27,6 @@ export default defineConfig({
       AI: bindings.ai(),
       PUBLIC_RAG_SEARCH: bindings.aiSearch({ name: "josh-public-rag" }),
       PAPERCLIP_SERVICE: bindings.worker({ worker: "paperclip-hub" }),
-      CROSSWALK_SERVICE: bindings.worker({ worker: "openclaw-crosswalk-relay" }),
       TAIL_MONITOR: bindings.worker({ worker: "josh-tail-monitor" }),
       EDGE_HUB_TOKEN: bindings.secret(),
       // JSON object keyed by canonical client profile, with a different token for each profile.
@@ -89,7 +88,7 @@ export default defineConfig({
     triggers: [
       triggers.scheduled({ schedule: "*/5 * * * *" }),
       triggers.scheduled({ schedule: "0 1 * * *" }),
-      triggers.queue({ name: "josh-edge-intake", maxBatchSize: 10, maxBatchTimeout: 5, maxRetries: 3, deadLetterQueue: "josh-edge-intake-dead-letter" }),
+      triggers.queue({ name: "josh-edge-intake", maxBatchSize: 10, maxBatchTimeout: 5, maxRetries: 3, deadLetterQueue: "josh-edge-intake-failed" }),
     ],
   },
 });

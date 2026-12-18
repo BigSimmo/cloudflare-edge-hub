@@ -288,6 +288,13 @@ export interface EdgeHubStateRpc {
   deleteBackupSnapshot(id: string): Promise<boolean>;
   recordEmailEvent(ev: EmailEventRow): Promise<void>;
   listEmailEvents(limit?: number): Promise<EmailEventRow[]>;
+  getInboxCounts?(): Promise<{
+    byStatus: Record<string, number>;
+    byTarget: Record<string, Record<string, number>>;
+    queuedWithFailedAttempts: number;
+    oldestQueuedAt: string | null;
+    total: number;
+  }>;
   getSummary(): Promise<{
     inboxQueued: number;
     inboxDelivered: number;
@@ -405,7 +412,7 @@ export interface Env {
   PAPERCLIP_ALERTS_API_KEY?: string;
   PAPERCLIP_PUBLIC_URL: string;
   OPENCLAW_PUBLIC_URL: string;
-  CROSSWALK_RELAY_URL: string;
+  CROSSWALK_RELAY_URL?: string;
   MAIL_MCP_URL?: string;
   CLINICAL_RAG_URL?: string;
   ZOTERO_MCP_URL?: string;

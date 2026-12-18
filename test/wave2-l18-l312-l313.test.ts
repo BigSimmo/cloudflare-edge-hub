@@ -131,7 +131,7 @@ function createWave2Env(overrides: Record<string, unknown> = {}) {
     TELEGRAM_CHAT_ID: "-1003978991425",
     PAPERCLIP_API_KEY: "pcp_wave2",
     PAPERCLIP_COMPANY_ID: "comp-1",
-    PAPERCLIP_PUBLIC_URL: "https://paperclip-hub.joshsimpson.workers.dev",
+    PAPERCLIP_PUBLIC_URL: "https://paperclip-mcp.joshsimpson.me",
     OPENCLAW_PUBLIC_URL: "https://joshsimpson.me",
     CROSSWALK_RELAY_URL: "https://openclaw-crosswalk-relay.joshsimpson.workers.dev",
     MAIL_MCP_URL: "https://mail-mcp.joshsimpson.me",
@@ -329,6 +329,12 @@ describe("Wave 2 L3-12: Truthful monitors (200 only, 405=down, tunnel=unknown, d
     assert.ok(targets.every((t) => t.expectedStatuses.length === 1 && t.expectedStatuses[0] === 200));
     assert.ok(targets.some((t) => t.url === "https://psychiatry.tools"));
     assert.ok(targets.some((t) => t.url === "https://bedchart.com/sign-in"));
+    assert.ok(targets.some((t) => t.name === "crosswalk-relay"));
+
+    const withoutCrosswalk = buildMonitorTargets({ ...env, CROSSWALK_RELAY_URL: undefined });
+    assert.ok(!withoutCrosswalk.some((t) => t.name === "crosswalk-relay"));
+    const blankCrosswalk = buildMonitorTargets({ ...env, CROSSWALK_RELAY_URL: "   " });
+    assert.ok(!blankCrosswalk.some((t) => t.name === "crosswalk-relay"));
     assert.equal(
       targets.some((t) => t.url.includes("prescribing.tools")),
       false,
