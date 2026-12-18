@@ -444,13 +444,14 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
    * One head (earliest pending) event per source, least-retried sources first, so a source that keeps failing cannot
    * keep healthy sources out of the scan.
    */
-  async listPendingSourceHeads(limit = 50, excludeSources: string[] = []): Promise<Array<AlertEventInput & { seq: number; attempts: number }>> {
+  async listPendingSourceHeads(limit = 50, excludeSources: string[] = [], healthOnly = false): Promise<Array<AlertEventInput & { seq: number; attempts: number }>> {
     const ex = excludeSources.slice(0, 200);
     const where = ex.length ? ` AND e.source_key NOT IN (${ex.map(() => "?").join(",")})` : "";
     const rows = this.ctx.storage.sql
       .exec<Record<string, SqlStorageValue>>(
         `SELECT e.* FROM alert_events e
          WHERE e.status = 'pending'${where}
+           ${healthOnly ? "AND e.source_key GLOB 'cloud-health:*' AND e.kind = 'health' AND e.inbox_item_id IS NULL" : ""}
            AND e.seq = (SELECT MIN(seq) FROM alert_events WHERE source_key = e.source_key AND status = 'pending')
          ORDER BY e.attempts ASC, e.seq ASC LIMIT ?`,
         ...ex, Math.max(1, Math.min(200, limit)),

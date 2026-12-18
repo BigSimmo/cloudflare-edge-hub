@@ -251,7 +251,7 @@ export interface EdgeHubStateRpc {
   failAlertEvent(eventId: string, errorText: string): Promise<void>;
   alertEventCounts(): Promise<{ pending: number; unmatched: number; legacyUnreconciled: number }>;
   earliestPendingAlertEvent(sourceKey: string): Promise<(import("./alertEvents").AlertEventInput & { seq: number; attempts: number }) | null>;
-  listPendingSourceHeads(limit?: number, excludeSources?: string[]): Promise<Array<import("./alertEvents").AlertEventInput & { seq: number; attempts: number }>>;
+  listPendingSourceHeads(limit?: number, excludeSources?: string[], healthOnly?: boolean): Promise<Array<import("./alertEvents").AlertEventInput & { seq: number; attempts: number }>>;
   ackConfirmedAlertInbox(): Promise<void>;
   renewAlertSource(sourceKey: string, token: string, ttlMs: number): Promise<boolean>;
   acquireAlertSource(sourceKey: string, token: string, ttlMs: number, nowMs?: number): Promise<import("./state").AlertSourceRow | null>;
@@ -402,7 +402,8 @@ export interface Env {
   TELEGRAM_APPROVAL_CHAT_ID?: string;
   /** "true" queues non-failure GitHub notices in the inbox again. Unset/anything else = webhook log only. */
   GITHUB_NOTICES_TO_INBOX?: string;
-  /** "true" lets the alert bridge + health alerts create/comment/close Paperclip issues. Unset = dry-run only. */
+  RECOVERY_QUEUE?: Pick<Queue, "metrics">;
+  /** "health-only" creates cloud incidents, "true" runs the full bridge. Unset = dry-run. */
   ALERTS_TO_PAPERCLIP?: string;
   /** Optional dedicated Paperclip key for the alert bridge (falls back to PAPERCLIP_API_KEY). Not set by this PR. */
   PAPERCLIP_ALERTS_API_KEY?: string;
