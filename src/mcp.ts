@@ -1,5 +1,6 @@
 import type { ApprovalGatedAction, Env, JobPayload } from "./types";
 import { collectHealth } from "./health";
+import { buildEstateHealthSummary } from "./estateHealth";
 import {
   assertSafePublicUrl,
   checkObjectStoreSendPatientData,
@@ -65,6 +66,7 @@ const VALID_TARGETS = new Set(["inbox", "paperclip", "pc-mail-cmd"]);
 const MCP_TOOLS = [
   {
     name: "edge_status",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     description: "Get current edge hub summary including inbox counts, monitor states, recent webhook events, and a health block (Paperclip agent status, PC, newest backup age, inbox backlog).",
     inputSchema: {
       type: "object",
@@ -74,6 +76,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_monitor_check",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     description: "Run an immediate health check against Paperclip Hub, OpenClaw Cloud, Crosswalk Relay, Mail MCP, Clinical RAG, and Zotero MCP.",
     inputSchema: {
       type: "object",
@@ -83,6 +86,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_browser_markdown",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     description: "Render a public http/https URL using Cloudflare Browser Rendering and extract Markdown text.",
     inputSchema: {
       type: "object",
@@ -95,6 +99,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_inbox_enqueue",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     description: "Enqueue an item into the persistent edge inbox, Paperclip delivery queue, or strictly allowlisted pc-mail-cmd queue.",
     inputSchema: {
       type: "object",
@@ -115,6 +120,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_inbox_list",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: "List persisted items from the edge inbox.",
     inputSchema: {
       type: "object",
@@ -136,6 +142,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_workflow_start",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     description: "Start an asynchronous Cloudflare Workflow job (health-audit, url-research, inbox-deliver, pc-cmd-deliver, or approval-gated-job).",
     inputSchema: {
       type: "object",
@@ -168,6 +175,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_pc_cmd_enqueue",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     description: "Queue an allowlisted non-patient PC mail trigger command (run_catchup, refresh_brief, check_shifts, sync_archive, snooze, done) for delivery to mail-mcp.",
     inputSchema: {
       type: "object",
@@ -202,6 +210,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_approval_workflow_start",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     description: "Start a Telegram approval-gated workflow that sends Approve/Reject inline buttons and waits up to 24h for tap confirmation.",
     inputSchema: {
       type: "object",
@@ -236,6 +245,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_workflow_status",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: "Check the execution status and output of a workflow instance.",
     inputSchema: {
       type: "object",
@@ -248,6 +258,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_ai_gateway_info",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: "Get Cloudflare AI Gateway endpoints, rate limits, caching config, and auth header requirements.",
     inputSchema: {
       type: "object",
@@ -257,6 +268,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_backups_list",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: "List encrypted backup snapshot metadata stored in EdgeHubState (ciphertext in KV/R2).",
     inputSchema: {
       type: "object",
@@ -273,6 +285,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_paperclip_backup_check",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description:
       "Read-only: report the newest nightly Paperclip backup in R2 (name, upload time, size, age) and whether it is missing, late (>26h) or suspiciously small. Sends no alert; the daily schedule does that.",
     inputSchema: {
@@ -283,6 +296,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_ops_query",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: "Run a strictly read-only SELECT query (max 50 rows) against josh-edge-ops D1 tables (monitor_history, webhook_audit, watcher_snapshots, share_links).",
     inputSchema: {
       type: "object",
@@ -296,6 +310,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_watcher_list",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: "List public Australian psychiatry/health guideline change watchers and latest snapshot metadata.",
     inputSchema: {
       type: "object",
@@ -305,6 +320,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_watcher_check",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     description: "Check watched public guideline pages for content changes, update D1 hashes, and alert Telegram on post-baseline changes.",
     inputSchema: {
       type: "object",
@@ -321,6 +337,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_share_create",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     description: "Create an expiring non-clinical R2 share link (1-72h TTL, max 5 MiB) returning https://edge.joshsimpson.me/s/<token>.",
     inputSchema: {
       type: "object",
@@ -337,6 +354,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_share_revoke",
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     description: "Revoke an active R2 share link and delete its backing object from R2.",
     inputSchema: {
       type: "object",
@@ -349,6 +367,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_pc_readonly_cmd",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     description: "Run a fixed allowlisted read-only PC diagnostic command (20s timeout; disabled until S3 Cloudflare Access approval).",
     inputSchema: {
       type: "object",
@@ -370,6 +389,7 @@ const MCP_TOOLS = [
   },
   {
     name: "edge_webhook_effect_status",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: "Read idempotent effect status (queue, telegram, paperclip) and unresolved effects for a GitHub workflow webhook ID.",
     inputSchema: {
       type: "object",
@@ -385,6 +405,7 @@ const MCP_TOOLS = [
   },
   {
     name: "mail_outlook_read",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     description: "Read an Outlook mail item via mail-mcp (allowlisted clients only; store/send patient filter applied).",
     inputSchema: {
       type: "object",
@@ -398,6 +419,7 @@ const MCP_TOOLS = [
   },
   {
     name: "mail_outlook_search",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     description: "Search Outlook mail headers/summaries via mail-mcp (allowlisted clients only; store/send patient filter applied).",
     inputSchema: {
       type: "object",
@@ -411,6 +433,7 @@ const MCP_TOOLS = [
   },
   {
     name: "mail_outlook_draft",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     description: "Create a Draft-Only Outlook message via mail-mcp (never sends; allowlisted clients only).",
     inputSchema: {
       type: "object",
@@ -423,9 +446,21 @@ const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "estate_health_summary",
+    description:
+      "Read-only snapshot of Edge Hub health from stored state (no probes, no writes): monitor statuses from the last monitor cycle (total/up/degraded/down/unknown, latency, consecutive failures), edge inbox depth by status and target (queued/pending, delivered, acked, expired), alert-event backlog, and a timestamp. Cloudflare Queue depth (josh-edge-intake / josh-edge-intake-failed dead-letter) is not readable from the Worker and is reported as unavailable.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
   SEARCH_EVERYWHERE_TOOL,
   {
     name: "patient_lookup",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: "Local PC-operator-only patient lookup hook (strictly denied for anonymous, cloud, and Dot clients).",
     inputSchema: {
       type: "object",
@@ -471,6 +506,9 @@ async function executeTool(
   switch (name) {
     case "edge_status":
       return { ...(await getHubState(env).getSummary()), health: await collectHealth(env) };
+
+    case "estate_health_summary":
+      return await buildEstateHealthSummary(env);
 
     case "edge_monitor_check":
       return await runMonitorCycle(env, { flushInboxIfHealthy: false, notifyOnTransition: false });

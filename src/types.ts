@@ -285,6 +285,13 @@ export interface EdgeHubStateRpc {
   deleteBackupSnapshot(id: string): Promise<boolean>;
   recordEmailEvent(ev: EmailEventRow): Promise<void>;
   listEmailEvents(limit?: number): Promise<EmailEventRow[]>;
+  getInboxCounts?(): Promise<{
+    byStatus: Record<string, number>;
+    byTarget: Record<string, Record<string, number>>;
+    queuedWithFailedAttempts: number;
+    oldestQueuedAt: string | null;
+    total: number;
+  }>;
   getSummary(): Promise<{
     inboxQueued: number;
     inboxDelivered: number;
