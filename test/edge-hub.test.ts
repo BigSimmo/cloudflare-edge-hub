@@ -289,7 +289,6 @@ function createFakeEnv(overrides: Partial<Env> = {}) {
     TELEGRAM_CHAT_ID: "-1003978991425",
     PAPERCLIP_PUBLIC_URL: "https://paperclip-mcp.joshsimpson.me",
     OPENCLAW_PUBLIC_URL: "https://joshsimpson.me",
-    CROSSWALK_RELAY_URL: "https://openclaw-crosswalk-relay.joshsimpson.workers.dev",
     MAIL_MCP_URL: "https://mail-mcp.joshsimpson.me",
     CLINICAL_RAG_URL: "https://clinical-rag.joshsimpson.me",
     ZOTERO_MCP_URL: "https://zotero-mcp.joshsimpson.me",

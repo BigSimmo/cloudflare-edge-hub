@@ -1,5 +1,6 @@
 import type { Env } from "./types";
 import { getHubState } from "./state";
+import { observedMonitorStatus } from "./monitorStatus";
 import { checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { listPaperclipAgents } from "./alertBridge";
 import { isHealthOnly, isAlertsToPaperclipEnabled, type AlertEventInput } from "./alertEvents";
@@ -110,10 +111,13 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   // PC: no PC-monitor/watchdog feed is reachable from the edge today, so a monitor row named "pc*" is the only
   // signal; otherwise report "unknown" rather than guess.
   const pcRow = summary.monitors.find((m) => /^pc[-_]/i.test(m.target));
+  const pcObservation = pcRow && !persist ? observedMonitorStatus(pcRow, nowMs) : null;
   const pc: HealthReport["pc"] = pcRow
     ? {
-        status: pcRow.last_ok ? "ok" : pcRow.consecutive_failures > 0 ? "down" : "unknown",
-        lastSeenAt: pcRow.last_ok ? toIso(pcRow.last_checked_at) : null,
+        status: pcObservation === "stale" ? "stale"
+          : pcObservation === "unknown" || pcObservation === "degraded" ? "unknown"
+          : pcRow.last_ok ? "ok" : pcRow.consecutive_failures > 0 ? "down" : "unknown",
+        lastSeenAt: pcRow.last_ok && pcObservation !== "unknown" ? toIso(pcRow.last_checked_at) : null,
         cpuPercent: null,
       }
     : { status: "unknown", lastSeenAt: null, cpuPercent: null, reason: "no_pc_feed_reachable_from_edge" };
@@ -131,6 +135,18 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   const overLimit = queued > HEALTH_BACKLOG_MAX;
   if (overLimit) problems.push(`inbox backlog ${queued}`);
 
+  // Preserve the scheduler's existing transition thresholds. All read-only
+  // views use the same historical, stale and current classifications.
+  const monitors = summary.monitors.map((m) => {
+    if (persist) {
+      const down = m.consecutive_failures >= (isHealthOnly(env) ? 2 : 1);
+      return { target: m.target, status: m.last_ok ? "up" : down ? "down" : "unknown" };
+    }
+    const status = observedMonitorStatus(m, nowMs);
+    if (status !== "retired" && status !== "up") problems.push("monitor " + m.target + " " + status);
+    return { target: m.target, status };
+  });
+
   return {
     ok: problems.length === 0,
     generatedAt: new Date(nowMs).toISOString(),
@@ -144,7 +160,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       stale: backupStale,
     },
     inbox: { queued, overLimit, known: summaryRes.ok },
-    monitors: summary.monitors.map((m) => ({ target: m.target, status: m.last_ok ? "up" : m.consecutive_failures >= (isHealthOnly(env) ? 2 : 1) ? "down" : "unknown" })),
+    monitors,
     problems,
   };
 }
@@ -253,7 +269,7 @@ export function renderHealthHtml(r: HealthReport): Response {
 ${row("PC", `${r.pc.status}${r.pc.lastSeenAt ? ` · last seen ${r.pc.lastSeenAt}` : ""}${r.pc.cpuPercent !== null ? ` · CPU ${r.pc.cpuPercent}%` : ""}`)}
 ${row("Newest backup", r.backup.ageHours === null ? `unknown (${r.backup.problem})` : `${r.backup.ageHours}h old`, !r.backup.ok)}
 ${row("Inbox backlog", String(r.inbox.queued), r.inbox.overLimit)}
-${r.monitors.map((m) => row(`Monitor ${m.target}`, m.status, m.status === "down")).join("")}</table>`;
+${r.monitors.map((m) => row(`Monitor ${m.target}`, m.status, m.status !== "retired" && m.status !== "up")).join("")}</table>`;
   return new Response(html, {
     status: 200,
     headers: {

@@ -120,7 +120,6 @@ function createWave2Env(overrides: Record<string, unknown> = {}) {
     PAPERCLIP_COMPANY_ID: "comp-1",
     PAPERCLIP_PUBLIC_URL: "https://paperclip-mcp.joshsimpson.me",
     OPENCLAW_PUBLIC_URL: "https://joshsimpson.me",
-    CROSSWALK_RELAY_URL: "https://openclaw-crosswalk-relay.joshsimpson.workers.dev",
     MAIL_MCP_URL: "https://mail-mcp.joshsimpson.me",
     CLINICAL_RAG_URL: "https://clinical-rag.joshsimpson.me",
     ZOTERO_MCP_URL: "https://zotero-mcp.joshsimpson.me",
@@ -273,12 +272,9 @@ describe("Wave 2 L3-12: Truthful monitors (200 only, 405=down, tunnel=unknown, d
     assert.ok(targets.every((t) => t.expectedStatuses.length === 1 && t.expectedStatuses[0] === 200));
     assert.ok(targets.some((t) => t.url === "https://psychiatry.tools"));
     assert.ok(targets.some((t) => t.url === "https://bedchart.com/sign-in"));
-    assert.ok(targets.some((t) => t.name === "crosswalk-relay"));
-
-    const withoutCrosswalk = buildMonitorTargets({ ...env, CROSSWALK_RELAY_URL: undefined });
-    assert.ok(!withoutCrosswalk.some((t) => t.name === "crosswalk-relay"));
-    const blankCrosswalk = buildMonitorTargets({ ...env, CROSSWALK_RELAY_URL: "   " });
-    assert.ok(!blankCrosswalk.some((t) => t.name === "crosswalk-relay"));
+    const legacyEnv = { ...env, CROSSWALK_RELAY_URL: "https://retired.invalid/health" };
+    assert.deepEqual(buildMonitorTargets(legacyEnv), targets);
+    assert.ok(!targets.some((t) => t.name === "crosswalk-relay"));
     assert.equal(
       targets.some((t) => t.url.includes("prescribing.tools")),
       false,
@@ -292,7 +288,7 @@ describe("Wave 2 L3-12: Truthful monitors (200 only, 405=down, tunnel=unknown, d
         const u = String(input);
         const hdrs = (init?.headers || {}) as Record<string, string>;
         if ((hdrs["cache-control"] || "").includes("no-store")) sawNoStoreHeader = true;
-        if (u.includes("crosswalk")) return new Response("Method Not Allowed", { status: 405 });
+        if (u.includes("method-test.invalid")) return new Response("Method Not Allowed", { status: 405 });
         if (u.includes("clinical-rag")) return new Response("Origin DNS error", { status: 530 });
         if (u === "https://bedchart.com") {
           return new Response(null, { status: 307, headers: { location: "/sign-in" } });
@@ -300,10 +296,10 @@ describe("Wave 2 L3-12: Truthful monitors (200 only, 405=down, tunnel=unknown, d
         return new Response("OK", { status: 200 });
       }) as typeof fetch;
 
-      const cw = await probeEndpoint({ name: "crosswalk-relay", url: "https://crosswalk.example", expectedStatuses: [200] });
-      assert.equal(cw.ok, false);
-      assert.equal(cw.status, "down");
-      assert.equal(cw.code, 405);
+      const blocked = await probeEndpoint({ name: "method-test", url: "https://method-test.invalid/health", expectedStatuses: [200] });
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.status, "down");
+      assert.equal(blocked.code, 405);
       assert.equal(sawNoStoreHeader, true);
 
       const bedchartApex = await probeEndpoint({ name: "bedchart", url: "https://bedchart.com", expectedStatuses: [200] });

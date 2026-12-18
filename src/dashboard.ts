@@ -11,6 +11,7 @@ import {
   validateWorkflowPayload,
 } from "./security";
 import { getHubState } from "./state";
+import { observedMonitorStatus } from "./monitorStatus";
 import { flushPaperclipInbox, runMonitorCycle } from "./monitor";
 import { renderMarkdownText } from "./browser";
 import { listBackups } from "./backups";
@@ -711,8 +712,11 @@ function renderDashboardHtml(nonce: string, auth: DashboardAuthResult): Response
           const card = makeEl("div", "item");
           const top = makeEl("div", "item-top");
           top.appendChild(makeEl("span", "item-title", m.target));
-          const ok = Number(m.last_ok) === 1;
-          top.appendChild(makeEl("span", "pill " + (ok ? "ok" : "bad"), ok ? ("OK " + m.last_code) : ("DOWN " + m.last_code)));
+          const status = m.observedStatus || "unknown";
+          const colour = status === "up" ? "ok" : status === "down" ? "bad" : "warn";
+          const label = status === "up" ? "OK" : status.toUpperCase();
+          const showCode = status === "up" || status === "degraded" || status === "down";
+          top.appendChild(makeEl("span", "pill " + colour, showCode ? label + " " + m.last_code : label));
           card.appendChild(top);
           card.appendChild(makeEl("div", "meta mono", m.url));
           card.appendChild(makeEl("div", "meta", "Latency: " + m.last_latency_ms + " ms | Failures: " + m.consecutive_failures + " | Checked: " + m.last_checked_at));
@@ -1162,15 +1166,19 @@ export async function handleDashboardRoute(request: Request, env: Env, url: URL)
       listBackups(env, 20),
       state.listEmailEvents(20),
     ]);
+    const nowMs = Date.now();
     return jsonResponse({
       ok: true,
       auth: { via: auth.via, user: auth.user },
-      summary,
+      summary: {
+        ...summary,
+        monitors: summary.monitors.map((row) => ({ ...row, observedStatus: observedMonitorStatus(row, nowMs) })),
+      },
       inboxItems,
       backups,
       emails,
       aiGateway: buildAiGatewayInfo(env),
-      generatedAt: new Date().toISOString(),
+      generatedAt: new Date(nowMs).toISOString(),
     });
   }
 

@@ -1,0 +1,30 @@
+import type { MonitorRow } from "./types";
+
+export type MonitorHealthStatus = "up" | "degraded" | "down" | "unknown" | "stale" | "retired";
+
+/**
+ * Stored monitor classification, matching the monitor's own alerting rule: a target is only alerted
+ * down after 2 consecutive failures, so a single failure is reported as degraded.
+ */
+export function classifyMonitor(row: Pick<MonitorRow, "last_ok" | "consecutive_failures">): MonitorHealthStatus {
+  if (row.last_ok) return "up";
+  const failures = Number(row.consecutive_failures) || 0;
+  if (failures >= 2) return "down";
+  if (failures === 1) return "degraded";
+  return "unknown";
+}
+
+// The monitor runs every five minutes. Retain historical evidence without
+// reporting a result older than three scheduled cycles as current.
+const MONITOR_MAX_AGE_MS = 3 * 5 * 60_000;
+
+export function observedMonitorStatus(
+  row: Pick<MonitorRow, "last_ok" | "consecutive_failures" | "last_checked_at"> & { target?: string },
+  nowMs: number,
+): MonitorHealthStatus {
+  if (row.target === "crosswalk-relay") return "retired";
+  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(row.last_checked_at)) return "unknown";
+  const age = nowMs - Date.parse(row.last_checked_at);
+  if (!Number.isFinite(age) || age < 0) return "unknown";
+  return age > MONITOR_MAX_AGE_MS ? "stale" : classifyMonitor(row);
+}

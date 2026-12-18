@@ -72,7 +72,6 @@ export default defineConfig({
       TELEGRAM_APPROVAL_CHAT_ID: bindings.text("7094862245"),
       PAPERCLIP_PUBLIC_URL: bindings.text("https://paperclip-mcp.joshsimpson.me"),
       OPENCLAW_PUBLIC_URL: bindings.text("https://joshsimpson.me"),
-      CROSSWALK_RELAY_URL: bindings.text("https://openclaw-crosswalk-relay.joshsimpson.workers.dev/health"),
       MAIL_MCP_URL: bindings.text("https://mail-mcp.joshsimpson.me"),
       CLINICAL_RAG_URL: bindings.text("https://clinical-rag.joshsimpson.me"),
       ZOTERO_MCP_URL: bindings.text("https://zotero-mcp.joshsimpson.me"),

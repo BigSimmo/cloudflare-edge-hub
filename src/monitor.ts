@@ -104,7 +104,6 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
   ];
 
   const optionalTargets: Array<{ name: string; url?: string; expectJsonOk?: boolean }> = [
-    { name: "crosswalk-relay", url: env.CROSSWALK_RELAY_URL },
     { name: "ward-flow", url: env.WARD_FLOW_URL },
     { name: "communication", url: env.COMMUNICATION_URL },
     { name: "hermes-agent", url: env.HERMES_AGENT_HEALTH_URL, expectJsonOk: true },
@@ -140,7 +139,6 @@ export async function buildMonitorTargetsAsync(env: Env): Promise<ProbeTarget[]>
 
 function getServiceFetcher(targetName: string, env?: Env): Fetcher | undefined {
   if (targetName === "paperclip-hub") return env?.PAPERCLIP_SERVICE;
-  if (targetName === "crosswalk-relay") return env?.CROSSWALK_SERVICE;
   return undefined;
 }
 

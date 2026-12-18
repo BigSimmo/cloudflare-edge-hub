@@ -375,7 +375,6 @@ export interface Env {
   AI?: Ai;
   PUBLIC_RAG_SEARCH?: PublicRagSearchBinding;
   PAPERCLIP_SERVICE?: Fetcher;
-  CROSSWALK_SERVICE?: Fetcher;
   TAIL_MONITOR?: Fetcher;
   EDGE_HUB_TOKEN: string;
   /** Optional second accepted bearer during a token rotation grace window. Unset = current behaviour. */
@@ -411,7 +410,6 @@ export interface Env {
   PAPERCLIP_ALERTS_API_KEY?: string;
   PAPERCLIP_PUBLIC_URL: string;
   OPENCLAW_PUBLIC_URL: string;
-  CROSSWALK_RELAY_URL?: string;
   MAIL_MCP_URL?: string;
   CLINICAL_RAG_URL?: string;
   ZOTERO_MCP_URL?: string;
