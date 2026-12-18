@@ -68,16 +68,30 @@ async function trackErrorSince(env: Env, name: string, inError: boolean, healthy
   return 0;
 }
 
+// R2 supplies the timestamp. Neither VM clock drift nor an old cached "ok" can extend it.
+export async function privatePaperclipHealth(bucket: Pick<R2Bucket,"head">, nowMs: number) {
+  try {
+    const pulse = await bucket.head("health/paperclip-runtime-v1");
+    const age = nowMs - (pulse?.uploaded.getTime() ?? NaN);
+    return pulse?.size === 3 && age >= -60_000 && age <= 15 * 60_000 ? "up" : "down";
+  } catch {
+    return "down";
+  }
+}
+
 /** Build the health report. `persist` lets the scheduled run record when an agent first went into error. */
 export async function collectHealth(env: Env, options: { nowMs?: number; persist?: boolean } = {}): Promise<HealthReport> {
   const nowMs = options.nowMs ?? Date.now();
   const persist = options.persist === true;
   const problems: string[] = [];
 
-  const [agentRes, summaryRes, backup] = await Promise.all([
+  const [agentRes, summaryRes, backup, runtime] = await Promise.all([
     listPaperclipAgents(env),
     getHubState(env).getSummary().then((v) => ({ ok: true as const, v }), () => ({ ok: false as const })),
     checkPaperclipBackupFreshness(env, { nowMs, notify: false }).catch(() => null),
+    env.PAPERCLIP_RUNTIME_PULSE === "enabled" && isHealthOnly(env)
+      ? (env.PAPERCLIP_BACKUPS_R2 ? privatePaperclipHealth(env.PAPERCLIP_BACKUPS_R2, nowMs) : "down")
+      : null,
   ]);
   // Dependency failures surface as fixed codes only, never as exception text.
   const summary = summaryRes.ok ? summaryRes.v : { monitors: [] as Array<{ target: string; last_ok: number; consecutive_failures: number; last_checked_at: string }>, inboxQueued: 0 };
@@ -146,6 +160,10 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
     if (status !== "retired" && status !== "up") problems.push("monitor " + m.target + " " + status);
     return { target: m.target, status };
   });
+  if (runtime) {
+    monitors.push({ target: "paperclip-vm-guard-lease", status: runtime });
+    if (runtime !== "up") problems.push("Paperclip private heartbeat missing or stale");
+  }
 
   return {
     ok: problems.length === 0,
@@ -233,7 +251,9 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs
       if (target === "crosswalk-relay" || !/^[a-z0-9-]{1,60}$/.test(target) || !["down", "up"].includes(status)) continue;
       checks.push({
         key: `monitor:${target}`, bad: status === "down", title: `Cloudflare health - monitor - ${target}`,
-        detail: "Edge Hub reports this monitor down.", recovered: "The monitor is up again.",
+        detail: target === "paperclip-vm-guard-lease"
+          ? "No fresh private heartbeat. Check VM availability, guard API, lease sidecar and R2 delivery."
+          : "Edge Hub reports this monitor down.", recovered: "The monitor is up again.",
       });
     }
     for (const c of checks) c.key = "cloud-health:" + c.key;

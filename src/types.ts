@@ -371,6 +371,7 @@ export interface Env {
   BACKUPS_R2?: R2Bucket;
   /** Read-only use: list nightly Paperclip VM dumps for the missed-backup alarm. */
   PAPERCLIP_BACKUPS_R2?: R2Bucket;
+  PAPERCLIP_RUNTIME_PULSE?: string;
   OPS_DB?: D1Database;
   AI?: Ai;
   PUBLIC_RAG_SEARCH?: PublicRagSearchBinding;
