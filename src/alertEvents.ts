@@ -32,7 +32,11 @@ export interface AlertEventInput {
 }
 
 export function isAlertsToPaperclipEnabled(env: Env): boolean {
-  return (env.ALERTS_TO_PAPERCLIP || "").trim().toLowerCase() === "true";
+  return isHealthOnly(env) || (env.ALERTS_TO_PAPERCLIP || "").trim().toLowerCase() === "true";
+}
+
+export function isHealthOnly(env: Env): boolean {
+  return env.ALERTS_TO_PAPERCLIP?.trim().toLowerCase() === "health-only";
 }
 
 export function cleanText(input: string, max: number): string {

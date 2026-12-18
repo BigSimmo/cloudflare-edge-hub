@@ -3,7 +3,7 @@ import { resolveSecret } from "./security";
 import { fetchTarget } from "./monitor";
 import { getHubState } from "./state";
 import {
-  ASSIGNEE_AGENT_NAME, cleanText, isAlertsToPaperclipEnabled, upstreamErrorCode,
+  ASSIGNEE_AGENT_NAME, isHealthOnly, cleanText, isAlertsToPaperclipEnabled, upstreamErrorCode,
 } from "./alertEvents";
 import type { AlertEventInput } from "./alertEvents";
 
@@ -31,6 +31,12 @@ interface PaperclipCtx {
 
 async function resolveApiKey(env: Env): Promise<string> {
   const dedicated = (env.PAPERCLIP_ALERTS_API_KEY || "").trim();
+  if (isHealthOnly(env)) {
+    // The hub proxy can enqueue a second, independent create for the shared bearer.
+    if (!dedicated) return "";
+    const shared = await resolveSecret(env.PAPERCLIP_API_KEY, env.SS_PAPERCLIP_API_KEY);
+    return shared && dedicated !== shared.trim() ? dedicated : "";
+  }
   if (dedicated) return dedicated;
   return await resolveSecret(env.PAPERCLIP_API_KEY, env.SS_PAPERCLIP_API_KEY);
 }
@@ -59,6 +65,7 @@ async function drop(resp: Response): Promise<void> {
 export async function listPaperclipAgents(env: Env): Promise<
   { ok: true; agents: Array<Record<string, unknown>> } | { ok: false; error: string }
 > {
+  if (isHealthOnly(env) && !env.PAPERCLIP_SERVICE) return { ok: false, error: "cloud_route_unavailable" };
   const apiKey = await resolveApiKey(env);
   const companyId = (env.PAPERCLIP_COMPANY_ID || "").trim();
   if (!apiKey || !companyId) return { ok: false, error: "paperclip_credentials_missing" };
@@ -78,6 +85,7 @@ export async function listPaperclipAgents(env: Env): Promise<
 }
 
 async function buildCtx(env: Env): Promise<PaperclipCtx | { error: string }> {
+  if (isHealthOnly(env) && !env.PAPERCLIP_SERVICE) return { error: "cloud_route_unavailable" };
   const apiKey = await resolveApiKey(env);
   const companyId = (env.PAPERCLIP_COMPANY_ID || "").trim();
   if (!apiKey || !companyId) return { error: "paperclip_credentials_missing" };
@@ -87,6 +95,7 @@ async function buildCtx(env: Env): Promise<PaperclipCtx | { error: string }> {
     const target = agents.agents.find((a) => String(a.name || "").toLowerCase() === ASSIGNEE_AGENT_NAME);
     if (target && typeof target.id === "string") ctx.assigneeAgentId = target.id;
   }
+  if (isHealthOnly(env) && !ctx.assigneeAgentId) return { error: "cloud_route_unavailable" };
   return ctx;
 }
 
@@ -133,19 +142,33 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
     }
     // Persist the intent BEFORE the remote create so a lost response / failed write can be reconciled.
     const intentId = src.state === "creating" && src.intentId ? src.intentId : `ab_${crypto.randomUUID()}`;
-    if (!(await state.saveAlertSource(ev.sourceKey, token, { state: "creating", intentId }))) return { outcome: "error", error: "lease_lost" };
+    if (!isHealthOnly(ctx.env) && !(await state.saveAlertSource(ev.sourceKey, token, { state: "creating", intentId }))) return { outcome: "error", error: "lease_lost" };
     try {
       if (!(await state.renewAlertSource(ev.sourceKey, token, LEASE_TTL_MS))) return { outcome: "error", error: "lease_lost" };
       const found = await findIssueByIntent(ctx, intentId);
-      if (found === "unknown" && src.state === "creating") return { outcome: "error", error: "reconcile_unavailable" };
+      if (found === "unknown" && (src.state === "creating" || isHealthOnly(ctx.env))) return { outcome: "error", error: "reconcile_unavailable" };
       let issue = found && found !== "unknown" ? found : null;
+      if (!issue && isHealthOnly(ctx.env)) {
+        // On an ambiguous response reconcile by marker only, never re-POST.
+        if (src.state === "creating") return { outcome: "error", error: "unconfirmed_create" };
+        if (src.issueId) {
+          const prior = await pcFetch(ctx, "/api/issues/" + encodeURIComponent(src.issueId));
+          const row = prior.ok ? await prior.json() as { id?: string; status?: string } : null;
+          if (!row || row.id !== src.issueId || !row.status) return { outcome: "error", error: "prior_issue_unknown" };
+          if (!["done", "cancelled", "canceled"].includes(row.status)) {
+            const saved = await state.saveAlertSource(ev.sourceKey, token, { state: "open", lastAt: now });
+            return saved ? { outcome: "repeat" } : { outcome: "error", error: "lease_lost" };
+          }
+        }
+        if (!(await state.saveAlertSource(ev.sourceKey, token, { state: "creating", intentId }))) return { outcome: "error", error: "lease_lost" };
+      }
       if (!issue) {
         if (!(await state.renewAlertSource(ev.sourceKey, token, LEASE_TTL_MS))) return { outcome: "error", error: "lease_lost" };
         const resp = await pcFetch(ctx, `/api/companies/${encodeURIComponent(ctx.companyId)}/issues`, {
           method: "POST",
           body: JSON.stringify({
             title: ev.title,
-            description: `${ev.detail}\n\n_Raised by josh-edge-hub alert bridge (JOSA-653). One issue per problem; closed automatically on recovery._\n\n${MARKER_PREFIX} ${intentId}`,
+            description: `${ev.detail}\n\n_Raised by josh-edge-hub alert bridge (JOSA-653). ${isHealthOnly(ctx.env) ? "Verify recovery and record proof before closing." : "One issue per problem; closed automatically on recovery."}_\n\n${MARKER_PREFIX} ${intentId}`,
             priority: ev.priority,
             status: "todo",
             // Enforced atomically by Paperclip: a retry after a timed-out create replays the original issue.
@@ -156,6 +179,10 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
         if (!resp.ok) {
           await drop(resp);
           return { outcome: "error", error: `create_http_${resp.status}` };
+        }
+        if (isHealthOnly(ctx.env) && resp.status === 202) {
+          await drop(resp);
+          return { outcome: "error", error: "unconfirmed_create" };
         }
         const created = (await resp.json().catch(() => ({}))) as { id?: string; identifier?: string };
         if (!created.id) return { outcome: "error", error: "create_no_id" };
@@ -170,6 +197,11 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
     }
   }
 
+  // A cleared signal (especially expiry of queued jobs) is not proof the assignee finished.
+  if (isHealthOnly(ctx.env) && src.state === "open" && src.issueId) {
+    const saved = await state.saveAlertSource(ev.sourceKey, token, { state: "closed", lastAt: now });
+    return saved ? { outcome: "already_closed" } : { outcome: "error", error: "lease_lost" };
+  }
   // resolve
   if (src.state === "open" && src.issueId) {
     try {
@@ -232,13 +264,14 @@ export async function bridgeInboxAlerts(env: Env, options: { dryRun?: boolean; l
     enabled, dryRun, pending: 0, created: 0, repeats: 0, closed: 0,
     acked: 0, failed: 0, deferred: 0, unmatched: 0, legacyUnreconciled: 0, sources: [],
   };
-  await state.ackConfirmedAlertInbox().catch(() => {});
+  const healthOnly = isHealthOnly(env);
+  if (!healthOnly) await state.ackConfirmedAlertInbox().catch(() => {});
   const counts = await state.alertEventCounts();
   out.pending = counts.pending;
   out.unmatched = counts.unmatched;
   out.legacyUnreconciled = counts.legacyUnreconciled ?? 0;
   if (dryRun) {
-    out.sources = (await state.listPendingSourceHeads(50)).map((e) => e.sourceKey);
+    out.sources = (await state.listPendingSourceHeads(50, [], healthOnly)).map((e) => e.sourceKey);
     return out;
   }
 
@@ -249,10 +282,12 @@ export async function bridgeInboxAlerts(env: Env, options: { dryRun?: boolean; l
   const token = `tok_${crypto.randomUUID()}`;
 
   scan: for (let round = 0; round < MAX_PAGES; round++) {
-    const heads = await state.listPendingSourceHeads(PAGE, Array.from(blocked));
+    const heads = await state.listPendingSourceHeads(PAGE, Array.from(blocked), healthOnly);
     if (!heads.length) break;
     let progressed = false;
     for (const head of heads) {
+      // Also fence older Durable Object versions that do not yet apply the SQL filter.
+      if (healthOnly && !head.sourceKey.startsWith("cloud-health:")) continue;
       if (blocked.has(head.sourceKey)) continue;
       if (processed >= limit) break scan;
       if (!ctx) ctx = await buildCtx(env);
@@ -271,7 +306,7 @@ export async function bridgeInboxAlerts(env: Env, options: { dryRun?: boolean; l
       try {
         // Re-read under the lease: act on the source's earliest event that is STILL pending, never the page snapshot.
         const ev = await state.earliestPendingAlertEvent(head.sourceKey);
-        if (!ev) continue;
+        if (!ev || (healthOnly && (ev.kind !== "health" || ev.inboxItemId))) continue;
         processed++;
         progressed = true;
         const res = await processEvent(ctx, ev, token);
@@ -299,6 +334,6 @@ export async function bridgeInboxAlerts(env: Env, options: { dryRun?: boolean; l
     if (!progressed) break;
   }
   out.sources = Array.from(touched).slice(0, 50);
-  await state.pruneAlertEvents(new Date(Date.now() - PRUNE_AFTER_MS).toISOString()).catch(() => {});
+  if (!healthOnly) await state.pruneAlertEvents(new Date(Date.now() - PRUNE_AFTER_MS).toISOString()).catch(() => {});
   return out;
 }
