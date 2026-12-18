@@ -275,3 +275,42 @@ describe("Edge Hub 48h inbox TTL drain", () => {
     }
   });
 });
+
+for (const [label, reply, acknowledged] of [
+  ["confirmed", { ok: true, result: { message_id: 42 } }, true],
+  ["empty", {}, false],
+  ["missing confirmation", { result: { message_id: 42 } }, false],
+  ["missing ID", { ok: true }, false],
+  ["invalid ID", { ok: true, result: { message_id: 0 } }, false],
+] as const) {
+  it(`sends one content-free expiry summary and requires a receipt (${label})`, async () => {
+    const f = createRealStateFixture();
+    const previous = globalThis.fetch;
+    const summaries: string[] = [];
+    try {
+      for (const id of ["fixture-alpha", "fixture-beta"]) {
+        await f.state.enqueueItem({ id, source: "github", title: "fixture title", body: "fixture body", target: "inbox" });
+        f.setCreatedAt(id, new Date(Date.now() - 72 * 3600000).toISOString());
+      }
+      globalThis.fetch = async (input, init) => {
+        if (String(input).includes("/sendMessage")) {
+          const { text } = JSON.parse(String(init?.body));
+          if (text.startsWith("Edge inbox expired")) summaries.push(text);
+          return Response.json(reply);
+        }
+        return Response.json({ status: "ok", ok: true, com_ok: true });
+      };
+      const first = await runMonitorCycle(f.env);
+      const second = await runMonitorCycle(f.env);
+      assert.equal(summaries.length, 1);
+      assert.match(summaries[0], /expired 2 .*48 hours/);
+      assert.doesNotMatch(summaries[0], /fixture/);
+      assert.equal(first.alertsSent.includes(summaries[0]), acknowledged);
+      assert.equal(second.inboxDrain?.drained, 0);
+      assert.equal(f.getRow("fixture-alpha")?.status, "expired_ttl");
+    } finally {
+      globalThis.fetch = previous;
+      f.db.close();
+    }
+  });
+}

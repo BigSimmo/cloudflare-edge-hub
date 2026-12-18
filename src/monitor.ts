@@ -349,7 +349,7 @@ export async function sendTelegramMessage(
       return { ok: false, error: `Telegram HTTP ${resp.status}: ${errText.slice(0, 160)}` };
     }
     const data = (await resp.json().catch(() => null)) as { ok?: boolean; result?: { message_id?: number } } | null;
-    return { ok: data?.ok !== false, messageId: data?.result?.message_id };
+    return { ok: data?.ok === true, messageId: data?.result?.message_id };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -705,7 +705,12 @@ export async function runMonitorCycle(
       inboxDrain = await drainExpiredInboxItems(env, INBOX_TTL_HOURS);
       if (inboxDrain.drained > 0 && options.notifyOnTransition !== false) {
         const message = `Edge inbox expired ${inboxDrain.drained} unacknowledged item(s) after ${INBOX_TTL_HOURS} hours. ${inboxDrain.protected} item(s) linked to pending alerts were kept.`;
-        if (await sendTelegramAlert(env, message)) alertsSent.push(message);
+        const receipt = await sendTelegramMessage(env, message);
+        if (receipt.ok && Number.isSafeInteger(receipt.messageId) && (receipt.messageId ?? 0) > 0) {
+          alertsSent.push(message);
+        } else {
+          console.warn("[inbox-ttl] Expiry notification unconfirmed. Check expired records before any manual recovery.");
+        }
       }
       if (paperclipOk) {
         inboxFlush = await flushPaperclipInbox(env);
