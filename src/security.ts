@@ -54,14 +54,24 @@ export function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<
   });
 }
 
-export function requireBearerAuth(request: Request, expectedToken: string | undefined): Response | null {
+export function requireBearerAuth(
+  request: Request,
+  expectedToken: string | undefined,
+  additionalToken?: string,
+): Response | null {
   const token = (expectedToken || "").trim();
+  // Optional rotation grace token (EDGE_HUB_TOKEN_NEXT). Empty or unset = ignored.
+  const next = (additionalToken || "").trim();
   if (!token) {
     return jsonResponse({ error: "server_misconfigured", detail: "EDGE_HUB_TOKEN not set" }, 500);
   }
   const auth = request.headers.get("authorization") || "";
   const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
-  if (!match || !timingSafeEqualStr(match[1].trim(), token)) {
+  const supplied = match ? match[1].trim() : "";
+  // Evaluate both comparisons so timing does not reveal which token matched.
+  const matchesCurrent = Boolean(match) && timingSafeEqualStr(supplied, token);
+  const matchesNext = Boolean(match) && next.length > 0 && timingSafeEqualStr(supplied, next);
+  if (!match || !(matchesCurrent || matchesNext)) {
     return jsonResponse(
       { error: "unauthorized", detail: "Valid Bearer token required" },
       401,
@@ -75,9 +85,10 @@ export async function requireResolvedBearerAuth(
   request: Request,
   directToken: string | undefined,
   storeBinding?: SecretsStoreSecret,
+  additionalToken?: string,
 ): Promise<Response | null> {
   const token = await resolveSecret(directToken, storeBinding);
-  return requireBearerAuth(request, token);
+  return requireBearerAuth(request, token, additionalToken);
 }
 
 export async function verifyHmacSha256(

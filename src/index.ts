@@ -107,7 +107,7 @@ export default {
       return await handleDashboardRoute(request, env, url);
     }
 
-    const authError = await requireResolvedBearerAuth(request, env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN);
+    const authError = await requireResolvedBearerAuth(request, env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN, env.EDGE_HUB_TOKEN_NEXT);
     if (authError) return authError;
 
     if (path === "/mcp") {
