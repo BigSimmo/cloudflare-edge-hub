@@ -1,4 +1,4 @@
-// Vendored from BigSimmo/ai-rules claude/b3-assign-regex-linear @ 628a6b459279988eb4e4e3d389bbc8a1393356d3 (ai-rules PR 663: main @ 067c253f + linear CORE_ASSIGN rewrite)
+// Vendored from BigSimmo/ai-rules claude/b3-assign-regex-linear @ 6687012a5af8577ed03a9e2ec84cd641f6e2a29c (ai-rules PR 663: main @ 067c253f + linear CORE_ASSIGN, URL-password and DOB-name rewrites)
 // Companion policy file: ./sensitive-patterns.json (unchanged; still ai-rules main @ ab124b78ab74acb910548f13ac4d84b250e361f4)
 // Do not edit locally; sync from BigSimmo/ai-rules.
 // Shared zero-dependency two-tier patient data filter (Phase A4, S1a-calibrated).
@@ -306,7 +306,6 @@ const CORE_PEM_RE = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:[\s\S]*?-----E
 const CORE_PROVIDER_TOKEN_RE = /(?<![A-Za-z0-9_])(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|sm_[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[0-9A-Za-z_-]{35}|ops_[A-Za-z0-9_+/=-]{40,}|sb_secret_[A-Za-z0-9_-]{16,}|(?:pk|sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{30,}|pypi-[A-Za-z0-9_-]{30,}|ntn_[A-Za-z0-9_-]{20,}|pcp_[A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])/g;
 const CORE_JWT_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/g;
 const CORE_BEARER_RE = /\bBearer\s+([A-Za-z0-9._~+/=-]{16,})(?![A-Za-z0-9._~+/=-])/gi;
-const CORE_URL_PASSWORD_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@:<>"'`]*:([^\s/@<>"'`]+)@/gi;
 // Secret assignments such as `db_password = ...` or `API-KEY: ...`. This is an exact, linear-time rewrite of the
 // regex /\b((?:[A-Za-z][A-Za-z0-9]*[_-])*(?:KEYWORD))["']?\s*[:=]\s*(VALUE)/gi, whose repeated name prefix
 // backtracked quadratically on long identifier runs. The tail after the keyword is the same regex as before. A
@@ -366,6 +365,45 @@ export function coreAssignMatches(text) {
   return out;
 }
 
+// Passwords in URLs (`scheme://user:password@host`). This is an exact, linear-time rewrite of the regex
+// /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@:<>"'`]*:([^\s/@<>"'`]+)@/gi, whose scheme part rescanned a long run of scheme
+// characters from every start ('secret-' x 30000 took seconds). Scheme characters [A-Za-z0-9+.-] never include ':',
+// so every start in a run of them reaches the same '://' at the run's end; the part after it is the same regex as
+// before, anchored there. Each '://' is checked once: the leftmost start in its run (an ASCII letter after a word
+// boundary), then the tail. test-patient-filter-url-dob-linear.mjs checks it against the original regex (spans and group).
+const CORE_URL_PASSWORD_TAIL_RE = /:\/\/[^\s/@:<>"'`]*:([^\s/@<>"'`]+)@/iy;
+function isSchemeChar(c) { return isAsciiAlnum(c) || c === 43 || c === 45 || c === 46; }
+
+/** Same matches, in the same order, as text.matchAll(original CORE_URL_PASSWORD_RE): [whole, password] with .index. */
+export function coreUrlPasswordMatches(text) {
+  const out = [];
+  let from = 0;
+  let q = text.indexOf('://');
+  while (q >= 0) {
+    let runStart = q;
+    while (runStart > from && isSchemeChar(text.charCodeAt(runStart - 1))) runStart--;
+    let start = -1;
+    for (let i = runStart; i < q; i++) {
+      if (isAsciiLetter(text.charCodeAt(i)) && (i === 0 || !isAsciiWord(text.charCodeAt(i - 1)))) { start = i; break; }
+    }
+    if (start >= 0) {
+      CORE_URL_PASSWORD_TAIL_RE.lastIndex = q;
+      const tail = CORE_URL_PASSWORD_TAIL_RE.exec(text);
+      if (tail) {
+        const stop = CORE_URL_PASSWORD_TAIL_RE.lastIndex;
+        const m = [text.slice(start, stop), tail[1]];
+        m.index = start;
+        out.push(m);
+        from = stop;
+        q = text.indexOf('://', stop);
+        continue;
+      }
+    }
+    q = text.indexOf('://', q + 1);
+  }
+  return out;
+}
+
 const CORE_CLI_SECRET_RE = /--(?:password|passwd|token|api[-_]?key|access[-_]?token|auth[-_]?token|secret|client[-_]?secret|private[-_]?key)(?:\s*=\s*|\s+)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;"'`<>]+)/gi;
 // Cursor and page tokens are not secrets.
 const CORE_NOT_SECRET_NAME_RE = /(?:^|[_-])(?:page|next|prev|previous|cursor|continuation|sync|resume|csrf|xsrf|max|min|num|count)[_-]?token$/i;
@@ -418,7 +456,7 @@ export function findCoreSpans(text) {
     ...matchAllSpans(CORE_PROVIDER_TOKEN_RE, text),
     ...matchAllSpans(CORE_JWT_RE, text),
     ...matchAllSpans(CORE_BEARER_RE, text, m => isSecretValue(m[1], 16)),
-    ...matchAllSpans(CORE_URL_PASSWORD_RE, text, m => isSecretValue(m[1], 3)),
+    ...coreUrlPasswordMatches(text).filter(m => isSecretValue(m[1], 3)).map(m => [m.index, m.index + m[0].length]),
     ...coreAssignMatches(text).filter(m => !CORE_NOT_SECRET_NAME_RE.test(m[1]) && isSecretValue(unquote(m[2]), 8)).map(m => [m.index, m.index + m[0].length]),
     ...matchAllSpans(CORE_CLI_SECRET_RE, text, m => { const v = unquote(m[1]); return !v.startsWith('-') && isSecretValue(v, 6); }),
   ]);
@@ -486,9 +524,38 @@ const PAPERCLIP_NAME_PATTERNS = [
   new RegExp(`\\b${PP_NOT_ID}[A-Z]{2,}\\s*,\\s*[A-Z][a-z'’-]+`, 'g'),
   // d. name labels followed by a capitalised or ALL-CAPS word
   new RegExp(`\\b(?:${PP_LABELS.map(ciPhrase).join('|')})\\b(?:\\s*[:#-]+\\s*|\\s+)${PP_CAP_WORD}`, 'g'),
-  // d (DOB-adjacent). a capitalised word directly before DOB
-  new RegExp(`\\b${PP_CAP_WORD}(?:\\s*[,(]\\s*|\\s+)(?:${ci('DOB')}|D\\.O\\.B\\.?)(?![A-Za-z])`, 'g'),
+  // d (DOB-adjacent): paperclipDobNameSpans below.
 ];
+// d (DOB-adjacent). a capitalised word directly before DOB. This is an exact, linear-time rewrite of the regex
+// /\b${PP_CAP_WORD}(?:\s*[,(]\s*|\s+)(?:DOB|D\.O\.B\.?)(?![A-Za-z])/g, whose word part rescanned a long run of
+// [a-zA-Z'’-] from every capital in it ("Aa-" x 66667 took about 27 s). The word's characters never include
+// whitespace, ',' or '(', so every start in a run of them ends at the same place: the run's end. The start check
+// (head) and the part after the word (tail) are the same regex pieces as before. Each run is checked once.
+// test-patient-filter-url-dob-linear.mjs checks it against the original regex.
+const PAPERCLIP_DOB_HEAD_RE = new RegExp(`\\b${PP_NOT_ID}[A-Z](?=[a-zA-Z'’-])`, 'g');
+const PAPERCLIP_DOB_RUN_RE = /[a-zA-Z'’-]*/y;
+const PAPERCLIP_DOB_TAIL_RE = new RegExp(`(?:\\s*[,(]\\s*|\\s+)(?:${ci('DOB')}|D\\.O\\.B\\.?)(?![A-Za-z])`, 'y');
+
+/** Same spans, in the same order, as findSpans(original DOB-adjacent regex, text). */
+export function paperclipDobNameSpans(text) {
+  const out = [];
+  if (typeof text !== 'string' || !text) return out;
+  PAPERCLIP_DOB_HEAD_RE.lastIndex = 0;
+  let head;
+  while ((head = PAPERCLIP_DOB_HEAD_RE.exec(text)) !== null) {
+    PAPERCLIP_DOB_RUN_RE.lastIndex = head.index + 1;
+    PAPERCLIP_DOB_RUN_RE.exec(text);
+    const wordEnd = PAPERCLIP_DOB_RUN_RE.lastIndex;
+    PAPERCLIP_DOB_TAIL_RE.lastIndex = wordEnd;
+    if (PAPERCLIP_DOB_TAIL_RE.exec(text)) {
+      out.push([head.index, PAPERCLIP_DOB_TAIL_RE.lastIndex]);
+      PAPERCLIP_DOB_HEAD_RE.lastIndex = PAPERCLIP_DOB_TAIL_RE.lastIndex;
+    } else {
+      PAPERCLIP_DOB_HEAD_RE.lastIndex = wordEnd;
+    }
+  }
+  return out;
+}
 const PAPERCLIP_CAP_RUN_RE = new RegExp(
   `${PP_WORD}(?:(?:[ \\t\\u00a0]+|[ \\t\\u00a0]*,[ \\t\\u00a0]+)${PP_WORD})+`,
   'g',
@@ -626,6 +693,7 @@ function isPaperclipStopword(word) {
 function paperclipNameSpans(text) {
   const spans = [];
   for (const rx of PAPERCLIP_NAME_PATTERNS) spans.push(...findSpans(rx, text));
+  spans.push(...paperclipDobNameSpans(text));
   for (const [start, end] of findSpans(PAPERCLIP_CAP_RUN_RE, text)) {
     // e. two or more capitalised words, not all stoplisted
     const words = text.slice(start, end).match(PAPERCLIP_WORD_RE) || [];
