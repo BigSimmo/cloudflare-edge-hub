@@ -51,6 +51,7 @@ export function rulesNeeds(report: RulesReport | null | undefined): NeedItem[] {
         title: `Rules check failing: ${clean(file.path, 80)}`,
         detail: `${failing.length} agent${failing.length === 1 ? "" : "s"}: ${failing.slice(0, 3).map((a) => human(a.agent)).join(", ")}${failing.length > 3 ? "…" : ""}`,
         since: report.as_of,
+        action: "Open the Rules view and see which agents drifted",
       });
     }
   }

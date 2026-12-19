@@ -47,7 +47,7 @@ function applyThemeMeta(theme,metas){const c=themeColor(theme);for(const m of me
 const freshness=(age,elapsedMin,status)=>age>=9999?'unknown':isStaleAge(age,elapsedMin,status)?'stale':'fresh';
 const matchesQuery=(text,q)=>{const w=String(q||'').toLowerCase().split(/\s+/).filter(Boolean),t=String(text||'').toLowerCase();return w.every(x=>t.includes(x))};
 const NEED_RANK={bad:0,need:1,warn:2};
-function mergeNeeds(server,live){const m=new Map();(server||[]).forEach(i=>{if(i&&i.id)m.set(i.id,i)});(live||[]).forEach(i=>{if(i&&i.id)m.set(i.id,i)});return[...m.values()].sort((a,b)=>(a.sev in NEED_RANK?NEED_RANK[a.sev]:3)-(b.sev in NEED_RANK?NEED_RANK[b.sev]:3))}
+function mergeNeeds(server,live){const m=new Map();(server||[]).forEach(i=>{if(i&&i.id)m.set(i.id,i)});(live||[]).forEach(i=>{if(i&&i.id){const p=m.get(i.id);m.set(i.id,p&&p.action?Object.assign({},i,{action:p.action}):i)}});return[...m.values()].sort((a,b)=>(a.sev in NEED_RANK?NEED_RANK[a.sev]:3)-(b.sev in NEED_RANK?NEED_RANK[b.sev]:3))}
 const subLabel=(...parts)=>parts.filter((x,i,a)=>x&&x!=='not reported'&&a.findIndex(y=>String(y).toLowerCase()===String(x).toLowerCase())===i).join(' · ');
 `;
 
@@ -467,7 +467,7 @@ const tasks=R['pc-agent'];
 if(tasks&&tasks.status==='bad')o.push(['pc-agent',tasks.facts[1][1]+' blocked Paperclip task'+(tasks.facts[1][1]===1?'':'s'),tasks.lane]);
 ['backups','inbox'].forEach(id=>{const x=R[id];if(x&&x.status!=='ok')o.push([id,x.title+' needs a look',x.lane])});
 o.sort((a,b)=>sevRank(es(R[a[0]]))-sevRank(es(R[b[0]])));return o}
-function needsList(){const live=alerts().map(a=>({id:a[0],title:a[1],detail:R[a[0]]?R[a[0]].kind:'',lane:a[2],sev:es(R[a[0]])==='bad'?'bad':'warn'}));
+function needsList(){const live=alerts().map(a=>({id:a[0],title:a[1],detail:R[a[0]]?R[a[0]].kind:'',lane:a[2],sev:es(R[a[0]])==='bad'?'bad':'warn',action:'Open the item to see what is needed'}));
 const srv=((D&&D.needs_you&&Array.isArray(D.needs_you.items))?D.needs_you.items:[]).concat(X&&Array.isArray(X.needs_rules)?X.needs_rules:[]).filter(i=>R[i.id]).map(i=>Object.assign({lane:R[i.id].lane||'System'},i));
 return mergeNeeds(srv,live)}
 /* ===== helpers ===== */

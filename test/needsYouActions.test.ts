@@ -1,8 +1,10 @@
 // B11 F1 (JOSA-1104): every Needs-you item carries a fixed, generic action line.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { buildNeedsYou, needAction } from "../src/hubPanels.ts";
-import { HUB_JS } from "../src/hubPage.ts";
+import { buildNeedsYou, needAction, rulesNeeds } from "../src/hubPanels.ts";
+import { HUB_JS, HUB_LOGIC_JS } from "../src/hubPage.ts";
+
+const L = new Function(`${HUB_LOGIC_JS}; return {mergeNeeds};`)() as any;
 
 const base = { checkins: [], backupAgeHours: 1, estopStopped: false } as const;
 const iss = (n: number, status = "todo", owner = true) => ({ id: `u${n}`, identifier: `JOSA-${n}`, title: `Patient Jane Doe ${n}`, status, owner_waiting: owner }) as any;
@@ -43,5 +45,15 @@ describe("Needs-you action lines", () => {
     assert.doesNotThrow(() => new Function(HUB_JS));
     assert.ok(HUB_JS.includes("i.action"));
     assert.ok(!/innerHTML/.test(HUB_JS.slice(HUB_JS.indexOf("const needRow"), HUB_JS.indexOf("const needRow") + 900)));
+  });
+  it("rules items served separately (needs_rules) carry the action too", () => {
+    const rep = { as_of: null, families: [{ files: [{ path: "a/AGENTS.md", agents: [{ agent: "codex", working: "fail", consistent: "ok" }] }] }] } as any;
+    assert.equal(rulesNeeds(rep)[0].action, "Open the Rules view and see which agents drifted");
+  });
+  it("a live item replacing a server item keeps the server action", () => {
+    const m = L.mergeNeeds([{ id: "estop", sev: "bad", action: "Check ESTOP in the hub; clear it only when it is safe" }],
+      [{ id: "estop", sev: "bad", action: "Open the item to see what is needed" }, { id: "inbox", sev: "warn", action: "Open the item to see what is needed" }]);
+    assert.equal(m.find((i: any) => i.id === "estop").action, "Check ESTOP in the hub; clear it only when it is safe");
+    assert.equal(m.find((i: any) => i.id === "inbox").action, "Open the item to see what is needed");
   });
 });
