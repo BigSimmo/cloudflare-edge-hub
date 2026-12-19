@@ -510,7 +510,7 @@ export function isAllowedGithubResult(o: Record<string, unknown>): boolean {
   return !SEARCH_EXCLUSIONS.github_excluded_repos.some((r) => r.toLowerCase() === repo);
 }
 
-export function buildCloudSearchAdapters(env: Env, options: { reportPcStatus?: boolean } = {}): {
+export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean } = {}): {
   adapters: Partial<Record<SearchSourceName, SearchAdapter>>;
   unavailable: Partial<Record<SearchSourceName, string>>;
 } {
@@ -565,8 +565,18 @@ export function buildCloudSearchAdapters(env: Env, options: { reportPcStatus?: b
   };
   if (env.MAIL_MCP_URL) {
     adapters.mail_personal = Object.assign(
-      async (args: SearchAdapterArgs) =>
-        (await searchMail(args)).filter((o) => !WA_HEALTH_MAILBOX_RE.test(mailboxOf(o))).map(genericRecord),
+      async (args: SearchAdapterArgs) => {
+        if (!options.hubOwner) {
+          return (await searchMail(args)).filter((o) => !WA_HEALTH_MAILBOX_RE.test(mailboxOf(o))).map(genericRecord);
+        }
+        const reply = await bridgePost("/api/mail/search/hub", { query: args.query, limit: Math.min(args.limit, 25) });
+        if (!isRecord(reply) || !Array.isArray(reply.results)) throw new Error("Personal mail search unavailable");
+        return reply.results.flatMap((row): RawSearchItem[] => {
+          if (!isRecord(row) || Object.keys(row).length !== 2 || typeof row.subject !== "string" ||
+              typeof row.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(row.date)) return [];
+          return [{ title: row.subject, date: row.date }];
+        });
+      },
       { timeoutMs: PC_BRIDGE_TIMEOUT_MS },
     );
     adapters.mail_wa_health = Object.assign(
@@ -601,7 +611,7 @@ export function buildCloudSearchAdapters(env: Env, options: { reportPcStatus?: b
       adapters[source] = Object.assign(
         async (args: SearchAdapterArgs) => {
           const reply = await searchPc(args);
-          if (options.reportPcStatus) {
+          if (options.hubOwner) {
             const statuses = isRecord(reply) && isRecord(reply.sources) ? reply.sources : {};
             const status = statuses[source];
             if (!isRecord(status) || status.status !== "ok") throw new Error("PC source unavailable");

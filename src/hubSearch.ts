@@ -3,7 +3,7 @@ import { buildCloudSearchAdapters, normaliseSearchArgs, runSearchEverywhere } fr
 import { checkStoreSendPatientData, jsonResponse, parseBoundedJsonObject } from "./security";
 import type { Env } from "./types";
 
-const SOURCES = ["clinical_rag", "drive", "notion"] as const;
+const SOURCES = ["clinical_rag", "drive", "notion", "mail_personal"] as const;
 
 function safeLink(value: string | undefined): string | undefined {
   if (!value) return;
@@ -30,18 +30,19 @@ export async function handleHubSearch(request: Request, env: Env, auth: Dashboar
   }
   if (checkStoreSendPatientData(query).blocked) return jsonResponse({ error: "patient_data_refused" }, 422);
 
-  const { adapters, unavailable } = buildCloudSearchAdapters(env, { reportPcStatus: true });
+  const { adapters, unavailable } = buildCloudSearchAdapters(env, { hubOwner: true });
   const out = await runSearchEverywhere(env, { query, sources: SOURCES, limit: 20 }, { client: "hub-owner", adapters, unavailable });
   const sources = Object.fromEntries(SOURCES.map((name) => [name, {
     status: out.sources[name]?.status ?? "unavailable",
     items: out.results.filter(({ source }) => source === name).flatMap((result) => {
-      const item = { title: result.title, link: safeLink(result.link), date: result.date?.slice(0, 10) };
+      const item = name === "mail_personal"
+        ? { subject: result.title, date: result.date?.slice(0, 10) }
+        : { title: result.title, link: safeLink(result.link), date: result.date?.slice(0, 10) };
       return checkStoreSendPatientData(Object.values(item).filter(Boolean).join("\n")).blocked ? [] : [item];
     }),
   }]));
-  // The mixed-mail endpoint cannot serve this Hub. A PC-side metadata-only route is required before adding mail.
   return jsonResponse({
-    sources: { ...sources, mail_personal: { status: "unavailable", items: [] } },
+    sources,
     estop: out.estop ?? false,
   }, 200, { "cache-control": "no-store" });
 }

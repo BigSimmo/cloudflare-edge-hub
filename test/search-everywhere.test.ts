@@ -647,6 +647,15 @@ describe("Hub search", () => {
     const originalFetch = globalThis.fetch;
     const asked: unknown[] = [];
     globalThis.fetch = (async (input, init) => {
+      if (String(input).endsWith("/api/mail/search/hub")) {
+        assert.deepEqual(Object.keys(JSON.parse(String(init?.body))).sort(), ["limit", "query"]);
+        return Response.json({ results: [
+          { subject: "Synthetic roster", date: "2026-12-19" },
+          { subject: "Jane Citizen UMRN A1234567", date: "2026-12-19" },
+          { subject: "Unexpected work mail", date: "2026-12-19", mailbox: "wa_health" },
+          { subject: "Unexpected date", date: "other message content" },
+        ] });
+      }
       assert.ok(String(input).endsWith("/api/search-everywhere"));
       asked.push(JSON.parse(String(init?.body)).sources);
       return Response.json({
@@ -665,7 +674,10 @@ describe("Hub search", () => {
       assert.deepEqual(asked, [["drive", "notion"]]);
       assert.deepEqual(sources.drive.items, [{ title: "Synthetic roster" }]);
       assert.deepEqual(sources.notion, { status: "error", items: [] });
-      assert.deepEqual(sources.mail_personal, { status: "unavailable", items: [] });
+      assert.deepEqual(sources.mail_personal, {
+        status: "ok",
+        items: [{ subject: "Synthetic roster", date: "2026-12-19" }],
+      });
     } finally {
       globalThis.fetch = originalFetch;
     }
