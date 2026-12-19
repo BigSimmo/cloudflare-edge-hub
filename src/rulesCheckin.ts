@@ -23,7 +23,8 @@ interface RulesFingerprint {
 }
 
 export function isRulesFingerprint(body: Record<string, unknown>): boolean {
-  return body.agent === RULES_SOURCE_ID && body.kind === "source" && FINGERPRINT_FIELDS.some((field) => Object.hasOwn(body, field));
+  const norm = (value: unknown) => String(value).trim().toLowerCase();
+  return norm(body.agent) === RULES_SOURCE_ID && norm(body.kind) === "source" && FINGERPRINT_FIELDS.some((field) => Object.hasOwn(body, field));
 }
 
 export function validateRulesFingerprint(body: Record<string, unknown>, nowMs = Date.now()) {
@@ -46,7 +47,8 @@ export function validateRulesFingerprint(body: Record<string, unknown>, nowMs = 
 
 export async function storeRulesFingerprint(db: D1Database, report: RulesFingerprint, nowMs = Date.now()): Promise<boolean> {
   const received = new Date(nowMs).toISOString();
-  const healthy = HEALTHY.has(report.status) && !report.hold;
+  // Only a live session report may start or extend the healthy streak; file reports reset it.
+  const healthy = report.source === "session" && HEALTHY.has(report.status) && !report.hold;
   const key = REPORT_PREFIX + report.host;
   // A reserved key keeps the host row separate from the existing ai-rules source
   // heartbeat. Version holds the server receive time (ordering) and rules_json the report.
@@ -76,12 +78,17 @@ export async function listRulesFingerprints(db: D1Database): Promise<RulesFinger
   return rows.results.map((row) => JSON.parse(row.rules_json) as RulesFingerprint);
 }
 
-export async function readCanaryReceipt(db: D1Database, host: string) {
+export async function readCanaryReceipt(db: D1Database, host: string, nowMs = Date.now()) {
   const row = await db.prepare("SELECT rules_json, first_seen_at, last_seen_at FROM agent_checkins WHERE agent = ?")
     .bind(REPORT_PREFIX + host.toLowerCase()).first<{ rules_json: string; first_seen_at: string; last_seen_at: string }>();
   if (!row) return null;
-  const { status, manifest_sha256, hold } = JSON.parse(row.rules_json) as RulesFingerprint;
-  return { status, manifest_sha256, installed_utc: row.first_seen_at, checked_utc: row.last_seen_at, hold };
+  const report = JSON.parse(row.rules_json) as RulesFingerprint;
+  const { manifest_sha256, hold, source } = report;
+  const checked = Date.parse(row.last_seen_at);
+  const stale = !Number.isFinite(checked) || nowMs - checked > STREAK_GAP_MIN * 60_000;
+  // File reports are never healthy evidence: no usable install time and a non-healthy status.
+  const status = stale ? "stale" : source === "session" ? report.status : "unverified";
+  return { status, manifest_sha256, installed_utc: source === "session" ? row.first_seen_at : null, checked_utc: row.last_seen_at, hold, source };
 }
 
 /** Returns null when the status is definitively absent or unsuccessful; throws on transient upstream errors. */

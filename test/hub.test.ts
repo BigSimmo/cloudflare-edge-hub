@@ -212,13 +212,13 @@ describe("rules source check-ins", () => {
     await request(e, "", { ...envelope, ...session, reported_utc: "2026-12-19T09:15:00Z", hold: true });
     assert.deepEqual(await (await request(e, "canary")).json(), {
       status: "unchanged", manifest_sha256: canary.manifest_sha256, installed_utc: "2026-12-19T09:00:00.000Z",
-      checked_utc: "2026-12-19T09:12:00.000Z", hold: false,
+      checked_utc: "2026-12-19T09:12:00.000Z", hold: false, source: "session",
     });
     tick(t, 5 * MIN);
     await request(e, "", { ...envelope, ...canary, status: "rolled-back", reported_utc: "2026-12-19T09:20:00Z", hold: true });
     assert.deepEqual(await (await request(e, "canary")).json(), {
       status: "rolled-back", manifest_sha256: canary.manifest_sha256, installed_utc: "2026-12-19T09:20:00.000Z",
-      checked_utc: "2026-12-19T09:20:00.000Z", hold: true,
+      checked_utc: "2026-12-19T09:20:00.000Z", hold: true, source: "session",
     });
   });
 
@@ -229,7 +229,7 @@ describe("rules source check-ins", () => {
     assert.equal((await request(e, "", { ...envelope, ...canary, reported_utc: "2026-12-19T03:00:00Z" })).status, 200);
     assert.deepEqual(await (await request(e, "canary")).json(), {
       status: "installed", manifest_sha256: canary.manifest_sha256, installed_utc: "2026-12-19T09:00:00.000Z",
-      checked_utc: "2026-12-19T09:00:00.000Z", hold: false,
+      checked_utc: "2026-12-19T09:00:00.000Z", hold: false, source: "session",
     });
   });
 
@@ -264,6 +264,48 @@ describe("rules source check-ins", () => {
     tick(t, 46 * MIN);
     await request(e, "", { ...envelope, ...canary, status: "unchanged" });
     assert.equal(((await (await request(e, "canary")).json()) as { installed_utc: string }).installed_utc, "2026-12-19T10:31:00.000Z");
+  });
+
+  it("never starts or extends a healthy streak from file-sourced reports", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    const canary = { ...session, host: e.CLOUD_RULES_CANARY_HOST };
+    await request(e, "", { ...envelope, ...canary, source: "file" });
+    const first = await (await request(e, "canary")).json() as { status: string; installed_utc: string | null; source: string };
+    assert.equal(first.source, "file");
+    assert.notEqual(first.status, "installed");
+    assert.equal(first.installed_utc, null);
+    tick(t, 5 * MIN);
+    await request(e, "", { ...envelope, ...canary });
+    tick(t, 5 * MIN);
+    await request(e, "", { ...envelope, ...canary, source: "file", status: "unchanged" });
+    tick(t, 5 * MIN);
+    await request(e, "", { ...envelope, ...canary, status: "unchanged" });
+    const view = await (await request(e, "canary")).json() as { status: string; installed_utc: string; source: string };
+    assert.equal(view.source, "session");
+    assert.equal(view.status, "unchanged");
+    assert.equal(view.installed_utc, "2026-12-19T09:15:00.000Z");
+  });
+
+  it("normalises the agent id before routing so malformed variants get 400", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    assert.equal((await request(e, "", { agent: " AI-Rules", kind: "source", ...session })).status, 400);
+    assert.equal((await request(e, "", { agent: "ai-rules", kind: " Source", ...session })).status, 400);
+    assert.deepEqual(await (await request(e, "reports")).json(), []);
+  });
+
+  it("marks the canary receipt stale when its last report is over 45 minutes old", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    const canary = { ...session, host: e.CLOUD_RULES_CANARY_HOST };
+    await request(e, "", { ...envelope, ...canary });
+    tick(t, 45 * MIN);
+    assert.equal(((await (await request(e, "canary")).json()) as { status: string }).status, "installed");
+    tick(t, MIN);
+    const view = await (await request(e, "canary")).json() as { status: string; checked_utc: string };
+    assert.equal(view.status, "stale");
+    assert.equal(view.checked_utc, "2026-12-19T09:00:00.000Z");
   });
 
   it("lowercases the host on write and the configured canary host on read", async (t) => {
