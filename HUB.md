@@ -107,10 +107,10 @@ Setup step: each repo's edge hub webhook must send the `pull_request`, `deployme
 
 ## Repair then alert (B8 gate)
 - A failing monitor target or connection/service check-in opens an incident (KV `incident:v1:<key>`). First failure: one automatic in-worker repair (monitor target: re-probe once; check-in: recorded no-op, the next 5-min cycle is the self-check). Never retried within an incident.
-- Still failing after the repair: exactly one alert (one Paperclip task, "Connection down after one repair attempt: <key>"; Telegram only if the Paperclip alert path is off). Never repeated while it stays down.
-- Fixed by the repair: closes quietly, no alert. Recovered after an alert: the same task is closed with a recovered comment; no new task.
-- Retry cap: at most 3 alerting incidents per key per 24 h, then one "flapping" alert per 24 h.
-- The alerted marker is written before the task is created; the event id is stable, so a crash cannot double-alert. ESTOP on: no repair, no alert.
+- Still failing after the repair: exactly one alert, delivered twice: one Paperclip task ("Connection down after one repair attempt: <key>") and one Telegram RED ping (the pager route is kept). If the Paperclip alert path is off, the Telegram ping alone carries it and a failed send is retried next cycle. Never repeated while it stays down.
+- Fixed by the repair: closes quietly, no alert. Recovered after an alert: the same task is closed with a recovered comment and one Telegram OK ping; no new task. The resolve is always recorded, so a one-cycle outage also closes its task.
+- Retry cap: at most 3 alerting incidents per key per 24 h, then one "flapping" alert per 24 h (its auto-resolve is JOSA-1049).
+- The alerted marker is written before the task is created; the event id is stable, so a crash cannot double-alert. ESTOP on (or unreadable): the engine does nothing and the old per-transition monitor alerts stay on, because ESTOP stops actions, never paging. Incident state is written to KV only when it changes.
 - `/hub-api/summary` `incidents.open` = `[{key, since, state: repairing|alerted, repair_result}]`.
 - Left alone: dead-man alarm and ESTOP alerts; manual `/status` recheck and workflow monitor runs still use the old transition path (same `monitor:<target>` source key, so no second task).
 - Proof: `node scripts/proof-repair-then-alert.mjs`.
