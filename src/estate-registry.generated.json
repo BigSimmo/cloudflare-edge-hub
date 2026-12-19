@@ -33,10 +33,6 @@
       "name": "Command Code CLI"
     },
     {
-      "id": "copilot-cli",
-      "name": "Copilot CLI"
-    },
-    {
       "id": "cursor",
       "name": "Cursor"
     },
@@ -45,16 +41,13 @@
       "name": "Dot"
     },
     {
-      "id": "gemini-cli",
-      "name": "Gemini CLI"
-    },
-    {
       "id": "grok-cli",
       "name": "Grok CLI"
     },
     {
       "id": "grokbot",
-      "name": "grokbot"
+      "name": "grokbot",
+      "status": "paused"
     },
     {
       "id": "hermes-cloud",
@@ -1102,183 +1095,273 @@
   "connections": [
     {
       "id": "agentvault",
-      "name": "agentvault"
+      "name": "agentvault",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "browser-use",
-      "name": "browser-use"
+      "name": "browser-use",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "chrome-devtools-mcp",
-      "name": "chrome-devtools-mcp"
+      "name": "chrome-devtools-mcp",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "clinical-rag",
-      "name": "clinical-rag"
+      "name": "clinical-rag",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "cloudflare",
-      "name": "cloudflare"
+      "name": "cloudflare",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "colab-headless",
-      "name": "colab-headless"
+      "name": "colab-headless",
+      "signInMethod": "OAuth",
+      "expiresOn": null
     },
     {
       "id": "colab-mcp",
-      "name": "colab-mcp"
+      "name": "colab-mcp",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "composio",
-      "name": "composio"
+      "name": "composio",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "context7",
-      "name": "context7"
+      "name": "context7",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "deepwiki",
-      "name": "deepwiki"
+      "name": "deepwiki",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "edge-hub",
-      "name": "edge-hub"
+      "name": "edge-hub",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "estate-heal",
-      "name": "estate-heal"
+      "name": "estate-heal",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "external-agents",
-      "name": "external-agents"
+      "name": "external-agents",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "figma",
-      "name": "figma"
+      "name": "figma",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "gh-cli",
-      "name": "gh-cli"
+      "name": "gh-cli",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "github-mcp-server",
-      "name": "github-mcp-server"
+      "name": "github-mcp-server",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "hermes-cloud",
-      "name": "hermes-cloud"
+      "name": "hermes-cloud",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "hermes",
-      "name": "hermes"
+      "name": "hermes",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "hugging_face",
-      "name": "hugging_face"
+      "name": "hugging_face",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "josh-estate-mcp-portal",
-      "name": "josh-estate-mcp-portal"
+      "name": "josh-estate-mcp-portal",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "josh-gateway",
-      "name": "josh-gateway"
+      "name": "josh-gateway",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "josh-mcp-broker",
-      "name": "josh-mcp-broker"
+      "name": "josh-mcp-broker",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "josh-mcp-comms",
-      "name": "josh-mcp-comms"
+      "name": "josh-mcp-comms",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "josh-mcp-control",
-      "name": "josh-mcp-control"
+      "name": "josh-mcp-control",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "local-chats",
-      "name": "local-chats"
+      "name": "local-chats",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "node_repl",
-      "name": "node_repl"
+      "name": "node_repl",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "notion",
-      "name": "notion"
+      "name": "notion",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "onepassword",
-      "name": "onepassword"
+      "name": "onepassword",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "openclaw-tray",
-      "name": "openclaw-tray"
+      "name": "openclaw-tray",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "outlook-local",
-      "name": "outlook-local"
+      "name": "outlook-local",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "paperclip",
-      "name": "paperclip"
+      "name": "paperclip",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "parallel-search",
-      "name": "parallel-search"
+      "name": "parallel-search",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "pc-monitor",
-      "name": "pc-monitor"
+      "name": "pc-monitor",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "playwright",
-      "name": "playwright"
+      "name": "playwright",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "railway",
-      "name": "railway"
+      "name": "railway",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "search-everywhere",
-      "name": "search-everywhere"
+      "name": "search-everywhere",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "semgrep",
-      "name": "semgrep"
+      "name": "semgrep",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "sentry",
-      "name": "sentry"
+      "name": "sentry",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "supabase",
-      "name": "supabase"
+      "name": "supabase",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "supermemory-docs",
-      "name": "supermemory-docs"
+      "name": "supermemory-docs",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "supermemory",
-      "name": "supermemory"
+      "name": "supermemory",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "telegram",
-      "name": "telegram"
+      "name": "telegram",
+      "signInMethod": "service credential",
+      "expiresOn": null
     },
     {
       "id": "vercel",
-      "name": "vercel"
+      "name": "vercel",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "wispr-flow",
-      "name": "wispr-flow"
+      "name": "wispr-flow",
+      "signInMethod": "unknown",
+      "expiresOn": null
     },
     {
       "id": "zotero",
-      "name": "zotero"
+      "name": "zotero",
+      "signInMethod": "service credential",
+      "expiresOn": null
     }
   ],
   "servers": [
@@ -1385,6 +1468,38 @@
     {
       "id": "ward-flow",
       "name": "Ward Flow"
+    }
+  ],
+  "browser-routes": [
+    {
+      "id": "tool-door",
+      "name": "Tool door",
+      "testCadence": "daily",
+      "lastTest": "unknown"
+    },
+    {
+      "id": "page-fetch",
+      "name": "Page fetch",
+      "testCadence": "daily",
+      "lastTest": "unknown"
+    },
+    {
+      "id": "cloud-browser",
+      "name": "Cloud browser",
+      "testCadence": "daily",
+      "lastTest": "unknown"
+    },
+    {
+      "id": "pc-agent-browser",
+      "name": "PC agent browser",
+      "testCadence": "daily",
+      "lastTest": "unknown"
+    },
+    {
+      "id": "screen-control",
+      "name": "Screen control",
+      "testCadence": "daily",
+      "lastTest": "unknown"
     }
   ]
 }

@@ -318,10 +318,11 @@ agentIds().filter(i=>LF(R[i].lane)).forEach(id=>{const o=R[id],f=k=>(o.facts.fin
 g.append(h('button',{c:'card acard'+(isStale(o)?' stale':''),type:'button','data-d':id},h('div',{c:'ah'},h('div',{},h('b',{t:o.title}),h('div',{c:'sm',t:o.kind.replace('Agent · ','').toLowerCase()+' · '+f('Host')})),G(id)),
 h('dl',{c:'kv'},h('dt',{t:'Check-in'}),h('dd',{t:agoS(o.age)}),h('dt',{t:'Version'}),h('dd',{c:'mono',t:f('Version')}),h('dt',{t:'Rules'}),h('dd',{},rr?sg(rr.g[0]==='off'?'stale':rr.g[0],rr.g[1]+' · '+f('Rules version')):'unknown'),h('dt',{t:'Note'}),h('dd',{t:f('Note')}))))});
 return[g.children.length?g:h('p',{c:'empty',t:'No agents in this lane.'}),ncCard('board')]}
-function conns(){if(!D)return loading();const out=[h('div',{c:'card'},h('div',{c:'note'},ico('lock'),h('span',{t:'One sign-in: Cloudflare Access (passkey) covers every *.joshsimpson.me app. Per-connection token expiry is not wired yet.'})))];
+function conns(){if(!D)return loading();const out=[h('div',{c:'card'},h('div',{c:'note'},ico('lock'),h('span',{t:'One sign-in: Cloudflare Access (passkey) covers every *.joshsimpson.me app. Recorded sign-in methods and expiry dates are listed below.'})))];
 ['Edge monitors','Check-in connections'].forEach(gr=>{const it=connIds().filter(i=>R[i].group===gr&&LF(R[i].lane));if(!it.length)return;
 out.push(card(gr,minAge(it),listOf(it.map(id=>{const o=R[id];return h('button',{c:'row cn'+(isStale(o)?' stale':''),type:'button','data-d':id},h('span',{c:'rm'},h('b',{t:o.title}),h('small',{t:'via '+o.facts[0][1]+' · '+o.lane})),h('span',{c:'rt'},G(id)),h('span',{c:'rt r2'},h('small',{c:'mono',t:agoS(o.age)})),ico('chev'))}))))});
-if(out.length===1)out.push(h('p',{c:'empty',t:'No connections reported yet.'}));
+if(out.length===1)out.push(h('p',{c:'empty',t:'No connection check-ins reported yet.'}));
+out.push(estateInventory(['connections','servers','browser-routes']));
 out.push(ncCard('signins'));return out}
 function rules(){if(!D)return loading();const r=D.tiles.rules,items=r.items||[],ct=items.filter(i=>i.state==='aligned'&&!i.missing.length).length,out=[],files=[];
 items.forEach(i=>i.drift.concat(i.missing).forEach(f=>{if(files.indexOf(f)<0)files.push(f)}));
@@ -338,13 +339,23 @@ function backups(){if(!D)return loading();const E=R.estop,priv=['priv-phi','priv
 return[h('div',{c:'g'},card('ESTOP',E.age,h('button',{c:'row','data-d':'estop',type:'button',style:'display:block;border:0'},h('div',{style:'display:flex;gap:12px;align-items:center'},ico('power'),h('div',{},h('b',{t:E.facts[0][1],style:'font-size:17px'}),h('div',{c:'sm',t:E.facts[1][1]==='none'?'No reason recorded':E.facts[1][1]}))),h('div',{style:'margin-top:8px'},G('estop')))),
 card('Backups',R.backups.age,listOf([row('backups','Newest backup',R.backups.facts[1][1]+' old',G('backups'))]))),
 card('Privacy rules',0,listOf(priv.map(p=>row(p,R[p].title,R[p].facts[0][1],G(p)))))]}
-function estateInventory(){
-if(!D.registry)return null;
-const checkins=new Map((D.tiles.agents.items||[]).map(a=>[a.agent,a.observed]));
-return h('section',{c:'card'},h('div',{c:'hd'},h('h2',{t:'Estate registry'})),[h('p',{c:'sm',t:'GitHub inventory. Agent health comes from recent check-ins.'}),
-  ...Object.entries(D.registry).map(([kind,items])=>h('details',{c:'sm'},
-    h('summary',{t:CAP(kind)+' ('+items.length+')'}),
-    h('ul',{},items.map(item=>h('li',{t:item.name+(kind==='agents'?' - '+(checkins.get(item.id)||'no check-in'):'')})))))])}
+function estateInventory(kinds=Object.keys(D.registry||{})){
+  if(!D.registry)return null;
+  const checkins=new Map((D.tiles.agents.items||[]).map(a=>[a.agent,a.observed]));
+  const groups=kinds.map(kind=>{
+    const items=D.registry[kind];
+    const rows=items.map(item=>{
+      let detail='';
+      if(kind==='agents')detail=item.status||checkins.get(item.id)||'no check-in';
+      if(kind==='connections')detail=(item.signInMethod||'unknown')+' sign-in; expiry '+(item.expiresOn||'unknown');
+      if(kind==='browser-routes')detail=item.testCadence+' test; last result '+item.lastTest;
+      return h('li',{t:item.name+(detail?' - '+detail:'')});
+    });
+    const title=CAP(kind.replace('-', ' '))+' ('+items.length+')';
+    return h('details',{c:'sm'},h('summary',{t:title}),h('ul',{},rows));
+  });
+  return h('section',{c:'card'},h('div',{c:'hd'},h('h2',{t:'Estate registry'})),groups);
+}
 function structure(){if(!D)return loading();const dm=l=>l&&!LF(l)?' dim':'',nd=(id,t,ic,x)=>h('button',{c:'node'+(x||'')+dm(R[id].lane),type:'button','data-d':id},ico(ic),t,G(id)),m=h('div',{c:'map'});
 m.append(h('div',{c:'tl',t:'Agents'}),h('div',{c:'tier'},agentIds().map(id=>nd(id,R[id].title,/cloud|hermes/i.test(R[id].kw)?'cloud':'bot'))),h('div',{c:'lk',t:'check in · take tasks · call tools'}),
 h('div',{c:'cloud'},h('div',{c:'tl',t:'Cloud hub · behind Cloudflare Access'}),h('div',{c:'tier'},nd('paperclip','Paperclip','list',' hubn'),nd('edge-hub','Edge Hub','cloud',' hubn'),nd('inbox','Edge inbox','plug',' hubn'),nd('backups','Backups','shield',' hubn'))),h('div',{c:'lk',t:'read through hub tokens'}),h('div',{c:'tl',t:'Homes'}));

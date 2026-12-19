@@ -15,7 +15,7 @@ Structure shows the generated estate inventory inside the existing authenticated
 Agent records join check-ins by ID; entries without a check-in show that explicitly.
 
 The snapshot in `src/estate-registry.generated.json` was built from agent-estate
-revision `b6472240fec9f9b1fd7a78bd8a9f24650cdf0552`. To refresh it, use a clean
+revision `0ebe9e2ad40ca0d654defce6e0f5d7d148bb58ea`. To refresh it, use a clean
 checkout of the reviewed registry revision and run:
 
 ```sh
