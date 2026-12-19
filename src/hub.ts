@@ -31,8 +31,8 @@ import registry from "./estate-registry.generated.json" with { type: "json" };
 import { servePwaAsset } from "./hubPwa";
 import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
 import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubDocs";
-import { impactFor } from "./impacts";
-import { BREAKS_IF_DOWN, NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
+import { IMPACTS, impactFor } from "./impacts";
+import { NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
 import { listChanges } from "./hubChanges";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
 import { readBackupsOpen } from "./backupGate";
@@ -483,7 +483,7 @@ export async function buildHubV3(env: Env, nowMs = Date.now()) {
     threads,
     review,
     needs_rules: rulesNeeds(rules.value),
-    breaks_if_down: BREAKS_IF_DOWN,
+    breaks_if_down: Object.keys(IMPACTS).map((id) => ({ match: id, breaks: impactFor(id) })),
     not_connected: NOT_CONNECTED,
   };
 }

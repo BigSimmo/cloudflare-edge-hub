@@ -7,7 +7,9 @@ import {
   refreshRulesSource, repairsFromIssues, sameFingerprint, setManualTick, validateRuleResults, readSourceMeta, rulesDb,
 } from "../src/hubRules.ts";
 import { buildDocsReport, checkDocsOverdue, hasOpenOverdueTask, upsertDoc, validateDoc, DOCS_TASK_KV_KEY } from "../src/hubDocs.ts";
-import { breaksIfDown, openThreads } from "../src/hubExtras.ts";
+import * as hubExtras from "../src/hubExtras.ts";
+import { openThreads } from "../src/hubExtras.ts";
+import { IMPACTS, impactFor } from "../src/impacts.ts";
 import { HUB_JS } from "../src/hubPage.ts";
 import type { Env } from "../src/types.ts";
 
@@ -282,9 +284,20 @@ describe("docs shelves", () => {
 });
 
 describe("extras and the v3 summary", () => {
-  it("maps what breaks and marks unknowns", () => {
-    assert.match(breaksIfDown("paperclip-hub")!, /Task board/);
-    assert.equal(breaksIfDown("something-new"), null);
+  it("populates v3 breaks_if_down from impactFor and removes the old hubExtras map", async () => {
+    const v3 = await buildHubV3(mkEnv(), NOW);
+    const byMatch = new Map(v3.breaks_if_down.map((b) => [b.match, b.breaks]));
+    assert.equal(byMatch.get("paperclip-hub"), impactFor("paperclip-hub"));
+    assert.equal(byMatch.get("paperclip-hub"), "Agents can't pick up or report tasks");
+    assert.equal(v3.breaks_if_down.length, Object.keys(IMPACTS).length);
+    for (const id of Object.keys(IMPACTS)) {
+      assert.equal(byMatch.get(id), impactFor(id));
+    }
+    assert.equal("BREAKS_IF_DOWN" in hubExtras, false);
+    assert.equal("breaksIfDown" in hubExtras, false);
+  });
+  it("returns Impact not recorded yet for an unknown id", () => {
+    assert.equal(impactFor("something-new"), "Impact not recorded yet");
   });
   it("lists open threads, blocked first, with owner only when known", () => {
     const t = openThreads([
@@ -308,6 +321,8 @@ describe("extras and the v3 summary", () => {
     assert.equal(hubHostRouteAllowed("POST", "/hub-api/v3"), false);
     assert.doesNotThrow(() => new Function(HUB_JS));
     assert.ok(HUB_JS.includes("/hub-api/v3"));
+    assert.equal(HUB_JS.includes("if(!R[i].impact)"), false);
+    assert.equal(HUB_JS.includes("x.breaks_if_down"), false);
     assert.equal(renderHubHtml("n", { via: "token" } as never).status, 200);
   });
 });
