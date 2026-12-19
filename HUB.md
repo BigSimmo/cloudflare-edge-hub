@@ -144,7 +144,7 @@ Setup step: each repo's edge hub webhook must send the `pull_request`, `deployme
 - A monitor target can carry `realAction` (`src/types.ts`): `method` GET/POST, optional JSON `body`, a `jsonPath` into the response and `expect` (`non-empty-array` or `present`). The probe passes only on HTTP 2xx AND the expected shape, so a service that answers 200 but cannot do work (empty tool list, JSON-RPC error, non-JSON) is down. Event-stream (MCP streamable HTTP) replies are read too.
 - Failures go through the normal incident engine (`monitor:<name>`): one repair re-probe, then exactly one alert (Paperclip task + one Telegram ping). That task is the reconnect task.
 - Safety: the request must be read-only; auth reuses the target's existing `headers` (Access client and `MAIL_MCP_TOKEN` bindings), nothing new is hard-coded; timeout bounded to 100 ms to 12 s (default 8 s); body capped at 512 KB; the stored reason is a short fixed string and never contains response text.
-- Wired today: none. Deploy-day: add targets in `buildMonitorTargets` that reuse existing auth, e.g. `mail-mcp` / `clinical-rag` / `zotero-mcp` MCP endpoints with body `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` and `jsonPath: "result.tools"`, after confirming the endpoint path and that it needs no new secret. For OpenClaw, use a read-only API call once its endpoint and token binding are chosen (needs josh).
+- Wired today: none. `mail-mcp` stays on `/health/deep` (it also checks Outlook COM `com_ok`, and its result gates the pc-cmd flush). Before wiring any MCP `tools/list` target, confirm live that the endpoint path exists, answers without an `initialize` handshake or session id, and needs no new secret; keep the deep check alongside. `clinical-rag` and `zotero-mcp` stay on plain `/health` because their `/mcp` endpoints need bearer bindings not on `josh-edge-hub` (adding them needs josh). OpenClaw: read-only API call once its endpoint and token binding are chosen (waits for the cutover, existing gateway key).
 - Proof: `node scripts/proof-real-action-checks.mjs`.
 
 ## Backups open tile (B5/B11 F9)
@@ -179,6 +179,17 @@ After `python3 registry/build.py status --as-of <date>` in agent-estate, the PC 
 - **Daily 07:30 AWST (23:30 UTC) digest:** flushed by the existing `*/5 * * * *` cron (no new trigger added to `cloudflare.config.ts`). Sends ONE Telegram digest message plus ONE Paperclip task through the existing alert bridge (`alert-digest:<YYYY-MM-DD>`), The flush first claims the date atomically (`INSERT OR IGNORE` into `alert_digest_sent`), sends, then deletes only the ids it read; a failed Telegram send releases the claim so the next tick retries. More than 50 distinct lines become a `+N more` line. An empty day sends nothing and writes nothing.
 - **Under ESTOP** (active or fail-closed corrupt): keeps today's behaviour and sends immediately.
 - Proof: `node scripts/proof-alert-budget.mjs`.
+## Signed approval records
+
+The approval tables are created at runtime on first use. Configure
+`APPROVAL_PUBLIC_KEYS` as a JSON object mapping key IDs to base64-encoded raw 32-byte Ed25519 public
+keys. An absent or empty map rejects intake and returns no live records.
+
+- `POST /api/approvals` accepts the original signed JSON with the agent bearer token. A repeat of the same record succeeds. A different record with the same ID returns 409.
+- `GET /api/approvals?target=&step=` requires both exact scope values and the same bearer token. The response contains `records` with the full signed payload for agent verification. Treat it as private and keep it out of logs.
+- `POST /api/approvals/<id>/refusal` accepts `agent` and a reason code from the issuer verifier, or `guard-refused`. The first report per record and agent wins. Retry a 503 to complete alert recording. Existing alert delivery settings apply.
+- Single-use and replay checks belong to the agent verifier; the store is idempotent per id. Approval records and refusals expired for more than 30 days are purged by the scheduled cron.
+
 ## Needs-you action lines (B11 F1, JOSA-1104)
 - Every Needs-you item has a fixed `action` line chosen by kind (task waiting: "Reply in Paperclip on JOSA-n: approve, deny or answer the question"; prompt: "Open Paperclip approvals and tap Approve or Reject (<type>)"; unknown-state warnings: "Nothing to do; the hub will retry"; anything else: "Open the item to see what is needed"). Only the JOSA id and approval type appear; no task titles or user data.
 - The page shows it under each item ("Do this: ...") with the existing `h()`/`t:` text helper, never `innerHTML`. Items, ids and counts (parity) are unchanged.

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it, afterEach } from "node:test";
-import { probeEndpoint } from "../src/monitor.ts";
+import { buildMonitorTargetsAsync, probeEndpoint } from "../src/monitor.ts";
 import { runIncidentCycle, loadIncident, type IncidentDeps } from "../src/incidents.ts";
+import { EdgeHubState } from "../src/state.ts";
 import type { Env, ProbeTarget } from "../src/types.ts";
 
 const realFetch = globalThis.fetch;
@@ -161,5 +163,114 @@ describe("real-action failure flows into the incident engine", () => {
     assert.equal(c.recovered, 1);
     assert.equal(c.alerts, 1);
     assert.equal((await loadIncident(env, key))?.phase, "closed");
+  });
+});
+
+function createCycleFixture() {
+  const db = new DatabaseSync(":memory:");
+  const oauthKv = kv();
+  let state!: EdgeHubState;
+  const issues: Array<{ id: string; status: string }> = [];
+  const paperclipStats = { creates: 0, patches: [] as Array<{ status?: string; comment?: string }> };
+
+  const env = {
+    HUB_STATE: {
+      idFromName: () => "primary" as unknown as DurableObjectId,
+      get: () => state as unknown as DurableObjectStub,
+    },
+    OAUTH_KV: oauthKv,
+    BACKUPS_KV: kv(),
+    EDGE_HUB_TOKEN: "test-edge-hub-token",
+    WEBHOOK_SECRET: "test-webhook-secret",
+    TELEGRAM_BOT_TOKEN: "123456:TEST_BOT_TOKEN",
+    TELEGRAM_CHAT_ID: "-1003978991425",
+    PAPERCLIP_API_KEY: "pcp_test_key",
+    PAPERCLIP_COMPANY_ID: "comp-1",
+    PAPERCLIP_PUBLIC_URL: "https://paperclip-mcp.joshsimpson.me",
+    OPENCLAW_PUBLIC_URL: "https://joshsimpson.me",
+    MAIL_MCP_URL: "https://mail-mcp.joshsimpson.me",
+    CLINICAL_RAG_URL: "https://clinical-rag.joshsimpson.me",
+    ZOTERO_MCP_URL: "https://zotero-mcp.joshsimpson.me",
+    CF_ACCESS_CLIENT_ID: "access-client-id",
+    CF_ACCESS_CLIENT_SECRET: "access-client-secret",
+    MAIL_MCP_TOKEN: "mail-mcp-bearer-token",
+    ALERTS_TO_PAPERCLIP: "true",
+    ACCESS_TEAM_DOMAIN: "young-star-3948.cloudflareaccess.com",
+    AI_GATEWAY_ID: "josh-ai-gateway",
+    CF_ACCOUNT_ID: "3595a7fd319d3f70688957006273406a",
+    PAPERCLIP_SERVICE: {
+      async fetch(url: string, init: RequestInit = {}) {
+        const path = new URL(url).pathname;
+        const method = init.method || "GET";
+        if (path === "/api/health") return Response.json({ status: "ok" });
+        if (method === "GET" && path.endsWith("/agents")) return Response.json([]);
+        if (method === "POST" && path.endsWith("/issues")) {
+          paperclipStats.creates++;
+          const id = `iss-${issues.length + 1}`;
+          issues.push({ id, status: "todo" });
+          return Response.json({ id, identifier: `JOSA-${id}` }, { status: 201 });
+        }
+        if (method === "GET" && path.endsWith("/issues")) return Response.json(issues.map((i) => ({ ...i, description: "" })));
+        const one = /\/api\/issues\/([^/]+)$/.exec(path);
+        if (one && method === "GET") return Response.json(issues.find((i) => i.id === one[1]) ?? {});
+        if (one && method === "PATCH") {
+          const body = JSON.parse(String(init.body));
+          paperclipStats.patches.push(body);
+          const item = issues.find((x) => x.id === one[1]);
+          if (item) item.status = body.status;
+          return Response.json({ ok: true });
+        }
+        return Response.json({ ok: true });
+      },
+    } as unknown as Fetcher,
+  } as unknown as Env;
+
+  const ctx = {
+    blockConcurrencyWhile(fn: () => Promise<void>) { return fn(); },
+    storage: {
+      sql: {
+        exec(query: string, ...args: (string | number | null)[]) {
+          if (!args.length && /CREATE TABLE/.test(query)) {
+            db.exec(query);
+            return;
+          }
+          const rows = db.prepare(query).all(...args);
+          return { toArray: () => rows, one: () => rows[0] };
+        },
+      },
+      transactionSync(fn: () => unknown) {
+        db.exec("BEGIN");
+        try {
+          const val = fn();
+          db.exec("COMMIT");
+          return val;
+        } catch (err) {
+          db.exec("ROLLBACK");
+          throw err;
+        }
+      },
+    },
+  } as unknown as DurableObjectState;
+
+  state = new EdgeHubState(ctx, env);
+  return { env, state, paperclipStats };
+}
+
+describe("real-action monitor targets: none wired yet", () => {
+  it("keeps mail-mcp on /health/deep (Outlook COM check) and clinical-rag/zotero-mcp on plain /health until the MCP path is confirmed live", async () => {
+    const { env } = createCycleFixture();
+    const targets = await buildMonitorTargetsAsync(env);
+    const mail = targets.find((t) => t.name === "mail-mcp");
+    const rag = targets.find((t) => t.name === "clinical-rag");
+    const zotero = targets.find((t) => t.name === "zotero-mcp");
+
+    assert.equal(mail?.url, "https://mail-mcp.joshsimpson.me/health/deep");
+    assert.equal(mail?.expectDeepHealth, true);
+    assert.equal(mail?.realAction, undefined);
+    assert.equal(rag?.url, "https://clinical-rag.joshsimpson.me/health");
+    assert.equal(rag?.realAction, undefined);
+    assert.equal(zotero?.url, "https://zotero-mcp.joshsimpson.me/health");
+    assert.equal(zotero?.realAction, undefined);
+    assert.equal(targets.filter((t) => t.realAction).length, 0);
   });
 });

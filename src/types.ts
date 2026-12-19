@@ -386,6 +386,7 @@ export interface Env {
   PAPERCLIP_SERVICE?: Fetcher;
   TAIL_MONITOR?: Fetcher;
   EDGE_HUB_TOKEN: string;
+  APPROVAL_PUBLIC_KEYS?: string;
   /** Optional second accepted bearer during a token rotation grace window. Unset = current behaviour. */
   EDGE_HUB_TOKEN_NEXT?: string;
   WEBHOOK_SECRET: string;

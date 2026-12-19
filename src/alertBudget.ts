@@ -20,7 +20,7 @@ import { ensureOpsSchema } from "./opsDb";
  * - INSTANT (sent immediately, exactly as today):
  *   outage, estop, guard_trip, phi_stop, secret_leak, failed_backup, failed_restore,
  *   plus any unclear/unrecognised type (fail-safe to INSTANT).
- * - ROUTINE (stored in KV as short fixed text with no payloads):
+ * - ROUTINE (stored in D1 alert_digest_queue as short fixed text with no payloads):
  *   guideline_update, health_audit, url_research, email_notice, routine_notice.
  *   Flushed once per day at 07:30 AWST (23:30 UTC) via the existing 5-minute cron:
  *   one Telegram message + one Paperclip task through the existing alert bridge, then cleared.
@@ -183,7 +183,7 @@ const FALLBACK_ROUTINE_TEXT: Record<RoutineAlertType, string> = {
   routine_notice: "Routine hub notice",
 };
 
-/** Build a short, single-line fixed text safe for KV storage with zero secrets, PHI, or raw payloads. */
+/** Build a short, single-line fixed text safe for D1 digest storage with zero secrets, PHI, or raw payloads. */
 export function formatRoutineDigestText(category: RoutineAlertType, text: string): string {
   const singleLine = text.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
   if (!singleLine) return FALLBACK_ROUTINE_TEXT[category];
