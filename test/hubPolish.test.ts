@@ -148,13 +148,34 @@ describe("JOSA-978 dashboard rendering", () => {
   class Clock extends Date { static now() { return now + 60 * 60_000; } }
   let elapsed = 0;
   const ui = new Function("document", "Date", "performance", "drawer", "return " + HUB_JS.split("/* ===== events ===== */")[0].replace("dlg=ov.querySelector('.dlg')", "dlg=drawer") +
-    "return {load:data=>{D=build(data)},agents,conns,tasks,estateInventory,hm,perthStamp,sg,openD,refreshHeartbeatView};})();")(document, Clock, { now: () => elapsed }, drawer);
+    "return {load:data=>{D=build(data)},agents,conns,tasks,rules,estateInventory,hm,perthStamp,sg,openD,refreshHeartbeatView};})();")(document, Clock, { now: () => elapsed }, drawer);
   const elements = (node: Element | string): Element[] =>
     typeof node === "string" ? [] : [node, ...node.children.flatMap(elements)];
   const contents = (node: Element | string): string =>
     typeof node === "string" ? node : node.textContent + node.children.map(contents).join("");
   const badge = (item: Element) => elements(item).find(e => e.className.startsWith("sg "))!;
   const text = (item: Element) => item.children.filter(c => typeof c === "string").join("");
+
+  it("parses the rules page and renders an absent check-in as grey Unknown", () => {
+    assert.doesNotThrow(() => new Function(HUB_JS));
+    const asOf = new Date(now).toISOString();
+    ui.load({ generated_at: asOf, tiles: { rules: {
+      as_of: asOf,
+      families: [{ family: "core/", files: [{ path: "core/main.md", hash: "aaaaaaa" }] }],
+      family_agents: [
+        { agent: "codex", as_of: asOf, states: ["differ"] },
+        { agent: "codex-cloud", as_of: null, states: ["unknown"] },
+      ],
+    } } });
+    const [source, matrix] = ui.rules();
+    assert.match(contents(source), /core\/main\.md aaaaaaa/);
+    assert.match(contents(source), /As of .* AWST/);
+    const cells = elements(matrix).filter(e => e.attrs["data-l"] === "core/");
+    assert.deepEqual(cells.map(cell => [contents(cell), badge(cell).className]), [
+      ["Differs", "sg warn"], ["Unknown", "sg off"],
+    ]);
+    assert.match(contents(matrix), /Codex CloudNo check-inUnknown/);
+  });
 
   it("renders stale, missing and newly expired heartbeats in red, while respecting a longer window", () => {
     const lastSeen = new Date(now - 30 * 60_000).toISOString();

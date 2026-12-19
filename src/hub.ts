@@ -272,7 +272,7 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
   }
 }
 
-/** Read-only summary for the hub page. Counts and states only. */
+/** Read-only summary for the hub page. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
   const [checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, registryStatus] = await Promise.all([
@@ -415,29 +415,59 @@ export function compareRules(rows: CheckinView[], nowIso: string) {
     if (!j) return null;
     try {
       const v = JSON.parse(j);
-      return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, string>) : null;
+      if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+      if (!Object.entries(v).every(([path, hash]) => RULE_KEY_RE.test(path) && typeof hash === "string" && RULE_HASH_RE.test(hash))) return null;
+      return v as Record<string, string>;
     } catch {
       return null;
     }
   };
   const source = rows.find((r) => r.agent === RULES_SOURCE_ID && r.kind === "source") ?? null;
   const canonical = source ? parse(source.rules_json) : null;
-  const items = rows
-    .filter((r) => r.kind !== "source" && r.kind !== "connection" && r.kind !== "service")
-    .map((r) => {
-      const mine = parse(r.rules_json);
-      if (!mine) return { agent: r.agent, state: "unreported" as const, drift: [] as string[], missing: [] as string[], rules_version: r.rules_version };
-      if (!canonical) return { agent: r.agent, state: "no_source" as const, drift: [], missing: [], rules_version: r.rules_version };
-      const drift = Object.keys(mine).filter((k) => k in canonical && !sameFingerprint(canonical[k], mine[k]));
-      const missing = Object.keys(canonical).filter((k) => !(k in mine));
-      return { agent: r.agent, state: drift.length ? ("drift" as const) : ("aligned" as const), drift, missing, rules_version: r.rules_version };
+  const reports = rows.filter((r) => r.kind !== "source" && r.kind !== "connection" && r.kind !== "service");
+  const items = reports.map((r) => {
+    const mine = parse(r.rules_json);
+    if (!mine) return { agent: r.agent, state: "unreported" as const, drift: [] as string[], missing: [] as string[], rules_version: r.rules_version };
+    if (!canonical) return { agent: r.agent, state: "no_source" as const, drift: [], missing: [], rules_version: r.rules_version };
+    const drift = Object.keys(mine).filter((k) => Object.hasOwn(canonical, k) && !sameFingerprint(canonical[k], mine[k]));
+    const missing = Object.keys(canonical).filter((k) => !Object.hasOwn(mine, k));
+    return { agent: r.agent, state: drift.length ? ("drift" as const) : ("aligned" as const), drift, missing, rules_version: r.rules_version };
+  });
+  const byFamily = new Map<string, { path: string; hash: string }[]>();
+  for (const [path, hash] of Object.entries(canonical ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+    const slash = path.indexOf("/");
+    const family = slash > 0 ? path.slice(0, slash + 1) : "";
+    const file = { path, hash: hash.slice(0, 12) };
+    const files = byFamily.get(family);
+    if (files) files.push(file);
+    else byFamily.set(family, [file]);
+  }
+  const families = [...byFamily].sort(([a], [b]) => a.localeCompare(b))
+    .map(([family, files]) => ({ family: family || "Root files", files }));
+  const byAgent = new Map(items.map((item, i) => [item.agent, { item, as_of: reports[i].last_seen_at }]));
+  const agentIds = new Set([...registry.agents.map((a) => a.id), ...byAgent.keys()]);
+  const family_agents = [...agentIds].sort().map((agent) => {
+    const report = byAgent.get(agent);
+    const drift = new Set(report?.item.drift);
+    const missing = new Set(report?.item.missing);
+    const states = families.map(({ files }) => {
+      if (!report || report.item.state === "unreported" || report.item.state === "no_source") return "unknown";
+      const differs = files.some(({ path }) => drift.has(path));
+      const absent = files.some(({ path }) => missing.has(path));
+      if (differs && absent) return "differ_and_missing";
+      if (differs) return "differ";
+      return absent ? "missing" : "match";
     });
+    return { agent, as_of: report?.as_of ?? null, states };
+  });
   return {
     ok: canonical !== null && items.length > 0 && items.every((i) => i.state === "aligned"),
     as_of: source ? source.last_seen_at : nowIso,
     source_version: source?.rules_version ?? null,
     source_files: canonical ? Object.keys(canonical).length : 0,
     items,
+    families,
+    family_agents,
     ...(canonical ? {} : { error: "no canonical ai-rules check-in yet" }),
   };
 }

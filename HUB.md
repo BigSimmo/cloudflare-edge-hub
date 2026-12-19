@@ -4,7 +4,7 @@ Agreed by josh on 19 Dec 2026 ("Yes to all recommendations" on the central hub d
 
 ## Pages
 - `https://hub.joshsimpson.me/` (and `/hub` on `edge.joshsimpson.me`): the hub page. its own owner-only Cloudflare Access app: with `HUB_ACCESS_AUD` set, only an Access JWT for that app carrying josh's email is accepted (no service tokens, no bearer token on the hub host). Fails closed (401) otherwise. The edge Access app (`ACCESS_AUD`) is separate and unchanged.
-- `GET /hub-api/summary`: the JSON behind the page (refetched every 60 s). Counts and states only today: no mail text, patient details or secrets.
+- `GET /hub-api/summary`: the JSON behind the page (refetched every 60 s). Includes status data and rule fingerprints, with no mail text, patient details or secrets.
 - PWA assets: `/manifest.webmanifest`, `/icon.svg`, `/apple-touch-icon.png` (public, no data; iOS fetches them without cookies) and `/sw.js` (same auth as `/hub`). Served on both hosts. The page code lives in `src/hubPage.ts`, PWA assets in `src/hubPwa.ts`.
 - Views not wired yet (calendar, mail, Todoist, subscriptions, keys, Drive, Notion, library, agent talk) show "Not connected yet" with what they will show.
 - On `hub.joshsimpson.me` nothing else on this Worker is reachable (`/`, `/hub`, `/hub-api/summary`, `/health`, `/manifest.webmanifest`, `/sw.js`, `/icon.svg`, `/apple-touch-icon.png` only; all other paths 404).
@@ -48,6 +48,12 @@ Record the new revision here and include the generated change in the same PR.
 - Rules alignment compares each agent's `rules` hashes with the check-in `agent:"ai-rules", kind:"source"` (posted from ai-rules main). Short git blob/sha256 prefixes, 7-64 hex.
 - The note is refused (422) if it looks like a patient number next to a name; secrets are redacted.
 - Check-ins are not blocked by ESTOP (they observe, they do not act).
+
+## Rules by file family (B11 F15, JOSA-1072)
+
+The read-only **Rules** tab compares agent check-ins against the `ai-rules` source check-in. Families use the first directory in each source path, with top-level paths under **Root files**. A family shows Match, Differs, Missing, or both Differs and Missing. Agents in the registry without a check-in and agents without fingerprints show grey Unknown. The source and each agent show when they last checked in, in Perth time.
+
+The existing authenticated summary supplies `tiles.rules.families` (source paths and hashes shortened to at most 12 characters) and `tiles.rules.family_agents` (per-agent check-in time and states in family order). Proof command `node scripts/proof-rules-page.mjs`.
 
 ## Deploy (live change: backup, undo, verify)
 1. Note the current version: `npx wrangler deployments list --name josh-edge-hub` (undo = `npx wrangler rollback <that version id>`).

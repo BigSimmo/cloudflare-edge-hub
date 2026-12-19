@@ -169,6 +169,9 @@ button.stat:hover{background:var(--s3)}
 .mx .cell{display:flex;align-items:center;min-height:44px;padding:0 8px;width:100%;border-radius:6px}
 .mx .cell:hover{background:var(--s1)}
 .mx td.ag .cell{font-weight:500}
+.rules-matrix{overflow-x:auto}
+.rules-matrix .cell{gap:8px}
+.rules-matrix time{display:block;font-size:12px;font-weight:400;color:var(--mu)}
 .map{display:flex;flex-direction:column}
 .tier{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
 .tl{text-align:center;font-size:12px;color:var(--mu);margin:2px 0 8px;letter-spacing:.05em;text-transform:uppercase}
@@ -541,16 +544,30 @@ out.push(card(gr,minAge(it),listOf(it.map(id=>{const o=R[id];return h('button',{
 if(out.length===1)out.push(h('p',{c:'empty',t:'No connection check-ins reported yet.'}));
 out.push(...estateInventory(['connections','servers','browser-routes']));
 out.push(ncCard('signins'));return out}
-function rules(){if(!D)return loading();const r=D.tiles.rules,items=r.items||[],ct=items.filter(i=>i.state==='aligned'&&!i.missing.length).length,out=[],files=[];
-items.forEach(i=>i.drift.concat(i.missing).forEach(f=>{if(files.indexOf(f)<0)files.push(f)}));
-out.push(h('div',{c:'g'},card('Canonical ai-rules',R['home-rules'].age,h('div',{},h('div',{c:'stat-row'},h('div',{c:'stat'},h('span',{c:'n',t:r.source_version||'—'}),h('span',{c:'sm',t:'canonical version'})),h('div',{c:'stat'},h('span',{c:'n',t:ct+'/'+items.length}),h('span',{c:'sm',t:'agents aligned'}))),h('div',{c:'mini list'},row('home-rules','ai-rules repository',r.error||(r.source_files+' files tracked'),G('home-rules')))))));
-const li=items.filter(i=>LF(R['rules-'+i.agent].lane));
-out.push(card('Per agent',r.as_of?ageOf(r.as_of,serverTime):9999,listOf(li.map(i=>{const id='rules-'+i.agent;return row(id,R[id].title,i.drift.length?'Differs: '+i.drift.join(', '):i.missing.length?'Missing '+i.missing.length+' file(s)':CAP(i.state),G(id))}),'No agents report rules yet.')));
-if(files.length){const tb=h('table',{c:'mx'}),tr=h('tr',{},h('th',{t:'Agent'}));files.forEach(f=>tr.append(h('th',{t:f})));tb.append(h('thead',{},tr));const tbd=h('tbody');
-li.forEach(i=>{const t=h('tr',{});t.append(h('td',{c:'ag'},h('button',{c:'cell',type:'button','data-d':'rules-'+i.agent,t:humanName(i.agent)})));
-files.forEach(f=>{const s=i.state==='unreported'||i.state==='no_source'?['off','n/a']:i.missing.includes(f)?['bad','Missing']:i.drift.includes(f)?['warn','Differs']:['ok','Aligned'];t.append(h('td',{},h('button',{c:'cell',type:'button','data-d':'rules-'+i.agent,'data-l':f,'aria-label':humanName(i.agent)+', '+f+': '+s[1]},dot(s[0]),s[1])))});tbd.append(t)});
-tb.append(tbd);out.push(card('Alignment matrix (files that differ or are missing)',R['home-rules'].age,[h('div',{style:'overflow-x:auto'},tb)]))}
-return out}
+function rules(){
+  if(!D)return loading();
+  const r=D.tiles.rules,families=r.families||[],age=R['home-rules'].age;
+  const stamp=iso=>iso?h('time',{datetime:iso,t:perthStamp(iso)}):'No check-in';
+  const source=card('Canonical ai-rules',age,[
+    row('home-rules','ai-rules repository',r.error||(r.as_of?'As of '+perthStamp(r.as_of):'No source timestamp'),G('home-rules')),
+    families.length>0&&h('details',{},h('summary',{t:'Source file fingerprints'}),
+      families.map(f=>h('section',{},h('h3',{t:f.family}),h('ul',{},f.files.map(file=>h('li',{},file.path,' ',h('code',{t:file.hash})))))))
+  ]);
+  if(!families.length)return [source];
+  const states={match:['ok','Match'],differ:['warn','Differs'],missing:['bad','Missing'],differ_and_missing:['bad','Differs and missing'],unknown:['off','Unknown']};
+  const agents=(r.family_agents||[]).filter(a=>LF((R['rules-'+a.agent]||R['regagent-'+a.agent]||{}).lane||'System'));
+  const rows=agents.map(a=>{
+    const id='rules-'+a.agent,name=humanName(a.agent);
+    const agent=R[id]?h('button',{c:'cell',type:'button','data-d':id,t:name}):h('span',{c:'cell',t:name});
+    return h('tr',{},h('td',{c:'ag',role:'rowheader'},agent,stamp(a.as_of)),families.map((f,i)=>{
+      const [color,label]=states[a.states[i]]||states.unknown;
+      return h('td',{'aria-label':f.family+' '+label},h('span',{c:'cell','data-l':f.family},dot(color),label));
+    }));
+  });
+  const header=h('tr',{},h('th',{scope:'col',t:'Agent · As of'}),families.map(f=>h('th',{scope:'col',t:f.family})));
+  const matrix=h('div',{c:'rules-matrix'},h('table',{c:'mx','aria-label':'Rule families by agent'},h('thead',{},header),h('tbody',{},rows)));
+  return [source,card('Rule families by agent',age,rows.length?matrix:h('p',{c:'empty',t:'No agents in this lane.'}))];
+}
 function money(){if(!D)return loading();return[h('div',{c:'g'},ncCard('subs'),expiryCard())]}
 function backups(){if(!D)return loading();const E=R.estop,priv=['priv-phi','priv-secrets','priv-live','priv-wa'];
 return[h('div',{c:'g'},card('ESTOP',E.age,h('button',{c:'row','data-d':'estop',type:'button',style:'display:block;border:0'},h('div',{style:'display:flex;gap:12px;align-items:center'},ico('power'),h('div',{},h('b',{t:E.facts[0][1],style:'font-size:17px'}),h('div',{c:'sm',t:E.facts[1][1]==='none'?'No reason recorded':E.facts[1][1]}))),h('div',{style:'margin-top:8px'},G('estop')))),
