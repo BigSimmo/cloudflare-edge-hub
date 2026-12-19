@@ -5,7 +5,16 @@ import { runMonitorCycle } from "../src/monitor.ts";
 import { EdgeHubState } from "../src/state.ts";
 import { setGlobalEstop } from "../src/estop.ts";
 import { buildHubSummary } from "../src/hub.ts";
-import { stepIncident, runIncidentCycle, loadIncident, type IncidentDeps, type IncidentState } from "../src/incidents.ts";
+import {
+  stepIncident,
+  runIncidentCycle,
+  loadIncident,
+  createDefaultDeps,
+  INCIDENT_WINDOW_MS,
+  type IncidentDeps,
+  type IncidentState,
+} from "../src/incidents.ts";
+import { bridgeInboxAlerts } from "../src/alertBridge.ts";
 import type { Env } from "../src/types.ts";
 
 function createMemoryKV(): KVNamespace {
@@ -384,5 +393,266 @@ describe("repair then alert in the cron cycle", () => {
     assert.equal(open[0].key, "monitor:paperclip-hub");
     assert.equal(open[0].state, "alerted");
     assert.match(open[0].repair_result, /re-probe failed/);
+  });
+});
+
+describe("flapping auto-resolve and reliable resolve retry", () => {
+  function flapFixture() {
+    const f = createRealStateFixture();
+    const h = { healthy: true, probes: 0, creates: 0, patches: [] as Array<{ status?: string; comment?: string }> };
+    (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+    (f.env as any).PAPERCLIP_SERVICE = paperclip(h);
+    (f.env as any).TELEGRAM_BOT_TOKEN = "test-token";
+    (f.env as any).TELEGRAM_CHAT_ID = "1";
+    const pings: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("api.telegram.org")) {
+        pings.push(String(JSON.parse(String(init?.body ?? "{}")).text ?? ""));
+        return Response.json({ ok: true, result: { message_id: 1 } });
+      }
+      return Response.json({ ok: true });
+    }) as typeof fetch;
+    let kvWrites = 0;
+    const rawKv = f.env.OAUTH_KV;
+    (f.env as any).OAUTH_KV = {
+      ...rawKv,
+      get: rawKv.get.bind(rawKv),
+      list: rawKv.list.bind(rawKv),
+      put: async (...a: Parameters<KVNamespace["put"]>) => { kvWrites++; return rawKv.put(...a); },
+      delete: async (...a: Parameters<KVNamespace["delete"]>) => { kvWrites++; return rawKv.delete(...a); },
+    };
+    const deps = createDefaultDeps(f.env, []);
+    const step = (key: string, ok: boolean, nowMs: number) =>
+      runIncidentCycle(f.env, [{ key, ok }], deps, { nowMs });
+    const drain = () => bridgeInboxAlerts(f.env, { maxItems: 50 });
+    const flapEvents = (key: string) =>
+      f.db.prepare("SELECT event_id, source_key, op, title, detail FROM alert_events WHERE source_key = ? ORDER BY seq ASC")
+        .all(`incident-flap:${key}`.toLowerCase()) as Array<{ event_id: string; source_key: string; op: string; title: string; detail: string }>;
+    const allEvents = (sourceKey: string) =>
+      f.db.prepare("SELECT event_id, source_key, op, title, detail FROM alert_events WHERE source_key = ? ORDER BY seq ASC")
+        .all(sourceKey.toLowerCase()) as Array<{ event_id: string; source_key: string; op: string; title: string; detail: string }>;
+    return { f, h, pings, step, drain, flapEvents, allEvents, getKvWrites: () => kvWrites, resetKvWrites: () => { kvWrites = 0; } };
+  }
+
+  async function triggerFlap(step: (key: string, ok: boolean, nowMs: number) => Promise<unknown>, key: string, startMs: number, recoverFlap: boolean) {
+    let t = startMs;
+    // 3 normal alerts (each: fail -> repair, fail -> alert, ok -> recovered)
+    for (let i = 0; i < 3; i++) {
+      await step(key, false, (t += 1000));
+      await step(key, false, (t += 1000));
+      await step(key, true, (t += 1000));
+    }
+    // 4th incident hits the 24h cap and raises one flapping alert
+    await step(key, false, (t += 1000));
+    await step(key, false, (t += 1000));
+    if (recoverFlap) await step(key, true, (t += 1000));
+    return t;
+  }
+
+  it("(a) flap -> 24 h stable -> exactly one resolve for incident-flap:<key> and no new task", async () => {
+    const { h, pings, step, drain, flapEvents, getKvWrites, resetKvWrites } = flapFixture();
+    const key = "checkin:flap-a";
+    let t = await triggerFlap(step, key, 1_000_000, true);
+    await drain();
+
+    assert.equal(flapEvents(key).length, 1);
+    assert.equal(flapEvents(key)[0].op, "open");
+    const createsBeforeResolve = h.creates; // 3 normal + 1 flapping = 4
+    const patchesBeforeResolve = h.patches.length; // 3 normal resolves = 3
+    assert.equal(createsBeforeResolve, 4);
+    assert.equal(patchesBeforeResolve, 3);
+
+    // Still inside 24 h window: no resolve and no unnecessary KV writes while unchanged
+    await step(key, true, t + 12 * 3600 * 1000);
+    resetKvWrites();
+    await step(key, true, t + 18 * 3600 * 1000);
+    await step(key, true, t + 23 * 3600 * 1000);
+    assert.equal(getKvWrites(), 0);
+    await step(key, true, t + INCIDENT_WINDOW_MS - 1000);
+    assert.equal(flapEvents(key).length, 1);
+    assert.equal(pings.filter((p) => p.includes("stable again")).length, 0);
+
+    // 24 h stable -> exactly one resolve event, one OK stable again ping, closes task without opening a new one
+    t += INCIDENT_WINDOW_MS;
+    await step(key, true, t);
+    await drain();
+
+    const evs = flapEvents(key);
+    assert.equal(evs.length, 2);
+    assert.equal(evs[1].op, "resolve");
+    assert.match(evs[1].event_id, /^incident-flap:checkin:flap-a:\d+:resolved$/);
+    assert.equal(h.creates, createsBeforeResolve); // no new task
+    assert.equal(h.patches.length, patchesBeforeResolve + 1);
+    assert.equal(h.patches[h.patches.length - 1].status, "done");
+    assert.equal(pings.filter((p) => p.startsWith(`OK: ${key} stable again`)).length, 1);
+
+    // Subsequent healthy cycles: no duplicate resolve, no second ping, zero KV writes
+    resetKvWrites();
+    await step(key, true, t + 300_000);
+    await step(key, true, t + 600_000);
+    await drain();
+    assert.equal(flapEvents(key).length, 2);
+    assert.equal(h.creates, createsBeforeResolve);
+    assert.equal(h.patches.length, patchesBeforeResolve + 1);
+    assert.equal(pings.filter((p) => p.startsWith(`OK: ${key} stable again`)).length, 1);
+    assert.equal(getKvWrites(), 0);
+  });
+
+  it("(b) still failing at 24 h -> no resolve", async () => {
+    const { h, pings, step, drain, flapEvents } = flapFixture();
+    const key = "checkin:flap-b";
+    let t = await triggerFlap(step, key, 2_000_000, false);
+    await drain();
+
+    assert.equal(flapEvents(key).length, 1);
+    assert.equal(flapEvents(key)[0].op, "open");
+    const patchesBefore = h.patches.length;
+
+    // Still failing at 12 h, 24 h, and 25 h -> never resolves
+    await step(key, false, t + 12 * 3600 * 1000);
+    await step(key, false, t + INCIDENT_WINDOW_MS);
+    await step(key, false, t + INCIDENT_WINDOW_MS + 3600 * 1000);
+    await drain();
+
+    assert.equal(flapEvents(key).length, 1);
+    assert.equal(h.patches.length, patchesBefore);
+    assert.equal(pings.filter((p) => p.includes("stable again")).length, 0);
+
+    // Recovers at 26 h: still not resolved immediately; resolves only after 24 h stable from recovery
+    t += INCIDENT_WINDOW_MS + 2 * 3600 * 1000;
+    await step(key, true, t);
+    await drain();
+    assert.equal(flapEvents(key).length, 1);
+
+    await step(key, true, t + INCIDENT_WINDOW_MS);
+    await drain();
+    assert.equal(flapEvents(key).length, 2);
+    assert.equal(flapEvents(key)[1].op, "resolve");
+    assert.equal(pings.filter((p) => p.startsWith(`OK: ${key} stable again`)).length, 1);
+  });
+
+  it("(c) a fresh flap after resolve opens a new flapping task", async () => {
+    const { h, pings, step, drain, flapEvents } = flapFixture();
+    const key = "checkin:flap-c";
+    let t = await triggerFlap(step, key, 3_000_000, true);
+    await drain();
+
+    // Resolve first flap after 24 h stable
+    t += INCIDENT_WINDOW_MS;
+    await step(key, true, t);
+    await drain();
+    assert.equal(flapEvents(key).length, 2);
+    assert.equal(flapEvents(key)[1].op, "resolve");
+    const createsAfterFirstFlap = h.creates; // 4
+
+    // Fresh flap after resolve -> 3 normal alerts + 1 new flapping task
+    t = await triggerFlap(step, key, t + 60_000, false);
+    await drain();
+
+    const evs = flapEvents(key);
+    assert.equal(evs.length, 3);
+    assert.equal(evs[2].op, "open");
+    assert.notEqual(evs[2].event_id, evs[0].event_id);
+    assert.equal(h.creates, createsAfterFirstFlap + 4); // 3 normal + 1 new flapping task
+    assert.equal(pings.filter((p) => p.startsWith(`RED: Connection flapping: ${key}`)).length, 2);
+  });
+
+  it("resolve throws once -> next cycle resolves exactly once, one OK ping", async () => {
+    const { f, h, pings, step, drain, allEvents, getKvWrites, resetKvWrites } = flapFixture();
+    const key = "checkin:retry-resolve";
+    let t = 4_000_000;
+
+    // Open one normal alert
+    await step(key, false, (t += 1000));
+    await step(key, false, (t += 1000));
+    await drain();
+    assert.equal(h.creates, 1);
+    assert.equal(pings.filter((p) => p.startsWith("RED:")).length, 1);
+
+    // Inject a one-time throw on recordAlertEvent for the resolve call
+    const realRecord = f.state.recordAlertEvent.bind(f.state);
+    let threwOnce = false;
+    (f.state as any).recordAlertEvent = async (ev: any, opts?: any) => {
+      if (ev.op === "resolve" && !threwOnce) {
+        threwOnce = true;
+        throw new Error("transient DO failure");
+      }
+      return realRecord(ev, opts);
+    };
+
+    // Cycle 1: incident closes, resolve throws -> resolve_pending stays true, no resolve event, no OK ping
+    const r1 = await step(key, true, (t += 1000));
+    await drain();
+    assert.equal(threwOnce, true);
+    assert.equal(r1.errors, 1);
+    assert.equal((await loadIncident(f.env, key))?.phase, "closed");
+    assert.equal((await loadIncident(f.env, key))?.resolve_pending, true);
+    assert.equal(allEvents(`incident:${key}`).filter((e) => e.op === "resolve").length, 0);
+    assert.equal(h.patches.length, 0);
+    assert.equal(pings.filter((p) => p.startsWith("OK:")).length, 0);
+
+    // Cycle 2: retries resolve -> resolves exactly once, one OK ping, clears resolve_pending
+    const r2 = await step(key, true, (t += 300_000));
+    await drain();
+    assert.equal(r2.errors, 0);
+    assert.equal((await loadIncident(f.env, key))?.resolve_pending, false);
+    assert.equal(allEvents(`incident:${key}`).filter((e) => e.op === "resolve").length, 1);
+    assert.equal(h.patches.length, 1);
+    assert.equal(h.patches[0].status, "done");
+    assert.equal(pings.filter((p) => p.startsWith("OK:")).length, 1);
+
+    // Cycle 3: already resolved -> no second resolve, no second OK ping, zero KV writes
+    resetKvWrites();
+    await step(key, true, (t += 300_000));
+    await drain();
+    assert.equal(allEvents(`incident:${key}`).filter((e) => e.op === "resolve").length, 1);
+    assert.equal(h.patches.length, 1);
+    assert.equal(pings.filter((p) => p.startsWith("OK:")).length, 1);
+    assert.equal(getKvWrites(), 0);
+  });
+
+  it("flap resolve throws once -> next cycle resolves incident-flap:<key> exactly once, one stable-again ping", async () => {
+    const { f, h, pings, step, drain, flapEvents, getKvWrites, resetKvWrites } = flapFixture();
+    const key = "checkin:flap-retry";
+    let t = await triggerFlap(step, key, 5_000_000, true);
+    await drain();
+    const patchesBefore = h.patches.length;
+
+    const realRecord = f.state.recordAlertEvent.bind(f.state);
+    let threwOnce = false;
+    (f.state as any).recordAlertEvent = async (ev: any, opts?: any) => {
+      if (ev.sourceKey === `incident-flap:${key}` && ev.op === "resolve" && !threwOnce) {
+        threwOnce = true;
+        throw new Error("transient DO failure on flap resolve");
+      }
+      return realRecord(ev, opts);
+    };
+
+    // 24 h stable, first attempt throws -> pending persisted, no resolve event, no stable-again ping
+    t += INCIDENT_WINDOW_MS;
+    const r1 = await step(key, true, t);
+    await drain();
+    assert.equal(threwOnce, true);
+    assert.equal(r1.errors, 1);
+    assert.ok((await loadIncident(f.env, key))?.flap_resolve_pending_at);
+    assert.equal(flapEvents(key).length, 1);
+    assert.equal(pings.filter((p) => p.startsWith(`OK: ${key} stable again`)).length, 0);
+
+    // Next cycle retries -> resolves once, one stable-again ping, KV cleaned up
+    const r2 = await step(key, true, (t += 300_000));
+    await drain();
+    assert.equal(r2.errors, 0);
+    assert.equal(await loadIncident(f.env, key), null);
+    assert.equal(flapEvents(key).length, 2);
+    assert.equal(flapEvents(key)[1].op, "resolve");
+    assert.equal(h.patches.length, patchesBefore + 1);
+    assert.equal(pings.filter((p) => p.startsWith(`OK: ${key} stable again`)).length, 1);
+
+    // Subsequent cycle: zero KV writes, no duplicate resolve
+    resetKvWrites();
+    await step(key, true, (t += 300_000));
+    assert.equal(getKvWrites(), 0);
+    assert.equal(flapEvents(key).length, 2);
   });
 });

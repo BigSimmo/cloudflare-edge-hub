@@ -16,12 +16,14 @@ import { readEstopState } from "./estop";
  *  3. ok after an alert -> close and return "recovered" (one comment/close on the same task, no new task).
  *  4. A failure after close opens a NEW incident (new repair, possibly a new alert).
  *  5. Retry cap (I87): at most 3 incidents per key per 24 h may alert. Beyond that ONE "flapping" alert per 24 h is
- *     raised; further incidents in the window repair but stay silent.
+ *     raised; further incidents in the window repair but stay silent. Once a key with an open flapping alert has had
+ *     no new incident for 24 h (stays ok across the 24 h window), ONE resolve event closes `incident-flap:<key>`.
  *  Repairs are in-worker only and never touch a credential: a monitor target is re-probed once (the result is fed
  *  back as the next observation in the same cycle); a check-in has no in-worker repair, so the repair is a recorded
  *  no-op and the next 5-minute cycle is the self-check.
- *  The alerted marker is persisted BEFORE the alert is sent (a crash cannot double-alert); `alert_pending` stays true
- *  until the send succeeds, and the send uses a stable event id, so a retry after a crash is idempotent.
+ *  The alerted marker is persisted BEFORE the alert is sent (a crash cannot double-alert); `alert_pending`,
+ *  `resolve_pending`, and `flap_resolve_pending_at` stay set until their send succeeds, and every send uses a stable
+ *  event id, so a retry after a crash or transient error is idempotent.
  *  ESTOP on: observe nothing and act on nothing (no repair, no alert, no state change).
  *  State: KV `incident:v1:<key>`, one small JSON record per key.
  */
@@ -41,13 +43,15 @@ export interface IncidentState {
   alerted_at: number | null;
   alert_kind: "alert" | "flapping" | "suppressed" | null;
   alert_pending: boolean;
+  resolve_pending?: boolean;
   closed_at: number | null;
   /** Timestamps of alerts raised in the last 24 h (bounded to the cap). */
   alert_times: number[];
   flap_alerted_at: number | null;
+  flap_resolve_pending_at?: number | null;
 }
 
-export type IncidentAction = "repair" | "alert" | "flapping" | "recovered";
+export type IncidentAction = "repair" | "alert" | "flapping" | "recovered" | "flap_resolved";
 
 export function stepIncident(
   prev: IncidentState | null,
@@ -55,17 +59,28 @@ export function stepIncident(
 ): { next: IncidentState | null; actions: IncidentAction[] } {
   const { key, ok, at } = obs;
   const recent = (prev?.alert_times ?? []).filter((t) => t > at - INCIDENT_WINDOW_MS).slice(-INCIDENT_MAX_ALERTS);
-  const flap = prev?.flap_alerted_at && at - prev.flap_alerted_at < INCIDENT_WINDOW_MS ? prev.flap_alerted_at : null;
+  const flap = prev?.flap_alerted_at ?? null;
+  const flapPending = prev?.flap_resolve_pending_at ?? null;
 
   if (!prev || prev.phase === "closed") {
     if (ok) {
-      const keep = prev && (recent.length > 0 || flap);
+      if (prev && flap !== null) {
+        const stableSince = Math.max(flap, prev.closed_at ?? prev.opened_at);
+        if (at - stableSince >= INCIDENT_WINDOW_MS) {
+          return {
+            next: { ...prev, alert_times: recent, flap_alerted_at: null, flap_resolve_pending_at: flap },
+            actions: ["flap_resolved"],
+          };
+        }
+      }
+      const keep = prev && (recent.length > 0 || flap !== null || Boolean(prev.resolve_pending) || flapPending !== null);
       return { next: keep ? { ...prev!, alert_times: recent, flap_alerted_at: flap } : null, actions: [] };
     }
     return {
       next: {
         key, phase: "repairing", opened_at: at, repair_result: null, repaired_at: null, alerted_at: null,
-        alert_kind: null, alert_pending: false, closed_at: null, alert_times: recent, flap_alerted_at: flap,
+        alert_kind: null, alert_pending: false, resolve_pending: false, closed_at: null, alert_times: recent,
+        flap_alerted_at: flap, ...(flapPending !== null ? { flap_resolve_pending_at: flapPending } : {}),
       },
       actions: ["repair"],
     };
@@ -83,7 +98,10 @@ export function stepIncident(
     }
     if (!flap) {
       return {
-        next: { ...prev, phase: "alerted", alerted_at: at, alert_kind: "flapping", alert_pending: true, alert_times: recent, flap_alerted_at: at },
+        next: {
+          ...prev, phase: "alerted", alerted_at: at, alert_kind: "flapping", alert_pending: true, alert_times: recent,
+          flap_alerted_at: at, ...(flapPending !== null ? { flap_resolve_pending_at: null } : {}),
+        },
         actions: ["flapping"],
       };
     }
@@ -92,9 +110,14 @@ export function stepIncident(
 
   // phase === "alerted"
   if (!ok) return { next: prev, actions: [] };
+  const recovering = prev.alert_kind === "alert";
   return {
-    next: { ...prev, phase: "closed", closed_at: at, alert_pending: false, alert_times: recent, flap_alerted_at: flap },
-    actions: prev.alert_kind === "alert" ? ["recovered"] : [],
+    next: {
+      ...prev, phase: "closed", closed_at: at, alert_pending: false,
+      ...(recovering ? { resolve_pending: true } : {}),
+      alert_times: recent, flap_alerted_at: flap,
+    },
+    actions: recovering ? ["recovered"] : [],
   };
 }
 
@@ -121,10 +144,12 @@ async function saveIncident(env: Env, key: string, st: IncidentState | null): Pr
     await env.OAUTH_KV.delete(INCIDENT_KV_PREFIX + key);
     return;
   }
+  const expireClosed =
+    st.phase === "closed" && !st.resolve_pending && st.flap_alerted_at === null && !st.flap_resolve_pending_at;
   await env.OAUTH_KV.put(
     INCIDENT_KV_PREFIX + key,
     JSON.stringify(st),
-    st.phase === "closed" ? { expirationTtl: CLOSED_TTL_SECONDS } : undefined,
+    expireClosed ? { expirationTtl: CLOSED_TTL_SECONDS } : undefined,
   );
 }
 
@@ -154,6 +179,7 @@ export interface IncidentDeps {
   repair(key: string): Promise<{ result: string; ok?: boolean }>;
   alert(inc: IncidentState, kind: "alert" | "flapping"): Promise<void>;
   recovered(inc: IncidentState): Promise<void>;
+  flapResolved?(inc: IncidentState): Promise<void>;
 }
 
 export interface IncidentCycleResult {
@@ -199,6 +225,24 @@ export async function runIncidentCycle(
           out.errors++;
         }
       }
+      if (cur?.phase === "closed" && cur.resolve_pending) {
+        try {
+          await deps.recovered(cur);
+          out.recovered++;
+          cur = { ...cur, resolve_pending: false };
+        } catch {
+          out.errors++;
+        }
+      }
+      if (cur?.flap_resolve_pending_at) {
+        try {
+          await deps.flapResolved?.(cur);
+          out.recovered++;
+          cur = { ...cur, flap_resolve_pending_at: null };
+        } catch {
+          out.errors++;
+        }
+      }
       let obs = { key: o.key, ok: o.ok, at };
       for (let pass = 0; pass < 2; pass++) {
         const { next, actions } = stepIncident(cur, obs);
@@ -229,10 +273,26 @@ export async function runIncidentCycle(
           }
         }
         if (actions.includes("recovered") && cur) {
-          out.recovered++;
-          await deps.recovered(cur).catch(() => {
-            out.errors++;
-          });
+          try {
+            await deps.recovered(cur);
+            out.recovered++;
+            cur = { ...cur, resolve_pending: false };
+            await persist(cur);
+          } catch {
+            out.errors++; // stays resolve_pending; retried next cycle, idempotent
+          }
+        }
+        if (actions.includes("flap_resolved") && cur) {
+          try {
+            await deps.flapResolved?.(cur);
+            out.recovered++;
+            const keep =
+              cur.phase !== "closed" || cur.alert_times.length > 0 || cur.flap_alerted_at !== null || Boolean(cur.resolve_pending);
+            cur = keep ? { ...cur, flap_resolve_pending_at: null } : null;
+            await persist(cur);
+          } catch {
+            out.errors++; // stays flap_resolve_pending_at; retried next cycle, idempotent
+          }
         }
         if (reprobe === undefined) break;
         at += 1;
@@ -268,6 +328,7 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[]): IncidentDeps
   const byTarget = new Map(probes.map((p) => [p.target, p]));
   const viaPaperclip = isAlertsToPaperclipEnabled(env) && !isHealthOnly(env);
   const sourceKey = (key: string) => (key.startsWith("monitor:") ? key.toLowerCase() : `incident:${key}`.toLowerCase());
+  const flapSourceKey = (key: string) => `incident-flap:${key}`.toLowerCase();
   const eventBase = (inc: IncidentState) => `incident:${inc.key}:${inc.opened_at}`;
   return {
     async repair(key) {
@@ -298,7 +359,7 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[]): IncidentDeps
       }
       const ev: AlertEventInput = {
         eventId: `${eventBase(inc)}:${kind}`,
-        sourceKey: kind === "flapping" ? `incident-flap:${inc.key}`.toLowerCase() : sourceKey(inc.key),
+        sourceKey: kind === "flapping" ? flapSourceKey(inc.key) : sourceKey(inc.key),
         op: "open", kind: "monitor_down", priority: "high",
         title: cleanText(title, 140), detail: cleanText(detail, 400),
       };
@@ -321,6 +382,22 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[]): IncidentDeps
         detail: cleanText(`${inc.key} is reachable again.`, 200),
       });
       try { await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`); } catch { /* best effort */ }
+    },
+    async flapResolved(inc) {
+      const text = `OK: ${cleanText(inc.key, 80)} stable again.`;
+      if (!viaPaperclip) {
+        await sendTelegramAlert(env, text);
+        return;
+      }
+      const flapAt = inc.flap_resolve_pending_at ?? inc.flap_alerted_at ?? inc.opened_at;
+      await getHubState(env).recordAlertEvent({
+        eventId: `incident-flap:${inc.key}:${flapAt}:resolved`,
+        sourceKey: flapSourceKey(inc.key),
+        op: "resolve", kind: "monitor_down", priority: "high",
+        title: cleanText(`Connection stable again: ${inc.key}`, 140),
+        detail: cleanText(`${inc.key} has had no new incidents for 24 hours.`, 200),
+      });
+      try { await sendTelegramAlert(env, text); } catch { /* best effort */ }
     },
   };
 }
