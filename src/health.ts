@@ -3,7 +3,7 @@ import { getHubState } from "./state";
 import { observedMonitorStatus } from "./monitorStatus";
 import { checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { listPaperclipAgents } from "./alertBridge";
-import { isHealthOnly, isAlertsToPaperclipEnabled, type AlertEventInput } from "./alertEvents";
+import { buildStalledInboxAlert, INBOX_STALLED_MINUTES, isHealthOnly, isAlertsToPaperclipEnabled, type AlertEventInput } from "./alertEvents";
 
 /** Read-only health aggregate + Paperclip alert issues for sustained problems (JOSA-653). */
 
@@ -16,7 +16,9 @@ export const HEALTH_HEARTBEAT_HOURS = 6;
 export const HEALTH_RECOVERY_MINUTES = 30;
 /** Interactive seats are driven by a person, so quiet is normal: flagged "idle-interactive", never unhealthy. */
 const INTERACTIVE_AGENTS = new Set(["claude-desktop", "dot"]);
-const PC_FALLBACK_AGENT = "hermes-local";
+const PC_HEARTBEAT_MAX_AGE_MS = 15 * 60_000;
+/** An active agent whose last Paperclip heartbeat is older than this is not healthy (Phase 1a item 8). */
+export const HEALTH_AGENT_HEARTBEAT_MAX_HOURS = 24;
 const ERROR_SINCE_KEY_PREFIX = "health:agent_error_since:";
 const HEALTHY_SINCE_KEY_PREFIX = "health:agent_healthy_since:";
 
@@ -36,6 +38,8 @@ export interface AgentHealth {
   idleInteractive: boolean;
   /** Raw time continuously confirmedHealthy (persisted runs only). */
   healthyForMs: number | null;
+  /** True when an active (not paused or retired) agent has no heartbeat within HEALTH_AGENT_HEARTBEAT_MAX_HOURS. */
+  heartbeatStale: boolean;
   errorForMinutes: number | null;
   /** Raw (unrounded) time in error, used for the strict threshold comparison. */
   errorForMs: number | null;
@@ -47,7 +51,7 @@ export interface HealthReport {
   agents: { ok: boolean; error?: string; items: AgentHealth[]; inError: number; silent: string[]; idleInteractive: string[] };
   pc: { status: "unknown" | "ok" | "stale" | "down"; lastSeenAt: string | null; cpuPercent: number | null; reason?: string; source?: string };
   backup: { ageHours: number | null; newestUploadedAt: string | null; problem: string | null; ok: boolean; stale: boolean };
-  inbox: { queued: number; overLimit: boolean; known: boolean };
+  inbox: { queued: number; overLimit: boolean; known: boolean; stalledWithoutAttempts: number | null };
   monitors: Array<{ target: string; status: string }>;
   problems: string[];
 }
@@ -60,19 +64,8 @@ function toIso(v: unknown): string | null {
 
 const AGENT_STATUSES = new Set(["idle", "running", "active", "paused", "error", "terminated", "pending_approval", "unknown"]);
 const HEALTHY_STATUSES = new Set(["idle", "running", "active", "paused", "terminated", "pending_approval"]);
-
-/**
- * No PC route/monitor row: fall back to the local Hermes agent's Paperclip heartbeat, which runs on the PC. A fresh
- * heartbeat proves the PC is up; an old one is "stale" (not "down": the edge cannot tell a stopped agent from a dead PC).
- */
-function pcFromHeartbeat(items: AgentHealth[], nowMs: number): HealthReport["pc"] {
-  const h = items.find((a) => a.name.toLowerCase() === PC_FALLBACK_AGENT);
-  if (!h || !h.lastHeartbeatAt || h.heartbeatAgeHours === null) {
-    return { status: "unknown", lastSeenAt: null, cpuPercent: null, reason: "no_pc_feed_reachable_from_edge" };
-  }
-  const fresh = nowMs - Date.parse(h.lastHeartbeatAt) <= HEALTH_HEARTBEAT_HOURS * 3_600_000;
-  return { status: fresh ? "ok" : "stale", lastSeenAt: h.lastHeartbeatAt, cpuPercent: null, source: "hermes-local-heartbeat" };
-}
+/** Parked on purpose: not expected to heartbeat, so an old heartbeat is not a fault. */
+const PARKED_STATUSES = new Set(["paused", "terminated"]);
 
 function safeAgentName(raw: unknown, index: number): string {
   const s = typeof raw === "string" ? raw.trim() : "";
@@ -130,13 +123,16 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   const persist = options.persist === true;
   const problems: string[] = [];
 
-  const [agentRes, summaryRes, backup, runtime] = await Promise.all([
+  const [agentRes, summaryRes, backup, runtime, stalledWithoutAttempts] = await Promise.all([
     listPaperclipAgents(env),
     getHubState(env).getSummary().then((v) => ({ ok: true as const, v }), () => ({ ok: false as const })),
     checkPaperclipBackupFreshness(env, { nowMs, notify: false }).catch(() => null),
     env.PAPERCLIP_RUNTIME_PULSE === "enabled" && isHealthOnly(env)
       ? (env.PAPERCLIP_BACKUPS_R2 ? privatePaperclipHealth(env.PAPERCLIP_BACKUPS_R2, nowMs) : "down")
       : null,
+    Promise.resolve().then(() => getHubState(env).countStalledInbox(
+      new Date(nowMs - INBOX_STALLED_MINUTES * 60_000).toISOString(),
+    )).catch(() => null),
   ]);
   // Dependency failures surface as fixed codes only, never as exception text.
   const summary = summaryRes.ok ? summaryRes.v : { monitors: [] as Array<{ target: string; last_ok: number; consecutive_failures: number; last_checked_at: string }>, inboxQueued: 0 };
@@ -160,7 +156,16 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       const quiet = expectedToBeat && (heartbeatAgeMs === null || heartbeatAgeMs > HEALTH_HEARTBEAT_HOURS * 3_600_000);
       const silent = quiet && !interactive;
       const idleInteractive = quiet && interactive;
-      const confirmedHealthy = statusHealthy && !silent;
+      // Interactive seats are driven by a person, so a quiet heartbeat is never a fault for them.
+      const heartbeatStale = !error && !interactive && statusHealthy && !PARKED_STATUSES.has(status)
+        && (heartbeatAgeMs === null || heartbeatAgeMs > HEALTH_AGENT_HEARTBEAT_MAX_HOURS * 3_600_000);
+      // A healthy-looking status with an old or missing heartbeat is not confirmed healthy.
+      const confirmedHealthy = statusHealthy && !silent && !heartbeatStale;
+      if (heartbeatStale) {
+        problems.push(heartbeatAgeMs !== null
+          ? `agent ${name} no heartbeat for ${Math.floor(heartbeatAgeMs / 3_600_000)}h`
+          : `agent ${name} no heartbeat on record`);
+      }
       let errorForMs: number | null = null;
       let healthyForMs: number | null = null;
       try {
@@ -171,7 +176,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       }
       items.push({
         name, status, error, confirmedHealthy, statusHealthy, lastHeartbeatAt, heartbeatAgeHours, silent, idleInteractive,
-        healthyForMs,
+        healthyForMs, heartbeatStale,
         errorForMinutes: errorForMs === null ? null : Math.floor(errorForMs / 60000), errorForMs,
       });
     }
@@ -183,19 +188,21 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   const silentNames = items.filter((a) => a.silent).map((a) => a.name);
   for (const a of items) if (a.silent) problems.push(`agent ${a.name} silent${a.heartbeatAgeHours === null ? " (no heartbeat recorded)" : ` for ${a.heartbeatAgeHours}h`}`);
 
-  // PC: no PC-monitor/watchdog feed is reachable from the edge today, so a monitor row named "pc*" is the only
-  // signal; otherwise report "unknown" rather than guess.
   const pcRow = summary.monitors.find((m) => /^pc[-_]/i.test(m.target));
-  const pcObservation = pcRow && !persist ? observedMonitorStatus(pcRow, nowMs) : null;
-  const pc: HealthReport["pc"] = pcRow
+  const pcObservation = pcRow ? observedMonitorStatus(pcRow, nowMs) : null;
+  const localHeartbeat = items.find((a) => a.name.toLowerCase() === "hermes-local")?.lastHeartbeatAt ?? null;
+  const heartbeatAge = localHeartbeat ? nowMs - Date.parse(localHeartbeat) : NaN;
+  const pc: HealthReport["pc"] = pcRow && (pcObservation === "up" || pcObservation === "down")
     ? {
-        status: pcObservation === "stale" ? "stale"
-          : pcObservation === "unknown" || pcObservation === "degraded" ? "unknown"
-          : pcRow.last_ok ? "ok" : pcRow.consecutive_failures > 0 ? "down" : "unknown",
-        lastSeenAt: pcRow.last_ok && pcObservation !== "unknown" ? toIso(pcRow.last_checked_at) : null,
+        status: pcObservation === "up" ? "ok" : "down",
+        lastSeenAt: pcObservation === "up" ? toIso(pcRow.last_checked_at) : null,
         cpuPercent: null,
       }
-    : pcFromHeartbeat(items, nowMs);
+    : localHeartbeat && heartbeatAge >= -60_000
+      ? { status: heartbeatAge <= PC_HEARTBEAT_MAX_AGE_MS ? "ok" : "stale",
+          lastSeenAt: localHeartbeat, cpuPercent: null, reason: "hermes_local_heartbeat" }
+      : { status: pcObservation === "stale" ? "stale" : "unknown",
+          lastSeenAt: null, cpuPercent: null, reason: "no_pc_feed_reachable_from_edge" };
 
   // Raw age against the strict threshold (the rounded display value must never move the boundary).
   const newestMs = backup?.newestUploadedAt ? Date.parse(backup.newestUploadedAt) : NaN;
@@ -209,6 +216,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   const queued = summary.inboxQueued;
   const overLimit = queued > HEALTH_BACKLOG_MAX;
   if (overLimit) problems.push(`inbox backlog ${queued}`);
+  if (stalledWithoutAttempts) problems.push(`inbox stalled without attempts: ${stalledWithoutAttempts}`);
 
   // Preserve the scheduler's existing transition thresholds. All read-only
   // views use the same historical, stale and current classifications.
@@ -238,7 +246,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       ok: backup !== null && backupAgeMs !== null && !backupStale,
       stale: backupStale,
     },
-    inbox: { queued, overLimit, known: summaryRes.ok },
+    inbox: { queued, overLimit, known: summaryRes.ok, stalledWithoutAttempts },
     monitors,
     problems,
   };
@@ -308,7 +316,6 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs
     detail: `${report.inbox.queued} items are queued in the Edge Hub inbox (threshold ${HEALTH_BACKLOG_MAX}).`,
     recovered: `Inbox backlog is down to ${report.inbox.queued}.`,
   });
-
   if (isHealthOnly(env)) {
     let count: number | undefined;
     try { count = (await env.RECOVERY_QUEUE?.metrics())?.backlogCount; } catch { /* report unavailable below */ }
@@ -334,16 +341,24 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs
     for (const c of checks) c.key = "cloud-health:" + c.key;
   }
   const state = getHubState(env);
+  const events: AlertEventInput[] = [];
+  // In health-only mode the DO records this incident atomically with the drain.
+  if (!isHealthOnly(env) && report.inbox.stalledWithoutAttempts != null) {
+    events.push(buildStalledInboxAlert(report.inbox.stalledWithoutAttempts, nowMs, false));
+  }
   for (const c of checks) {
     const base = { sourceKey: c.key, kind: "health" as const, priority: "high" as const };
     const ev: AlertEventInput = c.bad
       ? { ...base, eventId: `${c.key}:open:${nowMs}`, op: "open", title: c.title, detail: c.detail }
       : { ...base, eventId: `${c.key}:resolve:${nowMs}`, op: "resolve", title: c.title, detail: c.recovered };
+    events.push(ev);
+  }
+  for (const ev of events) {
     try {
       const r = await state.recordAlertEvent(ev, { suppressRepeatOpen: true });
-      if (r.inserted) (c.bad ? out.raised : out.resolved).push(c.key);
+      if (r.inserted) (ev.op === "open" ? out.raised : out.resolved).push(ev.sourceKey);
     } catch {
-      out.errors.push(`${c.key}: record_failed`);
+      out.errors.push(`${ev.sourceKey}: record_failed`);
     }
   }
   return out;
@@ -356,7 +371,7 @@ function esc(s: string): string {
 /** Small server-rendered, script-free read-only page. */
 export function renderHealthHtml(r: HealthReport): Response {
   const row = (k: string, v: string, bad = false) => `<tr class="${bad ? "bad" : ""}"><th>${esc(k)}</th><td>${esc(v)}</td></tr>`;
-  const agents = r.agents.items.map((a) => row(`Agent ${a.name}`, `${a.status}${a.errorForMinutes ? ` (${a.errorForMinutes}m)` : ""}${a.silent ? ` · silent ${a.heartbeatAgeHours ?? "?"}h` : a.idleInteractive ? " · idle-interactive" : ""}`, a.error || a.silent)).join("");
+  const agents = r.agents.items.map((a) => row(`Agent ${a.name}`, `${a.status}${a.errorForMinutes ? ` (${a.errorForMinutes}m)` : ""}${a.silent ? ` · silent ${a.heartbeatAgeHours ?? "?"}h` : a.idleInteractive ? " · idle-interactive" : a.heartbeatStale ? " (no recent heartbeat)" : ""}`, a.error || a.silent || a.heartbeatStale)).join("");
   const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Edge health</title>
 <style>body{font:15px system-ui;margin:1.5rem;max-width:42rem}h1{font-size:1.2rem}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.35rem .5rem;border-bottom:1px solid #8884}.bad td,.bad th{color:#b00020;font-weight:600}</style>
 <h1>${r.ok ? "All clear" : "Needs attention"} <small>${esc(r.generatedAt)}</small></h1>

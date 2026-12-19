@@ -10,6 +10,7 @@ import { matchesClinicalPolicy, redactSecrets } from "./security";
  */
 
 export const ASSIGNEE_AGENT_NAME = "hermes-cloud";
+export const INBOX_STALLED_MINUTES = 30;
 const DEFAULT_GITHUB_OWNERS = ["bigsimmo"];
 const MAIN_BRANCHES = new Set(["main", "master"]);
 const FAILURE_CONCLUSIONS = new Set(["failure", "timed_out", "action_required"]);
@@ -17,7 +18,7 @@ const SECURITY_EVENTS = new Set(["dependabot_alert", "code_scanning_alert", "sec
 const SECURITY_OPEN = new Set(["created", "reopened", "reintroduced", "auto_reopened", "appeared_in_branch", "reopened_by_user", "publicly_leaked", "validated"]);
 const SECURITY_RESOLVE = new Set(["fixed", "resolved", "dismissed", "auto_dismissed", "closed_by_user", "revoked", "resolved_by_push"]);
 
-export type AlertKind = "ci_failure" | "security" | "monitor_down" | "health";
+export type AlertKind = "ci_failure" | "security" | "monitor_down" | "health" | "digest";
 
 export interface AlertEventInput {
   eventId: string;
@@ -29,6 +30,18 @@ export interface AlertEventInput {
   priority: "high" | "medium";
   /** Inbox row this event was imported from (acked once the event is confirmed). */
   inboxItemId?: string | null;
+}
+
+export function buildStalledInboxAlert(count: number, nowMs: number, healthOnly: boolean): AlertEventInput {
+  const sourceKey = healthOnly ? "cloud-health:inbox-stalled" : "inbox-stalled";
+  const op = count > 0 ? "open" : "resolve";
+  return {
+    eventId: `${sourceKey}:${op}:${nowMs}`, sourceKey, op, kind: "health", priority: "high",
+    title: "Edge Hub inbox stalled",
+    detail: count > 0
+      ? `${count} items have been queued for more than ${INBOX_STALLED_MINUTES} minutes with zero delivery attempts. Check the inbox drain and delivery routes.`
+      : "No queued items older than 30 minutes remain without a delivery attempt.",
+  };
 }
 
 export function isAlertsToPaperclipEnabled(env: Env): boolean {

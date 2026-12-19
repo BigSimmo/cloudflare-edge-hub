@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   PAPERCLIP_BACKUP_STATE_KEY,
+  checkHubSnapshotFreshness,
   checkPaperclipBackupFreshness,
 } from "../src/paperclipBackups.ts";
 import type { Env } from "../src/types.ts";
@@ -74,6 +75,45 @@ function env(r2: R2Bucket | undefined, kv: KVNamespace): Env {
     TELEGRAM_CHAT_ID: "123",
   } as unknown as Env;
 }
+
+describe("Edge Hub weekly snapshot alarm", () => {
+  it("alerts once for a missed upload and reports recovery after a fresh upload", async () => {
+    const { kv } = memoryKV();
+    const deps = env(undefined, kv);
+    let createdAt = new Date(NOW - 169 * HOUR).toISOString();
+    deps.HUB_STATE = {
+      idFromName: () => "primary",
+      get: () => ({
+        listBackupSnapshots: async (limit: number) => {
+          assert.equal(limit, 1);
+          return [{ created_at: createdAt }];
+        },
+      }),
+    } as unknown as Env["HUB_STATE"];
+
+    await withTelegram(async (sent) => {
+      await checkHubSnapshotFreshness(deps, NOW);
+      assert.equal(sent.length, 0);
+    });
+
+    createdAt = new Date(NOW - 171 * HOUR).toISOString();
+    await withTelegram(async (sent) => {
+      await checkHubSnapshotFreshness(deps, NOW);
+      assert.equal(sent.length, 1);
+    }, false);
+
+    await withTelegram(async (sent) => {
+      await checkHubSnapshotFreshness(deps, NOW);
+      await checkHubSnapshotFreshness(deps, NOW + HOUR);
+      createdAt = new Date(NOW).toISOString();
+      await checkHubSnapshotFreshness(deps, NOW + HOUR);
+      await checkHubSnapshotFreshness(deps, NOW + 2 * HOUR);
+      assert.equal(sent.length, 2);
+      assert.match(sent[0], /^RED: Edge Hub/);
+      assert.match(sent[1], /^OK: A fresh encrypted Edge Hub/);
+    });
+  });
+});
 
 const healthy = [
   { key: "daily/paperclip-cloud-20261211-182525.tar.gz.age", hoursAgo: 30.5, size: 21_517_129 },

@@ -1,16 +1,22 @@
 import { defineConfig, bindings, exports, triggers } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
+// CLOUD_RULES_CANARY_HOST must be set in the environment at deploy time. If it is
+// missing, /api/checkin?id=ai-rules&view=canary returns 503 (fail-closed).
+const canaryHost = (globalThis as { process?: { env: Record<string, string | undefined> } })
+  .process?.env.CLOUD_RULES_CANARY_HOST;
+
 export default defineConfig({
   accountId: "3595a7fd319d3f70688957006273406a",
   worker: {
     name: "josh-edge-hub",
     compatibilityDate: "2026-11-28",
     entrypoint,
-    domains: ["edge.joshsimpson.me"],
+    domains: ["edge.joshsimpson.me", "hub.joshsimpson.me"],
     workersDev: false,
     observability: { enabled: true, redactQueryString: true, logs: { enabled: true } },
     env: {
+      ...(canaryHost ? { CLOUD_RULES_CANARY_HOST: bindings.text(canaryHost) } : {}),
       HUB_STATE: bindings.durableObject({ worker: "josh-edge-hub", exportName: "EdgeHubState" }),
       EDGE_WORKFLOW: {
         type: "unsafe:workflow",
@@ -40,6 +46,7 @@ export default defineConfig({
       CF_ACCESS_CLIENT_ID: bindings.secret(),
       CF_ACCESS_CLIENT_SECRET: bindings.secret(),
       MAIL_MCP_TOKEN: bindings.secret(),
+      HEALTHCHECKS_HUB_PING_URL: bindings.secret(),
       SS_EDGE_HUB_TOKEN: bindings.secretsStoreSecret({
         storeId: "9b61e2a4c79046099a180290bca6dfcb",
         secretName: "EDGE_HUB_TOKEN",
@@ -77,6 +84,7 @@ export default defineConfig({
       ZOTERO_MCP_URL: bindings.text("https://zotero-mcp.joshsimpson.me"),
       ACCESS_TEAM_DOMAIN: bindings.text("young-star-3948.cloudflareaccess.com"),
       ACCESS_AUD: bindings.text("233da966180a3cab3fd16249cc5e9be9e02a86d842303828979e9def6c9a16e8"),
+      HUB_ACCESS_AUD: bindings.text("ff8f5baac20700c8f2821ab0c31322114e9fe400c9a46ad75ff555c3f0862272"),
       AI_GATEWAY_ID: bindings.text("josh-ai-gateway"),
       CF_ACCOUNT_ID: bindings.text("3595a7fd319d3f70688957006273406a"),
     },

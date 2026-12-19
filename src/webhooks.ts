@@ -11,10 +11,12 @@ import {
   verifyHmacSha256,
 } from "./security";
 import { getHubState } from "./state";
-import { answerTelegramCallback, editApprovalTelegramMessage, getApprovalTelegramChatId, notifyGithubWorkflow, sendTelegramAlert } from "./monitor";
+import { notifyGithubWorkflow, sendTelegramAlert } from "./monitor";
+import { applyPriorityFloor, classifyWebhookAlertCategory } from "./alertBudget";
 import { logWebhookAudit } from "./opsDb";
 import { summarizeNonClinicalTriage } from "./triage";
 import { handleBotCallbackQuery, handleBotMessage } from "./botCommands";
+import { recordGithubChange } from "./hubChanges";
 
 type WebhookSource = "github" | "sentry" | "railway" | "generic";
 
@@ -321,163 +323,14 @@ export async function handleTelegramWebhook(request: Request, env: Env): Promise
     if (asString(cq.data).startsWith("bot:")) {
       return await handleBotCallbackQuery(env, cq);
     }
-  } else {
-    const incomingMsg = asRecord(body.message);
-    if (incomingMsg) {
-      return await handleBotMessage(env, incomingMsg);
-    }
-    return jsonResponse({ ok: true, ignored: true, reason: "no_callback_query" });
+    // The Telegram Approve/Reject workflow is retired (josh, 19 Dec 2026): Telegram is a pager, never an approval route.
+    return jsonResponse({ ok: true, ignored: true, reason: "unsupported_callback" });
   }
-
-  const approvalChatId = getApprovalTelegramChatId(env);
-  const opsChatId = (env.TELEGRAM_CHAT_ID || "").trim();
-  const explicitApprovalChatId = (env.TELEGRAM_APPROVAL_CHAT_ID || "").trim();
-  const msgObj = asRecord(cq.message);
-  const chatObj = asRecord(msgObj?.chat);
-  const rawChatId = chatObj?.id;
-  const chatId =
-    typeof rawChatId === "number" && Number.isFinite(rawChatId)
-      ? String(Math.trunc(rawChatId))
-      : typeof rawChatId === "string"
-        ? rawChatId.trim()
-        : "";
-
-  const eventId = `wh_telegram_${crypto.randomUUID()}`;
-  const chatAllowed =
-    Boolean(chatId) &&
-    ((Boolean(approvalChatId) && timingSafeEqualStr(chatId, approvalChatId)) ||
-      (Boolean(opsChatId) && timingSafeEqualStr(chatId, opsChatId)));
-  if (!chatAllowed) {
-    await getHubState(env).recordWebhook({
-      id: eventId,
-      received_at: new Date().toISOString(),
-      source: "telegram",
-      event_type: "callback_query.forbidden_chat",
-      accepted: 0,
-      reason: "forbidden_chat",
-      summary: `Rejected Telegram callback from unexpected chat_id=${chatId || "missing"}`,
-    });
-    return jsonResponse({ error: "forbidden_chat", detail: "Chat ID mismatch" }, 403);
+  const incomingMsg = asRecord(body.message);
+  if (incomingMsg) {
+    return await handleBotMessage(env, incomingMsg);
   }
-
-  const fromObj = asRecord(cq.from);
-  const rawFromId = fromObj?.id;
-  const fromId =
-    typeof rawFromId === "number" && Number.isFinite(rawFromId)
-      ? String(Math.trunc(rawFromId))
-      : typeof rawFromId === "string"
-        ? rawFromId.trim()
-        : "";
-  if (explicitApprovalChatId) {
-    const allowedApproverId = explicitApprovalChatId.startsWith("-") ? "7094862245" : explicitApprovalChatId;
-    if (!fromId || !timingSafeEqualStr(fromId, allowedApproverId)) {
-      await getHubState(env).recordWebhook({
-        id: eventId,
-        received_at: new Date().toISOString(),
-        source: "telegram",
-        event_type: "callback_query.forbidden_user",
-        accepted: 0,
-        reason: "forbidden_user",
-        summary: `Rejected Telegram callback from unauthorized from.id=${fromId || "missing"}`,
-      });
-      return jsonResponse({ error: "forbidden_user", detail: "Approver user ID mismatch" }, 403);
-    }
-  }
-
-  const data = asString(cq.data);
-  const match = /^wf:(approve|reject):([A-Za-z0-9_-]{4,100})$/.exec(data);
-  if (!match) {
-    await getHubState(env).recordWebhook({
-      id: eventId,
-      received_at: new Date().toISOString(),
-      source: "telegram",
-      event_type: "callback_query.ignored",
-      accepted: 0,
-      reason: "invalid_callback_data",
-      summary: "Ignored unrecognized callback_data",
-    });
-    return jsonResponse({ ok: true, ignored: true, reason: "invalid_callback_data" });
-  }
-
-  const decision = match[1] as "approve" | "reject";
-  const instanceId = match[2];
-  const callbackQueryId = asString(cq.id);
-  const by =
-    asString(fromObj?.username) ||
-    (fromId ? `tg:${fromId}` : "") ||
-    "telegram";
-
-  try {
-    const inst = await env.EDGE_WORKFLOW.get(instanceId);
-    await inst.sendEvent({
-      type: "telegram-approval",
-      payload: {
-        decision,
-        by,
-        callbackQueryId: callbackQueryId || undefined,
-        chatId,
-        receivedAt: new Date().toISOString(),
-      },
-    });
-  } catch (err) {
-    const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 240);
-    await getHubState(env).recordWebhook({
-      id: eventId,
-      received_at: new Date().toISOString(),
-      source: "telegram",
-      event_type: `callback_query.${decision}`,
-      accepted: 0,
-      reason: "workflow_not_found",
-      summary: `instance=${instanceId} error=${detail}`.slice(0, 300),
-    });
-    return jsonResponse({ error: "workflow_not_found", instanceId, detail }, 404);
-  }
-
-  const callbackAnswered = callbackQueryId
-    ? await answerTelegramCallback(env, callbackQueryId, decision === "approve" ? "Approved" : "Rejected")
-    : false;
-  const rawMessageId = msgObj?.message_id;
-  const origText = asString(msgObj?.text);
-  const messageEdited =
-    typeof rawMessageId === "number" && Number.isFinite(rawMessageId)
-      ? await editApprovalTelegramMessage(
-          env,
-          chatId,
-          rawMessageId,
-          `${origText ? `${origText}\n\n` : ""}Decision: ${decision === "approve" ? "Approved" : "Rejected"} by ${by}`,
-        )
-      : false;
-
-  const receivedAt = new Date().toISOString();
-  await getHubState(env).recordWebhook({
-    id: eventId,
-    received_at: receivedAt,
-    source: "telegram",
-    event_type: `callback_query.${decision}`,
-    accepted: 1,
-    reason: "workflow_event_sent",
-    summary: `instance=${instanceId} decision=${decision} by=${by}`.slice(0, 300),
-  });
-  await logWebhookAudit(env, {
-    id: eventId,
-    received_at: receivedAt,
-    source: "telegram",
-    event_type: `callback_query.${decision}`,
-    accepted: 1,
-    reason: "workflow_event_sent",
-    triage_urgency: "normal",
-    triage_summary: `Telegram workflow ${decision} (${instanceId})`.slice(0, 200),
-  });
-
-  return jsonResponse({
-    ok: true,
-    instanceId,
-    decision,
-    eventSent: true,
-    callbackAnswered,
-    messageEdited,
-    eventId,
-  });
+  return jsonResponse({ ok: true, ignored: true, reason: "no_callback_query" });
 }
 
 async function resolveCloudflareWebhookSecret(env: Env): Promise<string> {
@@ -576,10 +429,14 @@ export async function handleCloudflareWebhook(request: Request, env: Env): Promi
 
   const headerTitle = name || alertType || "Cloudflare Alert";
   // Never echo the title/name when clinical policy matches: it may carry patient identifiers.
-  const safeMsg = matchesClinicalPolicy(`${headerTitle}\n${text}`) || matchesClinicalPolicy(rawSummary)
+  const clinicalBlocked = matchesClinicalPolicy(`${headerTitle}\n${text}`) || matchesClinicalPolicy(rawSummary);
+  const safeMsg = clinicalBlocked
     ? "[CLOUDFLARE] [REDACTED_CLINICAL_POLICY]"
     : redactSecrets(`[CLOUDFLARE] ${headerTitle}\n${text || safeSummary}`).slice(0, 3500);
-  const alertSent = await sendTelegramAlert(env, safeMsg);
+  const cfCategory = clinicalBlocked
+    ? "phi_stop"
+    : classifyWebhookAlertCategory("cloudflare", eventType, `${headerTitle} ${text}`);
+  const alertSent = await sendTelegramAlert(env, safeMsg, { category: cfCategory });
   if (!alertSent) {
     await record("alert_forward_failed", 0);
     return jsonResponse({ ok: false, accepted: false, verification: false, alertSent: false, eventId, error: "telegram_forward_failed" }, 502);
@@ -633,6 +490,10 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   const dryRun =
     (request.headers.get("x-dry-run") || "").trim().toLowerCase() === "true" || body.dry_run === true;
   const classified = classifyWebhook(typedSource, request, body);
+  // Change feed (F55): record merges and successful deploys. Swallows its own errors; never alters the response.
+  if (typedSource === "github" && !dryRun) {
+    await recordGithubChange(env, request.headers.get("x-github-event") || "", body);
+  }
   // GitHub notices (PR opened, issue opened, ...) are logged only unless GITHUB_NOTICES_TO_INBOX=true.
   // Failures and security alerts (classified priority "high") keep the queue + Telegram path.
   const githubLogOnly = typedSource === "github" && classified.accepted && !dryRun &&
@@ -806,7 +667,17 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   }
 
   await env.INTAKE_QUEUE.send(item);
-  if (notify) await sendTelegramAlert(env, alertText);
+  if (notify) {
+    // A notice triaged `critical` is never deferred to the digest.
+    const webhookCategory = applyPriorityFloor(
+      classifyWebhookAlertCategory(typedSource, classified.eventType, `${classified.title} ${classified.summary}`),
+      item.priority === "critical" ? null : "high",
+    );
+    await sendTelegramAlert(env, alertText, {
+      category: webhookCategory,
+      digestText: `${typedSource} notice: ${classified.eventType.slice(0, 60)}`,
+    });
+  }
 
   return jsonResponse({ ok: true, accepted: true, queued: true, eventId, triage }, 202);
 }

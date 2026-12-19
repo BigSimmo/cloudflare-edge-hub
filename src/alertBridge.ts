@@ -171,7 +171,7 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
           method: "POST",
           body: JSON.stringify({
             title: ev.title,
-            description: `${ev.detail}\n\n_Raised by josh-edge-hub alert bridge (JOSA-653). ${isHealthOnly(ctx.env) ? "Verify recovery and record proof before closing." : "One issue per problem; closed automatically on recovery."}_\n\n${MARKER_PREFIX} ${intentId}`,
+            description: `${ev.detail}\n\n_${ev.kind === "digest" ? "Raised by josh-edge-hub alert budget (daily 07:30 AWST digest)." : `Raised by josh-edge-hub alert bridge (JOSA-653). ${isHealthOnly(ctx.env) ? "Verify recovery and record proof before closing." : "One issue per problem; closed automatically on recovery."}`}_\n\n${MARKER_PREFIX} ${intentId}`,
             priority: ev.priority,
             status: "todo",
             // Enforced atomically by Paperclip: a retry after a timed-out create replays the original issue.

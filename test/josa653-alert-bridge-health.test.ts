@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
-import { drainExpiredInboxItems } from "../src/monitor.ts";
+import { drainExpiredInboxItems, runMonitorCycle } from "../src/monitor.ts";
 import { bridgeInboxAlerts } from "../src/alertBridge.ts";
 import { buildGithubAlertEvent, buildMonitorAlertEvent } from "../src/alertEvents.ts";
 import { flushPaperclipInbox } from "../src/monitor.ts";
@@ -609,6 +609,30 @@ describe("JOSA-653 review round 3", () => {
     assert.equal(r.closed, 1);
   });
 
+  it("an idle agent with an old or missing heartbeat is a fault, never confirmed healthy; parked agents are exempt", async () => {
+    const f = createRealStateFixture();
+    const now = Date.parse("2026-12-19T12:00:00Z");
+    const day = 86_400_000;
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json([
+      { id: "1", name: "fresh-bot", status: "idle", lastHeartbeatAt: new Date(now - 3_600_000).toISOString() },
+      { id: "2", name: "old-bot", status: "idle", lastHeartbeatAt: new Date(now - 10 * day).toISOString() },
+      { id: "3", name: "silent-bot", status: "running" },
+      { id: "4", name: "parked-bot", status: "paused", lastHeartbeatAt: new Date(now - 10 * day).toISOString() },
+    ]) } as unknown as Fetcher;
+    const r = await collectHealth(f.env, { nowMs: now });
+    const by = Object.fromEntries(r.agents.items.map((a) => [a.name, a]));
+    assert.equal(by["fresh-bot"].heartbeatStale, false);
+    assert.equal(by["fresh-bot"].confirmedHealthy, true);
+    assert.equal(by["old-bot"].heartbeatStale, true);
+    assert.equal(by["old-bot"].confirmedHealthy, false);
+    assert.equal(by["silent-bot"].heartbeatStale, true);
+    assert.equal(by["parked-bot"].heartbeatStale, false);
+    assert.ok(r.problems.includes("agent old-bot no heartbeat for 240h"));
+    assert.ok(r.problems.includes("agent silent-bot no heartbeat on record"));
+    assert.ok(!r.problems.some((p) => p.includes("parked-bot") || p.includes("fresh-bot")));
+    assert.equal(r.ok, false);
+  });
+
   it("a malformed error timer cannot close the issue of an agent that still reports error", async () => {
     const f = createRealStateFixture();
     (f.env as any).ALERTS_TO_PAPERCLIP = "true";
@@ -623,8 +647,8 @@ describe("JOSA-653 review round 3", () => {
     const run = await evaluateHealthAlerts(f.env, reset, t0 + 40 * 60000);
     assert.deepEqual(run.resolved, []);
     assert.deepEqual(run.raised, []);
-    // a confirmed healthy status resolves only after it has held for 30 minutes (JOSA-873)
-    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json([{ id: "2", name: "claude-local", status: "idle", lastHeartbeatAt: new Date().toISOString() }]) } as unknown as Fetcher;
+    // a confirmed healthy status (fresh heartbeat) resolves only after it has held for 30 minutes (JOSA-873)
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json([{ id: "2", name: "claude-local", status: "idle", lastHeartbeatAt: new Date(t0 + 49 * 60000).toISOString() }]) } as unknown as Fetcher;
     const ok = await collectHealth(f.env, { nowMs: t0 + 50 * 60000, persist: true });
     assert.deepEqual((await evaluateHealthAlerts(f.env, ok, t0 + 50 * 60000)).resolved, []);
     const held = await collectHealth(f.env, { nowMs: t0 + 81 * 60000, persist: true });
@@ -666,7 +690,7 @@ describe("JOSA-873 silent agents, PC feed, stuck inbox, auto-close", () => {
     (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json(agentsAt(now)) } as unknown as Fetcher;
     const up = await collectHealth(f.env, { nowMs: now });
     assert.equal(up.pc.status, "ok");
-    assert.equal(up.pc.source, "hermes-local-heartbeat");
+    assert.equal(up.pc.reason, "hermes_local_heartbeat");
     (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json(agentsAt(now).slice(0, 5)) } as unknown as Fetcher;
     assert.equal((await collectHealth(f.env, { nowMs: now })).pc.status, "unknown");
     const old = agentsAt(now).map((a) => (a.name === "hermes-local" ? { ...a, lastHeartbeatAt: new Date(now - 9 * H).toISOString() } : a));
@@ -834,5 +858,83 @@ describe("JOSA-779 cloud health", () => {
     await bridgeInboxAlerts(f.env);
     assert.ok(calls.every(c => c.method === "GET"));
     assert.equal((await f.state.listPendingSourceHeads()).length, 2);
+  });
+});
+
+describe("JOSA-877 inbox and PC health", () => {
+  it("alerts above 30 minutes and deduplicates overlapping drains without replaying GitHub events", async () => {
+    const f = createRealStateFixture();
+    const calls: Call[] = [];
+    const now = Date.now();
+    f.env.ALERTS_TO_PAPERCLIP = "health-only";
+    f.env.PAPERCLIP_ALERTS_API_KEY = "dedicated-test";
+    f.env.PAPERCLIP_SERVICE = paperclipStub(calls, [{ id: "agent-hc", name: "hermes-cloud" }]);
+    f.env.RECOVERY_QUEUE = { metrics: async () => ({ backlogCount: 0 }) } as Env["RECOVERY_QUEUE"];
+    await seedFail(f, "verified");
+    f.setCreatedAt("verified", new Date(now - 30 * 60_000).toISOString());
+    const collect = (nowMs: number) => collectHealth(f.env, { nowMs });
+    assert.equal((await collect(now)).inbox.stalledWithoutAttempts, 0);
+    assert.equal((await collect(now + 1)).inbox.stalledWithoutAttempts, 1);
+
+    await seedFail(f, "unconfirmed-telegram", undefined, undefined, undefined, false);
+    f.setCreatedAt("unconfirmed-telegram", new Date(now - 49 * 3600_000).toISOString());
+    f.db.prepare("INSERT INTO github_workflow_effects (id, effect, status, updated_at_ms) VALUES (?, 'telegram', 'uncertain', ?)")
+      .run("unconfirmed-telegram", now);
+    await f.state.enqueueItem({ id: "unverified", source: "github", target: "inbox", title: "Synthetic", body: "Synthetic" });
+    await f.state.enqueueItem({ id: "explicit-delivery", source: "github", target: "paperclip", title: "Synthetic", body: "Synthetic" });
+    await f.state.enqueueItem({ id: "older-audited", source: "github", target: "inbox", title: "Synthetic", body: "Synthetic" });
+    f.env.OPS_DB = {
+      prepare: (sql: string) => ({
+        bind: (ids: string) => ({
+          all: async () => ({
+            success: true,
+            results: JSON.parse(ids).includes("older-audited") && sql.includes("'workflow_completion'")
+              ? [{ id: "older-audited" }] : [],
+          }),
+        }),
+      }),
+    } as unknown as D1Database;
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => new Response("down", { status: 503 });
+      const cycles = await Promise.all(Array.from({ length: 2 }, () =>
+        runMonitorCycle(f.env, { notifyOnTransition: false })));
+      assert.equal(cycles.reduce((sum, cycle) => sum + (cycle.githubArchived ?? 0), 0), 2);
+      for (let i = 0; i < 19; i++) {
+        const id = `race-${i}`;
+        await seedFail(f, id, undefined, undefined, undefined, false);
+        const archived = await Promise.all([f.state.drainHealthOnlyGithubInbox(), f.state.drainHealthOnlyGithubInbox()]);
+        assert.equal((archived[0] ?? 0) + (archived[1] ?? 0), 1);
+        assert.equal(f.getRow(id)?.status, "archived");
+      }
+      assert.equal(f.getRow("verified")?.status, "archived");
+      assert.equal(f.getRow("unconfirmed-telegram")?.status, "queued");
+      assert.equal(f.getRow("unverified")?.status, "queued");
+      assert.equal(f.getRow("older-audited")?.status, "archived");
+      assert.equal(f.getRow("explicit-delivery")?.status, "queued");
+      const posts = calls.filter((call) => call.method === "POST" && call.path.endsWith("/issues"));
+      const inboxPosts = posts.filter((call) => call.body.title === "Edge Hub inbox stalled");
+      assert.equal(inboxPosts.length, 1);
+      assert.match(inboxPosts[0].body.description, /2 items have been queued for more than 30 minutes with zero delivery attempts/);
+      assert.ok(posts.every((call) => !/CI failing|inbox text is never trusted/.test(JSON.stringify(call.body))));
+      assert.ok((await f.state.listPendingSourceHeads()).some((row) => row.sourceKey.startsWith("ci-legacy:")));
+      f.env.OPS_DB = { prepare() { throw new Error("audit unavailable"); } } as unknown as D1Database;
+      assert.equal(await f.state.drainHealthOnlyGithubInbox(), null);
+    } finally {
+      globalThis.fetch = originalFetch;
+      f.db.close();
+    }
+  });
+
+  it("uses the PC heartbeat when current, reports old as stale and rejects future timestamps", async () => {
+    const f = createRealStateFixture();
+    const now = Date.now();
+    const heartbeat = new Date(now - 60_000).toISOString();
+    f.env.PAPERCLIP_SERVICE = paperclipStub([], [{ name: "hermes-local", status: "idle", lastHeartbeatAt: heartbeat }]);
+    assert.deepEqual((await collectHealth(f.env, { nowMs: now })).pc,
+      { status: "ok", lastSeenAt: heartbeat, cpuPercent: null, reason: "hermes_local_heartbeat" });
+    assert.equal((await collectHealth(f.env, { nowMs: now + 16 * 60_000 })).pc.status, "stale");
+    assert.equal((await collectHealth(f.env, { nowMs: now - 3 * 60_000 })).pc.status, "unknown");
+    f.db.close();
   });
 });

@@ -9,6 +9,7 @@ import { fetchTarget } from "./monitor";
 export const PAPERCLIP_CACHE_KEY = "cache:paperclip-issues:v1";
 export const PAPERCLIP_CACHE_REFRESH_MS = 10 * 60 * 1000;
 export const PAPERCLIP_CACHE_MAX_AGE_MS = 60 * 60 * 1000;
+export const CLOSED_STATUSES = new Set(["done", "cancelled"]);
 const PAGE_SIZE = 500;
 const MAX_PAGES = 8;
 const FETCH_TIMEOUT_MS = 90_000;
@@ -23,7 +24,13 @@ export interface CachedIssue {
   /** Lower-case title + description prefix, used only for matching. */
   text: string;
   status?: string;
+  /** Owner display name when Paperclip returns one (never an id or email). */
+  assignee?: string;
   updatedAt?: string;
+  /** True when Paperclip assigns the issue to a person (josh), not an agent. The user id itself is never kept. */
+  owner_waiting?: boolean;
+  /** Older snapshots lack this field. Keep the relationship as a boolean only. */
+  has_parent?: boolean;
 }
 
 export interface PaperclipIssueCache {
@@ -32,7 +39,19 @@ export interface PaperclipIssueCache {
   /** Issues left out because they looked like patient details. Count only. */
   withheld: number;
   issues: CachedIssue[];
+  /** Owner-assigned issues withheld by the patient check: identifier and status only, so Needs-you stays exact. */
+  owner_withheld?: Array<Pick<CachedIssue, "id" | "identifier" | "status" | "updatedAt" | "owner_waiting">>;
+  /** Open parent-level issues withheld by the patient check. Only the board ID and sort timestamp. */
+  open_work_withheld?: Array<Pick<CachedIssue, "id" | "updatedAt">>;
+  /** Pending Paperclip approvals (B11 F3). Ids, type, agent name and time only; never the payload. */
+  approvals?: PendingApprovals;
+  /** True when paging stopped at MAX_PAGES before the list ended: the copy may be incomplete. */
+  truncated?: boolean;
 }
+
+export interface PendingApproval { id: string; type: string; agent: string | null; created_at: string | null }
+export interface PendingApprovals { known: boolean; fetched_at: number; items: PendingApproval[] }
+const MAX_APPROVALS = 100;
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v : undefined);
 
@@ -48,6 +67,18 @@ function issuesFrom(value: unknown): Array<Record<string, unknown>> {
   return [];
 }
 
+function assigneeName(o: Record<string, unknown>): string | undefined {
+  const a = o.assignee ?? o.assigneeAgent ?? o.assignedTo;
+  const raw = str(o.assigneeName) ?? str(o.assigneeAgentName) ?? (a && typeof a === "object" ? str((a as Record<string, unknown>).name) : undefined);
+  return raw && !raw.includes("@") ? raw.slice(0, 40) : undefined;
+}
+
+export function openWorkId(issue: CachedIssue): string | undefined {
+  const id = issue.identifier ?? issue.id;
+  return /^JOSA-\d+$/.test(id) && !CLOSED_STATUSES.has(issue.status ?? "") &&
+    (issue.has_parent === false || /^(BUILD|PHASE)/.test(issue.title)) ? id : undefined;
+}
+
 export function compactIssue(o: Record<string, unknown>): CachedIssue | null {
   const id = str(o.id) ?? (typeof o.id === "number" ? String(o.id) : undefined) ?? str(o.identifier);
   if (!id) return null;
@@ -61,7 +92,10 @@ export function compactIssue(o: Record<string, unknown>): CachedIssue | null {
     snippet: description.slice(0, SNIPPET_CHARS),
     text: `${identifier ?? ""} ${title} ${description.slice(0, SEARCH_TEXT_CHARS)}`.toLowerCase(),
     status: str(o.status),
+    assignee: assigneeName(o),
     updatedAt: str(o.updatedAt) ?? str(o.updated_at),
+    owner_waiting: Boolean(str(o.assigneeUserId) ?? str(o.assignee_user_id)),
+    has_parent: Boolean(str(o.parentId) ?? str(o.parent_id)),
   };
 }
 
@@ -74,6 +108,27 @@ export async function buildPaperclipIssueCache(env: Env, now = Date.now()): Prom
   const seen = new Set<string>();
   const issues: CachedIssue[] = [];
   let withheld = 0;
+  const ownerWithheld: NonNullable<PaperclipIssueCache["owner_withheld"]> = [];
+  const openWorkWithheld: NonNullable<PaperclipIssueCache["open_work_withheld"]> = [];
+  const getCompany = async (path: string): Promise<unknown> => {
+    const resp = await fetchTarget("paperclip-hub", base.replace(/\/issues$/, "") + path, {
+      method: "GET", redirect: "manual",
+      headers: { authorization: "Bearer " + apiKey, accept: "application/json" },
+      signal: AbortSignal.timeout(20_000),
+    }, env);
+    if (!resp.ok) throw new Error("paperclip HTTP " + resp.status);
+    return resp.json();
+  };
+  let names: Promise<Map<string, string>> | undefined;
+  const agentNames = () => names ??= getCompany("/agents").then((raw) => {
+    const roster = new Map<string, string>();
+    for (const row of issuesFrom(raw)) {
+      const id = str(row.id), name = str(row.name);
+      if (id && name && !name.includes("@")) roster.set(id, name.slice(0, 40));
+    }
+    return roster;
+  }).catch(() => new Map<string, string>());
+  let ended = false;
   for (let page = 0; page < MAX_PAGES; page++) {
     const resp = await fetchTarget(
       "paperclip-hub",
@@ -97,17 +152,48 @@ export async function buildPaperclipIssueCache(env: Env, now = Date.now()): Prom
       // Same patient check the search applies to every result; flagged issues never enter the cache.
       if (checkStoreSendPatientData(`${issue.title}\n${issue.snippet}`).blocked) {
         withheld++;
+        if (issue.owner_waiting) ownerWithheld.push({ id: issue.id, identifier: issue.identifier, status: issue.status, updatedAt: issue.updatedAt, owner_waiting: true });
+        const id = openWorkId(issue);
+        if (id) openWorkWithheld.push({ id, updatedAt: issue.updatedAt });
         continue;
       }
+      const agentId = str(row.assigneeAgentId) ?? str(row.assignee_agent_id);
+      if (agentId && !issue.assignee) issue.assignee = (await agentNames()).get(agentId) ?? "Unknown agent";
       issues.push(issue);
     }
     // An empty page is the end; a page of repeats means the server ignores offset. A short page is not trusted as the
     // end, because a server may cap limit below PAGE_SIZE (one extra request at most).
-    if (rows.length === 0 || fresh === 0) break;
+    if (rows.length === 0 || fresh === 0) { ended = true; break; }
   }
   // An empty list is far more likely a changed response shape than a company with no issues: keep the old copy.
   if (seen.size === 0) throw new Error("paperclip returned no issues; cache not replaced");
-  return { built_at: now, count: issues.length, withheld, issues };
+  const approvals = await readPendingApprovals(getCompany, agentNames, now);
+  return { built_at: now, count: issues.length, withheld, issues, owner_withheld: ownerWithheld, open_work_withheld: openWorkWithheld, truncated: !ended, approvals };
+}
+
+/** Best effort: a failure gives known=false (shown as "unknown"), never an exception that would lose the issue cache. */
+async function readPendingApprovals(
+  get: (path: string) => Promise<unknown>,
+  agentNames: () => Promise<Map<string, string>>,
+  now: number,
+): Promise<PendingApprovals> {
+  try {
+    const raw = await get("/approvals?status=pending");
+    const list = issuesFrom(raw).filter((a) => str(a.status) === undefined || str(a.status) === "pending");
+    if (!Array.isArray(raw) && list.length === 0 && !(raw && typeof raw === "object" && ["approvals", "items", "data"].some((k) => Array.isArray((raw as Record<string, unknown>)[k])))) {
+      throw new Error("unexpected approvals shape");
+    }
+    const names = list.some((a) => str(a.requestedByAgentId)) ? await agentNames() : undefined;
+    const items = list.slice(0, MAX_APPROVALS).flatMap((a) => {
+      const id = str(a.id);
+      if (!id) return [];
+      const agentId = str(a.requestedByAgentId);
+      return [{ id: id.slice(0, 64), type: (str(a.type) ?? "approval").replace(/[^a-z0-9_]/gi, "").slice(0, 40) || "approval", agent: agentId ? names?.get(agentId) ?? null : null, created_at: str(a.createdAt) ?? str(a.created_at) ?? null }];
+    });
+    return { known: true, fetched_at: now, items };
+  } catch {
+    return { known: false, fetched_at: now, items: [] };
+  }
 }
 
 export async function readPaperclipIssueCache(env: Env): Promise<PaperclipIssueCache | null> {

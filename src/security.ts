@@ -1,6 +1,10 @@
-import { readWideNameSpans, WIDE_NAME_PROXIMITY_CHARS } from "./patientNames";
+import sensitivePatterns from "./vendor/sensitive-patterns.json" with { type: "json" };
+import {
+  checkObjectCoreContent,
+  CORE_REASONS,
+  type PatientFilterPolicySpec,
+} from "./vendor/patient-filter.mjs";
 import type {
-  ApprovalGatedAction,
   Env,
   JobPayload,
   PcMailCommand,
@@ -294,6 +298,14 @@ export function assertSafePublicUrl(rawUrl: string): URL {
   return parsed;
 }
 
+export interface CorePatientFilterResult {
+  blocked: boolean;
+  tier: "paperclip_write";
+  reasons: string[];
+  s1aCalibrated: boolean;
+  degraded: boolean;
+}
+
 export interface PatientFilterResult {
   blocked: boolean;
   tier: "store_send";
@@ -301,9 +313,19 @@ export interface PatientFilterResult {
   s1aCalibrated: true;
 }
 
+// Vendored canonical policy from BigSimmo/ai-rules main @ ab124b78ab74acb910548f13ac4d84b250e361f4 (unchanged from fccb28fe).
+// Passed explicitly to checkObjectCoreContent so the filter stays Worker-safe (no Node fs imports).
+const BUNDLED_PATIENT_SPEC: PatientFilterPolicySpec = sensitivePatterns.patient_filter;
+const CORE_NON_PATIENT_REASONS = new Set<string>(Object.values(CORE_REASONS));
+
 const S1A_PROXIMITY_CHARS = 240;
 const S1A_OBJECT_CHUNK_MAX_CHARS = 65536;
 const S1A_OBJECT_CHUNK_OVERLAP_CHARS = 512;
+const CORE_STRING_CHUNK_CHARS = 8192;
+const CORE_STRING_OVERLAP_CHARS = 600;
+const LONG_WHITESPACE_TEST_RE = /\s{241}/;
+const LONG_WHITESPACE_RUN_RE = /\s{241,}/g;
+const LONG_WHITESPACE_BREAK = ` ${"\u001f".repeat(241)} `;
 
 // S1a-calibrated WA Health WebPAS UMRN ([A-Za-z]\d{7}) and labelled UMRN/MRN/URN (5-10 digits).
 // A UUID's first group is exempt only when it starts A-F (hex) and the full 8-4-4-4-12 tail follows.
@@ -319,9 +341,125 @@ const WEBPAS_UMRN_SRC = `(?=[A-Z])${ID_START_SRC}(?:[G-Z]\\d{7}${ID_END_SRC}|[A-
 // keeps the UUID lookbehind to label starts only. Each whitespace run is followed by a required token, so the
 // optional parts cannot share whitespace and the match stays linear (no `\s*` runs back to back).
 const LABELLED_UMRN_MRN_SRC = `(?=[MU])${ID_START_SRC}(?:UMRN|MRN|URN)\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?[A-Z]?\\d{5,10}${ID_END_SRC}`;
-const WEBPAS_UMRN_RE = new RegExp(WEBPAS_UMRN_SRC, "gi");
-const LABELLED_UMRN_MRN_RE = new RegExp(LABELLED_UMRN_MRN_SRC, "gi");
 const ANY_UMRN_FOR_PROXIMITY_RE = new RegExp(`(?:${LABELLED_UMRN_MRN_SRC}|${WEBPAS_UMRN_SRC})`, "gi");
+// Hub stricter rule: separate a UMRN glued directly onto a complete UUID so the canonical filter sees it too.
+// Works even when underscores/zero-width chars were normalised to spaces or two UUIDs sit back to back.
+const GLUED_UMRN_BEFORE_UUID_RE = new RegExp(`\\b([A-Za-z]\\d{7})(${UUID_SRC})`, "g");
+const GLUED_UMRN_AFTER_UUID_RE = new RegExp(`(${UUID_SRC})([A-Za-z]\\d{7}\\b)`, "g");
+
+function guardLongWhitespace(text: string): string {
+  // Runs longer than the 240-char proximity window cannot link a name and identifier across the run,
+  // and capping them prevents polynomial backtracking in optional-whitespace regexes on adversarial input.
+  return text.length > 240 && LONG_WHITESPACE_TEST_RE.test(text)
+    ? text.replace(LONG_WHITESPACE_RUN_RE, LONG_WHITESPACE_BREAK)
+    : text;
+}
+
+function prepareObjectForCore(
+  value: unknown,
+  extraReasons: Set<string>,
+  seen = new WeakSet<object>(),
+  depth = 0,
+): unknown {
+  if (depth > 64 || value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    const guarded = guardLongWhitespace(value);
+    if (guarded.length <= CORE_STRING_CHUNK_CHARS) return guarded;
+    // Scan long string leaves in bounded chunks so nested 1 MB leaves stay linear,
+    // and keep only the head/tail boundary slices (separated by >240 chars) for cross-leaf checks.
+    const leafRes = runCoreOnString(guarded);
+    for (const r of leafRes.reasons) extraReasons.add(r);
+    return `${guarded.slice(0, CORE_STRING_OVERLAP_CHARS)}${LONG_WHITESPACE_BREAK}${guarded.slice(-CORE_STRING_OVERLAP_CHARS)}`;
+  }
+  if (typeof value !== "object") return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map((item) => {
+      const next = prepareObjectForCore(item, extraReasons, seen, depth + 1);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? out : value;
+  }
+  const obj = value as Record<string, unknown>;
+  let changed = false;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const next = prepareObjectForCore(v, extraReasons, seen, depth + 1);
+    if (next !== v) changed = true;
+    out[k] = next;
+  }
+  return changed ? out : value;
+}
+
+function runCoreOnString(raw: string): CorePatientFilterResult {
+  const text = guardLongWhitespace(raw);
+  if (text.length <= CORE_STRING_CHUNK_CHARS) {
+    const res = checkObjectCoreContent(text, { spec: BUNDLED_PATIENT_SPEC });
+    return {
+      blocked: res.blocked,
+      tier: "paperclip_write",
+      reasons: res.reasons,
+      s1aCalibrated: res.s1aCalibrated,
+      degraded: res.degraded,
+    };
+  }
+  const reasons = new Set<string>();
+  let s1aCalibrated = true;
+  let degraded = false;
+  const step = CORE_STRING_CHUNK_CHARS - CORE_STRING_OVERLAP_CHARS;
+  for (let offset = 0; offset < text.length; offset += step) {
+    const chunk = text.slice(offset, offset + CORE_STRING_CHUNK_CHARS);
+    const res = checkObjectCoreContent(chunk, { spec: BUNDLED_PATIENT_SPEC });
+    s1aCalibrated = s1aCalibrated && res.s1aCalibrated;
+    degraded = degraded || res.degraded;
+    for (const r of res.reasons) reasons.add(r);
+    if (offset + CORE_STRING_CHUNK_CHARS >= text.length) break;
+  }
+  const list = Array.from(reasons);
+  return {
+    blocked: list.length > 0,
+    tier: "paperclip_write",
+    reasons: list,
+    s1aCalibrated,
+    degraded,
+  };
+}
+
+/**
+ * Hub's core patient/content check routed through the vendored canonical ai-rules
+ * patient-filter.mjs with the bundled sensitive-patterns.json policy (Worker-safe).
+ */
+export function checkCorePatientData(value: unknown): CorePatientFilterResult {
+  if (typeof value === "string") {
+    return runCoreOnString(value);
+  }
+  const extraReasons = new Set<string>();
+  const prepared = prepareObjectForCore(value, extraReasons);
+  const res = checkObjectCoreContent(prepared, { spec: BUNDLED_PATIENT_SPEC });
+  for (const r of res.reasons) extraReasons.add(r);
+  const reasons = Array.from(extraReasons);
+  return {
+    blocked: reasons.length > 0,
+    tier: "paperclip_write",
+    reasons,
+    s1aCalibrated: res.s1aCalibrated,
+    degraded: res.degraded,
+  };
+}
+
+function hasCanonicalCorePatientMatch(res: CorePatientFilterResult): boolean {
+  return res.reasons.some((reason) => !CORE_NON_PATIENT_REASONS.has(reason));
+}
+
+function unglueUuidAdjacentUmrns(text: string): string {
+  if (!text.includes("-")) return text;
+  return text
+    .replace(GLUED_UMRN_BEFORE_UUID_RE, "$1 $2")
+    .replace(GLUED_UMRN_AFTER_UUID_RE, "$1 $2");
+}
 
 // Patient name patterns (case-sensitive Title Case after label or SURNAME, Given)
 const PATIENT_NAME_RE =
@@ -451,18 +589,6 @@ function anySpansWithinDistance(
   return false;
 }
 
-function umrnNearWideName(text: string): boolean {
-  const ga = new RegExp(ANY_UMRN_FOR_PROXIMITY_RE.source, ANY_UMRN_FOR_PROXIMITY_RE.flags);
-  const umrns: Array<[number, number]> = [];
-  // A bare letter+7-digit id counts only with an upper-case start (real UMRNs are in capitals; lower-case hex such as
-  // a short git commit id "e1234567" is not a UMRN). A labelled UMRN/MRN/URN counts in any case ("mrn 1234567").
-  for (const m of text.matchAll(ga)) {
-    if (m.index !== undefined && (/[A-Z]/.test(m[0][0]) || /^(?:u?mrn|urn)/i.test(m[0]))) umrns.push([m.index, m.index + m[0].length]);
-  }
-  if (umrns.length === 0) return false;
-  return anySpansWithinDistance(umrns, readWideNameSpans(text), WIDE_NAME_PROXIMITY_CHARS);
-}
-
 function hasProximityMatch(text: string, reA: RegExp, reB: RegExp, maxDistance = S1A_PROXIMITY_CHARS): boolean {
   const spansA: Array<[number, number]> = [];
   const spansB: Array<[number, number]> = [];
@@ -479,17 +605,12 @@ function hasProximityMatch(text: string, reA: RegExp, reB: RegExp, maxDistance =
   return anySpansWithinDistance(spansA, spansB, maxDistance);
 }
 
-/** Test-only: the proximity checks and the rule pairs they run with, so tests can compare them with a reference. */
+/** Test-only: the proximity checks and the hub-specific rule pairs they run with, so tests can compare them with a reference. */
 export const __proximityForTests = Object.freeze({
   anySpansWithinDistance,
   hasProximityMatch,
-  umrnNearWideName,
   anyUmrnRe: ANY_UMRN_FOR_PROXIMITY_RE,
-  wideNameMaxDistance: WIDE_NAME_PROXIMITY_CHARS,
   rules: Object.freeze([
-    { id: "any_umrn+patient_name", reA: ANY_UMRN_FOR_PROXIMITY_RE, reB: PATIENT_NAME_RE, maxDistance: S1A_PROXIMITY_CHARS },
-    { id: "webpas_umrn+patient_name", reA: WEBPAS_UMRN_RE, reB: PATIENT_NAME_RE, maxDistance: S1A_PROXIMITY_CHARS },
-    { id: "labelled_umrn+patient_name", reA: LABELLED_UMRN_MRN_RE, reB: PATIENT_NAME_RE, maxDistance: S1A_PROXIMITY_CHARS },
     { id: "any_umrn+lowercase_name", reA: ANY_UMRN_FOR_PROXIMITY_RE, reB: LOWERCASE_LABELLED_NAME_RE, maxDistance: S1A_PROXIMITY_CHARS },
     { id: "patient_name+dob", reA: PATIENT_NAME_RE, reB: DOB_RE, maxDistance: S1A_PROXIMITY_CHARS },
     { id: "patient_name+clinical", reA: PATIENT_NAME_RE, reB: CLINICAL_DETAIL_RE, maxDistance: S1A_PROXIMITY_CHARS },
@@ -498,6 +619,9 @@ export const __proximityForTests = Object.freeze({
 
 /**
  * S1a-calibrated store/send patient filter.
+ * Routes the core name+identifier check through the vendored canonical ai-rules patient-filter.mjs,
+ * keeping every stricter hub egress rule on top (bare labelled UMRNs, glued-UUID UMRNs, Medicare/IHI/NDIS/DVA/MHA,
+ * name+DOB, name+clinical detail, lowercase labelled name + UMRN).
  * Zero blanket "WA Health" or "Mental Health Act" content blocks.
  */
 export function checkStoreSendPatientData(text: string): PatientFilterResult {
@@ -516,21 +640,20 @@ export function checkStoreSendPatientData(text: string): PatientFilterResult {
     if (!reasons.includes(id)) reasons.push(id);
   };
 
-  for (const candidate of variants) {
-    // 1. Read-tier superset: WebPAS UMRN ([A-Za-z]\d{7}) or labelled UMRN/MRN/URN (5-10 digits) + patient name within 240 chars
-    if (
-      hasProximityMatch(candidate, ANY_UMRN_FOR_PROXIMITY_RE, PATIENT_NAME_RE, S1A_PROXIMITY_CHARS) ||
-      hasProximityMatch(candidate, WEBPAS_UMRN_RE, PATIENT_NAME_RE, S1A_PROXIMITY_CHARS) ||
-      hasProximityMatch(candidate, LABELLED_UMRN_MRN_RE, PATIENT_NAME_RE, S1A_PROXIMITY_CHARS)
-    ) {
-      addReason("read_umrn_and_name");
-    }
+  // 1. Canonical ai-rules core name+identifier check (handles labelled names, broad unlabelled names,
+  //    underscore/hyphen/zero-width near-miss views, and UUID first-group exemption).
+  if (hasCanonicalCorePatientMatch(checkCorePatientData(input))) {
+    addReason("read_umrn_and_name");
+  }
 
-    // 1a. Owner rule (10 Dec 2026): a UMRN/MRN next to a likely patient name is masked, labelled or not. The
-    // labelled-name pattern above misses a plain "Jane Citizen A1234567" mail subject, so the ai-rules read tier's
-    // broad name detection is used too (200-char window). A bare UMRN with no likely name nearby still passes.
-    if (!reasons.includes("read_umrn_and_name") && umrnNearWideName(candidate)) {
-      addReason("read_umrn_and_name");
+  for (const candidate of variants) {
+    // 1a. Hub stricter rule: a UMRN glued straight onto a complete UUID (no separator), including
+    //     after underscore/zero-width normalisation or next to adjacent UUIDs, still counts.
+    if (!reasons.includes("read_umrn_and_name")) {
+      const unglued = unglueUuidAdjacentUmrns(candidate);
+      if (unglued !== candidate && hasCanonicalCorePatientMatch(checkCorePatientData(unglued))) {
+        addReason("read_umrn_and_name");
+      }
     }
 
     // 1b. A lower-case name after a patient/name label near a UMRN/MRN (ai-rules `lowercase_name_plus_umrn`)
@@ -579,6 +702,12 @@ export function checkObjectStoreSendPatientData(value: unknown): PatientFilterRe
   const leaves: string[] = [];
   const siblingGroups: string[][] = [];
   const visited = new Set<unknown>();
+
+  // Route object-level core name+identifier check through the vendored canonical filter too
+  // (also catches integer identifier fields such as `{ patient: { name: "..." }, mrn: 1234567 }`).
+  if (hasCanonicalCorePatientMatch(checkCorePatientData(value))) {
+    reasons.add("read_umrn_and_name");
+  }
 
   const addReasons = (res: PatientFilterResult) => {
     for (const r of res.reasons) reasons.add(r);
@@ -785,30 +914,6 @@ export function validatePcMailCommand(input: unknown): PcMailCommand {
   return { cmd };
 }
 
-export function validateApprovalGatedAction(rawAction: unknown): ApprovalGatedAction {
-  if (!rawAction || typeof rawAction !== "object" || Array.isArray(rawAction)) {
-    throw new Error("approval-gated-job requires an action object");
-  }
-  const obj = rawAction as Record<string, unknown>;
-  switch (obj.kind) {
-    case "pc-cmd":
-      return { kind: "pc-cmd", command: validatePcMailCommand(obj.command) };
-    case "health-audit":
-      return { kind: "health-audit", notify: obj.notify === true };
-    case "inbox-flush":
-      return { kind: "inbox-flush" };
-    case "noop": {
-      const note = typeof obj.note === "string" ? redactSecrets(obj.note.trim()).slice(0, 200) : undefined;
-      if (note && matchesClinicalPolicy(note)) {
-        throw new Error("Blocked by WA Health / clinical privacy policy");
-      }
-      return note ? { kind: "noop", note } : { kind: "noop" };
-    }
-    default:
-      throw new Error("action.kind must be one of: pc-cmd, health-audit, inbox-flush, noop");
-  }
-}
-
 export function validateWorkflowPayload(body: Record<string, unknown>): JobPayload {
   const kind = body.kind;
   if (kind === "health-audit") {
@@ -840,27 +945,8 @@ export function validateWorkflowPayload(body: Record<string, unknown>): JobPaylo
     }
     return payload;
   }
-  if (kind === "approval-gated-job") {
-    const rawTitle = typeof body.title === "string" ? body.title.trim() : "";
-    if (!rawTitle) {
-      throw new Error("approval-gated-job requires a non-empty title");
-    }
-    if (matchesClinicalPolicy(rawTitle)) {
-      throw new Error("Blocked by WA Health / clinical privacy policy");
-    }
-    const action = validateApprovalGatedAction(body.action);
-    const payload: JobPayload = {
-      kind: "approval-gated-job",
-      title: redactSecrets(rawTitle).slice(0, 200),
-      action,
-    };
-    if (typeof body.notify === "boolean") {
-      payload.notify = body.notify;
-    }
-    return payload;
-  }
   throw new Error(
-    "kind must be one of: health-audit, url-research, inbox-deliver, pc-cmd-deliver, approval-gated-job",
+    "kind must be one of: health-audit, url-research, inbox-deliver, pc-cmd-deliver",
   );
 }
 

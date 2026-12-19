@@ -561,6 +561,7 @@ describe("search_everywhere: cached Paperclip issue search (Josh, 14 Dec 2026, r
     const orig = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = String(input instanceof Request ? input.url : input);
+      if (/\/(approvals|agents)\b/.test(url)) return new Response("[]", { status: 200 }); // B11 approvals fetch, not counted
       seen.push(url);
       return new Response(JSON.stringify(url.includes("offset=0") ? page1 : url.includes("offset=500") ? page2 : []), { status: 200 });
     }) as typeof fetch;
@@ -600,8 +601,9 @@ describe("search_everywhere: cached Paperclip issue search (Josh, 14 Dec 2026, r
     const orig = globalThis.fetch;
     let calls = 0;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
-      calls++;
       const url = String(input instanceof Request ? input.url : input);
+      if (/\/(approvals|agents)\b/.test(url)) return new Response("[]", { status: 200 }); // B11 approvals fetch, not counted
+      calls++;
       if (url.includes("q=")) return new Response(JSON.stringify([{ identifier: "JOSA-LIVE", title: "Live result" }]), { status: 200 });
       return new Response(JSON.stringify(page), { status: 200 });
     }) as typeof fetch;

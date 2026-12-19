@@ -1,5 +1,11 @@
+import { getAgentBrief } from "./agentBrief";
+import { handleAdminAuditGet } from "./adminAudit";
+import { handleApprovals, purgeExpiredApprovals } from "./approvals";
+import { HUB_HOST, handleCheckinGet, handleCheckinPost, handleDocPost, handleHubRoute, handleRuleManualPost, handleRuleResultsPost, handleRulesRefreshPost, hubHostRouteAllowed, hubV3Cycle } from "./hub";
+import { HUB_PUBLIC_ASSET_PATHS, servePwaAsset } from "./hubPwa";
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
 import { bridgeInboxAlerts } from "./alertBridge";
+import { flushAlertDigest } from "./alertBudget";
 import { collectHealth } from "./health";
 import {
   PayloadTooLargeError,
@@ -17,6 +23,7 @@ import {
 import { EdgeHubState, getHubState } from "./state";
 import { runBrowserAction, type BrowserQuickAction } from "./browser";
 import {
+  INBOX_DRAIN_PULSE_KEY,
   INBOX_TTL_HOURS,
   deliverItemToPaperclip,
   deliverPcMailCommand,
@@ -38,16 +45,19 @@ import {
 import { handleWebhook } from "./webhooks";
 import { getAiGatewayInfo, handleMcp } from "./mcp";
 import { EdgeJobWorkflow } from "./workflow";
-import { handleDashboardRoute } from "./dashboard";
+import { handleDashboardRoute, verifyDashboardAuth, verifyHubAuth, verifyOwnerHubAuth } from "./dashboard";
 import { getEncryptedBackup, listBackups, putEncryptedBackup } from "./backups";
 import { handleIncomingEmail, ingestStructuredEmail } from "./email";
 import { handleVoiceNote } from "./voice";
 import { checkWatchers, listWatchers } from "./watchers";
 import { pruneOpsDb } from "./opsDb";
-import { checkPaperclipBackupFreshness } from "./paperclipBackups";
+import { checkHubSnapshotFreshness, checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { refreshPaperclipIssueCacheIfDue } from "./paperclipIssueCache";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
+import { handleBackupGatePost } from "./backupGate";
+import { handleRegistryStatusPost } from "./registryStatus";
 import { checkEstopReminderAndExpiry, readEstopState, setGlobalEstop } from "./estop";
+import { pingOutsideWatch } from "./outsideWatch";
 
 export { EdgeHubState, EdgeJobWorkflow };
 
@@ -81,8 +91,26 @@ export default {
     const method = request.method;
     try {
 
+    if (url.hostname === HUB_HOST) {
+      // The hub hostname serves only the read-only hub. Nothing else on this Worker is reachable through it.
+      if (method === "GET" && path === "/hub-api/admin-audit") {
+        const auth = await verifyOwnerHubAuth(request, env);
+        if (auth instanceof Response) return auth;
+        return await handleAdminAuditGet(url, env);
+      }
+      if (!hubHostRouteAllowed(method, path)) return jsonResponse({ error: "not_found" }, 404);
+      // Manifest and icons hold no data and are fetched by iOS without cookies, so they skip auth.
+      if (HUB_PUBLIC_ASSET_PATHS.has(path)) return servePwaAsset(path, url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
+      if (path !== "/health") {
+        const auth = await verifyHubAuth(request, env);
+        if (auth instanceof Response) return auth;
+        return await handleHubRoute(request, env, new URL(path === "/" ? "/hub" : path, url), auth);
+      }
+    }
+
     if (method === "GET" && path === "/health") {
-      return jsonResponse({ ok: true, service: "josh-edge-hub" });
+      const inboxDrainCompletedAt = await env.OAUTH_KV?.get(INBOX_DRAIN_PULSE_KEY).catch(() => null);
+      return jsonResponse({ ok: true, service: "josh-edge-hub", inboxDrainCompletedAt: inboxDrainCompletedAt ?? null });
     }
 
     const sharePublicMatch = /^\/s\/([^/]+)$/.exec(path);
@@ -103,6 +131,16 @@ export default {
       return Response.redirect(new URL("/dashboard", url).toString(), 302);
     }
 
+    if ((method === "GET" || method === "HEAD") && HUB_PUBLIC_ASSET_PATHS.has(path)) {
+      return servePwaAsset(path, url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
+    }
+
+    if (path === "/hub" || path === "/hub-api/summary" || path === "/hub-api/v3" || path === "/sw.js") {
+      const auth = await verifyDashboardAuth(request, env);
+      if (auth instanceof Response) return auth;
+      return await handleHubRoute(request, env, url, auth);
+    }
+
     if (path === "/dashboard" || path === "/dashboard/" || path === "/dashboard/health" || path.startsWith("/dashboard-api/")) {
       return await handleDashboardRoute(request, env, url);
     }
@@ -118,8 +156,32 @@ export default {
       throw new Error("Synthetic tail-monitor verification error (POST /api/test-tail-error)");
     }
 
+    if (method === "POST" && path === "/api/checkin") {
+      return await handleCheckinPost(request, env);
+    }
+    if (method === "GET" && path === "/api/checkin") {
+      return await handleCheckinGet(url, env);
+    }
+
+    if ((method === "GET" || method === "POST") && path === "/api/approvals") {
+      return await handleApprovals(request, env, url);
+    }
+    const refusal = /^\/api\/approvals\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/refusal$/.exec(path);
+    if (method === "POST" && refusal) return await handleApprovals(request, env, url, refusal[1]);
+
+    if (method === "POST" && path === "/api/backup-gate") return await handleBackupGatePost(request, env);
+    if (method === "POST" && path === "/api/registry-status") return await handleRegistryStatusPost(request, env);
+    if (method === "POST" && path === "/api/rules-check") return await handleRuleResultsPost(request, env);
+    if (method === "POST" && path === "/api/rules-manual") return await handleRuleManualPost(request, env);
+    if (method === "POST" && path === "/api/docs") return await handleDocPost(request, env);
+    if (method === "POST" && path === "/api/rules-refresh") return await handleRulesRefreshPost(env);
+
     if (method === "GET" && path === "/api/status") {
       return jsonResponse({ ok: true, ...(await getHubState(env).getSummary()) });
+    }
+
+    if (method === "GET" && path === "/api/brief") {
+      return jsonResponse(await getAgentBrief(env));
     }
 
     if (method === "GET" && path === "/api/estop") {
@@ -735,9 +797,18 @@ export default {
             });
             throw err;
           }),
+          purgeExpiredApprovals(env),
           checkPaperclipBackupFreshness(env, { notify: true }).catch(async (err) => {
             await reportWorkerCrash(env, "josh-edge-hub", err, {
               path: "scheduled:paperclip_backup_check",
+              status: 500,
+              outcome: "exception",
+            });
+            throw err;
+          }),
+          checkHubSnapshotFreshness(env).catch(async (err) => {
+            await reportWorkerCrash(env, "josh-edge-hub", err, {
+              path: "scheduled:hub_snapshot_check",
               status: 500,
               outcome: "exception",
             });
@@ -749,6 +820,13 @@ export default {
     }
     ctx.waitUntil(
       Promise.allSettled([
+        hubV3Cycle(env, { hourly: new Date(controller.scheduledTime).getUTCMinutes() < 5 }).catch(async (err) => {
+          await reportWorkerCrash(env, "josh-edge-hub", err, {
+            path: "scheduled:hub_v3",
+            status: 500,
+            outcome: "exception",
+          });
+        }),
         checkEstopReminderAndExpiry(env).catch(async (err) => {
           await reportWorkerCrash(env, "josh-edge-hub", err, {
             path: "scheduled:estop",
@@ -765,7 +843,17 @@ export default {
               `[estop] Scheduled monitor cycle running with flush disabled (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
             );
           }
-          await runMonitorCycle(env, { flushInboxIfHealthy, notifyOnTransition: true });
+          await flushAlertDigest(env, controller.scheduledTime).catch(async (err) => {
+            await reportWorkerCrash(env, "josh-edge-hub", err, {
+              path: "scheduled:alert_digest",
+              status: 500,
+              outcome: "exception",
+            });
+          });
+          const cycle = await runMonitorCycle(env, { flushInboxIfHealthy, notifyOnTransition: true, repairThenAlert: true });
+          if (cycle.inboxDrain && cycle.githubArchived !== null) {
+            await env.OAUTH_KV?.put(INBOX_DRAIN_PULSE_KEY, new Date().toISOString());
+          }
           await evaluateCloudDeadManAlarm(env, { notify: true });
         })().catch(async (err) => {
           await reportWorkerCrash(env, "josh-edge-hub", err, {
@@ -780,7 +868,7 @@ export default {
         refreshPaperclipIssueCacheIfDue(env).catch((err) => {
           console.log(`[paperclip-cache] refresh failed: ${err instanceof Error ? err.message : String(err)}`);
         }),
-      ]),
+      ]).then((results) => pingOutsideWatch(env, results.every((r) => r.status === "fulfilled"))),
     );
   },
 

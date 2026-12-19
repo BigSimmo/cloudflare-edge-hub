@@ -64,12 +64,6 @@ export interface PcMailCommand {
   when?: PcMailSnoozeWhen;
 }
 
-export type ApprovalGatedAction =
-  | { kind: "pc-cmd"; command: PcMailCommand }
-  | { kind: "health-audit"; notify?: boolean }
-  | { kind: "inbox-flush" }
-  | { kind: "noop"; note?: string };
-
 export interface InboxItem {
   id: string;
   created_at: string;
@@ -121,6 +115,20 @@ export interface ProbeTarget {
   expectBodyIncludes?: string;
   tunneled?: boolean;
   headers?: Record<string, string>;
+  /** Real-action check (B8 F21): do real read-only work and check the JSON shape, not just that the endpoint answers. */
+  realAction?: RealActionCheck;
+}
+
+export interface RealActionCheck {
+  method: "GET" | "POST";
+  /** JSON request body (POST only), e.g. an MCP `tools/list` JSON-RPC call. Must be read-only. */
+  body?: unknown;
+  /** Dot path into the JSON response, numeric segments index arrays, e.g. `result.tools`. */
+  jsonPath: string;
+  /** `non-empty-array` (default for tool lists) or `present` (any non-null value). */
+  expect: "non-empty-array" | "present";
+  /** Bounded to 100..12000 ms (default 8000). */
+  timeoutMs?: number;
 }
 
 export interface ProbeResult {
@@ -211,18 +219,13 @@ export type JobPayload =
   | { kind: "health-audit"; notify?: boolean }
   | { kind: "url-research"; urls: string[]; title?: string; notify?: boolean }
   | { kind: "inbox-deliver"; maxAttempts?: number }
-  | { kind: "pc-cmd-deliver"; maxAttempts?: number }
-  | {
-      kind: "approval-gated-job";
-      title: string;
-      action: ApprovalGatedAction;
-      notify?: boolean;
-    };
+  | { kind: "pc-cmd-deliver"; maxAttempts?: number };
 
 export type GithubWorkflowEffect = "queue" | "telegram" | "paperclip";
 export type GithubWorkflowEffectStatus = "pending" | "sending" | "sent" | "uncertain" | "not_required";
 
 export interface EdgeHubStateRpc {
+  getExpectedRulesManifest(): Promise<string | null>;
   getGithubWorkflowEffect(id: string, effect: GithubWorkflowEffect): Promise<GithubWorkflowEffectStatus | null>;
   admitGithubWorkflow(ev: WebhookEventRecord, message: IntakeMessage): Promise<{ duplicate: boolean; message: IntakeMessage | null }>;
   getUnresolvedGithubWorkflowEffects(id: string): Promise<{
@@ -241,10 +244,14 @@ export interface EdgeHubStateRpc {
   confirmGithubWorkflowQueued(id: string): Promise<void>;
   enqueueItem(input: Partial<InboxItem> & { id: string; source: string; title: string; body: string }): Promise<InboxItem>;
   listItems(status?: string, limit?: number): Promise<InboxItem[]>;
+  listQueuedForDelivery(target: string, limit?: number): Promise<InboxItem[]>;
+  getInboxStuck(nowMs?: number, thresholdMs?: number): Promise<{ count: number; oldestAgeMs: number | null }>;
   markDelivered(id: string, remoteId?: string | null): Promise<boolean>;
   markAttemptFailed(id: string, errorText: string): Promise<boolean>;
   ackItem(id: string): Promise<boolean>;
   retireStuckInboxItems(options?: { ttlHours?: number; nowMs?: number; dryRun?: boolean }): Promise<{ retired: number; eventsClosed: number; dryRun: boolean; cutoffIso: string; ids: string[] }>;
+  countStalledInbox(cutoffIso: string): Promise<number>;
+  drainHealthOnlyGithubInbox(): Promise<number | null>;
   recordAlertEvent(ev: import("./alertEvents").AlertEventInput, opts?: { suppressRepeatOpen?: boolean }): Promise<{ inserted: boolean }>;
   pruneAlertEvents(olderThanIso: string): Promise<void>;
   listPendingAlertEvents(afterSeq?: number, limit?: number): Promise<Array<import("./alertEvents").AlertEventInput & { seq: number; attempts: number }>>;
@@ -271,7 +278,7 @@ export interface EdgeHubStateRpc {
     dryRun: boolean;
     cutoffIso: string;
   }>;
-  updateMonitorResult(res: ProbeResult): Promise<{
+  updateMonitorResult(res: ProbeResult, opts?: { quiet?: boolean }): Promise<{
     row: MonitorRow;
     transition: "down_alert" | "recovered_alert" | "none";
   }>;
@@ -360,6 +367,7 @@ export interface PublicRagSearchBinding {
 }
 
 export interface Env {
+  CLOUD_RULES_CANARY_HOST?: string;
   HUB_STATE: DurableObjectNamespace & {
     idFromName(name: string): DurableObjectId;
     get(id: DurableObjectId): DurableObjectStub & EdgeHubStateRpc;
@@ -379,6 +387,7 @@ export interface Env {
   PAPERCLIP_SERVICE?: Fetcher;
   TAIL_MONITOR?: Fetcher;
   EDGE_HUB_TOKEN: string;
+  APPROVAL_PUBLIC_KEYS?: string;
   /** Optional second accepted bearer during a token rotation grace window. Unset = current behaviour. */
   EDGE_HUB_TOKEN_NEXT?: string;
   WEBHOOK_SECRET: string;
@@ -391,6 +400,8 @@ export interface Env {
   CF_ACCESS_CLIENT_ID?: string;
   CF_ACCESS_CLIENT_SECRET?: string;
   MAIL_MCP_TOKEN?: string;
+  /** Optional Healthchecks.io ping URL (https://hc-ping.com/...) for the outside watch. Unset = do nothing. */
+  HEALTHCHECKS_HUB_PING_URL?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
   SS_EDGE_HUB_TOKEN?: SecretsStoreSecret;
   SS_WEBHOOK_SECRET?: SecretsStoreSecret;
@@ -411,6 +422,12 @@ export interface Env {
   /** Optional dedicated Paperclip key for the alert bridge (falls back to PAPERCLIP_API_KEY). Not set by this PR. */
   PAPERCLIP_ALERTS_API_KEY?: string;
   PAPERCLIP_PUBLIC_URL: string;
+  /**
+   * Read-only GitHub token for the hub rules fingerprint pull (JOSA-942). Held on Cloudflare only, NOT a GitHub secret.
+   * Needs josh's yes to create. Unset = the rules check shows "Waiting for source".
+   */
+  GITHUB_RULES_READ_TOKEN?: string;
+  SS_GITHUB_RULES_READ_TOKEN?: SecretsStoreSecret;
   OPENCLAW_PUBLIC_URL: string;
   MAIL_MCP_URL?: string;
   CLINICAL_RAG_URL?: string;
@@ -425,6 +442,8 @@ export interface Env {
   SS_GITHUB_WEBHOOK_TOKEN?: SecretsStoreSecret;
   ACCESS_TEAM_DOMAIN: string;
   ACCESS_AUD?: string;
+  /** Audience of the hub hostname's own owner-only Access app. Unset = hub uses ACCESS_AUD + Bearer fallback. */
+  HUB_ACCESS_AUD?: string;
   AI_GATEWAY_ID: string;
   CF_ACCOUNT_ID: string;
 }

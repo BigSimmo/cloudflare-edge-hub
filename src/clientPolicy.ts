@@ -20,6 +20,7 @@ export const READONLY_PC_COMMANDS = new Set<ReadonlyPcCommandName>([
 
 const BASE_READ_TOOLS = [
   "edge_status",
+  "edge_brief",
   "estate_health_summary",
   "edge_monitor_check",
   "edge_inbox_list",
@@ -37,7 +38,6 @@ const GENERAL_CLOUD_TOOLS = [
   "edge_browser_markdown",
   "edge_inbox_enqueue",
   "edge_workflow_start",
-  "edge_approval_workflow_start",
   "edge_watcher_check",
   "edge_share_create",
   "edge_share_revoke",
