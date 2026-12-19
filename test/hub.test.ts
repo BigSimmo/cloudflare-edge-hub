@@ -462,6 +462,67 @@ describe("rules alignment", () => {
   });
 });
 
+describe("rules page", () => {
+  const sourceAt = "2026-12-19T00:00:00.000Z";
+  const agentAt = "2026-12-19T00:05:00.000Z";
+
+  async function report() {
+    const e = env();
+    await recordCheckin(e, validateCheckin({ agent: RULES_SOURCE_ID, kind: "source", rules: {
+      "global-rules.md": "aaaaaaa",
+      "core/main.md": "bbbbbbbbbbbbbbbb",
+      "core/nested/other.md": "ccccccc",
+      "adapters/pc.md": "ddddddd",
+      "skills/demo/SKILL.md": "eeeeeee",
+    } }), Date.parse(sourceAt));
+    await recordCheckin(e, validateCheckin({ agent: "codex", rules: {
+      "global-rules.md": "aaaaaaa",
+      "core/main.md": "bbbbbbb",
+      "core/nested/other.md": "fffffff",
+      "adapters/pc.md": "ddddddd",
+      "extra/local.md": "abcdef1",
+    } }), Date.parse(agentAt));
+    await recordCheckin(e, validateCheckin({ agent: "hermes-cloud" }), Date.parse(agentAt));
+    return (await buildHubSummary(e, Date.parse(agentAt))).tiles.rules;
+  }
+
+  it("groups canonical file paths by first segment and shortens the displayed hashes", async () => {
+    const rules = await report();
+    assert.equal(rules.as_of, sourceAt);
+    assert.deepEqual(rules.families, [
+      { family: "Root files", files: [{ path: "global-rules.md", hash: "aaaaaaa" }] },
+      { family: "adapters/", files: [{ path: "adapters/pc.md", hash: "ddddddd" }] },
+      { family: "core/", files: [{ path: "core/main.md", hash: "bbbbbbbbbbbb" }, { path: "core/nested/other.md", hash: "ccccccc" }] },
+      { family: "skills/", files: [{ path: "skills/demo/SKILL.md", hash: "eeeeeee" }] },
+    ]);
+  });
+
+  it("marks the differing and missing families independently", async () => {
+    const rules = await report();
+    const codex = rules.family_agents.find(a => a.agent === "codex");
+    assert.equal(codex?.as_of, agentAt);
+    assert.deepEqual(codex?.states, ["match", "match", "differ", "missing"]);
+  });
+
+  it("keeps both absent check-ins and absent fingerprints unknown", async () => {
+    const rules = await report();
+    const absent = rules.family_agents.find(a => a.agent === "codex-cloud");
+    const unreported = rules.family_agents.find(a => a.agent === "hermes-cloud");
+    assert.equal(absent?.as_of, null);
+    assert.equal(unreported?.as_of, agentAt);
+    assert.deepEqual(absent?.states, rules.families.map(() => "unknown"));
+    assert.deepEqual(unreported?.states, absent?.states);
+  });
+
+  it("keeps the summary behind the hub's Access check", async () => {
+    const e = { ...env(), EDGE_HUB_TOKEN: "synthetic-edge-token", HUB_ACCESS_AUD: "synthetic-hub-audience" } as Env;
+    const response = await worker.fetch(new Request("https://hub.joshsimpson.me/hub-api/summary", {
+      headers: { authorization: "Bearer synthetic-edge-token" },
+    }), e, {} as ExecutionContext);
+    assert.equal(response.status, 401);
+  });
+});
+
 describe("hub host", () => {
   it("includes the generated registry in the summary without the work mailbox", async () => {
     const summary = await buildHubSummary({} as Env);
