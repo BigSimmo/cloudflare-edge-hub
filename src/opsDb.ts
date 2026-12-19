@@ -101,7 +101,27 @@ const SCHEMA_STATEMENTS = [
     alerted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (approval_id, agent)
   )`,
+  // Rules source snapshot (JOSA-1146). stale_at is set (never deleted) when a path leaves the GitHub snapshot.
+  `CREATE TABLE IF NOT EXISTS rule_source (path TEXT PRIMARY KEY, sha TEXT NOT NULL, family TEXT NOT NULL, stale_at TEXT)`,
 ];
+
+/** Columns added after a table first shipped. CREATE TABLE IF NOT EXISTS never alters an existing table. */
+const ADDED_COLUMNS: ReadonlyArray<{ table: string; column: string; ddl: string }> = [
+  { table: "rule_source", column: "stale_at", ddl: "ALTER TABLE rule_source ADD COLUMN stale_at TEXT" },
+];
+
+async function ensureAddedColumns(db: D1Database): Promise<void> {
+  for (const c of ADDED_COLUMNS) {
+    const cols = (await db.prepare(`PRAGMA table_info(${c.table})`).all<{ name: string }>()).results ?? [];
+    if (cols.some((x) => x.name === c.column)) continue;
+    try {
+      await db.prepare(c.ddl).run();
+    } catch (err) {
+      // A concurrent isolate may have added it first.
+      if (!/duplicate column/i.test(err instanceof Error ? err.message : String(err))) throw err;
+    }
+  }
+}
 
 let schemaReadyDb: D1Database | null = null;
 
@@ -122,6 +142,7 @@ export async function ensureOpsSchema(env: Env): Promise<D1Database | null> {
     ),
   ];
   await db.batch(stmts);
+  await ensureAddedColumns(db);
   schemaReadyDb = db;
   return db;
 }

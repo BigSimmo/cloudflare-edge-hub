@@ -497,7 +497,7 @@ export async function buildHubV3(env: Env, nowMs = Date.now()) {
   const repairs = repairsFromIssues(issues);
   const rules = await safe(() => loadRulesReport(env, rows, repairs, nowMs));
   const db = await rulesDb(env).catch(() => null);
-  const shaRows = db ? ((await db.prepare("SELECT path, sha FROM rule_source LIMIT 600").all<{ path: string; sha: string }>()).results ?? []) : [];
+  const shaRows = db ? ((await db.prepare("SELECT path, sha FROM rule_source WHERE stale_at IS NULL LIMIT 600").all<{ path: string; sha: string }>()).results ?? []) : [];
   const docs = await safe(() => loadDocsReport(env, new Map(shaRows.map((r) => [r.path, r.sha] as const)), nowMs));
   const threads = openThreads(issues);
   const newest = backups.value?.[0] ?? null;

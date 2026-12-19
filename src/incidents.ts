@@ -321,7 +321,7 @@ export function checkinIncidentKey(agent: string): string {
 export async function collectCheckinObservations(env: Env, nowMs: number): Promise<Array<{ key: string; ok: boolean }>> {
   const rows = (await listCheckins(env, nowMs).catch(() => null)) ?? [];
   return rows
-    .filter((c) => c.kind === "connection" || c.kind === "service")
+    .filter((c) => c.kind === "connection" || c.kind === "service" || c.kind === "source")
     .map((c) => ({ key: checkinIncidentKey(c.agent), ok: c.observed === "ok" || c.observed === "warn" }));
 }
 
