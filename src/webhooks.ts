@@ -12,9 +12,11 @@ import {
 } from "./security";
 import { getHubState } from "./state";
 import { notifyGithubWorkflow, sendTelegramAlert } from "./monitor";
+import { applyPriorityFloor, classifyWebhookAlertCategory } from "./alertBudget";
 import { logWebhookAudit } from "./opsDb";
 import { summarizeNonClinicalTriage } from "./triage";
 import { handleBotCallbackQuery, handleBotMessage } from "./botCommands";
+import { recordGithubChange } from "./hubChanges";
 
 type WebhookSource = "github" | "sentry" | "railway" | "generic";
 
@@ -427,10 +429,14 @@ export async function handleCloudflareWebhook(request: Request, env: Env): Promi
 
   const headerTitle = name || alertType || "Cloudflare Alert";
   // Never echo the title/name when clinical policy matches: it may carry patient identifiers.
-  const safeMsg = matchesClinicalPolicy(`${headerTitle}\n${text}`) || matchesClinicalPolicy(rawSummary)
+  const clinicalBlocked = matchesClinicalPolicy(`${headerTitle}\n${text}`) || matchesClinicalPolicy(rawSummary);
+  const safeMsg = clinicalBlocked
     ? "[CLOUDFLARE] [REDACTED_CLINICAL_POLICY]"
     : redactSecrets(`[CLOUDFLARE] ${headerTitle}\n${text || safeSummary}`).slice(0, 3500);
-  const alertSent = await sendTelegramAlert(env, safeMsg);
+  const cfCategory = clinicalBlocked
+    ? "phi_stop"
+    : classifyWebhookAlertCategory("cloudflare", eventType, `${headerTitle} ${text}`);
+  const alertSent = await sendTelegramAlert(env, safeMsg, { category: cfCategory });
   if (!alertSent) {
     await record("alert_forward_failed", 0);
     return jsonResponse({ ok: false, accepted: false, verification: false, alertSent: false, eventId, error: "telegram_forward_failed" }, 502);
@@ -484,6 +490,10 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   const dryRun =
     (request.headers.get("x-dry-run") || "").trim().toLowerCase() === "true" || body.dry_run === true;
   const classified = classifyWebhook(typedSource, request, body);
+  // Change feed (F55): record merges and successful deploys. Swallows its own errors; never alters the response.
+  if (typedSource === "github" && !dryRun) {
+    await recordGithubChange(env, request.headers.get("x-github-event") || "", body);
+  }
   // GitHub notices (PR opened, issue opened, ...) are logged only unless GITHUB_NOTICES_TO_INBOX=true.
   // Failures and security alerts (classified priority "high") keep the queue + Telegram path.
   const githubLogOnly = typedSource === "github" && classified.accepted && !dryRun &&
@@ -657,7 +667,17 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   }
 
   await env.INTAKE_QUEUE.send(item);
-  if (notify) await sendTelegramAlert(env, alertText);
+  if (notify) {
+    // A notice triaged `critical` is never deferred to the digest.
+    const webhookCategory = applyPriorityFloor(
+      classifyWebhookAlertCategory(typedSource, classified.eventType, `${classified.title} ${classified.summary}`),
+      item.priority === "critical" ? null : "high",
+    );
+    await sendTelegramAlert(env, alertText, {
+      category: webhookCategory,
+      digestText: `${typedSource} notice: ${classified.eventType.slice(0, 60)}`,
+    });
+  }
 
   return jsonResponse({ ok: true, accepted: true, queued: true, eventId, triage }, 202);
 }

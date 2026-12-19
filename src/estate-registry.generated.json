@@ -1,0 +1,1505 @@
+{
+  "agents": [
+    {
+      "id": "antigravity",
+      "name": "antigravity"
+    },
+    {
+      "id": "chatgpt-work",
+      "name": "ChatGPT Work"
+    },
+    {
+      "id": "claude-ai",
+      "name": "Claude.ai"
+    },
+    {
+      "id": "claude-cli",
+      "name": "claude-cli"
+    },
+    {
+      "id": "claude-desktop",
+      "name": "claude-desktop"
+    },
+    {
+      "id": "codex-cloud",
+      "name": "Codex Cloud"
+    },
+    {
+      "id": "codex",
+      "name": "codex"
+    },
+    {
+      "id": "command-code-cli",
+      "name": "Command Code CLI"
+    },
+    {
+      "id": "cursor",
+      "name": "Cursor"
+    },
+    {
+      "id": "dot",
+      "name": "Dot"
+    },
+    {
+      "id": "grok-cli",
+      "name": "Grok CLI"
+    },
+    {
+      "id": "grokbot",
+      "name": "grokbot",
+      "status": "paused"
+    },
+    {
+      "id": "hermes-cloud",
+      "name": "hermes-cloud"
+    },
+    {
+      "id": "hermes-local",
+      "name": "hermes-local"
+    },
+    {
+      "id": "joshmail",
+      "name": "Hermes Mail"
+    },
+    {
+      "id": "notion-agent",
+      "name": "Unified Notion Agent"
+    },
+    {
+      "id": "openchamber",
+      "name": "OpenChamber"
+    },
+    {
+      "id": "openclaw-cloud",
+      "name": "openclaw-cloud"
+    },
+    {
+      "id": "openclaw-local",
+      "name": "openclaw-local"
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode"
+    },
+    {
+      "id": "traecode",
+      "name": "TraeCode"
+    },
+    {
+      "id": "vscode",
+      "name": "VS Code"
+    }
+  ],
+  "automations": [
+    {
+      "id": "chatgpt-00dd2c38f88e0bd3",
+      "name": "Maintain Notion productivity guides"
+    },
+    {
+      "id": "chatgpt-06361f333519a58d",
+      "name": "PR 1868 Babysitter"
+    },
+    {
+      "id": "chatgpt-1a51d431d8004c2f",
+      "name": "Verify Dot and PC delivery"
+    },
+    {
+      "id": "chatgpt-1cc0d98da3c61223",
+      "name": "Psychiatry communication evidence"
+    },
+    {
+      "id": "chatgpt-21e03b510b41cb01",
+      "name": "Verify Paperclip board receipt"
+    },
+    {
+      "id": "chatgpt-2e4a1e795427c938",
+      "name": "NDIS Support Coordination Reform"
+    },
+    {
+      "id": "chatgpt-2f08ebcf7d266e80",
+      "name": "WA psychiatry law alerts"
+    },
+    {
+      "id": "chatgpt-3731a61f16fe95d2",
+      "name": "Watch PR 1863"
+    },
+    {
+      "id": "chatgpt-3c3c4f5f989c3ed1",
+      "name": "Database Auto-Merge Sweep"
+    },
+    {
+      "id": "chatgpt-42593e99838df75f",
+      "name": "\ud83e\udde0 Track psychiatry conferences"
+    },
+    {
+      "id": "chatgpt-4cf288d49d214831",
+      "name": "PR 1874 Babysitter"
+    },
+    {
+      "id": "chatgpt-505ad72934c9a123",
+      "name": "PR 1869 Watch"
+    },
+    {
+      "id": "chatgpt-58a3968e1f0578c5",
+      "name": "Continue agent system fixes"
+    },
+    {
+      "id": "chatgpt-5ed8a4a5dec569c9",
+      "name": "AI Model Atlas refresh"
+    },
+    {
+      "id": "chatgpt-64d8f2240e5d4f68",
+      "name": "Babysit Database PRs"
+    },
+    {
+      "id": "chatgpt-6578fa69bbef46f8",
+      "name": "PR 1878 Babysit"
+    },
+    {
+      "id": "chatgpt-6b70be559ba43f2d",
+      "name": "PR 1885 Watch"
+    },
+    {
+      "id": "chatgpt-8571f27929b9925c",
+      "name": "Monitor Dependabot CI"
+    },
+    {
+      "id": "chatgpt-86bedc14fdd95991",
+      "name": "Watch PR 2500 blockers"
+    },
+    {
+      "id": "chatgpt-8899eff55b68fba6",
+      "name": "Babysit PR 1891"
+    },
+    {
+      "id": "chatgpt-89774d0d68f45668",
+      "name": "Systems Desk one-way sync"
+    },
+    {
+      "id": "chatgpt-aa7f91557502ea26",
+      "name": "Babysit PR 1864"
+    },
+    {
+      "id": "chatgpt-e074225c0908c633",
+      "name": "Annual subscription reminders"
+    },
+    {
+      "id": "chatgpt-f2132b25b0a8c7c5",
+      "name": "WA psychiatry 2027 vacancies"
+    },
+    {
+      "id": "chatgpt-f3720626283125ce",
+      "name": "Ward-Flow roadmap brief"
+    },
+    {
+      "id": "chatgpt-f3e4997d00febe94",
+      "name": "Subscription Tracker weekly email sweep and renewal alerts"
+    },
+    {
+      "id": "chatgpt-f49b0d4fca111134",
+      "name": "Database blocker watch"
+    },
+    {
+      "id": "chatgpt-ff27e78ba2df1ba9",
+      "name": "PR 1872 Merge Watch"
+    },
+    {
+      "id": "claude-desktop-2faea1c7d07d7158",
+      "name": "estate-settings-notion-refresh"
+    },
+    {
+      "id": "claude-desktop-d9838253479b0488",
+      "name": "deferred-ledger-review"
+    },
+    {
+      "id": "cloudflare-400ea24506278844",
+      "name": "josh-edge-hub daily"
+    },
+    {
+      "id": "cloudflare-acd629bcd4193d35",
+      "name": "josh-edge-hub interval"
+    },
+    {
+      "id": "cloudflare-c02b6c85bc7057ef",
+      "name": "openclaw-crosswalk-relay"
+    },
+    {
+      "id": "codex-3f8d120710642857",
+      "name": "Review Hermes PC link after 24 hours"
+    },
+    {
+      "id": "codex-4f1b76c72ff353ff",
+      "name": "Track Hostinger\u2019s OpenClaw Desktop reply"
+    },
+    {
+      "id": "codex-6c02ed26e6d9f4be",
+      "name": "Track Hostinger\u2019s OpenClaw Desktop reply"
+    },
+    {
+      "id": "codex-7e5e771c13fd2615",
+      "name": "Estate follow-up while Josh is away"
+    },
+    {
+      "id": "codex-agent-instructions-paperclip-reconciliation",
+      "name": "Reconcile agent instructions with Paperclip"
+    },
+    {
+      "id": "codex-atlas-tuesday-recovery",
+      "name": "Atlas Tuesday recovery pass"
+    },
+    {
+      "id": "codex-cloudflare-paperclip-health-alerts",
+      "name": "Cloudflare recovery / Paperclip health alerts (4h)"
+    },
+    {
+      "id": "codex-dev-617b55811d66e79f",
+      "name": "Continue Ward Flow visual rebuild"
+    },
+    {
+      "id": "codex-fleet-automation-register",
+      "name": "Fills JOSA-770 Automation Hub documents daily (PC-only)"
+    },
+    {
+      "id": "codex-hermes-pc-link-verification",
+      "name": "Hermes PC link verification (24h)"
+    },
+    {
+      "id": "codex-openclaw-josa-197-idle-window",
+      "name": "OpenClaw JOSA-197 idle window"
+    },
+    {
+      "id": "codex-refresh-local-chats",
+      "name": "Refresh Local Chats every 4 hours"
+    },
+    {
+      "id": "codex-retry-remember-dispatch",
+      "name": "Retry Remember dispatch (30m)"
+    },
+    {
+      "id": "codex-weekly-atlas-review",
+      "name": "Weekly Atlas review (PC-only; needs local Codex)"
+    },
+    {
+      "id": "crosswalk-openclaw-connector",
+      "name": "Crosswalk OpenClaw connector (removed 18 Dec 2026)"
+    },
+    {
+      "id": "crosswalk-relay",
+      "name": "Crosswalk relay (retired 15 Dec 2026; relay removed 18 Dec)"
+    },
+    {
+      "id": "edge-hub-inbox-drain",
+      "name": "Drain the Edge Hub inbox and report entries stalled without delivery attempts"
+    },
+    {
+      "id": "gha-ai-rules-agent-approved-merge",
+      "name": "Bounded retry for the agent-approved merge workflow (ai-rules)"
+    },
+    {
+      "id": "gha-openclaw-hermes-backup-checks",
+      "name": "Weekly backup integrity checks for OpenClaw/Hermes config backups"
+    },
+    {
+      "id": "github-hermes-agent-2e88513ae1dd6f80",
+      "name": "skills-index-freshness"
+    },
+    {
+      "id": "github-hermes-agent-4868214dee912b77",
+      "name": "docs-search-monitor"
+    },
+    {
+      "id": "github-hermes-agent-8a8c5c840db1278e",
+      "name": "canary-release"
+    },
+    {
+      "id": "github-hermes-agent-8ef0dc108058a640",
+      "name": "skills-index"
+    },
+    {
+      "id": "github-hermes-agent-97a47957a7466222",
+      "name": "osv-scanner"
+    },
+    {
+      "id": "github-medications-083f13701482667d",
+      "name": "pwa-installability"
+    },
+    {
+      "id": "github-psychsift-0798828f400cc27f",
+      "name": "daily-health-summary"
+    },
+    {
+      "id": "github-psychsift-07e3d0e78701388e",
+      "name": "answer-feedback-weekly"
+    },
+    {
+      "id": "github-psychsift-0c40de700150b7d1",
+      "name": "sentry-alerts"
+    },
+    {
+      "id": "github-psychsift-43d1c82594563b39",
+      "name": "ci"
+    },
+    {
+      "id": "github-psychsift-4883010d692a6ef4",
+      "name": "staging-tenancy"
+    },
+    {
+      "id": "github-psychsift-522e514997824451",
+      "name": "dependency-report"
+    },
+    {
+      "id": "github-psychsift-5651b1c9e67de4f9",
+      "name": "bundle-budget-refresh"
+    },
+    {
+      "id": "github-psychsift-5ee1a018b598aac1",
+      "name": "learning-directory-weekly"
+    },
+    {
+      "id": "github-psychsift-7a5dab7b9e95a595",
+      "name": "live-domain-monitor"
+    },
+    {
+      "id": "github-psychsift-9bde24b4896c6d2d",
+      "name": "ingestion-autopilot"
+    },
+    {
+      "id": "github-psychsift-a150930e5d420f24",
+      "name": "organisation-weekly"
+    },
+    {
+      "id": "github-psychsift-a68d7651567724c4",
+      "name": "ops-digest"
+    },
+    {
+      "id": "github-psychsift-b75694de62a60798",
+      "name": "eval-canary"
+    },
+    {
+      "id": "github-psychsift-cc0e0e3f408cfe0c",
+      "name": "source-watch"
+    },
+    {
+      "id": "github-psychsift-cc5ff06b1f1ce12a",
+      "name": "live-drift"
+    },
+    {
+      "id": "github-psychsift-d77fb827091bf011",
+      "name": "reindex-reaper"
+    },
+    {
+      "id": "github-psychsift-ff01f6125bf37854",
+      "name": "docker-image"
+    },
+    {
+      "id": "github-ward-flow-0943895cb5fbc7b0",
+      "name": "ward-flow-ci-tidy"
+    },
+    {
+      "id": "github-ward-flow-29c44aa6b9381774",
+      "name": "ward-flow-nightly-browsers"
+    },
+    {
+      "id": "github-ward-flow-2cdbae74200d2cda",
+      "name": "workflow-keepalive"
+    },
+    {
+      "id": "github-ward-flow-440b4a8ecfcaf84b",
+      "name": "prune-receipts"
+    },
+    {
+      "id": "github-ward-flow-c44da12216031799",
+      "name": "docs-freshness"
+    },
+    {
+      "id": "github-ward-flow-e60a2aaee00cee9f",
+      "name": "daily-release"
+    },
+    {
+      "id": "github-ward-flow-ee8e70fcd6955716",
+      "name": "ward-flow"
+    },
+    {
+      "id": "github-ward-flow-fbbd51058f1fffb0",
+      "name": "dependency-audit"
+    },
+    {
+      "id": "github-ward-flow-fc8055779ff50c04",
+      "name": "backend-uptime"
+    },
+    {
+      "id": "hermes-cloud-02ec338ef96bbe5f",
+      "name": "Cloud error collector"
+    },
+    {
+      "id": "hermes-cloud-105b33d4df43fcec",
+      "name": "OpenClaw Cloud Phone Relay keep-alive"
+    },
+    {
+      "id": "hermes-cloud-1780b841f4821460",
+      "name": "Cloud health watch"
+    },
+    {
+      "id": "hermes-cloud-282d096d653aef73",
+      "name": "PC tunnel keep-alive"
+    },
+    {
+      "id": "hermes-cloud-345db03a45a54fb3",
+      "name": "Gateway idle restart queue"
+    },
+    {
+      "id": "hermes-cloud-3a182f1754f457a4",
+      "name": "PC inbox TTL unwedge [R38b]"
+    },
+    {
+      "id": "hermes-cloud-4785f1068406496c",
+      "name": "PR Autopilot Sweep"
+    },
+    {
+      "id": "hermes-cloud-4a9568206c8099c9",
+      "name": "Daily Morning Brief"
+    },
+    {
+      "id": "hermes-cloud-57fbe804c03c4b52",
+      "name": "Weekly PC control test"
+    },
+    {
+      "id": "hermes-cloud-6147103f42fad433",
+      "name": "credit and save check"
+    },
+    {
+      "id": "hermes-cloud-768a519272677868",
+      "name": "Crosswalk \u2014 Hermes Cloud \u2014 joshagentshq"
+    },
+    {
+      "id": "hermes-cloud-841ab56d987e7085",
+      "name": "Monthly memory hygiene"
+    },
+    {
+      "id": "hermes-cloud-85b7a49d8b10d74e",
+      "name": "Josh decisions inbox"
+    },
+    {
+      "id": "hermes-cloud-85fd7d4cccfeae8e",
+      "name": "Rollback reconciler"
+    },
+    {
+      "id": "hermes-cloud-9634b513bd8df000",
+      "name": "Nightly synthetic canary [R37]"
+    },
+    {
+      "id": "hermes-cloud-9c0de9fa19fbef7e",
+      "name": "disk-guard"
+    },
+    {
+      "id": "hermes-cloud-a20971f0948cb98b",
+      "name": "pc-snapshot"
+    },
+    {
+      "id": "hermes-cloud-a7f0f7cfcc7c0606",
+      "name": "Ward Flow backup/restore drill"
+    },
+    {
+      "id": "hermes-cloud-a9b91dd252463dca",
+      "name": "PC inbox (tasks from local agents)"
+    },
+    {
+      "id": "hermes-cloud-b4141424cadfca48",
+      "name": "Chat length tip (start new chat nudge)"
+    },
+    {
+      "id": "hermes-cloud-c5bafa7c79a0b118",
+      "name": "Daily PC CLI checks (no models)"
+    },
+    {
+      "id": "hermes-cloud-c684caee6fd24398",
+      "name": "Weekly cost summary"
+    },
+    {
+      "id": "hermes-cloud-c81ce0d5cc621222",
+      "name": "Weekly project digest"
+    },
+    {
+      "id": "hermes-cloud-c9ddc9a77ce3c64c",
+      "name": "sqlite-compaction"
+    },
+    {
+      "id": "hermes-cloud-cc18d1467544659c",
+      "name": "Cloud encrypted backup (monthly)"
+    },
+    {
+      "id": "hermes-cloud-cee20e0b26b9857b",
+      "name": "PC health \u2014 changed-issue alerts"
+    },
+    {
+      "id": "hermes-cloud-cron-jobs",
+      "name": "Hermes Cloud cron jobs: not enumerable from repos; inventory needed"
+    },
+    {
+      "id": "hermes-cloud-d1e876163380e5c9",
+      "name": "Backup mirror (PC to Cloud)"
+    },
+    {
+      "id": "hermes-cloud-d6e126f9e3453bb6",
+      "name": "PC alert relay"
+    },
+    {
+      "id": "hermes-cloud-d8a9e6f95c852a58",
+      "name": "Cloud plugin maintenance"
+    },
+    {
+      "id": "hermes-cloud-e167d81b74e7e12e",
+      "name": "Subscriptions 648 \u2014 coverage age"
+    },
+    {
+      "id": "hermes-cloud-e8d34424554e2972",
+      "name": "Cloud housekeeping (memory + kanban tidy)"
+    },
+    {
+      "id": "hermes-cloud-ebbf47fa104b8e17",
+      "name": "Cloud encrypted backup (daily)"
+    },
+    {
+      "id": "hermes-cloud-f35211f6f22c71e0",
+      "name": "Subscriptions 648 \u2014 register and calendar shadow"
+    },
+    {
+      "id": "hermes-local-10af79d0b3b3514f",
+      "name": "notion-long"
+    },
+    {
+      "id": "hermes-local-2977f2b9abcdc806",
+      "name": "inbox-results-forwarder"
+    },
+    {
+      "id": "hermes-local-3473b12922f2a564",
+      "name": "chat-export-then-prune"
+    },
+    {
+      "id": "hermes-local-755ca832ea37b1b4",
+      "name": "patient-filter-canary-daily"
+    },
+    {
+      "id": "hermes-local-86b32c0b0de3ae80",
+      "name": "notion-inbox"
+    },
+    {
+      "id": "hermes-local-b9251c5ef870d8f7",
+      "name": "chat-limit-20"
+    },
+    {
+      "id": "openclaw-cloud-194f7f05d837e14f",
+      "name": "codex-skills-guard"
+    },
+    {
+      "id": "openclaw-cloud-1d8c87ba81b16f9e",
+      "name": "long-task-resume"
+    },
+    {
+      "id": "openclaw-cloud-24b49b184e96935f",
+      "name": "openclaw-health-watch"
+    },
+    {
+      "id": "openclaw-cloud-315ad2571185f013",
+      "name": "openclaw-log-archive"
+    },
+    {
+      "id": "openclaw-cloud-3e4434fec6f80163",
+      "name": "heartbeat-main"
+    },
+    {
+      "id": "openclaw-cloud-3ef0b000dbed9272",
+      "name": "model-drift-guard"
+    },
+    {
+      "id": "openclaw-cloud-693329dc05fe5c0c",
+      "name": "main-stuck-watchdog"
+    },
+    {
+      "id": "openclaw-cloud-9379ab41a25d8426",
+      "name": "OpenClaw Gateway Readiness sender"
+    },
+    {
+      "id": "openclaw-cloud-9a5b89b0c551bab8",
+      "name": "memory-watch"
+    },
+    {
+      "id": "openclaw-cloud-b5be657d6601d33c",
+      "name": "supermemory-privacy-ensure"
+    },
+    {
+      "id": "openclaw-cloud-ca56a7f9e81fbd94",
+      "name": "openclaw-offsite-weekly"
+    },
+    {
+      "id": "openclaw-cloud-cron-jobs",
+      "name": "OpenClaw cloud cron jobs: only the failure-alert policy is in config backups (alert after 2 failures, 1h cooldown); job list not captured"
+    },
+    {
+      "id": "openclaw-cloud-e235d1aadf10f196",
+      "name": "Josh daily config and workspace backup"
+    },
+    {
+      "id": "openclaw-cloud-f7dda3c3ec0424b5",
+      "name": "trigger-prechecks"
+    },
+    {
+      "id": "paperclip-automation-checker",
+      "name": "Checks this register against JOSA-770 evidence, raises 'Automation stale: <id>' issues, refreshes Automation freshness"
+    },
+    {
+      "id": "paperclip-morning-brief",
+      "name": "Daily morning brief document on the 'Daily brief' issue (sweeper, same-day catch-up)"
+    },
+    {
+      "id": "paperclip-spend-meter",
+      "name": "Daily AUD 60 spend report with coverage and one unassigned alert per monthly threshold"
+    },
+    {
+      "id": "paperclip-sweeper",
+      "name": "Paperclip sweeper daemon: leases, stale issues, stale execution-lock release, escalation, alert auto-close (cloud, no PC needed)"
+    },
+    {
+      "id": "paperclip-weekly-done-spot-audit",
+      "name": "Weekly 10% Done spot-audit notification (sweeper)"
+    },
+    {
+      "id": "pc-agent-admin-broker",
+      "name": "Runs approved admin requests every minute while logged on (task AgentAdminBroker)"
+    },
+    {
+      "id": "pc-ai-setup-backups-drive-sync",
+      "name": "AI_Setup_Backups_Drive_Sync"
+    },
+    {
+      "id": "pc-antigravity-cloud-handoff-pickup",
+      "name": "Antigravity_Cloud_Handoff_Pickup"
+    },
+    {
+      "id": "pc-antigravity-cloud-handoff-receiver",
+      "name": "Antigravity_Cloud_Handoff_Receiver"
+    },
+    {
+      "id": "pc-antigravity-telegram-bridge",
+      "name": "Antigravity_Telegram_Bridge"
+    },
+    {
+      "id": "pc-antigravity-telegram-watchdog",
+      "name": "Antigravity_Telegram_Watchdog"
+    },
+    {
+      "id": "pc-claude-session-cap",
+      "name": "Claude_Session_Cap"
+    },
+    {
+      "id": "pc-clinical-rag-monthly-drive-check",
+      "name": "Clinical_RAG_Monthly_Drive_Check"
+    },
+    {
+      "id": "pc-codex-auto-archive-threads",
+      "name": "Codex_Auto_Archive_Threads"
+    },
+    {
+      "id": "pc-codex-local-mcp-hub",
+      "name": "Codex_Local_MCP_Hub"
+    },
+    {
+      "id": "pc-colabhub-walaw-weekly",
+      "name": "ColabHub-WALaw-Weekly"
+    },
+    {
+      "id": "pc-dot-estop-mirror",
+      "name": "Dot ESTOP mirror task"
+    },
+    {
+      "id": "pc-dot-pc-door",
+      "name": "Dot PC Door service task (restarts on failure)"
+    },
+    {
+      "id": "pc-estate-auto-heal",
+      "name": "Estate_Auto_Heal"
+    },
+    {
+      "id": "pc-estate-boundary-firewall-2h",
+      "name": "Estate_Boundary_Firewall_2h"
+    },
+    {
+      "id": "pc-estate-cloud-canary",
+      "name": "Estate cloud canary"
+    },
+    {
+      "id": "pc-estate-cloud-queue-runner",
+      "name": "Estate cloud queue runner"
+    },
+    {
+      "id": "pc-estate-codex-store-compact",
+      "name": "Estate_Codex_Store_Compact"
+    },
+    {
+      "id": "pc-estate-daily-watch",
+      "name": "Estate daily watch"
+    },
+    {
+      "id": "pc-estate-dot-selfheal",
+      "name": "Estate_Dot_Selfheal"
+    },
+    {
+      "id": "pc-estate-edge-hub-backup",
+      "name": "Estate_Edge_Hub_Backup"
+    },
+    {
+      "id": "pc-estate-hermes-statedb-compact",
+      "name": "Estate_Hermes_StateDB_Compact"
+    },
+    {
+      "id": "pc-estate-keep-logins-warm",
+      "name": "Estate_Keep_Logins_Warm"
+    },
+    {
+      "id": "pc-estate-maintain-agent-stores",
+      "name": "Estate_Maintain_Agent_Stores"
+    },
+    {
+      "id": "pc-estate-mcp-auth-watch",
+      "name": "Estate_MCP_Auth_Watch"
+    },
+    {
+      "id": "pc-estate-monthly-restore-drill",
+      "name": "Estate monthly restore drill"
+    },
+    {
+      "id": "pc-estate-monthly-stress-drill",
+      "name": "Estate_Monthly_Stress_Drill"
+    },
+    {
+      "id": "pc-estate-nightly-route-canary",
+      "name": "Estate_Nightly_Route_Canary"
+    },
+    {
+      "id": "pc-estate-notion-settings-sync",
+      "name": "Estate_Notion_Settings_Sync"
+    },
+    {
+      "id": "pc-estate-ollama-loopback",
+      "name": "Estate_Ollama_Loopback"
+    },
+    {
+      "id": "pc-estate-pc-wake-recover",
+      "name": "Estate_PC_Wake_Recover"
+    },
+    {
+      "id": "pc-estate-phone-truth-17895",
+      "name": "Estate_Phone_Truth_17895"
+    },
+    {
+      "id": "pc-estate-tripwire-liveness",
+      "name": "Estate tripwire liveness"
+    },
+    {
+      "id": "pc-estate-version-radar",
+      "name": "Estate_Version_Radar"
+    },
+    {
+      "id": "pc-estate-weekly-drive-copy",
+      "name": "Estate weekly Drive copy"
+    },
+    {
+      "id": "pc-estate-weekly-unpushed-work-backup",
+      "name": "Estate weekly unpushed-work backup"
+    },
+    {
+      "id": "pc-hermes-always-on-watchdog",
+      "name": "Hermes-Always-On-Watchdog"
+    },
+    {
+      "id": "pc-hermes-clinical-rag-local-shared",
+      "name": "Hermes_Clinical_RAG_Local_Shared"
+    },
+    {
+      "id": "pc-hermes-cloud-file-sync-backups",
+      "name": "Hermes_Cloud_File_Sync_Backups"
+    },
+    {
+      "id": "pc-hermes-cloud-file-sync",
+      "name": "Hermes_Cloud_File_Sync"
+    },
+    {
+      "id": "pc-hermes-colab-mcp-http",
+      "name": "Hermes_Colab_MCP_HTTP"
+    },
+    {
+      "id": "pc-hermes-deadman-check",
+      "name": "Hermes_Deadman_Check"
+    },
+    {
+      "id": "pc-hermes-error-collector",
+      "name": "Hermes-Error-Collector"
+    },
+    {
+      "id": "pc-hermes-gateway",
+      "name": "Hermes_Gateway"
+    },
+    {
+      "id": "pc-hermes-link-monitor-706",
+      "name": "Hermes_Link_Monitor_706"
+    },
+    {
+      "id": "pc-hermes-log-rotate",
+      "name": "Hermes-Log-Rotate"
+    },
+    {
+      "id": "pc-hermes-mcp-watchdog",
+      "name": "Hermes_MCP_Watchdog"
+    },
+    {
+      "id": "pc-hermes-minute-ticker",
+      "name": "Hermes Minute Ticker"
+    },
+    {
+      "id": "pc-hermes-nightly-backup",
+      "name": "Hermes Nightly Backup"
+    },
+    {
+      "id": "pc-hermes-nightly-encrypted-backup",
+      "name": "Hermes_Nightly_Encrypted_Backup"
+    },
+    {
+      "id": "pc-hermes-notion-v4-origin07",
+      "name": "Hermes-Notion-V4-Origin07"
+    },
+    {
+      "id": "pc-hermes-outlook-mcp-http",
+      "name": "Hermes_Outlook_MCP_HTTP"
+    },
+    {
+      "id": "pc-hermes-pc-bridge-receiver",
+      "name": "Hermes_PC_Bridge_Receiver"
+    },
+    {
+      "id": "pc-hermes-pocket-mail-web",
+      "name": "Hermes_Pocket_Mail_Web"
+    },
+    {
+      "id": "pc-hermes-secrets-refresh",
+      "name": "Hermes secrets refresh"
+    },
+    {
+      "id": "pc-hermes-timed-resume-backstop",
+      "name": "Hermes timed-resume backstop"
+    },
+    {
+      "id": "pc-hermes-tray-supervisor",
+      "name": "Hermes_Tray_Supervisor"
+    },
+    {
+      "id": "pc-hermes-weekly-e2e",
+      "name": "Hermes Weekly E2E"
+    },
+    {
+      "id": "pc-hermes-zotero-mcp-http",
+      "name": "Hermes_Zotero_MCP_HTTP"
+    },
+    {
+      "id": "pc-josh-ai-rules-daily-check",
+      "name": "Rules freshness check and guard tripwire (task 'Josh AI rules daily check')"
+    },
+    {
+      "id": "pc-josh-ai-rules-guard-tripwire",
+      "name": "Josh AI rules guard tripwire"
+    },
+    {
+      "id": "pc-josh-ai-weekly-instruction-refresh",
+      "name": "Josh AI weekly instruction refresh"
+    },
+    {
+      "id": "pc-leak-alarm",
+      "name": "Leak alarm (task 'Josh leak alarm')"
+    },
+    {
+      "id": "pc-library-cloud-sync",
+      "name": "Library cloud sync (task 'Library cloud sync')"
+    },
+    {
+      "id": "pc-openclaw-alert-task",
+      "name": "Fixed local and hosted OpenClaw checks with deduplicated desktop alerts"
+    },
+    {
+      "id": "pc-openclaw-browsernode-daily-backup",
+      "name": "OpenClaw BrowserNode Daily Backup"
+    },
+    {
+      "id": "pc-openclaw-browsernode-hold-review-2026-12-19",
+      "name": "OpenClaw BrowserNode Hold Review 2026-12-19"
+    },
+    {
+      "id": "pc-openclaw-desktop-after-gateway",
+      "name": "OpenClaw Desktop After Gateway"
+    },
+    {
+      "id": "pc-openclaw-integration-health-alerts",
+      "name": "OpenClaw Integration Health Alerts"
+    },
+    {
+      "id": "pc-openclaw-settings-export",
+      "name": "OpenClaw Settings Export"
+    },
+    {
+      "id": "pc-openclaw-windows-browser",
+      "name": "OpenClaw Windows Browser"
+    },
+    {
+      "id": "pc-openclaw-winui-tray-watchdog",
+      "name": "OpenClaw WinUI Tray Watchdog"
+    },
+    {
+      "id": "pc-paperclip-backup-prune-and-r2-pull",
+      "name": "Paperclip backup prune and R2 backup pull scripts: whether they are scheduled is unknown"
+    },
+    {
+      "id": "pc-paperclip-board-review",
+      "name": "Paperclip_Board_Review"
+    },
+    {
+      "id": "pc-paperclip-cloud-watch",
+      "name": "Paperclip_Cloud_Watch"
+    },
+    {
+      "id": "pc-paperclip-cloudflared",
+      "name": "Paperclip_Cloudflared"
+    },
+    {
+      "id": "pc-paperclip-pc-load-alert",
+      "name": "Paperclip_PC_Load_Alert"
+    },
+    {
+      "id": "pc-paperclip-pc-worker",
+      "name": "Paperclip_PC_Worker"
+    },
+    {
+      "id": "pc-paperclip-r2-backup-pull",
+      "name": "Paperclip_R2_Backup_Pull"
+    },
+    {
+      "id": "pc-pc-link-watchdog",
+      "name": "PC_Link_Watchdog"
+    },
+    {
+      "id": "pc-pc-local-owner-watchdog",
+      "name": "Watchdog for PC_Local_Owner task"
+    },
+    {
+      "id": "pc-pc-local-owner",
+      "name": "PC_Local_Owner"
+    },
+    {
+      "id": "pc-pc-monitor",
+      "name": "pc-monitor MCP server on 127.0.0.1:8752 (task PC_Monitor)"
+    },
+    {
+      "id": "pc-phoneloginlinks-codextunnel",
+      "name": "PhoneLoginLinks_CodexTunnel"
+    },
+    {
+      "id": "pc-phoneloginlinks",
+      "name": "PhoneLoginLinks"
+    },
+    {
+      "id": "pc-psychiatry-sunday-brief",
+      "name": "Psychiatry_Sunday_Brief"
+    },
+    {
+      "id": "pc-search-everywhere-saved-alerts",
+      "name": "Saved alerts (task SearchEverywhere_SavedAlerts)"
+    },
+    {
+      "id": "pc-ward-flow-offsite-backup",
+      "name": "Ward Flow offsite backup"
+    },
+    {
+      "id": "railway-medications-95766946a8566921",
+      "name": "Postgres daily"
+    },
+    {
+      "id": "railway-medications-c854a29ab48dedf1",
+      "name": "Postgres weekly"
+    },
+    {
+      "id": "supabase-psychsift-11a527dd8b1c1abf",
+      "name": "work-bookings-retention-purge"
+    },
+    {
+      "id": "supabase-psychsift-2479e2786cbff789",
+      "name": "purge-stale-teaching-epa-magic-links"
+    },
+    {
+      "id": "supabase-psychsift-4473bf2b5c747710",
+      "name": "purge-expired-rag-queries"
+    },
+    {
+      "id": "supabase-psychsift-49bfa31b9fb651e0",
+      "name": "roster-retention-purge"
+    },
+    {
+      "id": "supabase-psychsift-83ca3f5d43a3df56",
+      "name": "v3-indexing-worker"
+    },
+    {
+      "id": "supabase-psychsift-87b83e83403859d7",
+      "name": "query_perf_snapshot_daily_tuned"
+    },
+    {
+      "id": "supabase-psychsift-8c5681b28df67301",
+      "name": "purge-expired-api-rate-limit-subjects"
+    },
+    {
+      "id": "supabase-psychsift-96c7e0519a4c32a2",
+      "name": "purge-rag-query-misses"
+    },
+    {
+      "id": "supabase-psychsift-990b6f6f8795f905",
+      "name": "query_perf_snapshot_weekly_deep"
+    },
+    {
+      "id": "supabase-psychsift-9b67c8702fbce78b",
+      "name": "v3-visual-eval-runner"
+    },
+    {
+      "id": "supabase-psychsift-9cbfc7bfc39182be",
+      "name": "purge-rag-response-cache"
+    },
+    {
+      "id": "supabase-psychsift-a759f338f9d71507",
+      "name": "purge-rag-retrieval-logs"
+    },
+    {
+      "id": "supabase-psychsift-af2a48e8dc79f8e5",
+      "name": "monthly-index-governance-snapshot"
+    },
+    {
+      "id": "supabase-psychsift-c2c2157c75fd3471",
+      "name": "v3-quality-repair-worker"
+    },
+    {
+      "id": "supabase-psychsift-c32f9b78738c31c4",
+      "name": "purge-teaching-audit-events"
+    },
+    {
+      "id": "supabase-psychsift-c7c2552601cee143",
+      "name": "worker-auto-toggle-by-backlog"
+    },
+    {
+      "id": "supabase-psychsift-d0f5f27e98087e93",
+      "name": "purge-rag-answer-feedback-notes"
+    }
+  ],
+  "connections": [
+    {
+      "id": "agentvault",
+      "name": "agentvault",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "browser-use",
+      "name": "browser-use",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "chrome-devtools-mcp",
+      "name": "chrome-devtools-mcp",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "clinical-rag",
+      "name": "clinical-rag",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "cloudflare",
+      "name": "cloudflare",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "colab-headless",
+      "name": "colab-headless",
+      "signInMethod": "OAuth",
+      "expiresOn": null
+    },
+    {
+      "id": "colab-mcp",
+      "name": "colab-mcp",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "composio",
+      "name": "composio",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "context7",
+      "name": "context7",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "deepwiki",
+      "name": "deepwiki",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "edge-hub",
+      "name": "edge-hub",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "estate-heal",
+      "name": "estate-heal",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "external-agents",
+      "name": "external-agents",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "figma",
+      "name": "figma",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "gh-cli",
+      "name": "gh-cli",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "github-mcp-server",
+      "name": "github-mcp-server",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "hermes-cloud",
+      "name": "hermes-cloud",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "hermes",
+      "name": "hermes",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "hugging_face",
+      "name": "hugging_face",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "josh-estate-mcp-portal",
+      "name": "josh-estate-mcp-portal",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "josh-gateway",
+      "name": "josh-gateway",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "josh-mcp-broker",
+      "name": "josh-mcp-broker",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "josh-mcp-comms",
+      "name": "josh-mcp-comms",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "josh-mcp-control",
+      "name": "josh-mcp-control",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "local-chats",
+      "name": "local-chats",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "node_repl",
+      "name": "node_repl",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "notion",
+      "name": "notion",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "onepassword",
+      "name": "onepassword",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "openclaw-tray",
+      "name": "openclaw-tray",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "outlook-local",
+      "name": "outlook-local",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "paperclip",
+      "name": "paperclip",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "parallel-search",
+      "name": "parallel-search",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "pc-monitor",
+      "name": "pc-monitor",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "playwright",
+      "name": "playwright",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "railway",
+      "name": "railway",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "search-everywhere",
+      "name": "search-everywhere",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "semgrep",
+      "name": "semgrep",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "sentry",
+      "name": "sentry",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "supabase",
+      "name": "supabase",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "supermemory-docs",
+      "name": "supermemory-docs",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "supermemory",
+      "name": "supermemory",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "telegram",
+      "name": "telegram",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    },
+    {
+      "id": "vercel",
+      "name": "vercel",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "wispr-flow",
+      "name": "wispr-flow",
+      "signInMethod": "unknown",
+      "expiresOn": null
+    },
+    {
+      "id": "zotero",
+      "name": "zotero",
+      "signInMethod": "service credential",
+      "expiresOn": null
+    }
+  ],
+  "servers": [
+    {
+      "id": "clinical-rag-local",
+      "name": "Clinical RAG local MCP"
+    },
+    {
+      "id": "cloudflare-edge",
+      "name": "Cloudflare Edge Hub"
+    },
+    {
+      "id": "codex-local-mcp-hub",
+      "name": "Codex local MCP hub"
+    },
+    {
+      "id": "colab-headless-mcp",
+      "name": "Colab Headless MCP"
+    },
+    {
+      "id": "hermes-cloud",
+      "name": "Hermes Cloud host"
+    },
+    {
+      "id": "openclaw-cloud",
+      "name": "OpenClaw Cloud host"
+    },
+    {
+      "id": "outlook-local-mcp",
+      "name": "Outlook local MCP"
+    },
+    {
+      "id": "paperclip-cloud",
+      "name": "Paperclip Cloud VM"
+    },
+    {
+      "id": "windows-pc",
+      "name": "Windows PC"
+    }
+  ],
+  "mailboxes": [
+    {
+      "id": "examined-learning",
+      "name": "Examined Learning Outlook"
+    },
+    {
+      "id": "personal-gmail",
+      "name": "Personal Gmail"
+    },
+    {
+      "id": "personal-outlook",
+      "name": "Personal Outlook"
+    },
+    {
+      "id": "psychexplained",
+      "name": "Psych Explained Outlook"
+    },
+    {
+      "id": "stoicable",
+      "name": "Stoicable mailbox"
+    }
+  ],
+  "projects": [
+    {
+      "id": "agent-estate",
+      "name": "Agent Estate"
+    },
+    {
+      "id": "agent-ops",
+      "name": "Agent Ops"
+    },
+    {
+      "id": "ai-rules",
+      "name": "Shared AI rules"
+    },
+    {
+      "id": "caring-contacts",
+      "name": "Caring Contacts"
+    },
+    {
+      "id": "cloudflare-edge-hub",
+      "name": "Cloudflare Edge Hub"
+    },
+    {
+      "id": "communication",
+      "name": "Communication"
+    },
+    {
+      "id": "deferred",
+      "name": "Deferred"
+    },
+    {
+      "id": "lessons",
+      "name": "Lessons"
+    },
+    {
+      "id": "medications",
+      "name": "Medications"
+    },
+    {
+      "id": "psychsift",
+      "name": "PsychSift"
+    },
+    {
+      "id": "ward-flow",
+      "name": "Ward Flow"
+    }
+  ],
+  "browser-routes": [
+    {
+      "id": "tool-door",
+      "name": "Tool door",
+      "testCadence": "daily",
+      "lastTest": "unknown"
+    },
+    {
+      "id": "page-fetch",
+      "name": "Page fetch",
+      "testCadence": "daily",
+      "lastTest": "unknown"
+    },
+    {
+      "id": "cloud-browser",
+      "name": "Cloud browser",
+      "testCadence": "daily",
+      "lastTest": "unknown"
+    },
+    {
+      "id": "pc-agent-browser",
+      "name": "PC agent browser",
+      "testCadence": "daily",
+      "lastTest": "unknown"
+    },
+    {
+      "id": "screen-control",
+      "name": "Screen control",
+      "testCadence": "daily",
+      "lastTest": "unknown"
+    }
+  ]
+}

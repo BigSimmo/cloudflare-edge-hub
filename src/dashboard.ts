@@ -133,9 +133,14 @@ async function fetchAccessCertKeys(certsUrl: string, forceRefresh = false): Prom
   return keys;
 }
 
-async function verifyAccessJwt(token: string, env: Env): Promise<DashboardAuthResult | null> {
+async function verifyAccessJwt(
+  token: string,
+  env: Env,
+  audOverride?: string,
+  requireEmail = false,
+): Promise<DashboardAuthResult | null> {
   const teamDomain = normalizeTeamDomain(env.ACCESS_TEAM_DOMAIN);
-  const expectedAud = (env.ACCESS_AUD || "").trim();
+  const expectedAud = (audOverride ?? env.ACCESS_AUD ?? "").trim();
   if (!teamDomain || !expectedAud) return null;
 
   const parts = token.trim().split(".");
@@ -188,8 +193,11 @@ async function verifyAccessJwt(token: string, env: Env): Promise<DashboardAuthRe
     const audMatches = audValues.some((aud) => timingSafeEqualStr(aud, expectedAud));
     if (!audMatches) return null;
 
+    const email = typeof payload.email === "string" ? payload.email.trim() : "";
+    // Service-token sessions carry no email; an owner-only surface refuses them.
+    if (requireEmail && !email) return null;
     const user =
-      (typeof payload.email === "string" && payload.email.trim()) ||
+      email ||
       (typeof payload.sub === "string" && payload.sub.trim()) ||
       "access-user";
     return { ok: true, via: "access", user };
@@ -233,6 +241,25 @@ export async function verifyDashboardAuth(
     401,
     { "www-authenticate": 'Bearer realm="josh-edge-hub"' },
   );
+}
+
+/**
+ * Auth for the hub hostname. When HUB_ACCESS_AUD is set, the hub has its own owner-only Access app:
+ * only a valid Access assertion for that audience that carries a person's email is accepted
+ * (no service tokens, no Bearer fallback). When it is unset, the shared dashboard auth applies.
+ */
+export async function verifyHubAuth(request: Request, env: Env): Promise<DashboardAuthResult | Response> {
+  return env.HUB_ACCESS_AUD?.trim() ? verifyOwnerHubAuth(request, env) : verifyDashboardAuth(request, env);
+}
+
+export async function verifyOwnerHubAuth(request: Request, env: Env): Promise<DashboardAuthResult | Response> {
+  const hubAud = (env.HUB_ACCESS_AUD || "").trim();
+  const jwt = (request.headers.get("cf-access-jwt-assertion") || "").trim();
+  if (hubAud && jwt) {
+    const ok = await verifyAccessJwt(jwt, env, hubAud, true);
+    if (ok) return ok;
+  }
+  return jsonResponse({ error: "unauthorized", detail: "Owner Cloudflare Access sign-in required" }, 401);
 }
 
 function parseJsonObject(request: Request): Promise<Record<string, unknown> | null> {
