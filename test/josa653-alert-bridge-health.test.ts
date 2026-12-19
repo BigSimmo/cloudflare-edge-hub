@@ -609,6 +609,30 @@ describe("JOSA-653 review round 3", () => {
     assert.equal(r.closed, 1);
   });
 
+  it("an idle agent with an old or missing heartbeat is a fault, never confirmed healthy; parked agents are exempt", async () => {
+    const f = createRealStateFixture();
+    const now = Date.parse("2026-12-19T12:00:00Z");
+    const day = 86_400_000;
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json([
+      { id: "1", name: "fresh-bot", status: "idle", lastHeartbeatAt: new Date(now - 3_600_000).toISOString() },
+      { id: "2", name: "old-bot", status: "idle", lastHeartbeatAt: new Date(now - 10 * day).toISOString() },
+      { id: "3", name: "silent-bot", status: "running" },
+      { id: "4", name: "parked-bot", status: "paused", lastHeartbeatAt: new Date(now - 10 * day).toISOString() },
+    ]) } as unknown as Fetcher;
+    const r = await collectHealth(f.env, { nowMs: now });
+    const by = Object.fromEntries(r.agents.items.map((a) => [a.name, a]));
+    assert.equal(by["fresh-bot"].heartbeatStale, false);
+    assert.equal(by["fresh-bot"].confirmedHealthy, true);
+    assert.equal(by["old-bot"].heartbeatStale, true);
+    assert.equal(by["old-bot"].confirmedHealthy, false);
+    assert.equal(by["silent-bot"].heartbeatStale, true);
+    assert.equal(by["parked-bot"].heartbeatStale, false);
+    assert.ok(r.problems.includes("agent old-bot no heartbeat for 240h"));
+    assert.ok(r.problems.includes("agent silent-bot no heartbeat on record"));
+    assert.ok(!r.problems.some((p) => p.includes("parked-bot") || p.includes("fresh-bot")));
+    assert.equal(r.ok, false);
+  });
+
   it("a malformed error timer cannot close the issue of an agent that still reports error", async () => {
     const f = createRealStateFixture();
     (f.env as any).ALERTS_TO_PAPERCLIP = "true";
@@ -623,8 +647,8 @@ describe("JOSA-653 review round 3", () => {
     const run = await evaluateHealthAlerts(f.env, reset, t0 + 40 * 60000);
     assert.deepEqual(run.resolved, []);
     assert.deepEqual(run.raised, []);
-    // a confirmed healthy status still resolves
-    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json([{ id: "2", name: "claude-local", status: "idle" }]) } as unknown as Fetcher;
+    // a confirmed healthy status (with a fresh heartbeat) still resolves
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json([{ id: "2", name: "claude-local", status: "idle", lastHeartbeatAt: new Date(t0 + 49 * 60000).toISOString() }]) } as unknown as Fetcher;
     const ok = await collectHealth(f.env, { nowMs: t0 + 50 * 60000, persist: true });
     assert.deepEqual((await evaluateHealthAlerts(f.env, ok, t0 + 50 * 60000)).resolved, ["health:agent:claude-local"]);
   });
