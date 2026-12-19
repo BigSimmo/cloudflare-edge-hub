@@ -87,3 +87,9 @@ Deploy: as v1 (backup, `wrangler rollback` undo, verify `/hub-api/v3` returns 40
 One small JSON (under 6 KB) for agents instead of paging the full summary. Read-only, edge host only (404 on the hub host), same bearer auth as `GET /api/status`; also the MCP tool `edge_brief` (same allow-lists as `edge_status`).
 
 Fields: `generated_at`, `ok`, `problems` (from the health report), `agents` (counts ok/warn/stale/fail, plus only stale/failing ones as `{id, observed, age_min, lane}`), `needs_you` (title, kind, sev, since; no detail text; waiting tasks show a generic title, never a Paperclip issue title), `paperclip` (task counts only), `backups` (newest age per kind), `estop`, `rules` (aligned/drift counts). Every list is cut to 10 items with a `more` count. Built from `buildHubSummary` and `collectHealth` (no persistence); see `src/agentBrief.ts`.
+
+## Needs-you parity (B11 gate, JOSA-1020)
+- A Paperclip task is "waiting on you" exactly when Paperclip assigns it to josh (`assigneeUserId` set) and its status is not `done` or `cancelled`. Tasks assigned to agents (even `in_review`) are not listed.
+- Titles are generic ("Paperclip task JOSA-n is waiting on you"); task text never reaches the page or the agent brief. The user id is reduced to a yes/no flag in the cache.
+- `/hub-api/summary` `needs_you.waiting` = `{known, count, ids}` with the full id list (the visible list is capped at 24). An old cache or no cache shows "Tasks waiting on you: unknown", never "nothing needs you".
+- Gate check: `node scripts/proof-needs-you-parity.mjs` (env in the file header) prints `[PROOF] needs-you-parity <date>: MATCH n tasks`. The gate passes after 3 days in a row.

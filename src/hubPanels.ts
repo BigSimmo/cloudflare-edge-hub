@@ -22,12 +22,15 @@ export interface NeedItem {
   /** ISO time the thing happened or was last seen, when known. */
   since: string | null;
 }
-export interface NeedsYou { items: NeedItem[]; total: number; hidden: number }
+/** Exact Paperclip parity (B11 gate): every open task assigned to josh. ids are identifiers only, never titles. */
+export interface WaitingOnYou { known: boolean; count: number; ids: string[] }
+export interface NeedsYou { items: NeedItem[]; total: number; hidden: number; waiting: WaitingOnYou }
+/** Statuses Paperclip treats as closed; every other status on an owner-assigned task is waiting on josh. */
+export const CLOSED_STATUSES = new Set(["done", "cancelled"]);
 
 export const BACKUP_MAX_AGE_H = 36;
 const SEV_RANK: Record<NeedSev, number> = { bad: 0, need: 1, warn: 2 };
 const MAX_ITEMS = 24;
-const MAX_TASKS = 8;
 const MAX_RULES = 6;
 
 export const slug = (s: string): string => String(s).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
@@ -60,6 +63,8 @@ export interface NeedsInput {
   backupAgeHours: number | null;
   /** null = unknown (treated as a problem, fail closed). */
   estopStopped: boolean | null;
+  /** false when there is no Paperclip cache: the waiting list is unknown, not empty. Default true. */
+  issuesKnown?: boolean;
 }
 
 /** Pure: the one list at the top of the page. Worst first; "waiting on you" before plain stale items. */
@@ -75,17 +80,23 @@ export function buildNeedsYou(input: NeedsInput): NeedsYou {
     if (c.observed === "fail") items.push({ id, kind: "fault", sev: "bad", title: `${human(c.agent)} reported a failure`, detail: c.note ? clean(c.note, 120) : "Check the host and its latest check-in.", since: c.last_seen_at });
     else if (c.observed === "stale") items.push({ id, kind: "stale", sev: "warn", title: `${human(c.agent)} has gone quiet`, detail: c.age_min === null ? "No usable check-in time." : `No check-in for ${c.age_min} min (expected every ${c.interval_min}).`, since: c.last_seen_at });
   }
-  const waiting = input.issues.filter((i) => i.status === "in_review");
-  for (const i of waiting.slice(0, MAX_TASKS)) {
-    items.push({ id: `task-${slug(i.identifier ?? i.id)}`, kind: "waiting_you", sev: "need", title: clean(i.title), detail: `Task ${clean(i.identifier ?? i.id, 24)} is waiting on you.`, since: i.updatedAt ?? null });
+  // Parity with Paperclip: a task waits on josh exactly when Paperclip assigns it to him and it is not closed.
+  // Titles are generic (identifier only), so no task text reaches the page or the agent brief.
+  const knownField = input.issues.length === 0 || input.issues.some((i) => typeof i.owner_waiting === "boolean");
+  const known = input.issuesKnown !== false && knownField;
+  const waiting = known ? input.issues.filter((i) => i.owner_waiting === true && !CLOSED_STATUSES.has(String(i.status ?? ""))) : [];
+  const ids = waiting.map((i) => clean(i.identifier ?? i.id, 24));
+  for (const i of waiting) {
+    const ref = clean(i.identifier ?? i.id, 24);
+    items.push({ id: `task-${slug(ref)}`, kind: "waiting_you", sev: "need", title: `Paperclip task ${ref} is waiting on you`, detail: `Status: ${clean(String(i.status ?? "unknown"), 20).replace(/_/g, " ")}.`, since: i.updatedAt ?? null });
   }
+  if (!known) items.push({ id: "waiting-unknown", kind: "waiting_you", sev: "warn", title: "Tasks waiting on you: unknown", detail: "The hub cannot read Paperclip's assignments yet. Check Paperclip directly.", since: null });
   items.push(...rulesNeeds(input.rules));
   if (input.backupAgeHours === null || input.backupAgeHours > BACKUP_MAX_AGE_H) {
     items.push({ id: "backups", kind: "backup", sev: input.backupAgeHours === null ? "bad" : "warn", title: input.backupAgeHours === null ? "No backup on record" : "Newest backup is old", detail: input.backupAgeHours === null ? "No backup record found." : `Newest backup is ${input.backupAgeHours} h old (limit ${BACKUP_MAX_AGE_H} h).`, since: null });
   }
   items.sort((a, b) => SEV_RANK[a.sev] - SEV_RANK[b.sev] || (a.kind === b.kind ? 0 : a.kind < b.kind ? -1 : 1));
-  const hiddenTasks = Math.max(0, waiting.length - MAX_TASKS);
-  return { items: items.slice(0, MAX_ITEMS), total: items.length + hiddenTasks, hidden: Math.max(0, items.length - MAX_ITEMS) + hiddenTasks };
+  return { items: items.slice(0, MAX_ITEMS), total: items.length, hidden: Math.max(0, items.length - MAX_ITEMS), waiting: { known, count: waiting.length, ids } };
 }
 
 export interface BackupKindView { kind: string; label: string; newest_at: string; age_hours: number; stale: boolean; size_bytes: number }

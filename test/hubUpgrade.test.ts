@@ -39,7 +39,7 @@ describe("needs you", () => {
   it("lists faults, stale, tasks waiting on josh, old backups and ESTOP, worst first", () => {
     const n = buildNeedsYou({
       checkins: [ci("codex-cloud", "agent", "fail"), ci("dot", "agent", "ok", "stale", { age_min: 50 }), ci("mail-mcp", "connection", "fail"), ci("phase-1", "source", "fail")],
-      issues: [{ id: "1", identifier: "JOSA-9", title: "Approve retention", status: "in_review" }, { id: "2", title: "x", status: "blocked" }] as any,
+      issues: [{ id: "1", identifier: "JOSA-9", title: "Approve retention", status: "in_review", owner_waiting: true }, { id: "2", title: "x", status: "blocked", owner_waiting: false }] as any,
       backupAgeHours: 50, estopStopped: true,
     });
     const kinds = n.items.map((i) => i.kind);
@@ -59,7 +59,7 @@ describe("needs you", () => {
     assert.equal(r.length, 1);
     assert.equal(r[0].id, "rf-guards-a-md");
     assert.match(r[0].detail, /Hermes Cloud/);
-    const t = buildNeedsYou({ checkins: [], issues: [{ id: "1", title: "token sk-abcdefghijklmnopqrstuvwxyz123456 leaked", status: "in_review" }] as any, backupAgeHours: 1, estopStopped: false });
+    const t = buildNeedsYou({ checkins: [], issues: [{ id: "1", title: "token sk-abcdefghijklmnopqrstuvwxyz123456 leaked", status: "in_review", owner_waiting: true }] as any, backupAgeHours: 1, estopStopped: false });
     assert.ok(!/sk-abcdefghijkl/.test(JSON.stringify(t)));
   });
   it("client merge lets live items replace server ones and sorts by severity", () => {

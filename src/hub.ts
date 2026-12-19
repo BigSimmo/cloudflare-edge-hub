@@ -332,6 +332,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const needs_you = buildNeedsYou({
     checkins: allCheckins,
     issues: cache.value?.issues ?? [],
+    issuesKnown: cache.value !== null,
     backupAgeHours: backupAgeH === null ? null : Math.round(backupAgeH * 10) / 10,
     estopStopped: estop.value ? Boolean(estop.value.stopped || estop.value.corrupt) : null,
   });

@@ -1,0 +1,53 @@
+// B11 gate (JOSA-1020): the Needs-you tile lists exactly the Paperclip tasks assigned to josh, with generic titles.
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { buildNeedsYou } from "../src/hubPanels.ts";
+import { compactIssue } from "../src/paperclipIssueCache.ts";
+
+const base = { checkins: [], backupAgeHours: 1, estopStopped: false } as const;
+const iss = (n: number, status: string, owner: boolean, title = `Secret plan ${n}`) =>
+  ({ id: `u${n}`, identifier: `JOSA-${n}`, title, status, owner_waiting: owner }) as any;
+
+describe("Needs-you parity with Paperclip", () => {
+  it("compactIssue marks owner-assigned issues without keeping the user id", () => {
+    const a = compactIssue({ id: "1", identifier: "JOSA-1", title: "t", status: "todo", assigneeUserId: "Bz13-user" })!;
+    const b = compactIssue({ id: "2", identifier: "JOSA-2", title: "t", status: "in_review", assigneeUserId: null, assigneeAgentId: "x" })!;
+    assert.equal(a.owner_waiting, true);
+    assert.equal(b.owner_waiting, false);
+    assert.ok(!JSON.stringify(a).includes("Bz13-user"));
+  });
+  it("lists every open owner-assigned task, whatever its status, and nothing else", () => {
+    const issues = [iss(1, "todo", true), iss(2, "in_review", true), iss(3, "blocked", true), iss(4, "in_progress", true),
+      iss(5, "in_review", false), iss(6, "done", true), iss(7, "cancelled", true), iss(8, "backlog", true)];
+    const n = buildNeedsYou({ ...base, issues });
+    assert.deepEqual(n.waiting.ids, ["JOSA-1", "JOSA-2", "JOSA-3", "JOSA-4", "JOSA-8"]);
+    assert.equal(n.waiting.count, 5);
+    assert.equal(n.items.filter((i) => i.kind === "waiting_you").length, 5);
+  });
+  it("uses generic titles only: never the task's own title", () => {
+    const n = buildNeedsYou({ ...base, issues: [iss(9, "todo", true, "Patient Jane Doe review")] });
+    const json = JSON.stringify(n);
+    assert.ok(!json.includes("Jane") && !json.includes("Patient"));
+    assert.equal(n.items[0].title, "Paperclip task JOSA-9 is waiting on you");
+  });
+  it("keeps the exact count and full id list when the visible list is capped", () => {
+    const issues = Array.from({ length: 30 }, (_, k) => iss(100 + k, "todo", true));
+    const n = buildNeedsYou({ ...base, issues });
+    assert.equal(n.waiting.count, 30);
+    assert.equal(n.waiting.ids.length, 30);
+    assert.ok(n.items.length <= 24);
+    assert.equal(n.total, 30);
+    assert.equal(n.hidden, 30 - n.items.length);
+  });
+  it("fails visible when the cache predates the owner field (unknown, not 'nothing needs you')", () => {
+    const old = [{ id: "u1", identifier: "JOSA-1", title: "x", status: "todo" }] as any;
+    const n = buildNeedsYou({ ...base, issues: old });
+    assert.equal(n.waiting.known, false);
+    assert.ok(n.items.some((i) => i.id === "waiting-unknown" && i.sev === "warn"));
+  });
+  it("fails visible when there is no Paperclip cache at all", () => {
+    const n = buildNeedsYou({ ...base, issues: [], issuesKnown: false });
+    assert.equal(n.waiting.known, false);
+    assert.ok(n.items.some((i) => i.id === "waiting-unknown"));
+  });
+});

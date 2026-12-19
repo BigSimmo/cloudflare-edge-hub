@@ -26,6 +26,8 @@ export interface CachedIssue {
   /** Owner display name when Paperclip returns one (never an id or email). */
   assignee?: string;
   updatedAt?: string;
+  /** True when Paperclip assigns the issue to a person (josh), not an agent. The user id itself is never kept. */
+  owner_waiting?: boolean;
 }
 
 export interface PaperclipIssueCache {
@@ -71,6 +73,7 @@ export function compactIssue(o: Record<string, unknown>): CachedIssue | null {
     status: str(o.status),
     assignee: assigneeName(o),
     updatedAt: str(o.updatedAt) ?? str(o.updated_at),
+    owner_waiting: Boolean(str(o.assigneeUserId) ?? str(o.assignee_user_id)),
   };
 }
 
