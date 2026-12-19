@@ -179,3 +179,24 @@ describe("hub page expiry radar", () => {
     assert.ok(!/registry_status[^;]{0,300}innerHTML/.test(HUB_JS));
   });
 });
+
+describe("registry status: real build.py output shape", () => {
+  // Shape copied from agent-estate registry/build.py status (made-up ids): bare-date generatedAt, null fields.
+  const real = {
+    generatedAt: "2026-12-18",
+    counts: { total: 3, expiring30: 1, expiring14: 1, expired: 0, retired: 0, stale: 3 },
+    items: [
+      { id: "connections:example-a", kind: "connections", owner: "unknown", expectedVersion: null, expiresOn: null, checkedOn: null, stale: true },
+      { id: "renewals:example-b", kind: "renewals", owner: null, expectedVersion: null, expiresOn: "2026-12-25", checkedOn: null, stale: true },
+      { id: "credentials:example-c", kind: "credentials", owner: "x", expectedVersion: null, expiresOn: "2026-12-21", checkedOn: null, stale: true },
+    ],
+  };
+  it("accepts a date-only generatedAt as midnight UTC", () => {
+    const v = validateRegistryStatus(real, NOW);
+    assert.equal(v.generatedAt, "2026-12-18T00:00:00.000Z");
+  });
+  it("accepts owner null (stored as unknown) and never keeps credentials items", () => {
+    const v = validateRegistryStatus(real, NOW);
+    assert.deepEqual(v.items.map((i) => [i.id, i.owner]), [["renewals:example-b", "unknown"]]);
+  });
+});

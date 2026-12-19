@@ -45,7 +45,9 @@ function plain(v: unknown, field: string): string {
 /** Strict validation. Throws Error("invalid_<field>") or Error("patient_data_refused"). Keeps only expired/expiring items. */
 export function validateRegistryStatus(body: unknown, nowMs = Date.now()): RegistryStatusStored {
   if (!isObj(body)) throw new Error("invalid_body");
-  const rawAt = body.generatedAt;
+  // build.py emits a bare date (as_of.isoformat()); accept that as midnight UTC, or a full ISO timestamp.
+  let rawAt = body.generatedAt;
+  if (typeof rawAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(rawAt)) rawAt = `${rawAt}T00:00:00Z`;
   if (typeof rawAt !== "string" || !/^\d{4}-\d{2}-\d{2}T/.test(rawAt)) throw new Error("invalid_generatedAt");
   const at = Date.parse(rawAt);
   if (!Number.isFinite(at) || at > nowMs + FUTURE_SKEW_MS) throw new Error("invalid_generatedAt");
@@ -58,13 +60,14 @@ export function validateRegistryStatus(body: unknown, nowMs = Date.now()): Regis
   for (const raw of body.items) {
     if (!isObj(raw)) throw new Error("invalid_items");
     if (typeof raw.id !== "string" || !ID_RE.test(raw.id)) throw new Error("invalid_item_id");
-    if (typeof raw.kind !== "string" || typeof raw.owner !== "string") throw new Error("invalid_item");
+    if (typeof raw.kind !== "string" || (typeof raw.owner !== "string" && raw.owner !== null && raw.owner !== undefined)) throw new Error("invalid_item");
+    if (raw.kind.toLowerCase() === "credentials") continue; // credentials are counted, never listed
     if (typeof raw.expectedVersion !== "string" && raw.expectedVersion !== null && raw.expectedVersion !== undefined) throw new Error("invalid_item");
     const expiresOn = dateOrNull(raw.expiresOn, "item_expiresOn");
     dateOrNull(raw.checkedOn, "item_checkedOn");
     if (typeof raw.stale !== "boolean") throw new Error("invalid_item_stale");
     if (expiresOn === null || Date.parse(expiresOn + "T00:00:00Z") > cutoff) continue;
-    kept.push({ id: raw.id.slice(0, STR_MAX), kind: plain(raw.kind, "item_kind"), owner: plain(raw.owner, "item_owner"), expiresOn });
+    kept.push({ id: raw.id.slice(0, STR_MAX), kind: plain(raw.kind, "item_kind"), owner: typeof raw.owner === "string" ? plain(raw.owner, "item_owner") : "unknown", expiresOn });
   }
   kept.sort((a, b) => (a.expiresOn < b.expiresOn ? -1 : a.expiresOn > b.expiresOn ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return { generatedAt: new Date(at).toISOString(), counts, items: kept.slice(0, REGISTRY_STATUS_KEEP) };
