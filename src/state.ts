@@ -634,7 +634,7 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     return r ? toSourceRow(r) : null;
   }
 
-  async updateMonitorResult(res: ProbeResult): Promise<{
+  async updateMonitorResult(res: ProbeResult, opts: { quiet?: boolean } = {}): Promise<{
     row: MonitorRow;
     transition: "down_alert" | "recovered_alert" | "none";
   }> {
@@ -667,11 +667,11 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       last_error: res.error ? redactSecrets(res.error).slice(0, 240) : null,
     };
 
-    return this.ctx.storage.transactionSync(() => this.persistMonitorRow(res, row, transition));
+    return this.ctx.storage.transactionSync(() => this.persistMonitorRow(res, row, transition, opts.quiet === true));
   }
 
   private persistMonitorRow(
-    res: ProbeResult, row: MonitorRow, transition: "down_alert" | "recovered_alert" | "none",
+    res: ProbeResult, row: MonitorRow, transition: "down_alert" | "recovered_alert" | "none", quiet = false,
   ): { row: MonitorRow; transition: "down_alert" | "recovered_alert" | "none" } {
     this.ctx.storage.sql.exec(
       `INSERT INTO monitor_state (target, url, last_ok, last_code, last_latency_ms, consecutive_failures, alerted_down, last_checked_at, last_error)
@@ -695,9 +695,11 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       row.last_checked_at,
       row.last_error,
     );
+    // quiet (repair-then-alert owns the down alert) suppresses only the down event; the recovered event still resolves
+    // any open task for this target, including one opened by the /status recheck or the workflow run.
     // The transition and its durable alert event commit together: a failed event write rolls the state back, so the
     // next probe re-detects the transition instead of losing it.
-    if (transition !== "none") {
+    if (transition !== "none" && !(quiet && transition === "down_alert")) {
       const ev = buildMonitorAlertEvent(res.target, transition, row.consecutive_failures, String(Date.now()));
       if (ev) {
         this.ctx.storage.sql.exec(

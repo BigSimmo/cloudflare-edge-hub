@@ -19,6 +19,7 @@ import type { Env } from "./types";
 import { checkStoreSendPatientData, jsonResponse, parseBoundedJsonObject, redactSecrets } from "./security";
 import { ensureOpsSchema } from "./opsDb";
 import { getHubState } from "./state";
+import { listOpenIncidents } from "./incidents";
 import { MONITOR_MAX_AGE_MS, observedMonitorStatus } from "./monitorStatus";
 import { buildMonitorTargets } from "./monitor";
 import { readEstopState } from "./estop";
@@ -233,13 +234,14 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. Counts and states only. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [checkins, summary, estop, backups, cache, changes] = await Promise.all([
+  const [checkins, summary, estop, backups, cache, changes, incidentList] = await Promise.all([
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
     safe(() => readEstopState(env, nowMs)),
     safe(() => listBackups(env, 30)),
     safe(() => readPaperclipIssueCache(env)),
     safe(() => listChanges(env, nowMs)),
+    safe(() => listOpenIncidents(env)),
   ]);
 
   const allCheckins = checkins.value ?? [];
@@ -348,6 +350,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     registry,
     needs_you,
     prompts,
+    incidents: incidentList.value ?? { open: [], ...(incidentList.error ? { error: incidentList.error } : {}) },
     plan: phaseStatus(allCheckins),
     parked_agents: PARKED_AGENTS,
     expiry: expiryRadar(registry as unknown as Record<string, unknown>, nowMs),
