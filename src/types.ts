@@ -260,7 +260,7 @@ export interface EdgeHubStateRpc {
     dryRun: boolean;
     cutoffIso: string;
   }>;
-  updateMonitorResult(res: ProbeResult): Promise<{
+  updateMonitorResult(res: ProbeResult, opts?: { quiet?: boolean }): Promise<{
     row: MonitorRow;
     transition: "down_alert" | "recovered_alert" | "none";
   }>;

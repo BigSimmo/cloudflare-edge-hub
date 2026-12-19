@@ -6,6 +6,7 @@ import { readEstopState } from "./estop";
 import { bridgeInboxAlerts, type BridgeRunResult } from "./alertBridge";
 import { collectHealth, evaluateHealthAlerts, type HealthAlertRun } from "./health";
 import { isHealthOnly } from "./alertEvents";
+import { runRepairThenAlert } from "./incidents";
 
 const PROBE_TIMEOUT_MS = 12000;
 export const DEADMAN_KV_KEY = "monitor:deadman:v1";
@@ -637,7 +638,7 @@ export async function drainExpiredInboxItems(
 
 export async function runMonitorCycle(
   env: Env,
-  options: { flushInboxIfHealthy?: boolean; notifyOnTransition?: boolean } = {},
+  options: { flushInboxIfHealthy?: boolean; notifyOnTransition?: boolean; repairThenAlert?: boolean } = {},
 ): Promise<{
   results: ProbeResult[];
   alertsSent: string[];
@@ -652,10 +653,15 @@ export async function runMonitorCycle(
   const results = await Promise.all(targets.map((t) => probeEndpoint(t, env)));
   const state = getHubState(env);
   const alertsSent: string[] = [];
+  // Under ESTOP (or an unreadable ESTOP state) the engine does not act, so the old transition alerts stay on:
+  // ESTOP stops actions, never observation or paging.
+  const engine = options.repairThenAlert === true &&
+    (await readEstopState(env).then((e) => !e.stopped && !e.corrupt).catch(() => false));
 
   for (const r of results) {
-    const { row, transition } = await state.updateMonitorResult(r);
-    if (options.notifyOnTransition !== false) {
+    // Repair-then-alert owns down/recovered alerts: no Telegram and no direct alert event from the monitor.
+    const { row, transition } = await state.updateMonitorResult(r, { quiet: engine });
+    if (options.notifyOnTransition !== false && !engine) {
       if (transition === "down_alert") {
         const msg = `RED: ${r.target} unreachable from Cloudflare Edge. Where: ${r.url} (code=${r.code}, err=${r.error || "timeout"}, failures=${row.consecutive_failures}).`;
         if (await sendTelegramAlert(env, msg)) alertsSent.push(msg);
@@ -668,6 +674,7 @@ export async function runMonitorCycle(
 
   await logMonitorHistory(env, results);
   await recordCloudHeartbeat(env, "monitor-cycle").catch(() => {});
+  if (engine) await runRepairThenAlert(env, results); // never throws; skips itself under ESTOP
 
   let inboxFlush: { checked: number; delivered: number; failed: number } | null = null;
   let pcCmdFlush: { checked: number; delivered: number; failed: number } | null = null;
