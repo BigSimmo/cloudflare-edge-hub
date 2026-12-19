@@ -101,6 +101,9 @@ async function buildCtx(env: Env): Promise<PaperclipCtx | { error: string }> {
 
 const MARKER_PREFIX = "alertbridge-intent:";
 
+/** Agent error/silent alerts carry their own proof (status + heartbeat held 30 min), so the bridge may close them. */
+const AGENT_ALERT_RE = /^(cloud-health:)?health:(agent|silent):/;
+
 /** Find an issue created by an earlier attempt with this intent id (lost response / failed local write). */
 async function findIssueByIntent(ctx: PaperclipCtx, intentId: string): Promise<{ id: string; identifier: string } | null | "unknown"> {
   try {
@@ -198,7 +201,7 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
   }
 
   // A cleared signal (especially expiry of queued jobs) is not proof the assignee finished.
-  if (isHealthOnly(ctx.env) && src.state === "open" && src.issueId) {
+  if (isHealthOnly(ctx.env) && src.state === "open" && src.issueId && !AGENT_ALERT_RE.test(ev.sourceKey)) {
     const saved = await state.saveAlertSource(ev.sourceKey, token, { state: "closed", lastAt: now });
     return saved ? { outcome: "already_closed" } : { outcome: "error", error: "lease_lost" };
   }

@@ -32,6 +32,8 @@ const ACCEPTED_GITHUB_WEBHOOK_SQL = `EXISTS (
   SELECT 1 FROM webhook_events w WHERE w.id = inbox_items.id AND w.source = 'github' AND w.accepted = 1
     AND w.reason IN ('queued', 'workflow_completion')
 )`;
+const RETIRE_MIN_TTL_HOURS = 48;
+const RETIRE_MAX_TTL_HOURS = 24 * 365;
 const UNATTEMPTED_GITHUB_INBOX_SQL = "status = 'queued' AND target = 'inbox' AND source = 'github' AND attempts = 0";
 
 export interface AlertSourceRow {
@@ -405,6 +407,47 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       }
 
       return { checked: candidates.length, drained: expiredIds.length, protected: protectedCount, dryRun, cutoffIso };
+    });
+  }
+
+  /**
+   * JOSA-873: retire queued 'inbox' rows that were never attempted and are older than the TTL. Rows in
+   * legacy_unreconciled (only a person releases them) and rows with an unconfirmed GitHub Telegram/Paperclip effect
+   * are excluded, as in the normal drain. Pending alert events of retired rows become 'unmatched' so nothing
+   * replays them. Delivered/acked rows are never touched. TTL is clamped to [48h, 1 year].
+   */
+  async retireStuckInboxItems(options: { ttlHours?: number; nowMs?: number; dryRun?: boolean } = {}): Promise<{
+    retired: number; eventsClosed: number; dryRun: boolean; cutoffIso: string; ids: string[];
+  }> {
+    const ttl = typeof options.ttlHours === "number" && Number.isFinite(options.ttlHours)
+      ? Math.min(RETIRE_MAX_TTL_HOURS, Math.max(RETIRE_MIN_TTL_HOURS, options.ttlHours))
+      : RETIRE_MIN_TTL_HOURS;
+    const nowMs = typeof options.nowMs === "number" && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+    const cutoffIso = new Date(nowMs - ttl * 3600 * 1000).toISOString();
+    const dryRun = options.dryRun === true;
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const ids = sql
+        .exec<{ id: string }>(
+          `SELECT id FROM inbox_items WHERE status = 'queued' AND target = 'inbox' AND attempts = 0 AND created_at < ?
+             AND NOT EXISTS (SELECT 1 FROM legacy_unreconciled u WHERE u.inbox_item_id = inbox_items.id)
+             AND NOT ${UNCONFIRMED_GITHUB_NOTIFICATION_SQL}
+           ORDER BY created_at ASC LIMIT 1000`,
+          cutoffIso,
+        )
+        .toArray().map((r) => r.id);
+      let eventsClosed = 0;
+      if (!dryRun) {
+        for (const id of ids) {
+          sql.exec(
+            `UPDATE inbox_items SET status = 'retired', last_error = 'retired_stale_josa873' WHERE id = ? AND status = 'queued'`,
+            id,
+          );
+          sql.exec(`UPDATE alert_events SET status = 'unmatched', last_error = 'retired_stale_josa873' WHERE inbox_item_id = ? AND status = 'pending'`, id);
+          eventsClosed += Number(sql.exec<{ c: number }>("SELECT changes() AS c").one().c);
+        }
+      }
+      return { retired: ids.length, eventsClosed, dryRun, cutoffIso, ids: ids.slice(0, 50) };
     });
   }
 
