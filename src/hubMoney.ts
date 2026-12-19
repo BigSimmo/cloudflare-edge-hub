@@ -58,7 +58,7 @@ export function parseSpendDoc(raw: unknown, date: string): SpendTile {
   if (!isObj(raw)) return { connected: false, reason: "spend meter response was not a document" };
   if (raw.key !== `spend-meter-${date}`) return { connected: false, reason: "spend meter document key did not match" };
   const body = typeof raw.body === "string" ? raw.body : "";
-  const summaryRaw = (body.split(/\r?\n/)[2] ?? "").trim();
+  const summaryRaw = (body.split(/\r?\n/)[2] ?? "").replace(/\*\*/g, "").trim();
   if (!summaryRaw || !/AUD/i.test(summaryRaw) || summaryRaw.startsWith("<!--")) {
     return { connected: false, reason: "spend meter summary line could not be read" };
   }
