@@ -1,0 +1,38 @@
+{
+  "v": 1,
+  "id": "fixture-approval",
+  "kind": "typed",
+  "claude_msg_id": "",
+  "said_at": "2030-01-01T08:00:00.123456+08:00",
+  "issued_at": "2030-01-01T00:00:01+00:00",
+  "expires_at": "2030-01-01T01:00:00+00:00",
+  "scope": {
+    "targets": [
+      "fixture-target",
+      "révision"
+    ],
+    "steps": [
+      "check",
+      "publish"
+    ]
+  },
+  "risk": "low",
+  "key_id": "fixture",
+  "words": "Yes, review “café” 🐨.\nNext line.",
+  "channel": "fixture",
+  "chat": "fixture:private",
+  "msg_ref": "fixture:message",
+  "request_id": "fixture-request",
+  "taken_by": "codex",
+  "asked_by": "codex",
+  "said_at_awst": "2030-01-01 08:00 AWST",
+  "expires_at_awst": "2030-01-01 09:00 AWST",
+  "question": "Check the draft?",
+  "extension": {
+    "10": "ten",
+    "2": "two",
+    "𐀀": "first astral",
+    "": "BMP"
+  },
+  "sig": "08l+nWrhAdVov9b457O1r0F0rw4Bp2bekTPO3xvaMBWa+4onYIJvu3X/iTE7izhXVLYobniYHihdc+uLDqySCA=="
+}

@@ -1,5 +1,6 @@
 import { getAgentBrief } from "./agentBrief";
 import { handleAdminAuditGet } from "./adminAudit";
+import { handleApprovals, purgeExpiredApprovals } from "./approvals";
 import { HUB_HOST, handleCheckinGet, handleCheckinPost, handleDocPost, handleHubRoute, handleRuleManualPost, handleRuleResultsPost, handleRulesRefreshPost, hubHostRouteAllowed, hubV3Cycle } from "./hub";
 import { HUB_PUBLIC_ASSET_PATHS, servePwaAsset } from "./hubPwa";
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
@@ -160,6 +161,12 @@ export default {
     if (method === "GET" && path === "/api/checkin") {
       return await handleCheckinGet(url, env);
     }
+
+    if ((method === "GET" || method === "POST") && path === "/api/approvals") {
+      return await handleApprovals(request, env, url);
+    }
+    const refusal = /^\/api\/approvals\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/refusal$/.exec(path);
+    if (method === "POST" && refusal) return await handleApprovals(request, env, url, refusal[1]);
 
     if (method === "POST" && path === "/api/backup-gate") return await handleBackupGatePost(request, env);
     if (method === "POST" && path === "/api/registry-status") return await handleRegistryStatusPost(request, env);
@@ -780,6 +787,7 @@ export default {
             });
             throw err;
           }),
+          purgeExpiredApprovals(env),
           checkPaperclipBackupFreshness(env, { notify: true }).catch(async (err) => {
             await reportWorkerCrash(env, "josh-edge-hub", err, {
               path: "scheduled:paperclip_backup_check",
