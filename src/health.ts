@@ -3,14 +3,13 @@ import { getHubState } from "./state";
 import { observedMonitorStatus } from "./monitorStatus";
 import { checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { listPaperclipAgents } from "./alertBridge";
-import { isHealthOnly, isAlertsToPaperclipEnabled, type AlertEventInput } from "./alertEvents";
+import { buildStalledInboxAlert, INBOX_STALLED_MINUTES, isHealthOnly, isAlertsToPaperclipEnabled, type AlertEventInput } from "./alertEvents";
 
 /** Read-only health aggregate + Paperclip alert issues for sustained problems (JOSA-653). */
 
 export const HEALTH_AGENT_ERROR_MINUTES = 30;
 export const HEALTH_BACKUP_MAX_AGE_HOURS = 36;
 export const HEALTH_BACKLOG_MAX = 50;
-const INBOX_STALLED_MINUTES = 30;
 const PC_HEARTBEAT_MAX_AGE_MS = 15 * 60_000;
 const ERROR_SINCE_KEY_PREFIX = "health:agent_error_since:";
 
@@ -241,14 +240,6 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs
     detail: `${report.inbox.queued} items are queued in the Edge Hub inbox (threshold ${HEALTH_BACKLOG_MAX}).`,
     recovered: `Inbox backlog is down to ${report.inbox.queued}.`,
   });
-  if (report.inbox.stalledWithoutAttempts != null) checks.push({
-    key: "inbox-stalled",
-    bad: report.inbox.stalledWithoutAttempts > 0,
-    title: "Edge Hub inbox stalled",
-    detail: `${report.inbox.stalledWithoutAttempts} items have been queued for more than ${INBOX_STALLED_MINUTES} minutes with zero delivery attempts. Check the inbox drain and delivery routes.`,
-    recovered: "No queued items older than 30 minutes remain without a delivery attempt.",
-  });
-
   if (isHealthOnly(env)) {
     let count: number | undefined;
     try { count = (await env.RECOVERY_QUEUE?.metrics())?.backlogCount; } catch { /* report unavailable below */ }
@@ -274,16 +265,24 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs
     for (const c of checks) c.key = "cloud-health:" + c.key;
   }
   const state = getHubState(env);
+  const events: AlertEventInput[] = [];
+  // In health-only mode the DO records this incident atomically with the drain.
+  if (!isHealthOnly(env) && report.inbox.stalledWithoutAttempts != null) {
+    events.push(buildStalledInboxAlert(report.inbox.stalledWithoutAttempts, nowMs, false));
+  }
   for (const c of checks) {
     const base = { sourceKey: c.key, kind: "health" as const, priority: "high" as const };
     const ev: AlertEventInput = c.bad
       ? { ...base, eventId: `${c.key}:open:${nowMs}`, op: "open", title: c.title, detail: c.detail }
       : { ...base, eventId: `${c.key}:resolve:${nowMs}`, op: "resolve", title: c.title, detail: c.recovered };
+    events.push(ev);
+  }
+  for (const ev of events) {
     try {
       const r = await state.recordAlertEvent(ev, { suppressRepeatOpen: true });
-      if (r.inserted) (c.bad ? out.raised : out.resolved).push(c.key);
+      if (r.inserted) (ev.op === "open" ? out.raised : out.resolved).push(ev.sourceKey);
     } catch {
-      out.errors.push(`${c.key}: record_failed`);
+      out.errors.push(`${ev.sourceKey}: record_failed`);
     }
   }
   return out;

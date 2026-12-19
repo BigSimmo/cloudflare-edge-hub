@@ -684,23 +684,18 @@ export async function runMonitorCycle(
         `[estop] Skipping monitor inbox/pc-cmd flush (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
       );
     } else {
-      // Health transitions become events first, then the bridge drains events (oldest first), then the TTL drain.
-      const health = await collectHealth(env, { persist: true })
-        .then(async (report) => ({ report, alerts: await evaluateHealthAlerts(env, report) }))
+      if (isHealthOnly(env)) githubArchived = await state.drainHealthOnlyGithubInbox();
+      // Record health transitions before the bridge processes pending events.
+      healthAlerts = await collectHealth(env, { persist: true })
+        .then((report) => evaluateHealthAlerts(env, report))
         .catch((err) => {
           console.log(`[health-alerts] failed: ${err instanceof Error ? err.message : String(err)}`);
           return null;
         });
-      healthAlerts = health?.alerts ?? null;
       alertBridge = await bridgeInboxAlerts(env).catch((err) => {
         console.log(`[alert-bridge] failed: ${err instanceof Error ? err.message : String(err)}`);
         return null;
       });
-      // Record the incident before archiving. Pending structured GitHub alerts and webhook history are retained.
-      if (isHealthOnly(env) && health && health.report.inbox.stalledWithoutAttempts !== null &&
-          !health.alerts.errors.includes("cloud-health:inbox-stalled: record_failed")) {
-        githubArchived = await state.archiveGithubInbox();
-      }
       inboxDrain = await drainExpiredInboxItems(env, INBOX_TTL_HOURS);
       if (paperclipOk) {
         inboxFlush = await flushPaperclipInbox(env);

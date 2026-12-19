@@ -724,33 +724,49 @@ describe("JOSA-877 inbox and PC health", () => {
     assert.equal((await collect(now + 1)).inbox.stalledWithoutAttempts, 1);
 
     await seedFail(f, "unconfirmed-telegram", undefined, undefined, undefined, false);
+    f.setCreatedAt("unconfirmed-telegram", new Date(now - 49 * 3600_000).toISOString());
     f.db.prepare("INSERT INTO github_workflow_effects (id, effect, status, updated_at_ms) VALUES (?, 'telegram', 'uncertain', ?)")
       .run("unconfirmed-telegram", now);
     await f.state.enqueueItem({ id: "unverified", source: "github", target: "inbox", title: "Synthetic", body: "Synthetic" });
     await f.state.enqueueItem({ id: "explicit-delivery", source: "github", target: "paperclip", title: "Synthetic", body: "Synthetic" });
+    await f.state.enqueueItem({ id: "older-audited", source: "github", target: "inbox", title: "Synthetic", body: "Synthetic" });
+    f.env.OPS_DB = {
+      prepare: (sql: string) => ({
+        bind: (ids: string) => ({
+          all: async () => ({
+            success: true,
+            results: JSON.parse(ids).includes("older-audited") && sql.includes("'workflow_completion'")
+              ? [{ id: "older-audited" }] : [],
+          }),
+        }),
+      }),
+    } as unknown as D1Database;
     const originalFetch = globalThis.fetch;
     try {
       globalThis.fetch = async () => new Response("down", { status: 503 });
       const cycles = await Promise.all(Array.from({ length: 2 }, () =>
         runMonitorCycle(f.env, { notifyOnTransition: false })));
-      assert.equal(cycles.reduce((sum, cycle) => sum + (cycle.githubArchived ?? 0), 0), 1);
+      assert.equal(cycles.reduce((sum, cycle) => sum + (cycle.githubArchived ?? 0), 0), 2);
       for (let i = 0; i < 19; i++) {
         const id = `race-${i}`;
         await seedFail(f, id, undefined, undefined, undefined, false);
-        const archived = await Promise.all([f.state.archiveGithubInbox(), f.state.archiveGithubInbox()]);
-        assert.equal(archived[0] + archived[1], 1);
+        const archived = await Promise.all([f.state.drainHealthOnlyGithubInbox(), f.state.drainHealthOnlyGithubInbox()]);
+        assert.equal((archived[0] ?? 0) + (archived[1] ?? 0), 1);
         assert.equal(f.getRow(id)?.status, "archived");
       }
       assert.equal(f.getRow("verified")?.status, "archived");
       assert.equal(f.getRow("unconfirmed-telegram")?.status, "queued");
       assert.equal(f.getRow("unverified")?.status, "queued");
+      assert.equal(f.getRow("older-audited")?.status, "archived");
       assert.equal(f.getRow("explicit-delivery")?.status, "queued");
       const posts = calls.filter((call) => call.method === "POST" && call.path.endsWith("/issues"));
       const inboxPosts = posts.filter((call) => call.body.title === "Edge Hub inbox stalled");
       assert.equal(inboxPosts.length, 1);
-      assert.match(inboxPosts[0].body.description, /more than 30 minutes with zero delivery attempts/);
+      assert.match(inboxPosts[0].body.description, /2 items have been queued for more than 30 minutes with zero delivery attempts/);
       assert.ok(posts.every((call) => !/CI failing|inbox text is never trusted/.test(JSON.stringify(call.body))));
       assert.ok((await f.state.listPendingSourceHeads()).some((row) => row.sourceKey.startsWith("ci-legacy:")));
+      f.env.OPS_DB = { prepare() { throw new Error("audit unavailable"); } } as unknown as D1Database;
+      assert.equal(await f.state.drainHealthOnlyGithubInbox(), null);
     } finally {
       globalThis.fetch = originalFetch;
       f.db.close();
