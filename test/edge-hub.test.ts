@@ -435,8 +435,8 @@ describe("PC mail command queue flush", () => {
   });
 });
 
-describe("Telegram webhook + approval workflow", () => {
-  it("verifies secret token and exact TELEGRAM_CHAT_ID before sendEvent + answerCallbackQuery", async () => {
+describe("Telegram webhook (approval workflow retired 19 Dec 2026)", () => {
+  it("verifies the secret token and ignores retired wf:approve/reject callbacks without sending any workflow event", async () => {
     const { env, sentEvents } = createFakeEnv();
     const origFetch = globalThis.fetch;
     const tgCalls: Array<{ url: string; body: unknown }> = [];
@@ -461,29 +461,7 @@ describe("Telegram webhook + approval workflow", () => {
       );
       assert.equal(badSecretResp.status, 401);
 
-      // 2. Wrong chat ID -> 403
-      const badChatResp = await handleTelegramWebhook(
-        new Request("https://edge.joshsimpson.me/webhooks/telegram", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-telegram-bot-api-secret-token": "test-webhook-secret",
-          },
-          body: JSON.stringify({
-            callback_query: {
-              id: "cbq-1",
-              from: { id: 999, username: "intruder" },
-              message: { message_id: 1, chat: { id: -999999 } },
-              data: "wf:approve:wf-test-1",
-            },
-          }),
-        }),
-        env,
-      );
-      assert.equal(badChatResp.status, 403);
-      assert.equal(sentEvents.length, 0);
-
-      // 3. Valid signed callback -> sends workflow event, answers callback, and edits message
+      // 2. An old Approve button tap is ignored: no workflow event, no Telegram call.
       const okResp = await handleTelegramWebhook(
         new Request("https://edge.joshsimpson.me/webhooks/telegram", {
           method: "POST",
@@ -503,23 +481,11 @@ describe("Telegram webhook + approval workflow", () => {
         env,
       );
       assert.equal(okResp.status, 200);
-      const okJson = (await okResp.json()) as {
-        eventSent: boolean;
-        callbackAnswered: boolean;
-        messageEdited: boolean;
-        decision: string;
-      };
-      assert.equal(okJson.eventSent, true);
-      assert.equal(okJson.callbackAnswered, true);
-      assert.equal(okJson.messageEdited, true);
-      assert.equal(okJson.decision, "approve");
-      assert.equal(sentEvents.length, 1);
-      assert.equal(sentEvents[0].instanceId, "wf-test-1");
-      assert.equal(sentEvents[0].type, "telegram-approval");
-      assert.equal((sentEvents[0].payload as { decision: string }).decision, "approve");
-      assert.equal(tgCalls.length, 2);
-      assert.match(tgCalls[0].url, /answerCallbackQuery$/);
-      assert.match(tgCalls[1].url, /editMessageText$/);
+      const okJson = (await okResp.json()) as { ignored: boolean; reason: string };
+      assert.equal(okJson.ignored, true);
+      assert.equal(okJson.reason, "unsupported_callback");
+      assert.equal(sentEvents.length, 0);
+      assert.equal(tgCalls.length, 0);
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -553,79 +519,20 @@ describe("Telegram webhook + approval workflow", () => {
     }
   });
 
-  it("enforces Josh from.id (7094862245) when TELEGRAM_APPROVAL_CHAT_ID is set", async () => {
-    const { env, sentEvents } = createFakeEnv({
-      TELEGRAM_APPROVAL_CHAT_ID: "7094862245",
-    });
-    const origFetch = globalThis.fetch;
-    try {
-      globalThis.fetch = async () =>
-        new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
-
-      const intruderResp = await handleTelegramWebhook(
-        new Request("https://edge.joshsimpson.me/webhooks/telegram", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-telegram-bot-api-secret-token": "test-webhook-secret",
-          },
-          body: JSON.stringify({
-            callback_query: {
-              id: "cbq-intruder",
-              from: { id: 999999, username: "intruder" },
-              message: { message_id: 5, text: "Approval requested", chat: { id: 7094862245 } },
-              data: "wf:approve:wf-dm-1",
-            },
-          }),
-        }),
-        env,
-      );
-      assert.equal(intruderResp.status, 403);
-      assert.equal(sentEvents.length, 0);
-
-      const joshResp = await handleTelegramWebhook(
-        new Request("https://edge.joshsimpson.me/webhooks/telegram", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-telegram-bot-api-secret-token": "test-webhook-secret",
-          },
-          body: JSON.stringify({
-            callback_query: {
-              id: "cbq-josh",
-              from: { id: 7094862245, username: "JoshuaSimpson99" },
-              message: { message_id: 5, text: "Approval requested", chat: { id: 7094862245 } },
-              data: "wf:approve:wf-dm-1",
-            },
-          }),
-        }),
-        env,
-      );
-      assert.equal(joshResp.status, 200);
-      assert.equal(sentEvents.length, 1);
-      assert.equal(sentEvents[0].instanceId, "wf-dm-1");
-    } finally {
-      globalThis.fetch = origFetch;
-    }
-  });
-
-  it("validates approval-gated-job and pc-cmd-deliver workflow payloads", () => {
+  it("validates pc-cmd-deliver workflow payloads and rejects the retired approval-gated-job kind", () => {
     assert.deepEqual(validateWorkflowPayload({ kind: "pc-cmd-deliver", maxAttempts: 4 }), {
       kind: "pc-cmd-deliver",
       maxAttempts: 4,
     });
-    assert.throws(() =>
-      validateWorkflowPayload({
-        kind: "approval-gated-job",
-        title: "Patient: Jane Citizen UMRN A1234567 review",
-        action: { kind: "noop" },
-      }),
+    assert.throws(
+      () => validateWorkflowPayload({ kind: "approval-gated-job", title: "Refresh brief", action: { kind: "noop" } }),
+      /kind must be one of/,
     );
   });
 });
 
 describe("MCP tools & tail error endpoint", () => {
-  it("exposes edge_pc_cmd_enqueue and edge_approval_workflow_start and executes them", async () => {
+  it("exposes and executes edge_pc_cmd_enqueue; the approval workflow tool is gone", async () => {
     const { env, createdWorkflows } = createFakeEnv();
 
     const listResp = await handleMcp(
@@ -644,7 +551,7 @@ describe("MCP tools & tail error endpoint", () => {
     const listData = (await listResp.json()) as { result: { tools: Array<{ name: string }> } };
     const names = listData.result.tools.map((t) => t.name);
     assert.ok(names.includes("edge_pc_cmd_enqueue"));
-    assert.ok(names.includes("edge_approval_workflow_start"));
+    assert.ok(!names.includes("edge_approval_workflow_start"));
 
     const cmdResp = await handleMcp(
       new Request("https://edge.joshsimpson.me/mcp", {
@@ -669,29 +576,7 @@ describe("MCP tools & tail error endpoint", () => {
     const cmdData = (await cmdResp.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
     assert.notEqual(cmdData.result.isError, true);
 
-    const wfResp = await handleMcp(
-      new Request("https://edge.joshsimpson.me/mcp", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: "Bearer test-edge-hub-token",
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 3,
-          method: "tools/call",
-          params: {
-            name: "edge_approval_workflow_start",
-            arguments: { title: "Refresh brief check", actionKind: "pc-cmd", cmd: "refresh_brief" },
-          },
-        }),
-      }),
-      env,
-    );
-    const wfData = (await wfResp.json()) as { result: { isError?: boolean } };
-    assert.notEqual(wfData.result.isError, true);
-    assert.equal(createdWorkflows.length, 1);
-    assert.ok(`wf:approve:${createdWorkflows[0].id}`.length <= 64);
+    assert.equal(createdWorkflows.length, 0);
   });
 
   it("gates POST /api/test-tail-error behind Bearer auth and reports crash to TAIL_MONITOR before 500", async () => {
@@ -1469,81 +1354,8 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
     }
   });
 
-  it("includes 24/7 Cloud Dashboard fallback URL button in EdgeJobWorkflow approval cards", async () => {
-    const { env } = createFakeEnv({
-      TELEGRAM_APPROVAL_CHAT_ID: "7094862245",
-      SS_TELEGRAM_APPROVAL_BOT_TOKEN: { async get() { return "222:APPROVAL_BOT"; } },
-    });
-    const sentPayloads: Array<Record<string, unknown>> = [];
-    const origFetch = globalThis.fetch;
-    try {
-      globalThis.fetch = async (input, init) => {
-        if (String(input).includes("api.telegram.org")) {
-          sentPayloads.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
-          return new Response(JSON.stringify({ ok: true, result: { message_id: 99 } }), { status: 200 });
-        }
-        return new Response("not found", { status: 404 });
-      };
-
-      const wf = new (EdgeJobWorkflow as unknown as new (ctx: unknown, e: Env) => {
-        run: (ev: unknown, step: unknown) => Promise<unknown>;
-      })({}, env);
-
-      const step = {
-        async do(_name: string, ...args: unknown[]) {
-          const fn = args[args.length - 1] as () => Promise<unknown>;
-          return await fn();
-        },
-        async waitForEvent() {
-          return { payload: { decision: "approve", by: "josh" } };
-        },
-        async sleep() {},
-      };
-
-      const res = (await wf.run(
-        {
-          instanceId: "wf-cloud-btn-123",
-          payload: {
-            kind: "approval-gated-job",
-            title: "Test cloud fallback button",
-            action: { kind: "noop", note: "ok" },
-            notify: true,
-          },
-        },
-        step,
-      )) as { status: string };
-
-      assert.equal(res.status, "approved");
-      assert.ok(sentPayloads.length >= 1);
-      const firstKeyboard = (
-        sentPayloads[0].reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data?: string; url?: string }>> }
-      ).inline_keyboard;
-      assert.equal(firstKeyboard.length, 2);
-      assert.equal(firstKeyboard[0][0].callback_data, "wf:approve:wf-cloud-btn-123");
-      assert.equal(firstKeyboard[0][1].callback_data, "wf:reject:wf-cloud-btn-123");
-      assert.equal(firstKeyboard[1][0].url, "https://edge.joshsimpson.me/dashboard?wf=wf-cloud-btn-123");
-    } finally {
-      globalThis.fetch = origFetch;
-    }
-  });
-
-  it("handles dashboard HTML workflow buttons and POST /dashboard-api/workflow/<id>/decision", async () => {
-    const opsDb = createMemoryD1();
-    const { env, sentEvents, webhooks } = createFakeEnv({ OPS_DB: opsDb });
-
-    // Unauthenticated decision -> 401
-    const unauth = await worker.fetch(
-      new Request("https://edge.joshsimpson.me/dashboard-api/workflow/wf-1234/decision", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ decision: "approve" }),
-      }),
-      env,
-      {} as ExecutionContext,
-    );
-    assert.equal(unauth.status, 401);
-
-    // Authenticated GET /dashboard contains approve/reject buttons + ?wf= auto-polling
+  it("dashboard has no workflow approve/reject buttons and the decision route is gone", async () => {
+    const { env, sentEvents } = createFakeEnv({ OPS_DB: createMemoryD1() });
     const dashResp = await worker.fetch(
       new Request("https://edge.joshsimpson.me/dashboard", {
         method: "GET",
@@ -1554,80 +1366,22 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
     );
     assert.equal(dashResp.status, 200);
     const dashHtml = await dashResp.text();
-    assert.match(dashHtml, /id="btn-wf-approve"/);
-    assert.match(dashHtml, /id="btn-wf-reject"/);
+    assert.doesNotMatch(dashHtml, /id="btn-wf-approve"/);
+    assert.doesNotMatch(dashHtml, /id="btn-wf-reject"/);
     assert.match(dashHtml, /URLSearchParams\(location\.search\)\.get\("wf"\)/);
 
-    // Invalid decision -> 400
-    const badDecision = await worker.fetch(
-      new Request("https://edge.joshsimpson.me/dashboard-api/workflow/wf-1234/decision", {
+    const decision = await worker.fetch(
+      new Request("https://edge.joshsimpson.me/dashboard-api/workflow/wf-valid-99/decision", {
         method: "POST",
-        headers: {
-          authorization: "Bearer test-edge-hub-token",
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ decision: "maybe" }),
-      }),
-      env,
-      {} as ExecutionContext,
-    );
-    assert.equal(badDecision.status, 400);
-
-    // Missing workflow -> 404
-    const missingWf = await worker.fetch(
-      new Request("https://edge.joshsimpson.me/dashboard-api/workflow/missing-wf/decision", {
-        method: "POST",
-        headers: {
-          authorization: "Bearer test-edge-hub-token",
-          "content-type": "application/json",
-        },
+        headers: { authorization: "Bearer test-edge-hub-token", "content-type": "application/json" },
         body: JSON.stringify({ decision: "approve" }),
       }),
       env,
       {} as ExecutionContext,
     );
-    assert.equal(missingWf.status, 404);
-
-    // Valid approve & reject decisions -> 200 + sendEvent + audit
-    for (const dec of ["approve", "reject"] as const) {
-      const okResp = await worker.fetch(
-        new Request("https://edge.joshsimpson.me/dashboard-api/workflow/wf-valid-99/decision", {
-          method: "POST",
-          headers: {
-            authorization: "Bearer test-edge-hub-token",
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ decision: dec }),
-        }),
-        env,
-        {} as ExecutionContext,
-      );
-      assert.equal(okResp.status, 200);
-      const okJson = (await okResp.json()) as { ok: boolean; decision: string; eventSent: boolean };
-      assert.equal(okJson.ok, true);
-      assert.equal(okJson.decision, dec);
-      assert.equal(okJson.eventSent, true);
-    }
-
-    assert.equal(sentEvents.length, 2);
-    assert.equal(sentEvents[0].type, "telegram-approval");
-    assert.equal((sentEvents[0].payload as { decision: string }).decision, "approve");
-    assert.equal((sentEvents[1].payload as { decision: string }).decision, "reject");
-    assert.equal(webhooks.length, 2);
+    assert.ok(decision.status >= 400, `decision route should be gone, got ${decision.status}`);
+    assert.equal(sentEvents.length, 0);
   });
-});
-
-
-describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7d max, 12h reminder)", () => {
-  const tgReq = (body: unknown) =>
-    new Request("https://edge.joshsimpson.me/webhooks/telegram", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-telegram-bot-api-secret-token": "test-webhook-secret",
-      },
-      body: JSON.stringify(body),
-    });
 
   it("handles /stop [reason] and /go Telegram DM flow with inline confirmation, estop.v2 schema, and /status display", async () => {
     const oauthKv = createMemoryKV();
@@ -2010,7 +1764,6 @@ describe("Phase A1: Global ESTOP v2 (estop:global, /stop, /go, fail-closed KV, 7
       ["edge_inbox_enqueue", { title: "Task", body: "Details", target: "inbox" }],
       ["edge_workflow_start", { kind: "health-audit" }],
       ["edge_pc_cmd_enqueue", { cmd: "run_catchup", deliverNow: false }],
-      ["edge_approval_workflow_start", { title: "Approve check", actionKind: "noop" }],
       ["edge_share_create", { filename: "notes.txt", content: "non-clinical note" }],
     ];
 

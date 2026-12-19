@@ -113,7 +113,6 @@ const EXPECTED: Record<string, [boolean, boolean, boolean, boolean]> = {
   edge_inbox_list: [true, false, true, false],
   edge_workflow_start: [false, false, false, true],
   edge_pc_cmd_enqueue: [false, false, false, true],
-  edge_approval_workflow_start: [false, false, false, true],
   edge_workflow_status: [true, false, true, false],
   edge_ai_gateway_info: [true, false, true, false],
   edge_backups_list: [true, false, true, false],
@@ -135,7 +134,7 @@ describe("MCP tool annotations", () => {
   it("every registered tool carries all four boolean annotation hints", async () => {
     const { env } = createRealStateFixture();
     const tools = await listAll(env);
-    assert.ok(tools.size >= 24, "expected all tools, got " + tools.size);
+    assert.ok(tools.size >= 23, "expected all tools, got " + tools.size);
     for (const [name, tool] of tools) {
       assert.ok(tool.annotations, name + " has no annotations");
       for (const h of HINTS) assert.equal(typeof tool.annotations![h], "boolean", name + "." + h);

@@ -1,4 +1,4 @@
-import type { ApprovalGatedAction, Env, JobPayload } from "./types";
+import type { Env, JobPayload } from "./types";
 import { collectHealth } from "./health";
 import { buildEstateHealthSummary } from "./estateHealth";
 import {
@@ -6,7 +6,6 @@ import {
   checkObjectStoreSendPatientData,
   checkStoreSendPatientData,
   jsonResponse,
-  matchesClinicalPolicy,
   redactSecrets,
   requireResolvedBearerAuth,
   validatePcMailCommand,
@@ -143,13 +142,13 @@ const MCP_TOOLS = [
   {
     name: "edge_workflow_start",
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    description: "Start an asynchronous Cloudflare Workflow job (health-audit, url-research, inbox-deliver, pc-cmd-deliver, or approval-gated-job).",
+    description: "Start an asynchronous Cloudflare Workflow job (health-audit, url-research, inbox-deliver, or pc-cmd-deliver).",
     inputSchema: {
       type: "object",
       properties: {
         kind: {
           type: "string",
-          enum: ["health-audit", "url-research", "inbox-deliver", "pc-cmd-deliver", "approval-gated-job"],
+          enum: ["health-audit", "url-research", "inbox-deliver", "pc-cmd-deliver"],
           description: "Workflow job kind",
         },
         urls: {
@@ -157,15 +156,11 @@ const MCP_TOOLS = [
           items: { type: "string" },
           description: "Public URLs to research (required for url-research)",
         },
-        title: { type: "string", description: "Optional title for url-research or required label for approval-gated-job" },
+        title: { type: "string", description: "Optional title for url-research" },
         maxAttempts: {
           type: "integer",
           minimum: 1,
           description: "Optional max attempts for inbox-deliver or pc-cmd-deliver",
-        },
-        action: {
-          type: "object",
-          description: "Action payload for approval-gated-job",
         },
         notify: { type: "boolean", description: "Send Telegram notifications" },
       },
@@ -205,41 +200,6 @@ const MCP_TOOLS = [
         },
       },
       required: ["cmd"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "edge_approval_workflow_start",
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    description: "Start a Telegram approval-gated workflow that sends Approve/Reject inline buttons and waits up to 24h for tap confirmation.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        title: { type: "string", description: "Non-clinical summary label for the Telegram approval prompt" },
-        actionKind: {
-          type: "string",
-          enum: ["pc-cmd", "health-audit", "inbox-flush", "noop"],
-          description: "Action to execute when approved",
-        },
-        cmd: {
-          type: "string",
-          enum: ["run_catchup", "refresh_brief", "check_shifts", "sync_archive", "snooze", "done"],
-          description: "Allowlisted PC command (required when actionKind is pc-cmd)",
-        },
-        ref: {
-          type: "string",
-          pattern: "^[A-Z]\\d{1,4}$",
-          description: "Short item reference matching ^[A-Z]\\d{1,4}$ (for snooze/done)",
-        },
-        when: {
-          type: "string",
-          enum: ["1h", "2h", "1700", "shift", "tmrw08", "mon08", "overnight"],
-          description: "Snooze target (for snooze)",
-        },
-        note: { type: "string", description: "Optional non-clinical note (for noop)" },
-        notify: { type: "boolean", description: "Send Telegram completion notice (default: true)" },
-      },
-      required: ["title", "actionKind"],
       additionalProperties: false,
     },
   },
@@ -478,7 +438,6 @@ const ESTOP_GATED_MCP_TOOLS = new Set([
   "edge_workflow_start",
   "edge_pc_cmd_enqueue",
   "edge_pc_readonly_cmd",
-  "edge_approval_workflow_start",
   "edge_share_create",
   "mail_outlook_draft",
 ]);
@@ -608,44 +567,6 @@ async function executeTool(
         workflow = { id: inst.id, status: await inst.status() };
       }
       return { ok: true, item, command, flush, workflow };
-    }
-
-    case "edge_approval_workflow_start": {
-      const rawTitle = typeof args.title === "string" ? args.title.trim() : "";
-      if (!rawTitle) {
-        throw new Error("title is required");
-      }
-      if (matchesClinicalPolicy(rawTitle)) {
-        throw new Error("Blocked by WA Health / clinical privacy policy");
-      }
-      const actionKind = typeof args.actionKind === "string" ? args.actionKind.trim() : "";
-      let action: ApprovalGatedAction;
-      if (actionKind === "pc-cmd") {
-        const cmdInput: Record<string, unknown> = { cmd: args.cmd };
-        if (args.ref !== undefined) cmdInput.ref = args.ref;
-        if (args.when !== undefined) cmdInput.when = args.when;
-        action = { kind: "pc-cmd", command: validatePcMailCommand(cmdInput) };
-      } else if (actionKind === "health-audit") {
-        action = { kind: "health-audit", notify: args.notify === true };
-      } else if (actionKind === "inbox-flush") {
-        action = { kind: "inbox-flush" };
-      } else if (actionKind === "noop") {
-        const note = typeof args.note === "string" ? args.note.trim() : undefined;
-        if (note && matchesClinicalPolicy(note)) {
-          throw new Error("Blocked by WA Health / clinical privacy policy");
-        }
-        action = note ? { kind: "noop", note } : { kind: "noop" };
-      } else {
-        throw new Error("actionKind must be one of: pc-cmd, health-audit, inbox-flush, noop");
-      }
-      const params: JobPayload = {
-        kind: "approval-gated-job",
-        title: redactSecrets(rawTitle).slice(0, 200),
-        action,
-        notify: args.notify !== false,
-      };
-      const inst = await env.EDGE_WORKFLOW.create({ id: crypto.randomUUID(), params });
-      return { id: inst.id, status: await inst.status() };
     }
 
     case "edge_ops_query": {
