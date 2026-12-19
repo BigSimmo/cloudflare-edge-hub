@@ -811,7 +811,7 @@ export default {
               `[estop] Scheduled monitor cycle running with flush disabled (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
             );
           }
-          const cycle = await runMonitorCycle(env, { flushInboxIfHealthy, notifyOnTransition: true });
+          const cycle = await runMonitorCycle(env, { flushInboxIfHealthy, notifyOnTransition: true, repairThenAlert: true });
           if (cycle.inboxDrain && cycle.githubArchived !== null) {
             await env.OAUTH_KV?.put(INBOX_DRAIN_PULSE_KEY, new Date().toISOString());
           }
