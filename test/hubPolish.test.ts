@@ -147,13 +147,27 @@ describe("JOSA-978 dashboard rendering", () => {
   class Clock extends Date { static now() { return now + 60 * 60_000; } }
   let elapsed = 0;
   const ui = new Function("document", "Date", "performance", "drawer", "return " + HUB_JS.split("/* ===== events ===== */")[0].replace("dlg=ov.querySelector('.dlg')", "dlg=drawer") +
-    "return {load:data=>{D=build(data)},agents,conns,tasks,estateInventory,hm,perthStamp,sg,openD,refreshHeartbeatView};})();")(document, Clock, { now: () => elapsed }, drawer);
+    "return {load:data=>{D=build(data)},agents,alerts,conns,tasks,estateInventory,hm,perthStamp,sg,openD,refreshHeartbeatView};})();")(document, Clock, { now: () => elapsed }, drawer);
   const elements = (node: Element | string): Element[] =>
     typeof node === "string" ? [] : [node, ...node.children.flatMap(elements)];
   const contents = (node: Element | string): string =>
     typeof node === "string" ? node : node.textContent + node.children.map(contents).join("");
   const badge = (item: Element) => elements(item).find(e => e.className.startsWith("sg "))!;
   const text = (item: Element) => item.children.filter(c => typeof c === "string").join("");
+
+  it("shows parked workers with a neutral badge and no alert", () => {
+    ui.load({ generated_at: new Date(now).toISOString(), registry: {
+      agents: [{ id: "grokbot", name: "grokbot", status: "parked" },
+        { id: "antigravity", name: "antigravity", status: "parked" }],
+    }, tiles: {} });
+    for (const section of [ui.agents(), ui.estateInventory()]) {
+      assert.match(section.map(contents).join(" "), /Grok Bot.*Parked/);
+      assert.match(section.map(contents).join(" "), /Antigravity.*Parked/);
+      const badges = section.flatMap(elements).filter((element: Element) => text(element) === "Parked");
+      assert.deepEqual(badges.map((element: Element) => element.className), ["sg off", "sg off"]);
+    }
+    assert.ok(!ui.alerts().some((alert: unknown[]) => /Grok Bot|Antigravity/.test(String(alert[1]))));
+  });
 
   it("renders stale, missing and newly expired heartbeats in red, while respecting a longer window", () => {
     const lastSeen = new Date(now - 30 * 60_000).toISOString();

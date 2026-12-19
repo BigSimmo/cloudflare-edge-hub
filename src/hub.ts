@@ -33,6 +33,7 @@ import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubD
 import { BREAKS_IF_DOWN, NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
 
 export const HUB_HOST = "hub.joshsimpson.me";
+const parkedWorkerIds = new Set(registry.agents.filter((agent) => agent.status === "parked").map(({ id }) => id));
 export const CHECKIN_MAX_AGENTS = 200;
 export const CHECKIN_NOTE_MAX = 200;
 const CHECKIN_STATUSES = new Set(["ok", "warn", "fail"]);
@@ -191,7 +192,7 @@ export async function listCheckins(env: Env, nowMs = Date.now()): Promise<Checki
   const db = await checkinDb(env);
   if (!db) return null;
   const res = await db.prepare("SELECT * FROM agent_checkins ORDER BY agent LIMIT ?").bind(CHECKIN_MAX_AGENTS).all<CheckinRow>();
-  return (res.results || []).map((r) => observeCheckin(r, nowMs));
+  return (res.results || []).filter((row) => !parkedWorkerIds.has(row.agent)).map((row) => observeCheckin(row, nowMs));
 }
 
 export async function handleCheckinPost(request: Request, env: Env): Promise<Response> {

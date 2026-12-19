@@ -2,7 +2,9 @@
   "agents": [
     {
       "id": "antigravity",
-      "name": "antigravity"
+      "name": "antigravity",
+      "status": "parked",
+      "role": "worker"
     },
     {
       "id": "chatgpt-work",
@@ -47,7 +49,8 @@
     {
       "id": "grokbot",
       "name": "grokbot",
-      "status": "paused"
+      "status": "parked",
+      "role": "worker"
     },
     {
       "id": "hermes-cloud",

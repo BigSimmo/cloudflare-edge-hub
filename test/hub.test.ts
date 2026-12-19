@@ -112,6 +112,23 @@ describe("hub check-ins", () => {
 });
 
 describe("hub summary heartbeat windows", () => {
+  it("lists parked workers in the registry without counting old check-ins as faults", async () => {
+    const e = env();
+    const now = Date.parse("2026-12-19T10:00:00Z");
+    await recordCheckin(e, validateCheckin({ agent: "grokbot", status: "fail", interval_min: 5 }), now - 3_600_000);
+    await recordCheckin(e, validateCheckin({
+      agent: RULES_SOURCE_ID, kind: "source", rules: { "core.md": "abcdef1" },
+    }), now);
+    await recordCheckin(e, validateCheckin({ agent: "codex", rules: { "core.md": "abcdef1" } }), now);
+    const summary = await buildHubSummary(e, now);
+    assert.deepEqual(summary.registry.agents.filter((agent) => agent.status === "parked").map(({ id }) => id),
+      ["antigravity", "grokbot"]);
+    assert.deepEqual(summary.tiles.agents.items.map(({ agent }) => agent), [RULES_SOURCE_ID, "codex"]);
+    assert.equal(summary.tiles.agents.stale, 0);
+    assert.equal(summary.tiles.agents.failing, 0);
+    assert.deepEqual(summary.tiles.rules.items.map(({ agent }) => agent), ["codex"]);
+    assert.ok(!summary.problems.includes("agents") && !summary.problems.includes("rules"));
+  });
   it("includes never-seen configured monitors and preserves the status of fresh and stale heartbeats", async () => {
     const now = Date.parse("2026-12-19T20:30:00Z");
     const e = Object.assign(env(), {

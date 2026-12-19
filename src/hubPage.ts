@@ -10,12 +10,12 @@
 export const HUB_LOGIC_JS = String.raw`const STALE_MIN=15;
 const ageOf=(iso,ref)=>{const t=Date.parse(iso);return isFinite(t)?Math.max(0,Math.round((ref-t)/6e4)):9999};
 const isStaleAge=(age,elapsedMin,status)=>status==='stale'||(status!=='off'&&age+elapsedMin>STALE_MIN);
-const WORD={working:'working',you:'waiting on you',agent:'waiting on an agent',done:'done',dropped:'dropped'};
+const WORD={working:'working',you:'waiting on you',agent:'waiting on an agent',done:'done',dropped:'dropped',parked:'Parked'};
 const HEALTH_WORD={ok:'working',warn:'agent',bad:'agent',off:'agent',info:'done',stale:'agent',need:'you'};
 const statusWord=key=>Object.hasOwn(WORD,key)?WORD[key]:WORD.agent;
 const taskState=s=>s==='in_progress'?'working':s==='done'?'done':s==='cancelled'?'dropped':s==='in_review'?'you':'agent';
 const taskColor=s=>s==='you'?'need':s==='agent'?'warn':s==='dropped'?'off':'ok';
-const NAME={'ai-rules':'Rules publisher','paperclip-hub':'Paperclip task board','mail-mcp':'Mail tools','zotero-mcp':'Zotero library','bedchart':'BedChart','openclaw-cloud':'OpenClaw Cloud','openclaw-local':'OpenClaw Local','grokbot':'Grok Bot','paperclip-vm-guard-lease':'Paperclip VM guard check-in'};
+const NAME={'ai-rules':'Rules publisher','paperclip-hub':'Paperclip task board','mail-mcp':'Mail tools','zotero-mcp':'Zotero library','bedchart':'BedChart','openclaw-cloud':'OpenClaw Cloud','openclaw-local':'OpenClaw Local','grokbot':'Grok Bot','antigravity':'Antigravity','paperclip-vm-guard-lease':'Paperclip VM guard check-in'};
 const humanName=id=>Object.hasOwn(NAME,id)?NAME[id]:String(id).replace(/[._-]+/g,' ').replace(/\b\w/g,c=>c.toUpperCase());
 const perthFormat=options=>new Intl.DateTimeFormat('en-AU',{timeZone:'Australia/Perth',...options});
 const perthTime=perthFormat({hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
@@ -383,6 +383,8 @@ function agents(){if(!D)return loading();const g=h('div',{c:'g'});
 agentIds().filter(i=>LF(R[i].lane)).forEach(id=>{const o=R[id],f=k=>(o.facts.find(x=>x[0]===k)||[0,''])[1],rr=R['rules-'+o.agent];
 g.append(h('button',{c:'card acard'+(isStale(o)?' stale':''),type:'button','data-d':id},h('div',{c:'ah'},h('div',{},h('b',{t:o.title}),h('div',{c:'sm',t:o.kind+' · '+f('Host')})),G(id)),
 h('dl',{c:'kv'},h('dt',{t:'Check-in'}),h('dd',{t:heartbeatFault(o)?'No recent heartbeat':agoS(o.age)}),h('dt',{t:'Version'}),h('dd',{c:'mono',t:f('Version')}),h('dt',{t:'Rules'}),h('dd',{},rr?rr.g[1]+' · '+f('Rules version'):'unknown'),h('dt',{t:'Note'}),h('dd',{t:f('Note')}))))});
+if(LF('System'))(D.registry?.agents||[]).filter(a=>a.status==='parked').forEach(a=>{
+g.append(h('div',{c:'card acard'},h('div',{c:'ah'},h('b',{t:humanName(a.id)}),sg('off','parked'))))});
 return[g.children.length?g:h('p',{c:'empty',t:S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'}),ncCard('board')]}
 function conns(){if(!D)return loading();const out=[h('div',{c:'card'},h('div',{c:'note'},ico('lock'),h('span',{t:'One sign-in: Cloudflare Access (passkey) covers every *.joshsimpson.me app. Recorded sign-in methods and expiry dates are listed below.'})))];
 ['Edge monitors','Check-in connections'].forEach(gr=>{const it=connIds().filter(i=>R[i].group===gr&&LF(R[i].lane));if(!it.length)return;
@@ -412,6 +414,7 @@ function estateInventory(kinds=Object.keys(D.registry||{})){
     const items=D.registry[kind]||[];
     const rows=items.map(item=>{
       const name=item.name===item.id?humanName(item.id):item.name;
+      if(kind==='agents'&&item.status==='parked')return h('li',{},name,' ',sg('off','parked'));
       const live=[R['agent-'+item.id],R['cn-monitor-'+item.id],R['cn-checkin-'+item.id]]
         .filter(Boolean).sort((a,b)=>sevRank(es(a))-sevRank(es(b)))[0];
       let detail='',fallback=sg('info','done');
