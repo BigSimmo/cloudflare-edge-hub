@@ -23,6 +23,8 @@ export interface CachedIssue {
   /** Lower-case title + description prefix, used only for matching. */
   text: string;
   status?: string;
+  /** Owner display name when Paperclip returns one (never an id or email). */
+  assignee?: string;
   updatedAt?: string;
 }
 
@@ -48,6 +50,12 @@ function issuesFrom(value: unknown): Array<Record<string, unknown>> {
   return [];
 }
 
+function assigneeName(o: Record<string, unknown>): string | undefined {
+  const a = o.assignee ?? o.assigneeAgent ?? o.assignedTo;
+  const raw = str(o.assigneeName) ?? str(o.assigneeAgentName) ?? (a && typeof a === "object" ? str((a as Record<string, unknown>).name) : undefined);
+  return raw && !raw.includes("@") ? raw.slice(0, 40) : undefined;
+}
+
 export function compactIssue(o: Record<string, unknown>): CachedIssue | null {
   const id = str(o.id) ?? (typeof o.id === "number" ? String(o.id) : undefined) ?? str(o.identifier);
   if (!id) return null;
@@ -61,6 +69,7 @@ export function compactIssue(o: Record<string, unknown>): CachedIssue | null {
     snippet: description.slice(0, SNIPPET_CHARS),
     text: `${identifier ?? ""} ${title} ${description.slice(0, SEARCH_TEXT_CHARS)}`.toLowerCase(),
     status: str(o.status),
+    assignee: assigneeName(o),
     updatedAt: str(o.updatedAt) ?? str(o.updated_at),
   };
 }
