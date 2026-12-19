@@ -27,6 +27,7 @@ import { readEstopState } from "./estop";
 import { listBackups } from "./backups";
 import { readPaperclipIssueCache } from "./paperclipIssueCache";
 import type { DashboardAuthResult } from "./dashboard";
+import { readHubDailyReport } from "./hubDaily";
 import { HUB_CSS, HUB_JS } from "./hubPage";
 import { readAgentTalk } from "./agentTalk";
 import registry from "./estate-registry.generated.json" with { type: "json" };
@@ -278,7 +279,7 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [stuckRes, checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, registryStatus] = await Promise.all([
+  const [stuckRes, checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, registryStatus, daily] = await Promise.all([
     safe(() => getHubState(env).getInboxStuck(nowMs)),
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
@@ -289,6 +290,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     safe(() => listOpenIncidents(env)),
     readBackupsOpen(env, nowMs),
     readRegistryStatus(env, nowMs),
+    safe(() => readHubDailyReport(env)),
   ]);
 
   const allCheckins = checkins.value ?? [];
@@ -409,6 +411,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     changes: changes.value
       ? { ...changes.value, ...(changes.error ? { error: changes.error } : {}) }
       : { as_of: nowIso, items: [], error: changes.error ?? "unavailable" },
+    daily_checks: daily.value,
   };
 }
 
