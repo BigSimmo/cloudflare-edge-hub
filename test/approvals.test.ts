@@ -1,0 +1,179 @@
+import assert from "node:assert/strict";
+import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { it } from "node:test";
+import worker from "../src/index.ts";
+import { EdgeHubState } from "../src/state.ts";
+import type { Env } from "../src/types.ts";
+
+const fixture = JSON.parse(readFileSync(new URL("./approval-record.fixture.json", import.meta.url), "utf8"));
+const seed = createHash("sha256").update("synthetic approval fixture").digest();
+const signer = createPrivateKey({
+  key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]),
+  format: "der",
+  type: "pkcs8",
+});
+const rawPublicKey = (key = createPublicKey(signer)) => key.export({ format: "der", type: "spki" }).subarray(-32).toString("base64");
+const now = Date.parse("2030-01-01T00:10:00Z");
+const route = "/api/approvals";
+const scopeQuery = new URLSearchParams({ target: fixture.scope.targets[0], step: "check" });
+const refusalRoute = route + "/" + fixture.id + "/refusal";
+
+function signed(overrides: Record<string, unknown>) {
+  const { extension, sig, ...source } = fixture;
+  const body = { ...source, ...overrides };
+  const sorted = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(sorted);
+    if (value && typeof value === "object") {
+      return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+        .map(([key, item]) => [key, sorted(item)]));
+    }
+    return value;
+  };
+  return { ...body, sig: sign(null, Buffer.from(JSON.stringify(sorted(body))), signer).toString("base64") };
+}
+
+function setup(mock: Parameters<Parameters<typeof it>[1]>[0]["mock"]) {
+  mock.method(Date, "now", () => now);
+  const db = new DatabaseSync(":memory:");
+  // The migration is absent during the initial route test run.
+  try {
+    db.exec(readFileSync(new URL("../migrations/0001_approvals.sql", import.meta.url), "utf8"));
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+  }
+  const auth = crypto.randomUUID();
+  const env = {
+    EDGE_HUB_TOKEN: auth,
+    APPROVAL_PUBLIC_KEYS: JSON.stringify({ [fixture.key_id]: rawPublicKey() }),
+    OPS_DB: {
+      prepare(sql: string) {
+        const statement = db.prepare(sql);
+        return { bind(...args: (string | number)[]) {
+          return {
+            async run() { return { meta: { changes: Number(statement.run(...args).changes) } }; },
+            async first() { return statement.get(...args) ?? null; },
+            async all() { return { results: statement.all(...args) }; },
+          };
+        } };
+      },
+    },
+    HUB_STATE: { idFromName: () => ({}), get: () => state },
+  } as unknown as Env;
+  const state = new EdgeHubState({
+    blockConcurrencyWhile(fn: () => unknown) { return fn(); },
+    storage: {
+      sql: { exec(sql: string, ...params: (string | number | null)[]) {
+        if (/CREATE TABLE/.test(sql)) return db.exec(sql);
+        const rows = db.prepare(sql).all(...params);
+        return { toArray: () => rows, one: () => rows[0] };
+      } },
+      transactionSync(fn: () => unknown) {
+        db.exec("BEGIN");
+        try {
+          const result = fn();
+          db.exec("COMMIT");
+          return result;
+        } catch (err) {
+          db.exec("ROLLBACK");
+          throw err;
+        }
+      },
+    },
+  } as unknown as DurableObjectState, env);
+
+  const request = (path: string, body?: unknown, authenticated = true) => worker.fetch(
+    new Request(new URL(path, "http://[::1]"), {
+      method: body === undefined ? "GET" : "POST",
+      headers: authenticated ? { authorization: "Bearer " + auth } : {},
+      body: body === undefined ? undefined : JSON.stringify(body),
+    }), env, {} as ExecutionContext,
+  );
+  return { db, env, request, state };
+}
+
+it("accepts a Python-signed record and uses its ID only once under concurrent submissions", async ({ mock }) => {
+  const { db, request } = setup(mock);
+  const replies = await Promise.all(Array.from({ length: 20 }, () => request(route, fixture)));
+  assert.equal(replies.filter((r) => r.status === 201).length, 1);
+  assert.equal(replies.filter((r) => r.status === 200).length, 19);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM approvals").get()?.n, 1);
+  const conflict = await request(route, signed({ words: "Different synthetic words" }));
+  assert.equal(conflict.status, 409);
+});
+
+it("requires agent authentication on all approval routes", async ({ mock }) => {
+  const { request } = setup(mock);
+  for (const [path, body] of [[route, fixture], [route + "?" + scopeQuery, undefined], [refusalRoute, {}]]) {
+    const res = await request(path as string, body, false);
+    assert.equal(res.status, 401);
+  }
+});
+
+it("refuses tampered scope, an unknown key, the wrong public key and empty key configuration", async ({ mock }) => {
+  const { db, env, request } = setup(mock);
+  assert.equal((await request(route, { ...fixture, scope: { ...fixture.scope, steps: ["other"] } })).status, 403);
+  assert.equal((await request(route, { ...fixture, key_id: "unknown" })).status, 403);
+  env.APPROVAL_PUBLIC_KEYS = JSON.stringify({ [fixture.key_id]: rawPublicKey(generateKeyPairSync("ed25519").publicKey) });
+  assert.equal((await request(route, fixture)).status, 403);
+  env.APPROVAL_PUBLIC_KEYS = "{}";
+  assert.equal((await request(route, fixture)).status, 403);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM approvals").get()?.n, 0);
+});
+
+it("refuses expired and overlong records and owner-only actions in words, card, or scope", async ({ mock }) => {
+  const { request } = setup(mock);
+  const { words: _, ...card } = signed({
+    kind: "card", card: { id: "fixture-card", question: "Clear emergency stop?", option: "Yes" },
+  });
+  for (const record of [
+    signed({ expires_at: "2030-01-01T00:10:00Z" }),
+    signed({ expires_at: "2030-01-02T00:00:00.123457Z" }),
+    signed({ expires_at: "2030-02-30T00:00:00Z" }),
+    signed({ words: "Clear ESTOP" }),
+    signed({ scope: { ...fixture.scope, steps: ["kill-switch"] } }),
+    signed({ scope: { ...fixture.scope, steps: ["resume", "agent"] } }),
+    signed({ ...card, words: undefined, sig: undefined }),
+  ]) {
+    assert.equal((await request(route, record)).status, 403);
+  }
+});
+
+it("returns the original signed record only for exact scope and while live and trusted", async ({ mock }) => {
+  const { env, request } = setup(mock);
+  assert.equal((await request(route, fixture)).status, 201);
+  const lookup = () => request(route + "?" + scopeQuery);
+  const res = await lookup();
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  assert.deepEqual((await res.json()).records, [fixture]);
+  for (const query of ["target=other&step=check", "target=" + fixture.scope.targets[0] + "&step=other"]) {
+    assert.deepEqual((await (await request(route + "?" + query)).json()).records, []);
+  }
+  env.APPROVAL_PUBLIC_KEYS = "{}";
+  assert.deepEqual((await (await lookup()).json()).records, []);
+  env.APPROVAL_PUBLIC_KEYS = JSON.stringify({ [fixture.key_id]: rawPublicKey() });
+  Date.now = () => Date.parse(fixture.expires_at);
+  assert.deepEqual((await (await lookup()).json()).records, []);
+});
+
+it("stores a refusal and raises one real alert across retries using only the allowed metadata", async ({ mock }) => {
+  const { db, request, state } = setup(mock);
+  const report = { agent: "codex", reason: "guard-refused" };
+  assert.equal((await request(refusalRoute, report)).status, 404);
+  assert.equal((await request(route, fixture)).status, 201);
+  assert.equal((await request(refusalRoute, { ...report, reason: fixture.words })).status, 400);
+  const realRecord = state.recordAlertEvent.bind(state);
+  mock.method(state, "recordAlertEvent", async () => { throw new Error("synthetic outage"); });
+  assert.equal((await request(refusalRoute, report)).status, 503);
+  state.recordAlertEvent = realRecord;
+  Date.now = () => Date.parse(fixture.expires_at);
+  assert.equal((await request(refusalRoute, report)).status, 200);
+  assert.equal((await request(refusalRoute, report)).status, 200);
+  assert.equal((await request(refusalRoute, { ...report, agent: "hermes-local" })).status, 404);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM approval_refusals").get()?.n, 1);
+  const alerts = db.prepare("SELECT title, detail FROM alert_events").all();
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].detail, `Record ${fixture.id}, agent ${report.agent}, reason ${report.reason}`);
+  assert.ok(!JSON.stringify(alerts).includes(fixture.words));
+});
