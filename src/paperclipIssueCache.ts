@@ -26,6 +26,8 @@ export interface CachedIssue {
   /** Owner display name when Paperclip returns one (never an id or email). */
   assignee?: string;
   updatedAt?: string;
+  /** True when Paperclip assigns the issue to a person (josh), not an agent. The user id itself is never kept. */
+  owner_waiting?: boolean;
 }
 
 export interface PaperclipIssueCache {
@@ -34,6 +36,10 @@ export interface PaperclipIssueCache {
   /** Issues left out because they looked like patient details. Count only. */
   withheld: number;
   issues: CachedIssue[];
+  /** Owner-assigned issues withheld by the patient check: identifier and status only, so Needs-you stays exact. */
+  owner_withheld?: Array<Pick<CachedIssue, "id" | "identifier" | "status" | "updatedAt" | "owner_waiting">>;
+  /** True when paging stopped at MAX_PAGES before the list ended: the copy may be incomplete. */
+  truncated?: boolean;
 }
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v : undefined);
@@ -71,6 +77,7 @@ export function compactIssue(o: Record<string, unknown>): CachedIssue | null {
     status: str(o.status),
     assignee: assigneeName(o),
     updatedAt: str(o.updatedAt) ?? str(o.updated_at),
+    owner_waiting: Boolean(str(o.assigneeUserId) ?? str(o.assignee_user_id)),
   };
 }
 
@@ -83,6 +90,8 @@ export async function buildPaperclipIssueCache(env: Env, now = Date.now()): Prom
   const seen = new Set<string>();
   const issues: CachedIssue[] = [];
   let withheld = 0;
+  const ownerWithheld: NonNullable<PaperclipIssueCache["owner_withheld"]> = [];
+  let ended = false;
   for (let page = 0; page < MAX_PAGES; page++) {
     const resp = await fetchTarget(
       "paperclip-hub",
@@ -106,17 +115,18 @@ export async function buildPaperclipIssueCache(env: Env, now = Date.now()): Prom
       // Same patient check the search applies to every result; flagged issues never enter the cache.
       if (checkStoreSendPatientData(`${issue.title}\n${issue.snippet}`).blocked) {
         withheld++;
+        if (issue.owner_waiting) ownerWithheld.push({ id: issue.id, identifier: issue.identifier, status: issue.status, updatedAt: issue.updatedAt, owner_waiting: true });
         continue;
       }
       issues.push(issue);
     }
     // An empty page is the end; a page of repeats means the server ignores offset. A short page is not trusted as the
     // end, because a server may cap limit below PAGE_SIZE (one extra request at most).
-    if (rows.length === 0 || fresh === 0) break;
+    if (rows.length === 0 || fresh === 0) { ended = true; break; }
   }
   // An empty list is far more likely a changed response shape than a company with no issues: keep the old copy.
   if (seen.size === 0) throw new Error("paperclip returned no issues; cache not replaced");
-  return { built_at: now, count: issues.length, withheld, issues };
+  return { built_at: now, count: issues.length, withheld, issues, owner_withheld: ownerWithheld, truncated: !ended };
 }
 
 export async function readPaperclipIssueCache(env: Env): Promise<PaperclipIssueCache | null> {

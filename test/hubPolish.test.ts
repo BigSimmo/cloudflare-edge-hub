@@ -227,7 +227,7 @@ describe("JOSA-978 dashboard rendering", () => {
     ui.load({ generated_at: new Date(now).toISOString(), tiles: { paperclip: {
       ok: true, as_of: new Date(now).toISOString(),
       by_status: { todo: 3, blocked: 5, in_progress: 2, in_review: 1, done: 4, cancelled: 6, invented: 7 },
-    } } });
+    } }, needs_you: { items: [], total: 0, hidden: 0, waiting: { known: true, count: 2, ids: ["JOSA-1", "JOSA-2"] } } });
     const labels = ui.tasks().flatMap(elements).filter((e: Element) => e.attrs["data-d"]?.startsWith("pc-")).map((e: Element) => {
       assert.equal(elements(e).filter(child => child.className.startsWith("sg ")).length, 1);
       return text(badge(e));

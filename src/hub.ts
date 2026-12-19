@@ -333,7 +333,8 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     .map(([k]) => k);
   const needs_you = buildNeedsYou({
     checkins: allCheckins,
-    issues: cache.value?.issues ?? [],
+    issues: [...(cache.value?.issues ?? []), ...(cache.value?.owner_withheld ?? []).map((w) => ({ ...w, title: "", snippet: "", text: "" }))],
+    issuesKnown: cache.value !== null && cache.value.truncated !== true,
     backupAgeHours: backupAgeH === null ? null : Math.round(backupAgeH * 10) / 10,
     estopStopped: estop.value ? Boolean(estop.value.stopped || estop.value.corrupt) : null,
   });
