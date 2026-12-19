@@ -79,7 +79,7 @@ export function familyForReportedKey(key: string): Family | null {
 }
 
 export const RULES_SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS rule_source (path TEXT PRIMARY KEY, sha TEXT NOT NULL, family TEXT NOT NULL)`,
+  // rule_source (with its stale/snap columns) is created in opsDb SCHEMA_STATEMENTS.
   `CREATE TABLE IF NOT EXISTS rule_source_meta (k TEXT PRIMARY KEY, v TEXT)`,
   `CREATE TABLE IF NOT EXISTS rule_results (agent TEXT NOT NULL, file TEXT NOT NULL, chk TEXT NOT NULL, result TEXT NOT NULL, detail TEXT, at TEXT NOT NULL, PRIMARY KEY (agent, file, chk))`,
   `CREATE TABLE IF NOT EXISTS rule_drift (agent TEXT NOT NULL, file TEXT NOT NULL, since TEXT NOT NULL, PRIMARY KEY (agent, file))`,
@@ -170,11 +170,16 @@ export async function refreshRulesSource(env: Env, opts: { force?: boolean; nowM
     const body = (await treeResp.json()) as { tree?: Array<{ path?: string; type?: string; sha?: string }>; truncated?: boolean };
     const entries = entriesFromTree(Array.isArray(body.tree) ? body.tree : []);
     if (entries.length === 0) throw new Error("github tree had no tracked files; copy kept");
-    await db.batch([
-      db.prepare("DELETE FROM rule_source"),
-      ...entries.map((e) => db.prepare("INSERT INTO rule_source (path, sha, family) VALUES (?, ?, ?)").bind(e.path, e.sha, e.family)),
-    ] as never);
     const at = new Date(nowMs).toISOString();
+    // Upsert, never delete: rows absent from this snapshot are flagged stale (readers ignore them); a returning path is revived.
+    await db.batch([
+      ...entries.map((e) =>
+        db
+          .prepare("INSERT INTO rule_source (path, sha, family, stale, snap) VALUES (?, ?, ?, 0, ?) ON CONFLICT(path) DO UPDATE SET sha = excluded.sha, family = excluded.family, stale = 0, snap = excluded.snap")
+          .bind(e.path, e.sha, e.family, at),
+      ),
+      db.prepare("UPDATE rule_source SET stale = 1 WHERE snap IS NOT ? AND stale = 0").bind(at),
+    ] as never);
     await setMeta(db, "version", version.slice(0, 7));
     await setMeta(db, "fetched_at", at);
     await setMeta(db, "error", null);
@@ -385,7 +390,7 @@ export async function loadRulesReport(env: Env, checkins: CheckinView[], repairs
   const db = await rulesDb(env);
   if (!db) return buildRulesReport({ checkins, source: { ...source, state: "error", error: "ops_db_unavailable" }, entries: [], results: [], drift: [], manual: [], repairs }, nowMs);
   const [entries, results, drift, manual] = await Promise.all([
-    db.prepare("SELECT path, sha, family FROM rule_source ORDER BY path LIMIT ?").bind(MAX_SOURCE_FILES).all<SourceEntry>(),
+    db.prepare("SELECT path, sha, family FROM rule_source WHERE stale = 0 ORDER BY path LIMIT ?").bind(MAX_SOURCE_FILES).all<SourceEntry>(),
     db.prepare("SELECT agent, file, chk, result, at FROM rule_results LIMIT 5000").all<ResultRow>(),
     db.prepare("SELECT agent, file, since FROM rule_drift LIMIT 5000").all<DriftRow>(),
     db.prepare("SELECT key, label, ticked_at FROM rule_manual ORDER BY key LIMIT 50").all<{ key: string; label: string; ticked_at: string | null }>(),
@@ -400,7 +405,7 @@ export async function loadRulesReport(env: Env, checkins: CheckinView[], repairs
 export async function reconcileRuleDrift(env: Env, checkins: CheckinView[], nowMs = Date.now()): Promise<{ differing: number }> {
   const db = await rulesDb(env);
   if (!db) return { differing: 0 };
-  const entries = (await db.prepare("SELECT path, sha FROM rule_source LIMIT ?").bind(MAX_SOURCE_FILES).all<{ path: string; sha: string }>()).results ?? [];
+  const entries = (await db.prepare("SELECT path, sha FROM rule_source WHERE stale = 0 LIMIT ?").bind(MAX_SOURCE_FILES).all<{ path: string; sha: string }>()).results ?? [];
   if (entries.length === 0) return { differing: 0 };
   const existing = new Map<string, string>(((await db.prepare("SELECT agent, file, since FROM rule_drift LIMIT 5000").all<DriftRow>()).results ?? []).map((d) => [`${d.agent}\u0000${d.file}`, d.since] as const));
   const nowIso = new Date(nowMs).toISOString();

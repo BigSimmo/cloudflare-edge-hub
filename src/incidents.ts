@@ -20,7 +20,7 @@ import { readEstopState } from "./estop";
  *     raised; further incidents in the window repair but stay silent. Once a key with an open flapping alert has had
  *     no new incident for 24 h (stays ok across the 24 h window), ONE resolve event closes `incident-flap:<key>`.
  *  Repairs are in-worker only and never touch a credential: a monitor target is re-probed once (the result is fed
- *  back as the next observation in the same cycle); a check-in has no in-worker repair, so the repair is a recorded
+ *  back as the next observation in the same cycle); a check-in (connection, service or the ai-rules source) has no in-worker repair, so the repair is a recorded
  *  no-op and the next 5-minute cycle is the self-check.
  *  The alerted marker is persisted BEFORE the alert is sent (a crash cannot double-alert); `alert_pending`,
  *  `resolve_pending`, and `flap_resolve_pending_at` stay set until their send succeeds, and every send uses a stable
@@ -321,7 +321,7 @@ export function checkinIncidentKey(agent: string): string {
 export async function collectCheckinObservations(env: Env, nowMs: number): Promise<Array<{ key: string; ok: boolean }>> {
   const rows = (await listCheckins(env, nowMs).catch(() => null)) ?? [];
   return rows
-    .filter((c) => c.kind === "connection" || c.kind === "service")
+    .filter((c) => c.kind === "connection" || c.kind === "service" || c.kind === "source")
     .map((c) => ({ key: checkinIncidentKey(c.agent), ok: c.observed === "ok" || c.observed === "warn" }));
 }
 
