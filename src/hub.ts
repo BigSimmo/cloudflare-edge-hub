@@ -37,7 +37,7 @@ import { listChanges } from "./hubChanges";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
 import { readBackupsOpen } from "./backupGate";
 import { readRegistryStatus } from "./registryStatus";
-import { backupKinds, buildNeedsYou, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds } from "./hubPanels";
+import { backupKinds, buildNeedsYou, buildOpenWork, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds } from "./hubPanels";
 import { isRulesFingerprint, listRulesFingerprints, readCanaryReceipt, RULES_SOURCE_ID, storeRulesFingerprint, validateRulesFingerprint } from "./rulesCheckin";
 
 export { RULES_SOURCE_ID } from "./rulesCheckin";
@@ -394,6 +394,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     registry_status: registryStatus,
     registry,
     needs_you,
+    open_work: buildOpenWork(cache.value, nowMs),
     prompts,
     incidents: incidentList.value ?? { open: [], ...(incidentList.error ? { error: incidentList.error } : {}) },
     plan: phaseStatus(allCheckins),

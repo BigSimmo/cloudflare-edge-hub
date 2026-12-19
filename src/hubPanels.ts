@@ -3,7 +3,7 @@
  * Read-only; titles and counts only. Issue titles come from the Paperclip cache, which already withholds
  * patient-like text; they are trimmed and secret-redacted again here. No emails, no mail content.
  */
-import type { CachedIssue, PendingApprovals } from "./paperclipIssueCache";
+import { CLOSED_STATUSES, openWorkId, PAPERCLIP_CACHE_MAX_AGE_MS, type CachedIssue, type PaperclipIssueCache, type PendingApprovals } from "./paperclipIssueCache";
 import type { CheckinView } from "./hub";
 import type { RulesReport } from "./hubRules";
 import type { BackupSnapshotMeta } from "./types";
@@ -25,8 +25,6 @@ export interface NeedItem {
 /** Exact Paperclip parity (B11 gate): every open task assigned to josh. ids are identifiers only, never titles. */
 export interface WaitingOnYou { known: boolean; count: number; ids: string[] }
 export interface NeedsYou { items: NeedItem[]; total: number; hidden: number; waiting: WaitingOnYou }
-/** Statuses Paperclip treats as closed; every other status on an owner-assigned task is waiting on josh. */
-export const CLOSED_STATUSES = new Set(["done", "cancelled"]);
 
 export const BACKUP_MAX_AGE_H = 36;
 const SEV_RANK: Record<NeedSev, number> = { bad: 0, need: 1, warn: 2 };
@@ -72,6 +70,42 @@ export interface NeedsInput {
 
 export interface PromptItem { id: string; agent: string; kind: string; since: string | null; age_hours: number | null }
 export interface PendingPrompts { known: boolean; count: number; items: PromptItem[]; as_of: string | null }
+
+interface OpenWorkItem { id: string; status?: string; title?: string }
+interface OpenWorkGroup { agent: string | null; count: number; items: OpenWorkItem[] }
+
+export function buildOpenWork(cache: PaperclipIssueCache | null, nowMs: number) {
+  const as_of = cache ? new Date(cache.built_at).toISOString() : null;
+  const fresh_until = cache ? new Date(cache.built_at + PAPERCLIP_CACHE_MAX_AGE_MS).toISOString() : null;
+  const known = Boolean(cache && !cache.truncated && Array.isArray(cache.open_work_withheld) &&
+    nowMs - cache.built_at <= PAPERCLIP_CACHE_MAX_AGE_MS);
+  const groups = new Map<string | null, OpenWorkGroup>();
+  if (cache && known) {
+    const rows: Array<{ agent: string | null; item: OpenWorkItem; updatedAt?: string }> = [];
+    for (const issue of cache.issues) {
+      const id = openWorkId(issue);
+      if (!id) continue;
+      const agent = issue.owner_waiting ? "Owner assigned" : clean(issue.assignee ?? "", 40) || "Unassigned";
+      const title = clean(issue.title, 160);
+      rows.push({ agent, item: { id, status: clean(issue.status ?? "", 32) || "unknown", ...(title ? { title } : {}) }, updatedAt: issue.updatedAt });
+    }
+    for (const { id, updatedAt } of cache.open_work_withheld ?? []) {
+      rows.push({ agent: null, item: { id }, updatedAt });
+    }
+    const time = (value?: string) => {
+      const parsed = Date.parse(value ?? "");
+      return Number.isFinite(parsed) ? parsed : Infinity;
+    };
+    rows.sort((a, b) => time(a.updatedAt) - time(b.updatedAt) || a.item.id.localeCompare(b.item.id));
+    rows.forEach(({ agent, item }, index) => {
+      const group = groups.get(agent) ?? { agent, count: 0, items: [] };
+      group.count++;
+      if (index < 20) group.items.push(item);
+      groups.set(agent, group);
+    });
+  }
+  return { known, as_of, fresh_until, groups: [...groups.values()] };
+}
 
 /** Pure: pending approvals as prompts waiting on josh, oldest first. Generic text only (type and agent name). */
 export function pendingPrompts(a: PendingApprovals | null | undefined, nowMs: number): PendingPrompts {

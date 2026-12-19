@@ -501,6 +501,17 @@ return card(h('span',{},'Needs you ',n.length?h('span',{c:'need-n',t:n.length}):
 const backupRows=()=>{const ks=(D.tiles.backups.kinds||[]);if(ks.length)return ks.map(b=>{const id='bk-'+slug(b.kind);return row(id,b.kind,'as of '+perthStamp(b.newest_at)+' · '+b.age_hours+' h old',G(id))});
 const bk=R.backups;return D.tiles.backups.newest_at?[row('backups','Newest backup','as of '+perthStamp(D.tiles.backups.newest_at),G('backups'))]:[]};
 const promptsCard=()=>{const p=D.prompts;if(!p)return ncCard('prompts');const it=arr(p.items);return card('Pending prompts'+(p.known&&it.length?' · '+it.length:''),p.as_of?ageOf(p.as_of,serverTime):null,listOf(it.slice(0,8).map(i=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:i.agent+' is waiting for your approval'}),h('small',{t:i.kind+(i.since?' · since '+perthStamp(i.since):'')})),h('span',{c:'rt'},sg('need','you')))),p.known?'No prompts waiting on you.':'Unknown: the hub cannot read Paperclip approvals yet.'))};
+const openWorkCard=()=>{
+  const p=D.open_work||{};
+  const known=p.known&&heartbeatNow()<=Date.parse(p.fresh_until);
+  const groups=known?p.groups.map(g=>h('div',{},
+    h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:(g.agent||'Withheld')+' · '+g.count}))),
+    g.items.map(i=>h('div',{c:'row'},h('span',{c:'rm'},h('span',{t:i.status?i.id+' · '+i.status+' · '+g.agent:i.id}),i.title&&h('small',{t:i.title}))))
+  )):[];
+  return h('section',{c:'card'+(known?'':' stale')},
+    h('div',{c:'hd'},h('h2',{t:'Open work'}),h('span',{c:'asof',t:'as of '+(p.as_of?perthStamp(p.as_of):'unknown')})),
+    listOf(groups,known?'No open work.':'Unknown: no current Paperclip issue cache.'));
+};
 const changesCard=()=>{const c=D.changes||{items:[]};const it=arr(c.items);return card('What changed (24 h)',0,listOf(it.map(i=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:i.title}),h('small',{t:(i.kind==='merge'?'Merged · ':'Deployed · ')+i.repo+(i.ref?' · '+i.ref:'')+' · '+perthStamp(i.at)})),h('span',{c:'rt'},h('span',{c:'sg '+(i.kind==='merge'?'ok':'warn')},h('i',{'aria-hidden':'true'}),i.kind==='merge'?'Merge':'Deploy')))),c.error?'Change feed unavailable: '+c.error:'No merges or deploys in the last 24 h'))};
 const backupsOpenRow=()=>{const bo=D.backups_open||{},o=R['backups-open'],kinds=Array.isArray(bo.kinds)?bo.kinds:[];
 const r=row('backups-open','Backups open',bo.known?'gate '+perthStamp(bo.checked_at)+' · '+Math.floor(bo.age_days)+' d ago':'No backup gate result yet',G('backups-open'));
@@ -523,6 +534,7 @@ return[h('div',{c:'g12'},w('c8',needsCard()),w('c4',card('System health',minAge(
 w('c5',planCard(true)),w('c7',agentsCard),
 w('c4',backupsCard()),w('c4',expiryCard()),w('c4',changesCard()),w('c4',card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(pcs.total==null?'unknown':pcs.total)+' total',G('paperclip'))].concat(pcRows)))),
 w('c4',card('Edge inbox',R.inbox.age,listOf([row('inbox','Queued items',R.inbox.facts[0][1]+' queued',G('inbox'))]))),w('c4',promptsCard()),w('c4',ncCard('board')),
+w('c6',openWorkCard()),
 w('c6',ncCard('cal','Next calendar blocks')),w('c6',ncCard('todoist','Today’s to-dos')))]}
 function plan(){if(!D)return loading();return[planCard(false),h('div',{c:'g'},...(D.plan||[]).map(p=>card('Phase '+p.n+' · '+p.name,0,h('div',{c:'stack'},h('p',{t:p.goal}),h('dl',{c:'kv'},h('dt',{t:'Builds'}),h('dd',{c:'mono',t:(p.builds||[]).join(', ')}),h('dt',{t:'Gate test'}),h('dd',{t:p.gate}),h('dt',{t:'Gate'}),h('dd',{t:p.gate_label}),h('dt',{t:'Last report'}),h('dd',{t:p.gate_as_of?perthStamp(p.gate_as_of):'none yet'})),pchip(p)))))]}
 function tasks(){if(!D)return loading();const bs=D.tiles.paperclip.by_status||{},ks=Object.keys(bs),tot=ks.reduce((a,k)=>a+bs[k],0),st=h('div',{c:'stat-row'});
