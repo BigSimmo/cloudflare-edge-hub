@@ -225,6 +225,7 @@ export type GithubWorkflowEffect = "queue" | "telegram" | "paperclip";
 export type GithubWorkflowEffectStatus = "pending" | "sending" | "sent" | "uncertain" | "not_required";
 
 export interface EdgeHubStateRpc {
+  getExpectedRulesManifest(): Promise<string | null>;
   getGithubWorkflowEffect(id: string, effect: GithubWorkflowEffect): Promise<GithubWorkflowEffectStatus | null>;
   admitGithubWorkflow(ev: WebhookEventRecord, message: IntakeMessage): Promise<{ duplicate: boolean; message: IntakeMessage | null }>;
   getUnresolvedGithubWorkflowEffects(id: string): Promise<{
@@ -363,6 +364,7 @@ export interface PublicRagSearchBinding {
 }
 
 export interface Env {
+  CLOUD_RULES_CANARY_HOST?: string;
   HUB_STATE: DurableObjectNamespace & {
     idFromName(name: string): DurableObjectId;
     get(id: DurableObjectId): DurableObjectStub & EdgeHubStateRpc;

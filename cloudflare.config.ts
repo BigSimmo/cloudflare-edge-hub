@@ -1,6 +1,11 @@
 import { defineConfig, bindings, exports, triggers } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
+// CLOUD_RULES_CANARY_HOST must be set in the environment at deploy time. If it is
+// missing, /api/checkin?id=ai-rules&view=canary returns 503 (fail-closed).
+const canaryHost = (globalThis as { process?: { env: Record<string, string | undefined> } })
+  .process?.env.CLOUD_RULES_CANARY_HOST;
+
 export default defineConfig({
   accountId: "3595a7fd319d3f70688957006273406a",
   worker: {
@@ -11,6 +16,7 @@ export default defineConfig({
     workersDev: false,
     observability: { enabled: true, redactQueryString: true, logs: { enabled: true } },
     env: {
+      ...(canaryHost ? { CLOUD_RULES_CANARY_HOST: bindings.text(canaryHost) } : {}),
       HUB_STATE: bindings.durableObject({ worker: "josh-edge-hub", exportName: "EdgeHubState" }),
       EDGE_WORKFLOW: {
         type: "unsafe:workflow",

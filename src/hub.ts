@@ -36,6 +36,9 @@ import { BREAKS_IF_DOWN, NOT_CONNECTED, openThreads, weeklyReview } from "./hubE
 import { listChanges } from "./hubChanges";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
 import { backupKinds, buildNeedsYou, expiryRadar, pendingPrompts, rulesNeeds } from "./hubPanels";
+import { isRulesFingerprint, listRulesFingerprints, readCanaryReceipt, RULES_SOURCE_ID, storeRulesFingerprint, validateRulesFingerprint } from "./rulesCheckin";
+
+export { RULES_SOURCE_ID } from "./rulesCheckin";
 
 export const HUB_HOST = "hub.joshsimpson.me";
 export const CHECKIN_MAX_AGENTS = 200;
@@ -46,8 +49,6 @@ const CHECKIN_LANES = new Set(["system", "personal", "work", "projects"]);
 export const RULES_MAX_FILES = 160;
 const RULE_KEY_RE = /^[A-Za-z0-9._/-]{1,96}$/;
 const RULE_HASH_RE = /^[a-f0-9]{7,64}$/i;
-/** The canonical rules source posts kind "source" under this id (e.g. a GitHub Action on ai-rules main). */
-export const RULES_SOURCE_ID = "ai-rules";
 const ID_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const SHORT_RE = /^[A-Za-z0-9][A-Za-z0-9 ._:+@/-]{0,63}$/;
 
@@ -162,7 +163,7 @@ export async function recordCheckin(env: Env, input: CheckinInput, nowMs = Date.
   if (!db) throw new Error("ops_db_unavailable");
   const existing = await db.prepare("SELECT first_seen_at FROM agent_checkins WHERE agent = ?").bind(input.agent).first<{ first_seen_at: string }>();
   if (!existing) {
-    const count = await db.prepare("SELECT COUNT(*) AS n FROM agent_checkins").first<{ n: number }>();
+    const count = await db.prepare("SELECT COUNT(*) AS n FROM agent_checkins WHERE instr(agent, '/') = 0").first<{ n: number }>();
     if (Number(count?.n ?? 0) >= CHECKIN_MAX_AGENTS) throw new Error("too_many_agents");
   }
   const now = new Date(nowMs).toISOString();
@@ -195,7 +196,7 @@ export function observeCheckin(row: CheckinRow, nowMs: number): CheckinView {
 export async function listCheckins(env: Env, nowMs = Date.now()): Promise<CheckinView[] | null> {
   const db = await checkinDb(env);
   if (!db) return null;
-  const res = await db.prepare("SELECT * FROM agent_checkins ORDER BY agent LIMIT ?").bind(CHECKIN_MAX_AGENTS).all<CheckinRow>();
+  const res = await db.prepare("SELECT * FROM agent_checkins WHERE instr(agent, '/') = 0 ORDER BY agent LIMIT ?").bind(CHECKIN_MAX_AGENTS).all<CheckinRow>();
   return (res.results || []).map((r) => observeCheckin(r, nowMs));
 }
 
@@ -205,6 +206,20 @@ export async function handleCheckinPost(request: Request, env: Env): Promise<Res
     body = (await parseBoundedJsonObject(request, 16384)) as Record<string, unknown>;
   } catch {
     return jsonResponse({ error: "invalid_json" }, 400);
+  }
+  if (isRulesFingerprint(body)) {
+    const fingerprint = validateRulesFingerprint(body);
+    if (!fingerprint) return jsonResponse({ error: "invalid_rules_fingerprint" }, 400);
+    try {
+      const db = await checkinDb(env);
+      if (!db) return jsonResponse({ error: "ops_db_unavailable" }, 503);
+      if (!await storeRulesFingerprint(db, fingerprint.report)) {
+        return jsonResponse({ error: "too_many_rules_hosts" }, 429);
+      }
+      return jsonResponse({ ok: true, agent: RULES_SOURCE_ID });
+    } catch {
+      return jsonResponse({ error: "ops_db_unavailable" }, 503);
+    }
   }
   let input: CheckinInput;
   try {
@@ -219,6 +234,29 @@ export async function handleCheckinPost(request: Request, env: Env): Promise<Res
   } catch (err) {
     const code = err instanceof Error ? err.message : "error";
     return jsonResponse({ error: code }, code === "too_many_agents" ? 429 : 503);
+  }
+}
+
+export async function handleCheckinGet(url: URL, env: Env): Promise<Response> {
+  const view = url.searchParams.get("view");
+  if (url.searchParams.get("id") !== RULES_SOURCE_ID || (view !== "reports" && view !== "canary" && view !== "manifest")) {
+    return jsonResponse({ error: "not_found" }, 404);
+  }
+  if (view === "manifest") {
+    const manifest = await getHubState(env).getExpectedRulesManifest().catch(() => null);
+    return manifest
+      ? jsonResponse({ manifest_sha256: manifest })
+      : jsonResponse({ error: "rules_manifest_unavailable" }, 503);
+  }
+  try {
+    const db = await checkinDb(env);
+    if (!db) return jsonResponse({ error: "ops_db_unavailable" }, 503);
+    if (view === "reports") return jsonResponse(await listRulesFingerprints(db));
+    if (!env.CLOUD_RULES_CANARY_HOST) return jsonResponse({ error: "canary_host_unconfigured" }, 503);
+    const receipt = await readCanaryReceipt(db, env.CLOUD_RULES_CANARY_HOST.toLowerCase());
+    return receipt ? jsonResponse(receipt) : jsonResponse({ error: "canary_report_not_found" }, 404);
+  } catch {
+    return jsonResponse({ error: "ops_db_unavailable" }, 503);
   }
 }
 

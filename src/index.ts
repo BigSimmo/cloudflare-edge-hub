@@ -1,5 +1,5 @@
 import { getAgentBrief } from "./agentBrief";
-import { HUB_HOST, handleCheckinPost, handleDocPost, handleHubRoute, handleRuleManualPost, handleRuleResultsPost, handleRulesRefreshPost, hubHostRouteAllowed, hubV3Cycle } from "./hub";
+import { HUB_HOST, handleCheckinGet, handleCheckinPost, handleDocPost, handleHubRoute, handleRuleManualPost, handleRuleResultsPost, handleRulesRefreshPost, hubHostRouteAllowed, hubV3Cycle } from "./hub";
 import { HUB_PUBLIC_ASSET_PATHS, servePwaAsset } from "./hubPwa";
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
 import { bridgeInboxAlerts } from "./alertBridge";
@@ -148,6 +148,9 @@ export default {
 
     if (method === "POST" && path === "/api/checkin") {
       return await handleCheckinPost(request, env);
+    }
+    if (method === "GET" && path === "/api/checkin") {
+      return await handleCheckinGet(url, env);
     }
 
     if (method === "POST" && path === "/api/rules-check") return await handleRuleResultsPost(request, env);
