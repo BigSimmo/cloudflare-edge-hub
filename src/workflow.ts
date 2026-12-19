@@ -67,7 +67,8 @@ export class EdgeJobWorkflow extends WorkflowEntrypoint<Env, JobPayload> {
         const msg = `Health audit: ${okCount}/${results.length} healthy [${summary}]`;
         if (
           await sendTelegramAlert(this.env, msg, {
-            category: "health_audit",
+            // All healthy -> routine digest; any target down is an outage and goes out now.
+            category: okCount === results.length ? "health_audit" : "outage",
             digestText: `Health audit: ${okCount}/${results.length} healthy`,
           })
         ) {

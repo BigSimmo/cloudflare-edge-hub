@@ -32,8 +32,8 @@ import registry from "./estate-registry.generated.json" with { type: "json" };
 import { servePwaAsset } from "./hubPwa";
 import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
 import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubDocs";
-import { impactFor } from "./impacts";
-import { BREAKS_IF_DOWN, NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
+import { IMPACTS, impactFor } from "./impacts";
+import { NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
 import { listChanges } from "./hubChanges";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
 import { readBackupsOpen } from "./backupGate";
@@ -277,7 +277,8 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, registryStatus] = await Promise.all([
+  const [stuckRes, checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, registryStatus] = await Promise.all([
+    safe(() => getHubState(env).getInboxStuck(nowMs)),
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
     safe(() => readEstopState(env, nowMs)),
@@ -337,10 +338,12 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     ok_count: connItems.filter((c) => c.status === "ok").length,
   };
 
-  const inbox: Tile & { queued: number | null } = {
-    ok: summary.value !== null && (summary.value.inboxQueued ?? 0) <= 50,
+  const stuckV = stuckRes.value;
+  const inbox: Tile & { queued: number | null; stuck: { count: number; oldest_age_min: number | null } } = {
+    ok: summary.value !== null && (summary.value.inboxQueued ?? 0) <= 50 && !(stuckV && stuckV.count > 0),
     as_of: nowIso,
     queued: summary.value?.inboxQueued ?? null,
+    stuck: { count: stuckV?.count ?? 0, oldest_age_min: stuckV?.oldestAgeMs == null ? null : Math.round(stuckV.oldestAgeMs / 60000) },
   };
 
   const estopTile: Tile & { stopped: boolean; reason: string | null } = {
@@ -516,7 +519,7 @@ export async function buildHubV3(env: Env, nowMs = Date.now()) {
     threads,
     review,
     needs_rules: rulesNeeds(rules.value),
-    breaks_if_down: BREAKS_IF_DOWN,
+    breaks_if_down: Object.keys(IMPACTS).map((id) => ({ match: id, breaks: impactFor(id) })),
     not_connected: NOT_CONNECTED,
   };
 }

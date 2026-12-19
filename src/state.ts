@@ -277,6 +277,44 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       .toArray() as unknown as InboxItem[];
   }
 
+  /**
+   * Queued items for one delivery target, for the cron flush. Fewest failed attempts first, then oldest first, so
+   * neither newer items of other targets nor repeatedly failing (poison) items can crowd an older item out of the batch.
+   */
+  async listQueuedForDelivery(target: string, limit = 25): Promise<InboxItem[]> {
+    const capped = Math.max(1, Math.min(100, limit));
+    return this.ctx.storage.sql
+      .exec<Record<string, SqlStorageValue>>(
+        "SELECT * FROM inbox_items WHERE status = 'queued' AND target = ? ORDER BY attempts ASC, created_at ASC LIMIT ?",
+        target,
+        capped,
+      )
+      .toArray() as unknown as InboxItem[];
+  }
+
+  /** Counts and age only (no contents): deliverable items and alert events still pending after `thresholdMs`. */
+  async getInboxStuck(nowMs = Date.now(), thresholdMs = 3600_000): Promise<{ count: number; oldestAgeMs: number | null }> {
+    const cutoff = new Date(nowMs - thresholdMs).toISOString();
+    const sql = this.ctx.storage.sql;
+    const a = sql
+      .exec<{ c: number; t: string | null }>(
+        "SELECT COUNT(*) AS c, MIN(created_at) AS t FROM inbox_items WHERE status = 'queued' AND target IN ('paperclip','pc-mail-cmd') AND created_at < ?",
+        cutoff,
+      )
+      .one();
+    const b = sql
+      .exec<{ c: number; t: string | null }>(
+        "SELECT COUNT(*) AS c, MIN(created_at) AS t FROM alert_events WHERE status = 'pending' AND created_at < ?",
+        cutoff,
+      )
+      .one();
+    const times = [a?.t, b?.t].filter((t): t is string => !!t).map((t) => Date.parse(t)).filter((n) => Number.isFinite(n));
+    return {
+      count: Number(a?.c ?? 0) + Number(b?.c ?? 0),
+      oldestAgeMs: times.length ? Math.max(0, nowMs - Math.min(...times)) : null,
+    };
+  }
+
   async markDelivered(id: string, remoteId: string | null = null): Promise<boolean> {
     const now = new Date().toISOString();
     this.ctx.storage.sql.exec(

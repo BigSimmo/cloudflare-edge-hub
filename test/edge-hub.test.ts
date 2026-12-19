@@ -180,6 +180,9 @@ function createFakeEnv(overrides: Partial<Env> = {}) {
         .reverse()
         .slice(0, limit);
     },
+    async listQueuedForDelivery(target: string, limit = 25) {
+      return Array.from(items.values()).filter((i) => i.status === "queued" && i.target === target).slice(0, limit);
+    },
     async markDelivered(id: string, remoteId: string | null = null) {
       const item = items.get(id);
       if (!item) return false;

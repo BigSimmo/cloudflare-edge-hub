@@ -12,7 +12,7 @@ import {
 } from "./security";
 import { getHubState } from "./state";
 import { notifyGithubWorkflow, sendTelegramAlert } from "./monitor";
-import { classifyWebhookAlertCategory } from "./alertBudget";
+import { applyPriorityFloor, classifyWebhookAlertCategory } from "./alertBudget";
 import { logWebhookAudit } from "./opsDb";
 import { summarizeNonClinicalTriage } from "./triage";
 import { handleBotCallbackQuery, handleBotMessage } from "./botCommands";
@@ -668,10 +668,10 @@ export async function handleWebhook(request: Request, env: Env, source: string):
 
   await env.INTAKE_QUEUE.send(item);
   if (notify) {
-    const webhookCategory = classifyWebhookAlertCategory(
-      typedSource,
-      classified.eventType,
-      `${classified.title} ${classified.summary}`,
+    // A notice triaged `critical` is never deferred to the digest.
+    const webhookCategory = applyPriorityFloor(
+      classifyWebhookAlertCategory(typedSource, classified.eventType, `${classified.title} ${classified.summary}`),
+      item.priority === "critical" ? null : "high",
     );
     await sendTelegramAlert(env, alertText, {
       category: webhookCategory,

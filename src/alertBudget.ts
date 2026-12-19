@@ -9,9 +9,12 @@ import {
   type AlertEventInput,
 } from "./alertEvents";
 import { getHubState } from "./state";
+import { ensureOpsSchema } from "./opsDb";
 
 /**
- * Alert budget (B11 F22, JOSA-1070):
+ * Alert budget (B11 F22, JOSA-1070). The digest queue and the sent-date marker live in D1 OPS_DB
+ * (tables alert_digest_queue / alert_digest_sent) so queueing and flushing are atomic statements.
+ * If D1 is unavailable a routine alert is sent immediately (fail-safe).
  * Keeps ALL Telegram routes; changes timing only.
  *
  * - INSTANT (sent immediately, exactly as today):
@@ -24,7 +27,6 @@ import { getHubState } from "./state";
  * - Under ESTOP (active or fail-closed corrupt), keeps today's behaviour (send immediately).
  */
 
-export const ALERT_DIGEST_KV_KEY = "alert-budget:digest:v1";
 export const AWST_OFFSET_MS = 8 * 3600 * 1000;
 export const DIGEST_HOUR_AWST = 7;
 export const DIGEST_MINUTE_AWST = 30;
@@ -134,7 +136,7 @@ export function classifyWebhookAlertCategory(
   const src = source.trim().toLowerCase();
   const combined = `${ev} ${summaryText}`.toLowerCase();
 
-  if (ev.startsWith("secret_scanning_alert") || /\b(secret[\s_-]*leak|key[\s_-]*leak|leaked[\s_-]*(key|token|secret))\b/.test(combined)) {
+  if (ev.startsWith("secret_scanning_alert") || /\b(secret[\s_-]*leak|key[\s_-]*leak|leaked[\s_-]*(key|token|secret|credentials?)|breach(es|ed)?|credentials?)\b/.test(combined)) {
     return "secret_leak";
   }
   if (
@@ -163,6 +165,14 @@ export function classifyWebhookAlertCategory(
     return "routine_notice";
   }
   return "unknown";
+}
+
+/**
+ * Only `high` priority may be ROUTINE. A `critical` item (or anything unrecognised) is never deferred.
+ */
+export function applyPriorityFloor(category: AlertCategory, priority?: string | null): AlertCategory {
+  if (classifyAlert(category) === "INSTANT") return category;
+  return priority === "high" || priority === "medium" || priority === "low" ? category : "unknown";
 }
 
 const FALLBACK_ROUTINE_TEXT: Record<RoutineAlertType, string> = {
@@ -199,37 +209,33 @@ export function awstDigestWindow(nowMs: number): { awstDate: string; cutoffMs: n
   return { awstDate, cutoffMs };
 }
 
-function isValidDigestItem(raw: unknown): raw is DigestItem {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
-  const r = raw as Record<string, unknown>;
-  return (
-    typeof r.category === "string" &&
-    ROUTINE_CATEGORIES.has(r.category) &&
-    typeof r.text === "string" &&
-    r.text.length > 0 &&
-    typeof r.at === "number" &&
-    Number.isFinite(r.at) &&
-    typeof r.count === "number" &&
-    Number.isInteger(r.count) &&
-    r.count >= 1
-  );
+function isRoutineCategory(v: unknown): v is RoutineAlertType {
+  return typeof v === "string" && ROUTINE_CATEGORIES.has(v);
 }
 
+/** Reads the queued items (one row per queued alert, identical lines collapsed with a count). */
 export async function readAlertDigestState(env: Env): Promise<AlertDigestState | null> {
-  if (!env.OAUTH_KV || typeof env.OAUTH_KV.get !== "function") return null;
-  let raw: string | null;
+  let db: D1Database | null;
   try {
-    raw = await env.OAUTH_KV.get(ALERT_DIGEST_KV_KEY);
+    db = await ensureOpsSchema(env);
   } catch {
     return null;
   }
-  if (!raw) return null;
+  if (!db) return null;
   try {
-    const parsed = JSON.parse(raw) as Partial<AlertDigestState>;
-    if (!parsed || typeof parsed !== "object") return null;
-    const lastSent = typeof parsed.last_sent_date === "string" ? parsed.last_sent_date : null;
-    const items = Array.isArray(parsed.items) ? parsed.items.filter(isValidDigestItem).slice(0, MAX_DIGEST_ITEMS) : [];
-    return { last_sent_date: lastSent, items };
+    const rows = await db
+      .prepare(
+        `SELECT category, text, MIN(at) AS at, COUNT(*) AS count FROM alert_digest_queue
+         GROUP BY category, text ORDER BY MIN(id) LIMIT 500`,
+      )
+      .all<{ category: string; text: string; at: number; count: number }>();
+    const items = (rows.results ?? [])
+      .filter((r) => isRoutineCategory(r.category))
+      .map((r) => ({ category: r.category as RoutineAlertType, text: r.text, at: Number(r.at), count: Number(r.count) }));
+    const last = await db
+      .prepare("SELECT awst_date FROM alert_digest_sent ORDER BY awst_date DESC LIMIT 1")
+      .first<{ awst_date: string }>();
+    return { last_sent_date: last?.awst_date ?? null, items };
   } catch {
     return null;
   }
@@ -241,35 +247,14 @@ async function queueRoutineDigestItem(
   text: string,
   nowMs: number,
 ): Promise<boolean> {
-  if (!env.OAUTH_KV || typeof env.OAUTH_KV.get !== "function" || typeof env.OAUTH_KV.put !== "function") {
-    return false;
-  }
-  const safeText = formatRoutineDigestText(category, text);
-  const current = (await readAlertDigestState(env)) ?? { last_sent_date: null, items: [] };
-  const items = current.items.slice();
-  const { cutoffMs } = awstDigestWindow(nowMs);
-  // Collapse identical lines within the same digest bucket (before vs after today's 07:30 cutoff).
-  const isBeforeCutoff = nowMs <= cutoffMs;
-  const existingIdx = items.findIndex(
-    (item) => item.category === category && item.text === safeText && (item.at <= cutoffMs) === isBeforeCutoff,
-  );
-  if (existingIdx >= 0) {
-    items[existingIdx] = {
-      ...items[existingIdx],
-      count: items[existingIdx].count + 1,
-      at: Math.min(items[existingIdx].at, nowMs),
-    };
-  } else if (items.length < MAX_DIGEST_ITEMS) {
-    items.push({ category, text: safeText, at: nowMs, count: 1 });
-  } else {
-    // Bounded store: fold overflow into the final summary slot.
-    items[items.length - 1] = {
-      ...items[items.length - 1],
-      count: items[items.length - 1].count + 1,
-    };
-  }
   try {
-    await env.OAUTH_KV.put(ALERT_DIGEST_KV_KEY, JSON.stringify({ last_sent_date: current.last_sent_date, items }));
+    const db = await ensureOpsSchema(env);
+    if (!db) return false;
+    const safeText = formatRoutineDigestText(category, text);
+    await db
+      .prepare("INSERT INTO alert_digest_queue (category, text, at) VALUES (?, ?, ?)")
+      .bind(category, safeText, nowMs)
+      .run();
     return true;
   } catch {
     return false;
@@ -280,7 +265,8 @@ async function queueRoutineDigestItem(
  * Route a Telegram alert through the alert budget:
  * - INSTANT (or unclear) sends immediately as today.
  * - ROUTINE under active/corrupt ESTOP sends immediately as today.
- * - ROUTINE otherwise queues short fixed text in KV for the 07:30 AWST daily digest.
+ * - ROUTINE otherwise inserts short fixed text into D1 for the 07:30 AWST daily digest.
+ * - ROUTINE with D1 unavailable sends immediately (fail-safe).
  */
 export async function dispatchTelegramAlert(
   env: Env,
@@ -322,16 +308,10 @@ export async function dispatchTelegramAlert(
   const digestSource = options.digestText ?? FALLBACK_ROUTINE_TEXT[category as RoutineAlertType];
   const queued = await queueRoutineDigestItem(env, category as RoutineAlertType, digestSource, nowMs);
   if (queued) {
-    return {
-      urgency,
-      category,
-      action: "queued_digest",
-      sent: false,
-      queued: true,
-    };
+    return { urgency, category, action: "queued_digest", sent: false, queued: true };
   }
 
-  // KV unavailable or write failed: fail safe by sending immediately rather than dropping an alert.
+  // D1 unavailable or write failed: fail safe by sending immediately rather than dropping an alert.
   const fallback = await sendTelegramMessage(env, text);
   return {
     urgency,
@@ -345,84 +325,138 @@ export async function dispatchTelegramAlert(
 
 /**
  * Daily 07:30 AWST (23:30 UTC) digest flush, called from the existing 5-minute cron.
- * Sends ONE Telegram message + records ONE Paperclip alert event through the existing alert bridge,
- * then clears the flushed items. Empty days send nothing and perform zero KV writes.
+ * 1. Atomically claims the date (INSERT OR IGNORE into alert_digest_sent, check changes) BEFORE sending.
+ * 2. Reads items with id <= max id, sends ONE Telegram message + records ONE Paperclip alert event.
+ * 3. Deletes only the ids it read. If Telegram fails, deletes the date marker so the next tick retries.
+ * Empty days send nothing and perform zero writes.
  */
 export async function flushAlertDigest(env: Env, nowMs = Date.now()): Promise<DigestFlushResult> {
   const { awstDate, cutoffMs } = awstDigestWindow(nowMs);
-  const due = nowMs >= cutoffMs;
-  if (!due) {
-    return { awstDate, due: false, sent: false, itemCount: 0, telegramSent: false, paperclipRecorded: false };
-  }
+  const none = (due: boolean, error?: string): DigestFlushResult => ({
+    awstDate, due, sent: false, itemCount: 0, telegramSent: false, paperclipRecorded: false,
+    ...(error ? { error } : {}),
+  });
+  if (nowMs < cutoffMs) return none(false);
 
-  const state = await readAlertDigestState(env);
-  if (!state || state.items.length === 0) {
-    return { awstDate, due: true, sent: false, itemCount: 0, telegramSent: false, paperclipRecorded: false };
+  let db: D1Database | null;
+  try {
+    db = await ensureOpsSchema(env);
+  } catch {
+    return none(true);
   }
-  if (state.last_sent_date === awstDate) {
-    return { awstDate, due: true, sent: false, itemCount: 0, telegramSent: false, paperclipRecorded: false };
-  }
+  if (!db) return none(true);
 
-  const eligible = state.items.filter((item) => item.at <= cutoffMs);
-  const remaining = state.items.filter((item) => item.at > cutoffMs);
-  if (eligible.length === 0) {
-    return { awstDate, due: true, sent: false, itemCount: 0, telegramSent: false, paperclipRecorded: false };
-  }
-
-  const totalCount = eligible.reduce((sum, item) => sum + item.count, 0);
-  const header = `Daily Edge Hub digest (${awstDate} 07:30 AWST, ${totalCount} ${totalCount === 1 ? "item" : "items"}):`;
-  const lines = eligible.map((item) =>
-    item.count > 1 ? `- ${item.text} (x${item.count})` : `- ${item.text}`,
-  );
-  const digestText = [header, ...lines].join("\n").slice(0, 3500);
-
-  let paperclipRecorded = false;
-  const estop = await readEstopState(env, nowMs).catch(() => ({ stopped: true, corrupt: true }));
-  const viaPaperclip = isAlertsToPaperclipEnabled(env) && !isHealthOnly(env);
-  if (viaPaperclip && !estop.stopped && !estop.corrupt && env.HUB_STATE) {
-    const hubState = getHubState(env);
-    if (typeof hubState?.recordAlertEvent === "function") {
-      const ev: AlertEventInput = {
-        eventId: `alert-digest:${awstDate}`,
-        sourceKey: `alert-digest:${awstDate}`,
-        op: "open",
-        kind: "digest",
-        priority: "medium",
-        title: cleanText(`Daily Edge Hub alert digest (${awstDate})`, 140),
-        detail: cleanText(digestText, 3500),
-      };
-      await hubState.recordAlertEvent(ev, { suppressRepeatOpen: true });
-      paperclipRecorded = true;
+  let claimed = false;
+  const releaseClaim = async () => {
+    try {
+      await db!.prepare("DELETE FROM alert_digest_sent WHERE awst_date = ?").bind(awstDate).run();
+    } catch {
+      // best effort; the marker is pruned after 14 days at worst
     }
-  }
-
-  const tgRes = await sendTelegramMessage(env, digestText);
-  if (!tgRes.ok) {
-    return {
-      awstDate,
-      due: true,
-      sent: false,
-      itemCount: eligible.length,
-      telegramSent: false,
-      paperclipRecorded,
-      error: tgRes.error,
-    };
-  }
-
-  if (env.OAUTH_KV && typeof env.OAUTH_KV.put === "function") {
-    const nextState: AlertDigestState = {
-      last_sent_date: awstDate,
-      items: remaining,
-    };
-    await env.OAUTH_KV.put(ALERT_DIGEST_KV_KEY, JSON.stringify(nextState));
-  }
-
-  return {
-    awstDate,
-    due: true,
-    sent: true,
-    itemCount: eligible.length,
-    telegramSent: true,
-    paperclipRecorded,
   };
+  try {
+    const pending = await db
+      .prepare("SELECT COUNT(*) AS n FROM alert_digest_queue WHERE at <= ?")
+      .bind(cutoffMs)
+      .first<{ n: number }>();
+    if (!pending || Number(pending.n) === 0) return none(true);
+
+    const claim = await db
+      .prepare("INSERT OR IGNORE INTO alert_digest_sent (awst_date, claimed_at) VALUES (?, ?)")
+      .bind(awstDate, nowMs)
+      .run();
+    if (Number(claim.meta?.changes ?? 0) !== 1) return none(true); // already claimed/sent today
+    claimed = true;
+
+    const maxRow = await db
+      .prepare("SELECT MAX(id) AS m FROM alert_digest_queue WHERE at <= ?")
+      .bind(cutoffMs)
+      .first<{ m: number | null }>();
+    const maxId = maxRow?.m ?? null;
+    const rowsRes = maxId === null ? null : await db
+      .prepare("SELECT id, category, text, at FROM alert_digest_queue WHERE id <= ? AND at <= ? ORDER BY id")
+      .bind(maxId, cutoffMs)
+      .all<{ id: number; category: string; text: string; at: number }>();
+    const rows = rowsRes?.results ?? [];
+    if (rows.length === 0) {
+      await releaseClaim();
+      return none(true);
+    }
+
+    // Collapse identical lines, keep first-seen order.
+    const grouped = new Map<string, { text: string; count: number }>();
+    for (const r of rows) {
+      const key = `${r.category}\u0000${r.text}`;
+      const g = grouped.get(key);
+      if (g) g.count++;
+      else grouped.set(key, { text: r.text, count: 1 });
+    }
+    const all = [...grouped.values()];
+    const shown = all.slice(0, MAX_DIGEST_ITEMS);
+    const overflow = all.slice(MAX_DIGEST_ITEMS).reduce((n, g) => n + g.count, 0);
+    const totalCount = rows.length;
+    const header = `Daily Edge Hub digest (${awstDate} 07:30 AWST, ${totalCount} ${totalCount === 1 ? "item" : "items"}):`;
+    const lines = shown.map((g) => (g.count > 1 ? `- ${g.text} (x${g.count})` : `- ${g.text}`));
+    if (overflow > 0) lines.push(`- +${overflow} more`);
+    const digestText = [header, ...lines].join("\n").slice(0, 3500);
+
+    let paperclipRecorded = false;
+    try {
+      const estop = await readEstopState(env, nowMs).catch(() => ({ stopped: true, corrupt: true }));
+      const viaPaperclip = isAlertsToPaperclipEnabled(env) && !isHealthOnly(env);
+      if (viaPaperclip && !estop.stopped && !estop.corrupt && env.HUB_STATE) {
+        const hubState = getHubState(env);
+        if (typeof hubState?.recordAlertEvent === "function") {
+          const ev: AlertEventInput = {
+            eventId: `alert-digest:${awstDate}`,
+            sourceKey: `alert-digest:${awstDate}`,
+            op: "open",
+            kind: "digest",
+            priority: "medium",
+            title: cleanText(`Daily Edge Hub alert digest (${awstDate})`, 140),
+            detail: cleanText(digestText, 3500),
+          };
+          await hubState.recordAlertEvent(ev, { suppressRepeatOpen: true });
+          paperclipRecorded = true;
+        }
+      }
+    } catch {
+      // A Paperclip failure must not block the Telegram digest.
+    }
+
+    let tgRes: { ok: boolean; error?: string };
+    try {
+      tgRes = await sendTelegramMessage(env, digestText);
+    } catch (err) {
+      tgRes = { ok: false, error: err instanceof Error ? err.message : "telegram_error" };
+    }
+    if (!tgRes.ok) {
+      await releaseClaim(); // items stay queued; next tick retries
+      claimed = false;
+      return { awstDate, due: true, sent: false, itemCount: rows.length, telegramSent: false, paperclipRecorded, error: tgRes.error };
+    }
+
+    claimed = false; // sent: the marker must stay even if cleanup below fails
+    // Delete only the ids that were sent; anything queued meanwhile has a higher id and stays.
+    const ids = rows.map((r) => r.id);
+    for (let i = 0; i < ids.length; i += 50) {
+      const chunk = ids.slice(i, i + 50);
+      await db
+        .prepare(`DELETE FROM alert_digest_queue WHERE id IN (${chunk.map(() => "?").join(",")})`)
+        .bind(...chunk)
+        .run();
+    }
+    try {
+      await db
+        .prepare("DELETE FROM alert_digest_sent WHERE awst_date < ?")
+        .bind(new Date(nowMs + AWST_OFFSET_MS - 14 * 86400_000).toISOString().slice(0, 10))
+        .run();
+    } catch {
+      // pruning is best effort
+    }
+    return { awstDate, due: true, sent: true, itemCount: rows.length, telegramSent: true, paperclipRecorded };
+  } catch (err) {
+    if (claimed) await releaseClaim();
+    return none(true, err instanceof Error ? err.message : "digest_error");
+  }
 }

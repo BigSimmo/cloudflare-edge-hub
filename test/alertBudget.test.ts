@@ -3,7 +3,8 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it, afterEach } from "node:test";
 import worker from "../src/index.ts";
 import {
-  ALERT_DIGEST_KV_KEY,
+  applyPriorityFloor,
+  classifyWebhookAlertCategory,
   classifyAlert,
   dispatchTelegramAlert,
   flushAlertDigest,
@@ -18,6 +19,52 @@ import { EdgeHubState } from "../src/state.ts";
 import { ingestStructuredEmail } from "../src/email.ts";
 import { checkPaperclipBackupFreshness } from "../src/paperclipBackups.ts";
 import type { Env } from "../src/types.ts";
+
+function createMemoryD1(): D1Database & { sqlite: DatabaseSync } {
+  const sqlite = new DatabaseSync(":memory:");
+  const makePrepared = (sql: string) => {
+    let params: unknown[] = [];
+    const stmt = {
+      bind(...args: unknown[]) {
+        params = args;
+        return stmt;
+      },
+      async run() {
+        const res = sqlite.prepare(sql).run(...(params as []));
+        return { success: true, meta: { changes: Number(res.changes) } };
+      },
+      async all<T = Record<string, unknown>>() {
+        return { success: true, results: sqlite.prepare(sql).all(...(params as [])) as T[], meta: {} };
+      },
+      async first<T = Record<string, unknown>>() {
+        return (sqlite.prepare(sql).get(...(params as [])) as T | undefined) ?? null;
+      },
+    };
+    return stmt;
+  };
+  return {
+    sqlite,
+    prepare: (sql: string) => makePrepared(sql),
+    async batch(stmts: Array<{ run(): Promise<unknown> }>) {
+      const out = [];
+      for (const st of stmts) out.push(await st.run());
+      return out;
+    },
+    async exec(sql: string) {
+      sqlite.exec(sql);
+      return { count: 1, duration: 1 };
+    },
+  } as unknown as D1Database & { sqlite: DatabaseSync };
+}
+
+async function queueRows(env: Env): Promise<Array<{ id: number; text: string }>> {
+  const sqlite = (env.OPS_DB as unknown as { sqlite: DatabaseSync }).sqlite;
+  try {
+    return sqlite.prepare("SELECT id, text FROM alert_digest_queue ORDER BY id").all() as Array<{ id: number; text: string }>;
+  } catch {
+    return []; // schema not created yet: nothing was ever queued
+  }
+}
 
 function createMemoryKV() {
   const store = new Map<string, string>();
@@ -90,6 +137,7 @@ function createFixture(overrides: Partial<Env> = {}) {
       get: () => state as unknown as DurableObjectStub,
     },
     OAUTH_KV: kvBox.kv,
+    OPS_DB: createMemoryD1(),
     INTAKE_QUEUE: { async send() {} },
     PAPERCLIP_SERVICE: paperclipBinding,
     ALERTS_TO_PAPERCLIP: "true",
@@ -214,7 +262,7 @@ describe("alert budget delivery rules", () => {
 
     assert.equal(f.telegramPings.length, 1);
     assert.match(f.telegramPings[0], /^RED: Connection down after one repair attempt: checkin:hermes-cloud/);
-    assert.equal(await f.kvBox.kv.get(ALERT_DIGEST_KV_KEY), null);
+    assert.equal((await queueRows(f.env)).length, 0);
 
     // Dead-man alarm also sends immediately.
     await f.kvBox.kv.put(
@@ -241,7 +289,7 @@ describe("alert budget delivery rules", () => {
     await runIncidentCycle(f.env, [{ key: "checkin:hermes-cloud", ok: false }], deps, { nowMs: (t += 1000) });
     await runIncidentCycle(f.env, [{ key: "checkin:hermes-cloud", ok: false }], deps, { nowMs: (t += 1000) });
     assert.ok(f.telegramPings.some((p) => p.startsWith("RED: Connection flapping: checkin:hermes-cloud")));
-    assert.equal(await f.kvBox.kv.get(ALERT_DIGEST_KV_KEY), null);
+    assert.equal((await queueRows(f.env)).length, 0);
   });
 
   it("each safety type and any unclear type still sends immediately", async () => {
@@ -266,7 +314,7 @@ describe("alert budget delivery rules", () => {
     }
 
     assert.equal(f.telegramPings.length, cases.length);
-    assert.equal(await f.kvBox.kv.get(ALERT_DIGEST_KV_KEY), null);
+    assert.equal((await queueRows(f.env)).length, 0);
 
     // Real failed-backup check path sends immediately too.
     const backupRes = await checkPaperclipBackupFreshness(f.env, { nowMs: Date.parse("2026-12-19T12:00:00Z") });
@@ -310,7 +358,7 @@ describe("alert budget delivery rules", () => {
     const stored = await readAlertDigestState(f.env);
     assert.ok(stored);
     assert.equal(stored.items.length, 2);
-    const rawKv = (await f.kvBox.kv.get(ALERT_DIGEST_KV_KEY)) || "";
+    const rawKv = JSON.stringify(await queueRows(f.env));
     assert.doesNotMatch(rawKv, /Sensitive email payload/);
     assert.doesNotMatch(rawKv, /Urgent invoice notice/);
     assert.doesNotMatch(rawKv, /https:\/\/www\.tga\.gov\.au/);
@@ -350,16 +398,15 @@ describe("alert budget delivery rules", () => {
     assert.equal(f.paperclipCreates.length, 1);
   });
 
-  it("an empty day sends no digest and costs zero KV writes", async () => {
+  it("an empty day sends no digest and writes nothing", async () => {
     const f = createFixture();
-    f.kvBox.resetWrites();
 
     const res = await flushAlertDigest(f.env, Date.parse("2026-12-19T23:30:00Z"));
     assert.equal(res.sent, false);
     assert.equal(res.itemCount, 0);
     assert.equal(f.telegramPings.length, 0);
     assert.equal(f.paperclipCreates.length, 0);
-    assert.equal(f.kvBox.getWrites(), 0);
+    assert.equal((f.env.OPS_DB as unknown as { sqlite: DatabaseSync }).sqlite.prepare("SELECT COUNT(*) AS n FROM alert_digest_sent").get()!.n, 0);
   });
 
   it("routine items queued after 07:30 AWST wait until the next day's 07:30 AWST digest", async () => {
@@ -401,7 +448,7 @@ describe("alert budget delivery rules", () => {
     assert.equal(res.sent, true);
     assert.equal(res.queued, false);
     assert.equal(f.telegramPings.length, 1);
-    assert.equal(await f.kvBox.kv.get(ALERT_DIGEST_KV_KEY), null);
+    assert.equal((await queueRows(f.env)).length, 0);
 
     // Corrupt ESTOP state (fail-closed) also sends immediately.
     await f.kvBox.kv.put(ESTOP_KV_KEY, "{corrupt json");
@@ -449,7 +496,7 @@ describe("alert budget delivery rules", () => {
       digestText: "Patient John Citizen UMRN A1234567 sk-1234567890abcdefghijklmnop",
       nowMs: Date.parse("2026-12-19T15:00:00Z"),
     });
-    const rawKv = (await f.kvBox.kv.get(ALERT_DIGEST_KV_KEY)) || "";
+    const rawKv = JSON.stringify(await queueRows(f.env));
     assert.doesNotMatch(rawKv, /Citizen|A1234567|sk-1234567890/);
     assert.match(rawKv, /details withheld/i);
   });
@@ -481,5 +528,168 @@ describe("alert budget delivery rules", () => {
     assert.match(f.telegramPings[0], /Guideline update: NMBA/);
     assert.equal(f.paperclipCreates.length, 1);
     assert.match(f.paperclipCreates[0].title, /Daily Edge Hub alert digest \(2026-12-20\)/);
+  });
+
+  it("classifier: breach and credential(s) are secret_leak; priority floor keeps critical INSTANT", () => {
+    for (const t of ["Data breach detected", "Leaked credentials found in repo", "credential exposure", "credentials posted"]) {
+      assert.equal(classifyWebhookAlertCategory("other", "alert", t), "secret_leak", t);
+    }
+    assert.equal(applyPriorityFloor("email_notice", "critical"), "unknown");
+    assert.equal(applyPriorityFloor("routine_notice", null), "unknown");
+    assert.equal(applyPriorityFloor("routine_notice", "high"), "routine_notice");
+    assert.equal(applyPriorityFloor("outage", "high"), "outage");
+  });
+
+  it("email: critical is INSTANT; high is queued; high with outage/leak/backup/restore content is INSTANT", async () => {
+    const send = async (subject: string, text: string, priority: string, summary: string) => {
+      const f = createFixture();
+      const env = { ...f.env, AI: undefined } as Env;
+      const res = await ingestStructuredEmail(env, { from: "a@example.com", to: "hub@joshsimpson.me", subject, text, dryRun: false });
+      return { f, res, priority, summary };
+    };
+    // Default triage (no AI binding) yields the heuristic priority; use subjects that map to high/critical.
+    const crit = await send("CRITICAL outage urgent: server down", "production is down", "critical", "");
+    assert.equal(crit.res.alertSent, true);
+    assert.equal(crit.f.telegramPings.length, 1);
+    assert.equal((await queueRows(crit.f.env)).length, 0);
+
+    const routine = await send("Urgent invoice notice", "please review", "high", "");
+    assert.equal(routine.f.telegramPings.length, 0);
+    assert.equal((await queueRows(routine.f.env)).length, 1);
+
+    for (const subj of ["Urgent: nightly backup failed", "Urgent: restore failed verification", "Urgent: credentials leaked", "Urgent: tunnel outage"]) {
+      const r = await send(subj, "details", "high", "");
+      assert.equal(r.f.telegramPings.length, 1, subj);
+      assert.equal((await queueRows(r.f.env)).length, 0, subj);
+    }
+  });
+
+  it("webhook: a critical GitHub PR notice is INSTANT while a high one is queued", async () => {
+    for (const [urgency, instant] of [["critical", true], ["high", false]] as const) {
+      const f = createFixture();
+      const fake = { ...f.env } as Env;
+      const category = applyPriorityFloor(
+        classifyWebhookAlertCategory("github", "pull_request.opened", "PR opened"),
+        urgency === "critical" ? null : "high",
+      );
+      const res = await dispatchTelegramAlert(fake, "[GITHUB] PR", { category, digestText: "github notice" });
+      assert.equal(res.urgency, instant ? "INSTANT" : "ROUTINE", urgency);
+      assert.equal(f.telegramPings.length, instant ? 1 : 0);
+    }
+  });
+
+  it("D1 unavailable: a routine alert is sent immediately (fail-safe)", async () => {
+    const f = createFixture({ OPS_DB: undefined });
+    const res = await dispatchTelegramAlert(f.env, "Guideline update", { category: "guideline_update", digestText: "x" });
+    assert.equal(res.sent, true);
+    assert.equal(res.queued, false);
+    assert.equal(f.telegramPings.length, 1);
+  });
+
+  it("an interleaved queue call during a flush loses nothing and sends nothing twice", async () => {
+    const f = createFixture();
+    const real = f.env.OPS_DB as unknown as D1Database & { sqlite: DatabaseSync };
+    const t0 = Date.parse("2026-12-19T14:00:00Z");
+    await dispatchTelegramAlert(f.env, "a", { category: "guideline_update", digestText: "Item A", nowMs: t0 });
+    await dispatchTelegramAlert(f.env, "b", { category: "guideline_update", digestText: "Item B", nowMs: t0 + 1 });
+
+    // A queue call lands between the flush's claim and its read of the items; a second flush
+    // also runs concurrently from another cron tick.
+    let interleaved: Promise<unknown> | null = null;
+    let secondFlush: Promise<unknown> | null = null;
+    const flushAt = Date.parse("2026-12-19T23:30:00Z");
+    const wrapped = {
+      prepare(sql: string) {
+        if (/SELECT MAX\(id\)/.test(sql) && !interleaved) {
+          const stmt = real.prepare(sql);
+          const origFirst = stmt.first.bind(stmt);
+          (stmt as unknown as { first: unknown }).first = async (...a: unknown[]) => {
+            interleaved = dispatchTelegramAlert(f.env, "c", { category: "guideline_update", digestText: "Item C", nowMs: t0 + 2 });
+            await interleaved;
+            secondFlush = flushAlertDigest(f.env, flushAt + 1000);
+            await secondFlush;
+            return (origFirst as (...x: unknown[]) => Promise<unknown>)(...a);
+          };
+          return stmt;
+        }
+        return real.prepare(sql);
+      },
+      batch: real.batch.bind(real),
+      exec: real.exec.bind(real),
+      sqlite: real.sqlite,
+    } as unknown as D1Database;
+    (f.env as unknown as { OPS_DB: D1Database }).OPS_DB = wrapped;
+
+    const first = await flushAlertDigest(f.env, flushAt);
+    assert.equal(first.sent, true);
+    assert.ok(interleaved && secondFlush);
+    // Second concurrent flush saw the date already claimed: no double send.
+    assert.equal(f.telegramPings.length, 1);
+    const digest = f.telegramPings[0];
+    assert.match(digest, /Item A/);
+    assert.match(digest, /Item B/);
+    // Item C was queued after the claim: either sent in this digest or kept, never lost.
+    const left = (await queueRows(f.env)).map((r) => r.text);
+    const inDigest = /Item C/.test(digest);
+    assert.equal(inDigest || left.includes("Item C"), true);
+    assert.equal(inDigest && left.includes("Item C"), false);
+    assert.equal(left.includes("Item A") || left.includes("Item B"), false);
+  });
+
+  it("a failed Telegram send deletes the date marker so the next tick retries once", async () => {
+    const f = createFixture();
+    await dispatchTelegramAlert(f.env, "a", { category: "url_research", digestText: "R1", nowMs: Date.parse("2026-12-19T14:00:00Z") });
+    f.setTelegramOk(false);
+    const bad = await flushAlertDigest(f.env, Date.parse("2026-12-19T23:30:00Z"));
+    assert.equal(bad.sent, false);
+    const sqlite = (f.env.OPS_DB as unknown as { sqlite: DatabaseSync }).sqlite;
+    assert.equal((sqlite.prepare("SELECT COUNT(*) AS n FROM alert_digest_sent").get() as { n: number }).n, 0);
+    assert.equal((await queueRows(f.env)).length, 1);
+    f.setTelegramOk(true);
+    assert.equal((await flushAlertDigest(f.env, Date.parse("2026-12-19T23:35:00Z"))).sent, true);
+    assert.equal((await flushAlertDigest(f.env, Date.parse("2026-12-19T23:40:00Z"))).sent, false);
+    assert.equal(f.telegramPings.length, 1);
+  });
+
+  it("overflow beyond 50 distinct lines becomes its own '+N more' line; a Paperclip failure does not block Telegram", async () => {
+    const f = createFixture();
+    for (let i = 0; i < 53; i++) {
+      await dispatchTelegramAlert(f.env, "x", { category: "routine_notice", digestText: `Notice number ${i}`, nowMs: Date.parse("2026-12-19T14:00:00Z") + i });
+    }
+    (f.state as unknown as { recordAlertEvent: unknown }).recordAlertEvent = async () => {
+      throw new Error("paperclip down");
+    };
+    const res = await flushAlertDigest(f.env, Date.parse("2026-12-19T23:30:00Z"));
+    assert.equal(res.sent, true);
+    assert.equal(res.paperclipRecorded, false);
+    assert.equal(f.telegramPings.length, 1);
+    assert.match(f.telegramPings[0], /^- \+3 more$/m);
+    assert.equal((await queueRows(f.env)).length, 0);
+  });
+
+  it("health audit summary: all healthy is routine (queued); any target down is an outage (instant)", async () => {
+    const { EdgeJobWorkflow } = await import("../src/workflow.ts");
+    const run = async (failProbes: boolean) => {
+      const f = createFixture();
+      const inner = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (!url.includes("api.telegram.org") && failProbes) return new Response("down", { status: 503 });
+        return inner(input, init);
+      }) as typeof fetch;
+      const wf = new (EdgeJobWorkflow as unknown as new (ctx: unknown, env: Env) => {
+        run(ev: unknown, step: unknown): Promise<{ alertsSent: string[] }>;
+      })({}, f.env);
+      const step = { do: async (_n: string, fn: () => Promise<unknown>) => fn() };
+      const out = await wf.run({ payload: { kind: "health-audit", notify: true }, instanceId: "i1" }, step);
+      return { f, out };
+    };
+    const healthy = await run(false);
+    assert.equal(healthy.f.telegramPings.length, 0);
+    assert.equal((await queueRows(healthy.f.env)).length, 1);
+    const down = await run(true);
+    assert.equal(down.f.telegramPings.length, 1);
+    assert.match(down.f.telegramPings[0], /Health audit: \d+\/\d+ healthy/);
+    assert.equal((await queueRows(down.f.env)).length, 0);
   });
 });
