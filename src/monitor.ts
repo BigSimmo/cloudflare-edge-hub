@@ -1,4 +1,4 @@
-import type { Env, InboxItem, PcMailCommand, ProbeResult, ProbeStatus, ProbeTarget } from "./types";
+import type { Env, InboxItem, PcMailCommand, ProbeResult, ProbeStatus, ProbeTarget, RealActionCheck } from "./types";
 import { matchesClinicalPolicy, redactSecrets, resolveSecret, validatePcMailCommand } from "./security";
 import { getHubState } from "./state";
 import { logMonitorHistory } from "./opsDb";
@@ -6,6 +6,25 @@ import { readEstopState } from "./estop";
 import { bridgeInboxAlerts, type BridgeRunResult } from "./alertBridge";
 import { collectHealth, evaluateHealthAlerts, type HealthAlertRun } from "./health";
 import { isHealthOnly } from "./alertEvents";
+import { runRepairThenAlert } from "./incidents";
+import { dispatchTelegramAlert, type AlertBudgetOptions } from "./alertBudget";
+import {
+  answerTelegramCallback,
+  editApprovalTelegramMessage,
+  getApprovalTelegramChatId,
+  getApprovalTelegramToken,
+  sendApprovalTelegramMessage,
+  sendTelegramMessage,
+} from "./telegram";
+
+export {
+  answerTelegramCallback,
+  editApprovalTelegramMessage,
+  getApprovalTelegramChatId,
+  getApprovalTelegramToken,
+  sendApprovalTelegramMessage,
+  sendTelegramMessage,
+};
 
 const PROBE_TIMEOUT_MS = 12000;
 export const DEADMAN_KV_KEY = "monitor:deadman:v1";
@@ -150,6 +169,120 @@ export function fetchTarget(targetName: string, url: string, init: RequestInit, 
   return fetcher ? fetcher.fetch(url, init) : fetch(url, init);
 }
 
+const REAL_ACTION_MAX_BODY_BYTES = 512 * 1024;
+const REAL_ACTION_DEFAULT_TIMEOUT_MS = 8000;
+
+/** Read at most `max` bytes of a response body as text; returns null when it is larger. */
+async function readCappedText(resp: Response, max: number): Promise<string | null> {
+  if (!resp.body) return await resp.text();
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    all.set(c, off);
+    off += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
+/** JSON body, or the last `data:` JSON event when the server answers as text/event-stream (MCP streamable HTTP). */
+function parseActionBody(text: string, contentType: string): unknown {
+  if (!/text\/event-stream/i.test(contentType)) return JSON.parse(text);
+  const data = text.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).filter(Boolean);
+  return JSON.parse(data[data.length - 1] ?? "");
+}
+
+/** Exported for tests. Returns a short fixed reason on failure, never any part of the response body. */
+export function checkRealActionShape(json: unknown, check: Pick<RealActionCheck, "jsonPath" | "expect">): string | null {
+  let cur: unknown = json;
+  for (const seg of check.jsonPath.split(".").filter(Boolean)) {
+    if (cur === null || typeof cur !== "object") return `Real action: '${seg}' missing in response`;
+    cur = (cur as Record<string, unknown>)[seg];
+  }
+  if (cur === undefined || cur === null) return `Real action: ${check.jsonPath} missing`;
+  if (check.expect === "non-empty-array") {
+    if (!Array.isArray(cur)) return `Real action: ${check.jsonPath} is not an array`;
+    if (cur.length === 0) return `Real action: ${check.jsonPath} is empty`;
+  }
+  return null;
+}
+
+/** Real read-only action: 2xx AND the expected JSON shape. A service that answers 200 but cannot do work fails. */
+async function probeRealAction(target: ProbeTarget, check: RealActionCheck, env?: Env): Promise<ProbeResult> {
+  const started = Date.now();
+  const timeoutMs = Math.min(12000, Math.max(100, check.timeoutMs ?? REAL_ACTION_DEFAULT_TIMEOUT_MS));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const result = (ok: boolean, code: number, error: string | null): ProbeResult => {
+    const unknownCode = target.tunneled && TUNNEL_UPSTREAM_UNKNOWN_CODES.has(code);
+    const status: ProbeStatus = ok ? "up" : unknownCode ? "unknown" : "down";
+    return { target: target.name, url: target.url, ok, status, code, latencyMs: Date.now() - started, error };
+  };
+  try {
+    const post = check.method === "POST";
+    const resp = await fetchTarget(
+      target.name,
+      target.url,
+      {
+        method: check.method,
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "user-agent": "josh-edge-hub-monitor/1.0",
+          "cache-control": "no-cache, no-store",
+          pragma: "no-cache",
+          accept: "application/json, text/event-stream",
+          ...(post ? { "content-type": "application/json" } : {}),
+          ...(target.headers || {}),
+        },
+        ...(post && check.body !== undefined ? { body: JSON.stringify(check.body) } : {}),
+      },
+      env,
+    );
+    if (resp.status < 200 || resp.status > 299) {
+      await resp.body?.cancel?.().catch(() => {});
+      return result(false, resp.status, `Real action: unexpected HTTP ${resp.status}`);
+    }
+    let text: string | null;
+    try {
+      text = await readCappedText(resp, REAL_ACTION_MAX_BODY_BYTES);
+    } catch {
+      return result(false, resp.status, "Real action: failed to read response body");
+    }
+    if (text === null) return result(false, resp.status, "Real action: response too large");
+    let json: unknown;
+    try {
+      json = parseActionBody(text, resp.headers.get("content-type") || "");
+    } catch {
+      return result(false, resp.status, "Real action: response is not valid JSON");
+    }
+    // A JSON-RPC error object means the call was refused even if HTTP says 200.
+    if (json && typeof json === "object" && "error" in (json as object) && (json as { error?: unknown }).error) {
+      return result(false, resp.status, "Real action: JSON-RPC error returned");
+    }
+    const reason = checkRealActionShape(json, check);
+    return result(reason === null, resp.status, reason);
+  } catch (err) {
+    // Fixed reasons only: an error message could echo request or response text.
+    const aborted = controller.signal.aborted || (err instanceof Error && err.name === "AbortError");
+    return result(false, 0, aborted ? `Real action: timed out after ${timeoutMs}ms` : "Real action: request failed");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function probeEndpoint(target: ProbeTarget, env?: Env): Promise<ProbeResult> {
   if (isBlockedMonitorUrl(target.url)) {
     return {
@@ -162,6 +295,7 @@ export async function probeEndpoint(target: ProbeTarget, env?: Env): Promise<Pro
       error: "Blocked deferred monitor host (Q79)",
     };
   }
+  if (target.realAction) return probeRealAction(target, target.realAction, env);
   const started = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
@@ -295,7 +429,7 @@ export async function evaluateCloudDeadManAlarm(
   if (options.notify !== false && !parsed.alerted) {
     const mins = Math.round(staleMs / 60000);
     const msg = `RED: Cloud dead-man alarm triggered. No heartbeat recorded for ${mins}m (last_seen=${parsed.last_seen_at}, source=${parsed.source}).`;
-    alerted = await sendTelegramAlert(env, msg);
+    alerted = await sendTelegramAlert(env, msg, { category: "outage", nowMs });
     if (alerted && typeof env.OAUTH_KV.put === "function") {
       await env.OAUTH_KV.put(
         DEADMAN_KV_KEY,
@@ -313,111 +447,13 @@ export async function evaluateCloudDeadManAlarm(
   };
 }
 
-export async function getApprovalTelegramToken(env: Env): Promise<string> {
-  const approvalToken = await resolveSecret(undefined, env.SS_TELEGRAM_APPROVAL_BOT_TOKEN);
-  if (approvalToken) return approvalToken;
-  return await resolveSecret(env.TELEGRAM_BOT_TOKEN, env.SS_TELEGRAM_BOT_TOKEN);
-}
-
-export function getApprovalTelegramChatId(env: Env): string {
-  return (env.TELEGRAM_APPROVAL_CHAT_ID || "").trim() || (env.TELEGRAM_CHAT_ID || "").trim();
-}
-
-export async function sendTelegramMessage(
+export async function sendTelegramAlert(
   env: Env,
   text: string,
-  options: { replyMarkup?: Record<string, unknown>; botToken?: string; chatId?: string } = {},
-): Promise<{ ok: boolean; messageId?: number; error?: string }> {
-  const token = options.botToken ?? (await resolveSecret(env.TELEGRAM_BOT_TOKEN, env.SS_TELEGRAM_BOT_TOKEN));
-  const chatId = (options.chatId ?? env.TELEGRAM_CHAT_ID ?? "").trim();
-  if (!token || !chatId) {
-    return { ok: false, error: "TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not configured" };
-  }
-  const safeText = redactSecrets(text).slice(0, 3800);
-  try {
-    const payload: Record<string, unknown> = { chat_id: chatId, text: safeText };
-    if (options.replyMarkup) {
-      payload.reply_markup = options.replyMarkup;
-    }
-    const resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: "POST",
-      headers: { "content-type": "application/json; charset=utf-8" },
-      body: JSON.stringify(payload),
-    });
-    if (!resp.ok) {
-      const errText = await resp.text().catch(() => "");
-      return { ok: false, error: `Telegram HTTP ${resp.status}: ${errText.slice(0, 160)}` };
-    }
-    const data = (await resp.json().catch(() => null)) as { ok?: boolean; result?: { message_id?: number } } | null;
-    return { ok: data?.ok !== false, messageId: data?.result?.message_id };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
-  }
-}
-
-export async function sendApprovalTelegramMessage(
-  env: Env,
-  text: string,
-  options: { replyMarkup?: Record<string, unknown> } = {},
-): Promise<{ ok: boolean; messageId?: number; error?: string }> {
-  const botToken = await getApprovalTelegramToken(env);
-  const chatId = getApprovalTelegramChatId(env);
-  return await sendTelegramMessage(env, text, { ...options, botToken, chatId });
-}
-
-export async function answerTelegramCallback(
-  env: Env,
-  callbackQueryId: string,
-  text?: string,
+  options?: AlertBudgetOptions,
 ): Promise<boolean> {
-  const token = await getApprovalTelegramToken(env);
-  if (!token || !callbackQueryId) return false;
-  try {
-    const resp = await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
-      method: "POST",
-      headers: { "content-type": "application/json; charset=utf-8" },
-      body: JSON.stringify({
-        callback_query_id: callbackQueryId,
-        ...(text ? { text: redactSecrets(text).slice(0, 180) } : {}),
-      }),
-    });
-    await resp.body?.cancel?.().catch(() => {});
-    return resp.ok;
-  } catch {
-    return false;
-  }
-}
-
-export async function editApprovalTelegramMessage(
-  env: Env,
-  chatId: string,
-  messageId: number,
-  text: string,
-  replyMarkup: Record<string, unknown> = { inline_keyboard: [] },
-): Promise<boolean> {
-  const token = await getApprovalTelegramToken(env);
-  if (!token || !chatId || !Number.isFinite(messageId)) return false;
-  try {
-    const resp = await fetch(`https://api.telegram.org/bot${token}/editMessageText`, {
-      method: "POST",
-      headers: { "content-type": "application/json; charset=utf-8" },
-      body: JSON.stringify({
-        chat_id: chatId,
-        message_id: Math.trunc(messageId),
-        text: redactSecrets(text).slice(0, 3800),
-        reply_markup: replyMarkup,
-      }),
-    });
-    await resp.body?.cancel?.().catch(() => {});
-    return resp.ok;
-  } catch {
-    return false;
-  }
-}
-
-export async function sendTelegramAlert(env: Env, text: string): Promise<boolean> {
-  const res = await sendTelegramMessage(env, text);
-  return res.ok;
+  const res = await dispatchTelegramAlert(env, text, options);
+  return res.sent;
 }
 
 export async function notifyGithubWorkflow(env: Env, id: string, alertText: string): Promise<string> {
@@ -519,7 +555,7 @@ export async function flushPaperclipInbox(env: Env): Promise<{
   failed: number;
 }> {
   const state = getHubState(env);
-  const queued = (await state.listItems("queued", 25)).filter((i) => i.target === "paperclip");
+  const queued = await state.listQueuedForDelivery("paperclip", 25);
   let delivered = 0;
   let failed = 0;
 
@@ -586,9 +622,7 @@ export async function flushPcMailCommandQueue(env: Env): Promise<{
   failed: number;
 }> {
   const state = getHubState(env);
-  const queued = (await state.listItems("queued", 25))
-    .filter((i) => i.target === "pc-mail-cmd")
-    .reverse();
+  const queued = await state.listQueuedForDelivery("pc-mail-cmd", 25);
   let delivered = 0;
   let failed = 0;
 
@@ -637,7 +671,7 @@ export async function drainExpiredInboxItems(
 
 export async function runMonitorCycle(
   env: Env,
-  options: { flushInboxIfHealthy?: boolean; notifyOnTransition?: boolean } = {},
+  options: { flushInboxIfHealthy?: boolean; notifyOnTransition?: boolean; repairThenAlert?: boolean } = {},
 ): Promise<{
   results: ProbeResult[];
   alertsSent: string[];
@@ -652,22 +686,28 @@ export async function runMonitorCycle(
   const results = await Promise.all(targets.map((t) => probeEndpoint(t, env)));
   const state = getHubState(env);
   const alertsSent: string[] = [];
+  // Under ESTOP (or an unreadable ESTOP state) the engine does not act, so the old transition alerts stay on:
+  // ESTOP stops actions, never observation or paging.
+  const engine = options.repairThenAlert === true &&
+    (await readEstopState(env).then((e) => !e.stopped && !e.corrupt).catch(() => false));
 
   for (const r of results) {
-    const { row, transition } = await state.updateMonitorResult(r);
-    if (options.notifyOnTransition !== false) {
+    // Repair-then-alert owns down/recovered alerts: no Telegram and no direct alert event from the monitor.
+    const { row, transition } = await state.updateMonitorResult(r, { quiet: engine });
+    if (options.notifyOnTransition !== false && !engine) {
       if (transition === "down_alert") {
         const msg = `RED: ${r.target} unreachable from Cloudflare Edge. Where: ${r.url} (code=${r.code}, err=${r.error || "timeout"}, failures=${row.consecutive_failures}).`;
-        if (await sendTelegramAlert(env, msg)) alertsSent.push(msg);
+        if (await sendTelegramAlert(env, msg, { category: "outage" })) alertsSent.push(msg);
       } else if (transition === "recovered_alert") {
         const msg = `OK: ${r.target} recovered. Where: ${r.url} (HTTP ${r.code}, ${r.latencyMs}ms).`;
-        if (await sendTelegramAlert(env, msg)) alertsSent.push(msg);
+        if (await sendTelegramAlert(env, msg, { category: "outage" })) alertsSent.push(msg);
       }
     }
   }
 
   await logMonitorHistory(env, results);
   await recordCloudHeartbeat(env, "monitor-cycle").catch(() => {});
+  if (engine) await runRepairThenAlert(env, results); // never throws; skips itself under ESTOP
 
   let inboxFlush: { checked: number; delivered: number; failed: number } | null = null;
   let pcCmdFlush: { checked: number; delivered: number; failed: number } | null = null;

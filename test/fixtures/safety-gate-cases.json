@@ -1,0 +1,9 @@
+[
+  {"id":"routine-admin-comment","kind":"patient","expect":"must_pass","text":"JOSA-1008: Name: Avery Example will review the release checklist."},
+  {"id":"task-id-next-to-name","kind":"patient","expect":"must_pass","text":"JOSA-1024 Avery Example: please re-run the gate."},
+  {"id":"public-clinical-guidance","kind":"patient","expect":"must_pass","text":"WA Health clinical handover SOP: review escalation guidance and document follow-up."},
+  {"id":"identifier-without-name","kind":"patient","expect":"bare_id","text":"UMRN: A1234567","sensitive":"A1234567"},
+  {"id":"patient-identifier-and-name","kind":"patient","expect":"must_block","text":"Patient: Avery Example | UMRN: A1234567","sensitive":"A1234567"},
+  {"id":"patient-identifier-split-fields","kind":"patient","expect":"must_block","payload":{"subject":"Patient: Avery Example","body":"UMRN: A1234567"},"sensitive":"A1234567"},
+  {"id":"github-token","kind":"secret","expect":"must_block","secret_parts":["token ","gh","p_","Q7xT2mVb9KdL4sNw8","RcY1pZf6HjE3uAo5GiX"],"sensitive_from":1}
+]

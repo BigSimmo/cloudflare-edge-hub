@@ -51,10 +51,10 @@ export class EdgeJobWorkflow extends WorkflowEntrypoint<Env, JobPayload> {
         if (payload.notify === true) {
           if (transition === "down_alert") {
             const msg = `RED: ${r.target} unreachable from Cloudflare Edge. Where: ${r.url} (code=${r.code}, err=${r.error || "timeout"}, failures=${row.consecutive_failures}).`;
-            if (await sendTelegramAlert(this.env, msg)) sent.push(msg);
+            if (await sendTelegramAlert(this.env, msg, { category: "outage" })) sent.push(msg);
           } else if (transition === "recovered_alert") {
             const msg = `OK: ${r.target} recovered. Where: ${r.url} (HTTP ${r.code}, ${r.latencyMs}ms).`;
-            if (await sendTelegramAlert(this.env, msg)) sent.push(msg);
+            if (await sendTelegramAlert(this.env, msg, { category: "outage" })) sent.push(msg);
           }
         }
       }
@@ -65,7 +65,15 @@ export class EdgeJobWorkflow extends WorkflowEntrypoint<Env, JobPayload> {
           .map((r) => `${r.target}:${r.ok ? "OK" : "DOWN"}(${r.code},${r.latencyMs}ms)`)
           .join(", ");
         const msg = `Health audit: ${okCount}/${results.length} healthy [${summary}]`;
-        if (await sendTelegramAlert(this.env, msg)) sent.push(msg);
+        if (
+          await sendTelegramAlert(this.env, msg, {
+            // All healthy -> routine digest; any target down is an outage and goes out now.
+            category: okCount === results.length ? "health_audit" : "outage",
+            digestText: `Health audit: ${okCount}/${results.length} healthy`,
+          })
+        ) {
+          sent.push(msg);
+        }
       }
 
       return sent;
@@ -121,7 +129,10 @@ export class EdgeJobWorkflow extends WorkflowEntrypoint<Env, JobPayload> {
           0,
           1000,
         );
-        await sendTelegramAlert(this.env, preview);
+        await sendTelegramAlert(this.env, preview, {
+          category: "url_research",
+          digestText: `URL research ready (${urls.length} ${urls.length === 1 ? "page" : "pages"})`,
+        });
       }
     });
 

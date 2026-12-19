@@ -168,6 +168,10 @@ export async function checkWatchers(
           await sendTelegramAlert(
             env,
             `Guideline update detected: ${w.name}\nURL: ${w.url}\nSHA-256: ${hash.slice(WATCHER_HASH_VERSION.length + 1, WATCHER_HASH_VERSION.length + 13)}...`,
+            {
+              category: "guideline_update",
+              digestText: `Guideline update: ${w.name}`,
+            },
           );
         }
       }

@@ -2,6 +2,7 @@ import type { EmailEventRow, EmailIngestInput, EmailIngestResult, Env, IntakeMes
 import { matchesClinicalPolicy, redactSecrets } from "./security";
 import { getHubState } from "./state";
 import { sendTelegramAlert } from "./monitor";
+import { applyPriorityFloor, classifyWebhookAlertCategory } from "./alertBudget";
 import { summarizeNonClinicalTriage } from "./triage";
 
 const MARKETING_NOISE_PATTERNS: RegExp[] = [
@@ -224,9 +225,20 @@ export async function ingestStructuredEmail(env: Env, input: EmailIngestInput): 
 
   let alertSent = false;
   if (priority === "high" || priority === "critical") {
+    // Only `high` may be ROUTINE; critical, or content that reads as an outage / leak /
+    // failed backup or restore, is INSTANT. Unclear content stays routine only at `high`.
+    const contentCategory = classifyWebhookAlertCategory("email", "email", `${safeSubject} ${triage.summary}`);
+    const category = applyPriorityFloor(
+      contentCategory === "unknown" ? "email_notice" : contentCategory,
+      priority === "high" ? "high" : null,
+    );
     alertSent = await sendTelegramAlert(
       env,
       `[EMAIL:${priority.toUpperCase()}] ${safeSubject}\nFrom: ${safeFrom}\n${triage.summary}`,
+      {
+        category,
+        digestText: `${priority === "critical" ? "Critical" : "High-priority"} inbound email queued in inbox`,
+      },
     );
   }
 

@@ -1,8 +1,11 @@
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import worker from "../src/index.ts";
+import { EdgeHubState } from "../src/state.ts";
 import {
   RULES_SOURCE_ID,
+  buildHubSummary,
   compareRules,
   hubHostRouteAllowed,
   listCheckins,
@@ -110,6 +113,326 @@ describe("hub check-ins", () => {
   });
 });
 
+describe("rules source check-ins", () => {
+  const token = "synthetic-edge-token";
+  const request = (e: Env, view: string, body?: object, auth = true) =>
+    worker.fetch(new Request(
+      "https://edge.example/api/checkin" + (view ? "?id=ai-rules&view=" + view : ""),
+      {
+        method: body === undefined ? "GET" : "POST",
+        headers: auth ? { authorization: "Bearer " + token, "content-type": "application/json" } : {},
+        body: body === undefined ? undefined : JSON.stringify(body),
+      },
+    ), e, {} as ExecutionContext);
+
+  const fixture = () => {
+    const values = new Map();
+    const storage = {
+      sql: { exec: () => ({ toArray: () => [], one: () => ({ c: 0 }) }) },
+      transactionSync: (fn: () => unknown) => fn(),
+      get: async (key: string) => values.get(key),
+      put: async (key: string, value: unknown) => { values.set(key, value); },
+    };
+    const e = { ...env(), EDGE_HUB_TOKEN: token, CLOUD_RULES_CANARY_HOST: "fixture-" + crypto.randomUUID() };
+    const restart = () => {
+      const state = new EdgeHubState({ storage, blockConcurrencyWhile: (fn: Function) => fn() }, e);
+      e.HUB_STATE = { idFromName: () => "primary", get: () => state } as unknown as Env["HUB_STATE"];
+    };
+    restart();
+    return { e, restart };
+  };
+  const session = {
+    host: "worker-fixture", source: "session", manifest_sha256: "a".repeat(64),
+    commit: "b".repeat(40), reported_utc: "2026-12-19T09:00:00Z", status: "installed", hold: false,
+  };
+  const envelope = { agent: "ai-rules", kind: "source" };
+
+  const clock = (t: { mock: { timers: { enable: (o: object) => void } } }, iso = "2026-12-19T09:00:00Z") =>
+    t.mock.timers.enable({ apis: ["Date"], now: Date.parse(iso) });
+  const tick = (t: { mock: { timers: { tick: (ms: number) => void } } }, ms: number) => t.mock.timers.tick(ms);
+  const MIN = 60_000;
+
+  it("stores the session report in agent_checkins and preserves the canonical source check-in", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    assert.equal((await request(e, "", { ...envelope, rules: { "core.md": "abcdef0" } })).status, 200);
+    assert.equal((await request(e, "", { ...envelope, ...session })).status, 200);
+    assert.deepEqual(await (await request(e, "reports")).json(), [session]);
+    assert.equal((await listCheckins(e))?.[0].rules_json, '{"core.md":"abcdef0"}');
+    assert.equal((await listCheckins(e))?.length, 1);
+    const count = await e.OPS_DB!.prepare("SELECT COUNT(*) AS n FROM agent_checkins").first<{ n: number }>();
+    assert.equal(count?.n, 2);
+  });
+
+  it("rejects invalid, incomplete and extra fields and keeps reads behind edge auth", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    for (const bad of [
+      { agent: "other" }, { kind: "agent" }, { host: "a/b" }, { host: " worker" }, { host: "worker\n" },
+      { source: "disk" }, { manifest_sha256: "a".repeat(63) }, { commit: "z".repeat(40) }, { commit: "b".repeat(40) + "\n" },
+      { reported_utc: "2026-02-30T09:00:00Z" }, { reported_utc: "2026-12-19T09:00:00+00:00" },
+      { status: "ok" }, { hold: "false" }, { hold: undefined }, { note: "extra" },
+    ]) {
+      const body = { ...envelope, ...session, ...bad };
+      const status = (await request(e, "", body)).status;
+      // agent/kind mismatches are not fingerprint check-ins; they take the ordinary path.
+      if ("agent" in bad || "kind" in bad) assert.notEqual(status, 500, JSON.stringify(bad));
+      else assert.equal(status, 400, JSON.stringify(bad));
+    }
+    const { source: _, ...missingSource } = session;
+    assert.equal((await request(e, "", { ...envelope, ...missingSource })).status, 400);
+    for (const view of ["reports", "canary", "manifest"]) {
+      assert.equal((await request(e, view, undefined, false)).status, 401);
+    }
+    assert.deepEqual(await (await request(e, "reports")).json(), []);
+  });
+
+  it("lists the newest report per host by server receive time, not reported_utc", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    const file = { ...session, source: "file", reported_utc: "2026-12-19T09:05:00Z" };
+    const other = { ...session, host: "another-fixture" };
+    for (const report of [file, other, session]) {
+      assert.equal((await request(e, "", { ...envelope, ...report })).status, 200);
+      tick(t, 1000);
+    }
+    assert.deepEqual(await (await request(e, "reports")).json(), [other, session]);
+  });
+
+  it("serves the configured canary with the server receive time of its newest report", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    await request(e, "", { ...envelope, ...session });
+    assert.equal((await request(e, "canary")).status, 404);
+    const canary = { ...session, host: e.CLOUD_RULES_CANARY_HOST };
+    await request(e, "", { ...envelope, ...canary });
+    tick(t, 12 * MIN);
+    await request(e, "", { ...envelope, ...canary, status: "unchanged", reported_utc: "2026-12-19T09:12:00Z" });
+    tick(t, 3 * MIN);
+    await request(e, "", { ...envelope, ...session, reported_utc: "2026-12-19T09:15:00Z", hold: true });
+    assert.deepEqual(await (await request(e, "canary")).json(), {
+      status: "unchanged", manifest_sha256: canary.manifest_sha256, installed_utc: "2026-12-19T09:00:00.000Z",
+      checked_utc: "2026-12-19T09:12:00.000Z", hold: false, source: "session",
+    });
+    tick(t, 5 * MIN);
+    await request(e, "", { ...envelope, ...canary, status: "rolled-back", reported_utc: "2026-12-19T09:20:00Z", hold: true });
+    assert.deepEqual(await (await request(e, "canary")).json(), {
+      status: "rolled-back", manifest_sha256: canary.manifest_sha256, installed_utc: "2026-12-19T09:20:00.000Z",
+      checked_utc: "2026-12-19T09:20:00.000Z", hold: true, source: "session",
+    });
+  });
+
+  it("does not let a sender clock drive installed_utc or last_seen_at", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    const canary = { ...session, host: e.CLOUD_RULES_CANARY_HOST };
+    assert.equal((await request(e, "", { ...envelope, ...canary, reported_utc: "2026-12-19T03:00:00Z" })).status, 200);
+    assert.deepEqual(await (await request(e, "canary")).json(), {
+      status: "installed", manifest_sha256: canary.manifest_sha256, installed_utc: "2026-12-19T09:00:00.000Z",
+      checked_utc: "2026-12-19T09:00:00.000Z", hold: false, source: "session",
+    });
+  });
+
+  it("rejects a report dated more than five minutes ahead of the server", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    assert.equal((await request(e, "", { ...envelope, ...session, reported_utc: "2026-12-19T09:06:00Z" })).status, 400);
+    assert.equal((await request(e, "", { ...envelope, ...session, reported_utc: "2026-12-19T09:05:00Z" })).status, 200);
+  });
+
+  it("restarts the streak after a failing report", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    const canary = { ...session, host: e.CLOUD_RULES_CANARY_HOST };
+    await request(e, "", { ...envelope, ...canary });
+    tick(t, 10 * MIN);
+    await request(e, "", { ...envelope, ...canary, status: "refused" });
+    tick(t, 10 * MIN);
+    await request(e, "", { ...envelope, ...canary });
+    const view = await (await request(e, "canary")).json() as { installed_utc: string };
+    assert.equal(view.installed_utc, "2026-12-19T09:20:00.000Z");
+  });
+
+  it("restarts the streak when more than 45 minutes pass between reports", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    const canary = { ...session, host: e.CLOUD_RULES_CANARY_HOST };
+    await request(e, "", { ...envelope, ...canary });
+    tick(t, 45 * MIN);
+    await request(e, "", { ...envelope, ...canary, status: "unchanged" });
+    assert.equal(((await (await request(e, "canary")).json()) as { installed_utc: string }).installed_utc, "2026-12-19T09:00:00.000Z");
+    tick(t, 46 * MIN);
+    await request(e, "", { ...envelope, ...canary, status: "unchanged" });
+    assert.equal(((await (await request(e, "canary")).json()) as { installed_utc: string }).installed_utc, "2026-12-19T10:31:00.000Z");
+  });
+
+  it("never starts or extends a healthy streak from file-sourced reports", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    const canary = { ...session, host: e.CLOUD_RULES_CANARY_HOST };
+    await request(e, "", { ...envelope, ...canary, source: "file" });
+    const first = await (await request(e, "canary")).json() as { status: string; installed_utc: string | null; source: string };
+    assert.equal(first.source, "file");
+    assert.notEqual(first.status, "installed");
+    assert.equal(first.installed_utc, null);
+    tick(t, 5 * MIN);
+    await request(e, "", { ...envelope, ...canary });
+    tick(t, 5 * MIN);
+    await request(e, "", { ...envelope, ...canary, source: "file", status: "unchanged" });
+    tick(t, 5 * MIN);
+    await request(e, "", { ...envelope, ...canary, status: "unchanged" });
+    const view = await (await request(e, "canary")).json() as { status: string; installed_utc: string; source: string };
+    assert.equal(view.source, "session");
+    assert.equal(view.status, "unchanged");
+    assert.equal(view.installed_utc, "2026-12-19T09:15:00.000Z");
+  });
+
+  it("normalises the agent id before routing so malformed variants get 400", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    assert.equal((await request(e, "", { agent: " AI-Rules", kind: "source", ...session })).status, 400);
+    assert.equal((await request(e, "", { agent: "ai-rules", kind: " Source", ...session })).status, 400);
+    assert.deepEqual(await (await request(e, "reports")).json(), []);
+  });
+
+  it("marks the canary receipt stale when its last report is over 45 minutes old", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    const canary = { ...session, host: e.CLOUD_RULES_CANARY_HOST };
+    await request(e, "", { ...envelope, ...canary });
+    tick(t, 45 * MIN);
+    assert.equal(((await (await request(e, "canary")).json()) as { status: string }).status, "installed");
+    tick(t, MIN);
+    const view = await (await request(e, "canary")).json() as { status: string; checked_utc: string };
+    assert.equal(view.status, "stale");
+    assert.equal(view.checked_utc, "2026-12-19T09:00:00.000Z");
+  });
+
+  it("lowercases the host on write and the configured canary host on read", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    e.CLOUD_RULES_CANARY_HOST = "Canary-Fixture";
+    assert.equal((await request(e, "", { ...envelope, ...session, host: "CANARY-Fixture" })).status, 200);
+    assert.deepEqual(((await (await request(e, "reports")).json()) as Array<{ host: string }>).map((r) => r.host), ["canary-fixture"]);
+    assert.equal((await request(e, "canary")).status, 200);
+  });
+
+  it("leaves ordinary check-ins with extra fields on their existing path", async (t) => {
+    clock(t);
+    const { e } = fixture();
+    assert.equal((await request(e, "", { agent: "plain-agent", kind: "agent", hold: true })).status, 200);
+    assert.deepEqual(await (await request(e, "reports")).json(), []);
+    assert.equal((await listCheckins(e))?.[0].agent, "plain-agent");
+    assert.equal((await request(e, "", { agent: "ai-rules", kind: "agent", hold: true })).status, 200);
+  });
+
+  it("coalesces concurrent manifest reads and persists the ten-minute cache across restarts", async (t) => {
+    const { e, restart } = fixture();
+    t.mock.timers.enable({ apis: ["Date"], now: Date.parse(session.reported_utc) });
+    const upstream = mock.method(globalThis, "fetch", async (url: string) => {
+      assert.equal(url, "https://api.github.com/repos/BigSimmo/ai-rules/commits/main/statuses?per_page=100");
+      return Response.json([
+        { context: "unrelated", state: "success", description: "manifest " + "c".repeat(64) },
+        { context: "cloud-rules/manifest", state: "success", creator: { login: "github-actions[bot]" },
+          description: "manifest " + session.manifest_sha256 },
+      ]);
+    });
+    t.after(() => upstream.mock.restore());
+    for (const result of await Promise.all([request(e, "manifest"), request(e, "manifest")])) {
+      assert.deepEqual(await result.json(), { manifest_sha256: session.manifest_sha256 });
+    }
+    restart();
+    t.mock.timers.tick(599_999);
+    assert.equal((await request(e, "manifest")).status, 200);
+    assert.equal(upstream.mock.callCount(), 1);
+    t.mock.timers.tick(1);
+    assert.equal((await request(e, "manifest")).status, 200);
+    assert.equal(upstream.mock.callCount(), 2);
+  });
+
+  it("serves the last good manifest for an hour across transient errors, then 503", async (t) => {
+    const { e } = fixture();
+    t.mock.timers.enable({ apis: ["Date"], now: Date.parse(session.reported_utc) });
+    let fail = false;
+    const upstream = mock.method(globalThis, "fetch", async () => {
+      if (fail) return new Response("nope", { status: 502 });
+      return Response.json([{ context: "cloud-rules/manifest", state: "success", creator: { login: "github-actions[bot]" },
+        description: "manifest " + session.manifest_sha256 }]);
+    });
+    t.after(() => upstream.mock.restore());
+    assert.equal((await request(e, "manifest")).status, 200);
+    fail = true;
+    tick(t, 10 * MIN);
+    assert.deepEqual(await (await request(e, "manifest")).json(), { manifest_sha256: session.manifest_sha256 });
+    assert.equal(upstream.mock.callCount(), 2);
+    tick(t, 5 * MIN);
+    assert.equal((await request(e, "manifest")).status, 200);
+    assert.equal(upstream.mock.callCount(), 2);
+    tick(t, 45 * MIN + 1);
+    assert.equal((await request(e, "manifest")).status, 503);
+  });
+
+  it("never serves a stale manifest once upstream reports a non-success status", async (t) => {
+    const { e } = fixture();
+    t.mock.timers.enable({ apis: ["Date"], now: Date.parse(session.reported_utc) });
+    let state = "success";
+    const upstream = mock.method(globalThis, "fetch", async () => Response.json([
+      { context: "cloud-rules/manifest", state, creator: { login: "github-actions[bot]" }, description: "manifest " + session.manifest_sha256 }]));
+    t.after(() => upstream.mock.restore());
+    assert.equal((await request(e, "manifest")).status, 200);
+    state = "failure";
+    tick(t, 10 * MIN);
+    assert.equal((await request(e, "manifest")).status, 503);
+  });
+
+  it("keeps an unsuccessful lookup closed and throttles retries", async (t) => {
+    const { e, restart } = fixture();
+    const upstream = mock.method(globalThis, "fetch", async () => Response.json([
+      { context: "cloud-rules/manifest", state: "success", creator: { login: "someone-else" },
+        description: "manifest " + session.manifest_sha256 },
+    ]));
+    t.after(() => upstream.mock.restore());
+    assert.equal((await request(e, "manifest")).status, 503);
+    restart();
+    assert.equal((await request(e, "manifest")).status, 503);
+    assert.equal(upstream.mock.callCount(), 1);
+  });
+});
+
+describe("hub summary heartbeat windows", () => {
+  it("includes never-seen configured monitors and preserves the status of fresh and stale heartbeats", async () => {
+    const now = Date.parse("2026-12-19T20:30:00Z");
+    const e = Object.assign(env(), {
+      PAPERCLIP_PUBLIC_URL: "https://paperclip.example",
+      OPENCLAW_PUBLIC_URL: "https://openclaw.example",
+      HUB_STATE: {
+        idFromName: () => "primary",
+        get: () => ({
+          getSummary: async () => ({
+            monitors: [
+              { target: "paperclip-hub", last_ok: 1, last_checked_at: new Date(now - 900_001).toISOString() },
+              { target: "openclaw-cloud", last_ok: 1, last_checked_at: new Date(now - 900_000).toISOString() },
+            ],
+          }),
+        }),
+      },
+    }) as Env;
+    await recordCheckin(e, validateCheckin({ agent: "codex", interval_min: 30 }), now - 3_600_001);
+    const summary = await buildHubSummary(e, now);
+    assert.equal(summary.tiles.agents.items[0].observed, "stale");
+    assert.equal(summary.tiles.agents.items[0].heartbeat_expires_at, now - 1);
+    const publisher = summary.tiles.agents.items.find(item => item.agent === RULES_SOURCE_ID);
+    assert.equal(publisher?.observed, "stale");
+    assert.equal(publisher?.heartbeat_expires_at, null);
+    const connections = new Map(summary.tiles.connections.items.map(item => [item.name, item]));
+    assert.equal(connections.get("paperclip-hub")?.status, "stale");
+    assert.equal(connections.get("openclaw-cloud")?.heartbeat_expires_at, now);
+    assert.equal(connections.get("openclaw-cloud")?.status, "ok");
+    assert.equal(connections.get("bedchart")?.status, "stale");
+    assert.equal(connections.get("bedchart")?.as_of, null);
+  });
+});
+
 describe("rules alignment", () => {
   const now = Date.parse("2026-12-19T00:00:00Z");
   const view = (body: Record<string, unknown>) =>
@@ -139,7 +462,75 @@ describe("rules alignment", () => {
   });
 });
 
+describe("rules page", () => {
+  const sourceAt = "2026-12-19T00:00:00.000Z";
+  const agentAt = "2026-12-19T00:05:00.000Z";
+
+  async function report() {
+    const e = env();
+    await recordCheckin(e, validateCheckin({ agent: RULES_SOURCE_ID, kind: "source", rules: {
+      "global-rules.md": "aaaaaaa",
+      "core/main.md": "bbbbbbbbbbbbbbbb",
+      "core/nested/other.md": "ccccccc",
+      "adapters/pc.md": "ddddddd",
+      "skills/demo/SKILL.md": "eeeeeee",
+    } }), Date.parse(sourceAt));
+    await recordCheckin(e, validateCheckin({ agent: "codex", rules: {
+      "global-rules.md": "aaaaaaa",
+      "core/main.md": "bbbbbbb",
+      "core/nested/other.md": "fffffff",
+      "adapters/pc.md": "ddddddd",
+      "extra/local.md": "abcdef1",
+    } }), Date.parse(agentAt));
+    await recordCheckin(e, validateCheckin({ agent: "hermes-cloud" }), Date.parse(agentAt));
+    return (await buildHubSummary(e, Date.parse(agentAt))).tiles.rules;
+  }
+
+  it("groups canonical file paths by first segment and shortens the displayed hashes", async () => {
+    const rules = await report();
+    assert.equal(rules.as_of, sourceAt);
+    assert.deepEqual(rules.families, [
+      { family: "Root files", files: [{ path: "global-rules.md", hash: "aaaaaaa" }] },
+      { family: "adapters/", files: [{ path: "adapters/pc.md", hash: "ddddddd" }] },
+      { family: "core/", files: [{ path: "core/main.md", hash: "bbbbbbbbbbbb" }, { path: "core/nested/other.md", hash: "ccccccc" }] },
+      { family: "skills/", files: [{ path: "skills/demo/SKILL.md", hash: "eeeeeee" }] },
+    ]);
+  });
+
+  it("marks the differing and missing families independently", async () => {
+    const rules = await report();
+    const codex = rules.family_agents.find(a => a.agent === "codex");
+    assert.equal(codex?.as_of, agentAt);
+    assert.deepEqual(codex?.states, ["match", "match", "differ", "missing"]);
+  });
+
+  it("keeps both absent check-ins and absent fingerprints unknown", async () => {
+    const rules = await report();
+    const absent = rules.family_agents.find(a => a.agent === "codex-cloud");
+    const unreported = rules.family_agents.find(a => a.agent === "hermes-cloud");
+    assert.equal(absent?.as_of, null);
+    assert.equal(unreported?.as_of, agentAt);
+    assert.deepEqual(absent?.states, rules.families.map(() => "unknown"));
+    assert.deepEqual(unreported?.states, absent?.states);
+  });
+
+  it("keeps the summary behind the hub's Access check", async () => {
+    const e = { ...env(), EDGE_HUB_TOKEN: "synthetic-edge-token", HUB_ACCESS_AUD: "synthetic-hub-audience" } as Env;
+    const response = await worker.fetch(new Request("https://hub.joshsimpson.me/hub-api/summary", {
+      headers: { authorization: "Bearer synthetic-edge-token" },
+    }), e, {} as ExecutionContext);
+    assert.equal(response.status, 401);
+  });
+});
+
 describe("hub host", () => {
+  it("includes the generated registry in the summary without the work mailbox", async () => {
+    const summary = await buildHubSummary({} as Env);
+    assert.ok(summary.registry.agents.some((agent) => agent.id === "codex"));
+    assert.ok(!summary.registry.mailboxes.some((mailbox) => mailbox.id === "wa-health"));
+    assert.equal(summary.tiles.agents.ok, false);
+  });
+
   it("serves only the hub routes", () => {
     assert.equal(hubHostRouteAllowed("GET", "/"), true);
     assert.equal(hubHostRouteAllowed("GET", "/hub-api/summary"), true);
@@ -163,18 +554,18 @@ describe("hub host", () => {
     assert.ok(!html.includes("</script><b>x"));
   });
 
-  it("allows only Google Fonts externally and no inline style attrs or SAMPLE data", async () => {
+  it("allows no external hosts at all (no fonts, no CDNs) and no inline style attrs or SAMPLE data", async () => {
     const res = renderHubHtml("n0nce", { ok: true, via: "access", user: "josh@example.com" });
     const csp = res.headers.get("content-security-policy") || "";
-    assert.match(csp, /style-src 'nonce-n0nce' https:\/\/fonts\.googleapis\.com(;|$)/);
-    assert.match(csp, /font-src https:\/\/fonts\.gstatic\.com(;|$)/);
+    assert.match(csp, /style-src 'nonce-n0nce'(;|$)/);
+    assert.ok(!/font-src/.test(csp));
     assert.match(csp, /connect-src 'self'/);
     assert.match(csp, /manifest-src 'self'/);
     assert.match(csp, /worker-src 'self'/);
     assert.match(csp, /base-uri 'none'/);
     assert.match(csp, /form-action 'none'/);
     const hosts = csp.match(/https?:\/\/[^\s;]+/g) || [];
-    assert.deepEqual([...new Set(hosts)].sort(), ["https://fonts.googleapis.com", "https://fonts.gstatic.com"]);
+    assert.deepEqual(hosts, []);
     assert.ok(!/unsafe-inline|unsafe-eval/.test(csp));
     const html = await res.text();
     assert.ok(!/SAMPLE/.test(html));
@@ -212,5 +603,100 @@ describe("hub host", () => {
     assert.match(HUB_SW_JS, /startsWith\("\/hub-api\/"\)\) return;/);
     assert.ok(!/cache\.add|c\.add\(.*hub-api/.test(HUB_SW_JS));
     assert.ok(!HUB_SW_JS.includes('"/hub-api/summary"'));
+  });
+});
+
+describe("admin audit check-ins", () => {
+  const token = "synthetic-audit-agent-token";
+  const record = {
+    kind: "admin-audit", ts: "2026-12-19T00:00:00.000Z", host: "fixture-pc",
+    agent: "fixture-agent", command: "service_status", tier: "routine",
+    requester: "fixture-user@example.test", approver: null, outcome: "succeeded",
+    args_sha256: "a".repeat(64),
+  };
+  const setup = () => ({
+    ...env(), EDGE_HUB_TOKEN: token, ACCESS_TEAM_DOMAIN: "audit-fixture.cloudflareaccess.com",
+    HUB_ACCESS_AUD: "fixture-owner-audience", ACCESS_AUD: "fixture-dashboard-audience",
+  });
+  const write = (e: Env, body: object, authenticated = true) => worker.fetch(
+    new Request("https://edge.example/api/checkin", {
+      method: "POST", body: JSON.stringify(body),
+      headers: authenticated ? { authorization: "Bearer " + token } : {},
+    }), e, {} as ExecutionContext,
+  );
+  const read = (e: Env, headers: Record<string, string>, query = "", host = "hub.joshsimpson.me") =>
+    worker.fetch(new Request("https://" + host + "/hub-api/admin-audit" + query, { headers }), e, {} as ExecutionContext);
+
+  it("stores only audit metadata and lists newest first with the requested limit", async (t) => {
+    const { generateKeyPairSync, sign } = await import("node:crypto");
+    const e = setup();
+    const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      assert.equal(url, "https://audit-fixture.cloudflareaccess.com/cdn-cgi/access/certs");
+      return Response.json({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "fixture", alg: "RS256" }] });
+    });
+    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const assertion = (aud: string, email?: string) => {
+      const header = encode({ alg: "RS256", kid: "fixture" });
+      const claims = encode({
+        aud, email, iss: "https://audit-fixture.cloudflareaccess.com",
+        exp: Math.floor(Date.now() / 1000) + 60,
+      });
+      const signed = header + "." + claims;
+      return { "cf-access-jwt-assertion": signed + "." + sign("sha256", Buffer.from(signed), privateKey).toString("base64url") };
+    };
+    const newer = { ...record, ts: "2026-12-19T00:01:00.000Z", tier: "risky", approver: "fixture-owner@example.test" };
+    for (const entry of [newer, record]) {
+      assert.equal((await write(e, entry)).status, 200);
+    }
+    const owner = assertion(e.HUB_ACCESS_AUD, "fixture-owner@example.test");
+    const response = await read(e, owner);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const { kind: newerKind, ...newerRow } = newer;
+    const { kind: olderKind, ...olderRow } = record;
+    assert.deepEqual(await response.json(), [newerRow, olderRow]);
+    assert.deepEqual(await (await read(e, owner, "?limit=1")).json(), [newerRow]);
+    assert.equal((await read(e, owner, "?limit=-1")).status, 400);
+    assert.equal((await read(e, assertion(e.ACCESS_AUD, "fixture-owner@example.test"))).status, 401);
+    assert.equal((await read(e, assertion(e.HUB_ACCESS_AUD))).status, 401);
+  });
+
+  it("refuses extra fields, including args and secret, before touching D1", async () => {
+    const e = setup();
+    for (const field of ["args", "argv", "env", "token", "secret", "password", "key", "extra", "__proto__"]) {
+      const response = await write(e, { ...record, [field]: "synthetic" });
+      assert.equal(response.status, 400, field);
+      assert.deepEqual(await response.json(), { error: "invalid_admin_audit" }, field);
+    }
+  });
+
+  it("refuses command lines, malformed metadata, and unauthenticated writes", async () => {
+    const e = setup();
+    for (const invalid of [
+      { command: "service_status --detail" }, { command: "C:/scripts/status.ps1" },
+      { requester: { secret: "synthetic" } }, { args_sha256: "not-a-digest" },
+      { tier: "other" }, { ts: "2026-02-30T00:00:00.000Z" },
+    ]) {
+      const response = await write(e, { ...record, ...invalid });
+      assert.equal(response.status, 400);
+      assert.deepEqual(await response.json(), { error: "invalid_admin_audit" });
+    }
+    assert.equal((await write(e, record, false)).status, 401);
+  });
+
+  it("requires owner Access even when the dashboard allows agent tokens", async () => {
+    const e = setup();
+    const agent = { authorization: "Bearer " + token };
+    assert.equal((await read(e, {})).status, 401);
+    assert.equal((await read(e, agent)).status, 401);
+    assert.equal((await read({ ...e, HUB_ACCESS_AUD: undefined }, agent)).status, 401);
+    assert.equal((await read(e, agent, "", "edge.example")).status, 404);
+    assert.equal((await read(e, { "cf-access-jwt-assertion": "x.y.z" })).status, 401);
+  });
+
+  it("excludes the audit table from generic agent SQL queries", async () => {
+    const { validateReadOnlySelectSql } = await import("../src/opsDb.ts");
+    assert.throws(() => validateReadOnlySelectSql('SELECT * FROM "ADMIN_AUDIT"'), /owner-only/);
   });
 });

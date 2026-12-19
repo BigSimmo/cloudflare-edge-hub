@@ -1,3 +1,4 @@
+import { getAgentBrief } from "./agentBrief";
 import { recordCheckin, validateCheckin } from "./hub";
 import type { Env, JobPayload } from "./types";
 import { collectHealth } from "./health";
@@ -73,6 +74,12 @@ const MCP_TOOLS = [
       properties: {},
       additionalProperties: false,
     },
+  },
+  {
+    name: "edge_brief",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    description: "Compact (<6 KB) brief for agents: ok flag, problems, stale/failing agents, top needs-you items (no detail), Paperclip task counts, newest backup age per kind, ESTOP state, rules alignment. Prefer this over edge_status.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "edge_checkin",
@@ -489,6 +496,9 @@ async function executeTool(
   switch (name) {
     case "edge_status":
       return { ...(await getHubState(env).getSummary()), health: await collectHealth(env) };
+
+    case "edge_brief":
+      return await getAgentBrief(env);
 
     case "edge_checkin": {
       const row = await recordCheckin(env, validateCheckin(args as Record<string, unknown>));

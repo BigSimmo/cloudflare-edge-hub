@@ -3,11 +3,26 @@
 Agreed by josh on 19 Dec 2026 ("Yes to all recommendations" on the central hub design). Read-only for people.
 
 ## Pages
-- `https://hub.joshsimpson.me/` (and `/hub` on `edge.joshsimpson.me`): the hub page. Cloudflare Access JWT (same `ACCESS_AUD`; a separate Access app would have a different AUD and break Access sign-in) or the Edge Hub bearer token. Fails closed (401) without either.
-- `GET /hub-api/summary`: the JSON behind the page (refetched every 60 s). Counts and states only today: no mail text, patient details or secrets.
+- `https://hub.joshsimpson.me/` (and `/hub` on `edge.joshsimpson.me`): the hub page. its own owner-only Cloudflare Access app: with `HUB_ACCESS_AUD` set, only an Access JWT for that app carrying josh's email is accepted (no service tokens, no bearer token on the hub host). Fails closed (401) otherwise. The edge Access app (`ACCESS_AUD`) is separate and unchanged.
+- `GET /hub-api/summary`: the JSON behind the page (refetched every 60 s). Includes status data and rule fingerprints, with no mail text, patient details or secrets.
 - PWA assets: `/manifest.webmanifest`, `/icon.svg`, `/apple-touch-icon.png` (public, no data; iOS fetches them without cookies) and `/sw.js` (same auth as `/hub`). Served on both hosts. The page code lives in `src/hubPage.ts`, PWA assets in `src/hubPwa.ts`.
 - Views not wired yet (calendar, mail, Todoist, subscriptions, keys, Drive, Notion, library, agent talk) show "Not connected yet" with what they will show.
 - On `hub.joshsimpson.me` nothing else on this Worker is reachable (`/`, `/hub`, `/hub-api/summary`, `/health`, `/manifest.webmanifest`, `/sw.js`, `/icon.svg`, `/apple-touch-icon.png` only; all other paths 404).
+
+## Estate inventory
+
+Structure shows the generated estate inventory inside the existing authenticated summary.
+Agent records join check-ins by ID; entries without a check-in show that explicitly.
+
+The snapshot in `src/estate-registry.generated.json` was built from agent-estate
+revision `0ebe9e2ad40ca0d654defce6e0f5d7d148bb58ea`. To refresh it, use a clean
+checkout of the reviewed registry revision and run:
+
+```sh
+python /path/to/agent-estate/registry/build.py dashboard --output src/estate-registry.generated.json
+```
+
+Record the new revision here and include the generated change in the same PR.
 
 ## Privacy rules (josh, 19 Dec 2026 14:57 AWST)
 - Personal and project mail and calendar detail may be shown live on the dashboard but are NEVER stored.
@@ -34,9 +49,15 @@ Agreed by josh on 19 Dec 2026 ("Yes to all recommendations" on the central hub d
 - The note is refused (422) if it looks like a patient number next to a name; secrets are redacted.
 - Check-ins are not blocked by ESTOP (they observe, they do not act).
 
+## Rules by file family (B11 F15, JOSA-1072)
+
+The read-only **Rules** tab compares agent check-ins against the `ai-rules` source check-in. Families use the first directory in each source path, with top-level paths under **Root files**. A family shows Match, Differs, Missing, or both Differs and Missing. Agents in the registry without a check-in and agents without fingerprints show grey Unknown. The source and each agent show when they last checked in, in Perth time.
+
+The existing authenticated summary supplies `tiles.rules.families` (source paths and hashes shortened to at most 12 characters) and `tiles.rules.family_agents` (per-agent check-in time and states in family order). Proof command `node scripts/proof-rules-page.mjs`.
+
 ## Deploy (live change: backup, undo, verify)
 1. Note the current version: `npx wrangler deployments list --name josh-edge-hub` (undo = `npx wrangler rollback <that version id>`).
-2. Add `hub.joshsimpson.me` as a second public hostname on the existing Access application for `edge.joshsimpson.me` (keeps the same `ACCESS_AUD`), josh's email only. Do this BEFORE deploy so the hostname is never open.
+2. The hub has its OWN owner-only Access application for `hub.joshsimpson.me` (josh's email only, no service-token policy; PWA manifest/icons bypass). Its AUD tag goes in `HUB_ACCESS_AUD`. Never add the hub hostname to the edge Access app (that app allows service tokens). Create/check it BEFORE deploy so the hostname is never open.
 3. `npm run deploy` from the merged `phaseA-estop`.
 4. Verify: `curl -sI https://hub.joshsimpson.me/` redirects to Access sign-in; `curl -s https://hub.joshsimpson.me/mcp` is 404/Access; one test check-in via bearer shows on the page.
 
@@ -59,3 +80,120 @@ Pages (read-only): `Rules check`, `Docs`, `Open threads`, `Weekly review`. JSON:
 Open threads (owners shown only if Paperclip returns them), weekly one-page review, "what breaks if this is down" in connection popups (unknown = "Not connected yet"). Pending prompts, shift mode and token+cost per agent have no data source yet and show "Not connected yet".
 
 Deploy: as v1 (backup, `wrangler rollback` undo, verify `/hub-api/v3` returns 401 without Access/bearer). D1 tables are created on first use (`CREATE TABLE IF NOT EXISTS`); undo needs no schema change.
+
+## Hub upgrade (dashboard v4, read-only)
+- New panels on Today (and Plan / Agents / Backups views): Needs you, Plan progress (phases 1-7, `src/hubPlan.ts`), Agents (last seen in Perth time, lane, version, Parked for Grok Bot and Antigravity), Backups by kind, Expiry radar, offline emergency card, and a page filter box. Pending prompts and Agent talk show "Not connected yet".
+- `/hub-api/summary` gains `needs_you`, `plan`, `parked_agents`, `expiry` and `backups.kinds`; `/hub-api/v3` gains `needs_rules`. No new routes.
+- A phase gate passes only when a fresh check-in of kind `source` with id `phase-N` reports `ok`. Until then the page shows "gate: not yet passed".
+- No external fonts; the CSP allows no outside hosts. The service worker stores only the static icon and manifest (never the page, which contains the signed-in address); offline navigations get a static emergency page.
+- The theme toggle also updates the `theme-color` meta tags.
+
+## Agent brief (`edge_brief`, `GET /api/brief`)
+
+One small JSON (under 6 KB) for agents instead of paging the full summary. Read-only, edge host only (404 on the hub host), same bearer auth as `GET /api/status`; also the MCP tool `edge_brief` (same allow-lists as `edge_status`).
+
+Fields: `generated_at`, `ok`, `problems` (from the health report), `agents` (counts ok/warn/stale/fail, plus only stale/failing ones as `{id, observed, age_min, lane}`), `needs_you` (title, kind, sev, since; no detail text; waiting tasks show a generic title, never a Paperclip issue title), `paperclip` (task counts only), `backups` (newest age per kind), `estop`, `rules` (aligned/drift counts). Every list is cut to 10 items with a `more` count. Built from `buildHubSummary` and `collectHealth` (no persistence); see `src/agentBrief.ts`.
+
+## Change feed
+
+The Today view shows a read-only "What changed (24 h)" panel (also `changes` in the hub summary): merged pull requests and successful deploys, newest first, max 50. Source is the GitHub webhooks the worker already receives (no outbound GitHub calls, no new secret); rows live in the `change_feed` D1 table, are de-duplicated by id and pruned after 7 days. PR titles pass through secret redaction and the patient-data check (a blocked title is stored as `PR #n`).
+
+Setup step: each repo's edge hub webhook must send the `pull_request`, `deployment_status` and `workflow_run` events. Deploys are `deployment_status` success or a successful `workflow_run` whose name contains "deploy".
+## Needs-you parity (B11 gate, JOSA-1020)
+- A Paperclip task is "waiting on you" exactly when Paperclip assigns it to josh (`assigneeUserId` set) and its status is not `done` or `cancelled`. Tasks assigned to agents (even `in_review`) are not listed.
+- Titles are generic ("Paperclip task JOSA-n is waiting on you"); task text never reaches the page or the agent brief. The user id is reduced to a yes/no flag in the cache.
+- `/hub-api/summary` `needs_you.waiting` = `{known, count, ids}` with the full id list (the visible list is capped at 24). An old cache or no cache shows "Tasks waiting on you: unknown", never "nothing needs you".
+- Gate check: `node scripts/proof-needs-you-parity.mjs` (env in the file header) prints `[PROOF] needs-you-parity <date>: MATCH n tasks`. The gate passes after 3 days in a row.
+
+## Pending prompts (B11 F3, JOSA-1020)
+- Source: Paperclip approvals with status `pending`, read with the issue cache (every 10 min). Stored: id, type, requesting agent's name and time only; never the payload, never emails.
+- `/hub-api/summary` `prompts = {known, count, items, as_of}`, oldest first. Each prompt is also a Needs-you item ("<agent> is waiting for your approval"); task parity ids are unchanged.
+- If approvals cannot be read, the tile and Needs-you say "unknown", never "nothing waiting".
+- Proof: `node scripts/proof-pending-prompts.mjs`.
+
+## Open work (B11 F14, JOSA-1074)
+
+- Today groups open root tasks and open tasks whose titles start with `BUILD` or `PHASE` by agent. It counts all eligible tasks and shows the 20 least recently updated across the groups.
+- `/hub-api/summary` includes `open_work` with the cache timestamp, availability and groups. Titles pass the existing patient-detail screen. The Withheld group shows board IDs only.
+- The tile is grey and reads “Unknown” for missing, incomplete or stale snapshots. Snapshots older than 60 minutes are stale. Run `node scripts/proof-open-work.mjs` to verify.
+
+## Repair then alert (B8 gate)
+- A failing monitor target or connection/service check-in opens an incident (KV `incident:v1:<key>`). First failure: one automatic in-worker repair (monitor target: re-probe once; check-in: recorded no-op, the next 5-min cycle is the self-check). Never retried within an incident.
+- Still failing after the repair: exactly one alert, delivered twice: one Paperclip task ("Connection down after one repair attempt: <key>") and one Telegram RED ping (the pager route is kept). If the Paperclip alert path is off, the Telegram ping alone carries it and a failed send is retried next cycle. Never repeated while it stays down.
+- Fixed by the repair: closes quietly, no alert. Recovered after an alert: the same task is closed with a recovered comment and one Telegram OK ping; no new task. The resolve is attempted on every recovery, so a one-cycle outage also closes its task; it is tried once and not retried if that write fails.
+- Retry cap: at most 3 alerting incidents per key per 24 h, then one "flapping" alert per 24 h (its auto-resolve is JOSA-1049).
+- The alerted marker is written before the task is created; the event id is stable, so a crash cannot double-alert. ESTOP on (or unreadable): the engine does nothing and the old per-transition monitor alerts stay on, because ESTOP stops actions, never paging. Incident state is written to KV only when it changes.
+- `/hub-api/summary` `incidents.open` = `[{key, since, state: repairing|alerted, repair_result}]`.
+- Left alone: dead-man alarm and ESTOP alerts; manual `/status` recheck and workflow monitor runs still use the old transition path (same `monitor:<target>` source key, so no second task).
+- Proof: `node scripts/proof-repair-then-alert.mjs`.
+
+## Outside watch
+- At the end of each 5-minute cron cycle, the hub pings an external dead-man check (`src/outsideWatch.ts`) via `ctx.waitUntil`: `GET` to `HEALTHCHECKS_HUB_PING_URL` when the cycle succeeds, or `<url>/fail` when it errors. Timeout is 10 s; failures are logged and never throw. Only `https://hc-ping.com/...` URLs are accepted; unset secret = do nothing.
+- Deploy-day setup (hub thread):
+  1. Create a Healthchecks.io check named `edge-hub` with period **5 min**, grace **15 min**, alerting to josh's existing Telegram integration.
+  2. Set the Worker secret with `wrangler secret put HEALTHCHECKS_HUB_PING_URL`.
+- Proof: `node scripts/proof-outside-watch.mjs`.
+
+## What breaks if this is down (B8 F12)
+- Every monitor and connection tile (and its popup) shows one plain line: "If this is down: <impact>". `/hub-api/summary` carries it as `impact` on each `tiles.monitors.items` and `tiles.connections.items` entry.
+- Text comes from the static map in `src/impacts.ts`, keyed by monitor target name or connection check-in id. Unknown ids show "Impact not recorded yet". Add a line there when a new monitor target or connection id appears. Lines are short, plain English, no user data.
+- The same line is appended to the incident alert text (Paperclip task and Telegram ping) from `src/incidents.ts`.
+- Proof: `node scripts/proof-what-breaks.mjs`.
+
+## Real-action checks (B8 F21/F79, plan I56)
+- A monitor target can carry `realAction` (`src/types.ts`): `method` GET/POST, optional JSON `body`, a `jsonPath` into the response and `expect` (`non-empty-array` or `present`). The probe passes only on HTTP 2xx AND the expected shape, so a service that answers 200 but cannot do work (empty tool list, JSON-RPC error, non-JSON) is down. Event-stream (MCP streamable HTTP) replies are read too.
+- Failures go through the normal incident engine (`monitor:<name>`): one repair re-probe, then exactly one alert (Paperclip task + one Telegram ping). That task is the reconnect task.
+- Safety: the request must be read-only; auth reuses the target's existing `headers` (Access client and `MAIL_MCP_TOKEN` bindings), nothing new is hard-coded; timeout bounded to 100 ms to 12 s (default 8 s); body capped at 512 KB; the stored reason is a short fixed string and never contains response text.
+- Wired today: none. `mail-mcp` stays on `/health/deep` (it also checks Outlook COM `com_ok`, and its result gates the pc-cmd flush). Before wiring any MCP `tools/list` target, confirm live that the endpoint path exists, answers without an `initialize` handshake or session id, and needs no new secret; keep the deep check alongside. `clinical-rag` and `zotero-mcp` stay on plain `/health` because their `/mcp` endpoints need bearer bindings not on `josh-edge-hub` (adding them needs josh). OpenClaw: read-only API call once its endpoint and token binding are chosen (waits for the cutover, existing gateway key).
+- Proof: `node scripts/proof-real-action-checks.mjs`.
+
+## Backups open tile (B5/B11 F9)
+The monthly PC backup gate posts its result to `POST /api/backup-gate` (Bearer `EDGE_HUB_TOKEN`, edge host only, same auth as `/api/checkin`; not reachable on the hub host). Like check-ins it only records an observation, so ESTOP does not block it. Body max 16 KB; anything invalid is a 400 and nothing is stored. Only the validated fields of the latest result are kept in KV `backup-gate:latest` (overwritten, no growth).
+
+```json
+{"checkedAt":"2026-12-19T00:00:00Z","ok":true,"passed":3,"failed":0,"skipped":1,"reason":"short note",
+ "kinds":[{"kind":"mail-archive","ok":true,"files":12,"msElapsed":340,"skipped":false,"reason":"optional"}]}
+```
+- `kind` matches `^[a-z0-9][a-z0-9-]{0,39}$`, max 20 kinds. `passed`/`failed`/`skipped`/`files`/`msElapsed` are non-negative integers. `reason` fields are secret-redacted, trimmed and capped at 160 characters.
+- `/hub-api/summary` gains `backups_open: {known, ok, state, checked_at, age_days, kinds[]}`. `state` is `green` (ok, no failed kind, checked within 35 days), `red` (ok false, any kind failed, or older than 35 days) or `unknown` (nothing stored yet: "No backup gate result yet").
+- The hub shows it as the first row of the Backups card (Today and Backups views); each kind's result is in the row hover and the popup. It is not fed into Needs you.
+- Proof: `node scripts/proof-backups-open.mjs`.
+
+## Registry status → Expiry radar (B11)
+After `python3 registry/build.py status --as-of <date>` in agent-estate, the PC posts the resulting `registry/views/status.json` unchanged to `POST /api/registry-status` (Bearer `EDGE_HUB_TOKEN`, edge host only, same auth as `/api/checkin`; not reachable on the hub host; ESTOP does not block it). Body max 256 KB (about 600 items is fine). Invalid input is a 400, patient-like free text is a 422, and nothing is stored in either case.
+
+```json
+{"generatedAt":"2026-12-19T00:00:00Z","counts":{"total":600,"expiring30":3,"expiring14":1,"expired":0,"retired":2,"stale":4},
+ "items":[{"id":"tokens:cf-api","kind":"token","owner":"josh","expectedVersion":"1","expiresOn":"2027-01-05","checkedOn":"2026-12-18","stale":false}]}
+```
+- `id` matches `^[a-z0-9][a-z0-9._:-]{0,99}$` (case-insensitive); dates are `YYYY-MM-DD` or `null`; counts are non-negative integers.
+- Only `generatedAt`, `counts` and the items expiring within 30 days of `generatedAt` or already expired (max 50, soonest first, fields `id`, `kind`, `owner`, `expiresOn`, strings capped at 80 characters, redacted) are kept in KV `registry-status:latest`, overwritten each time. The full item list is never stored.
+- `/hub-api/summary` gains `registry_status: {known, generated_at, age_days, counts, expiring[], state, note?}`. `state` is `red` if `counts.expired > 0`, `warn` if `counts.expiring14 > 0`, else `green`; `unknown` if nothing is stored. A view older than 8 days turns green into `warn` with note "registry view is old". (The existing `registry` key, the agent list, is unchanged.)
+- The existing `expiry` radar keeps its current sources and now also lists the view's expiring items (ids prefixed `registry:`); the Expiry radar card leads with a "Registry view" row showing the counts and state.
+- Proof: `node scripts/proof-registry-status.mjs`.
+
+## Alert budget (B11 F22, JOSA-1070)
+- Keeps ALL Telegram routes; changes timing only (`src/alertBudget.ts`, `src/telegram.ts`).
+- **INSTANT** (sent immediately, exactly as before): outages (`incidents.ts` down/flapping/recovery, dead-man alarm, monitor down), ESTOP changes (`estop.ts`, DM `/stop`/`/go`), guard trips, patient-detail (PHI) stops, key/secret leak alerts, failed backup (`paperclipBackups.ts`), failed restore, and any unclear/unclassified alert type.
+- **ROUTINE** (guideline page watchers, all-healthy health-audit summaries, URL research ready, high-priority inbound email notices, routine GitHub PR/issue notices): stored one row per item in D1 `OPS_DB` table `alert_digest_queue` (created at runtime by `ensureOpsSchema`) as short fixed text with no raw payloads (secrets redacted, patient-like text withheld). Only `high` priority can be ROUTINE; `critical`, and email content that reads as an outage/leak/failed backup or restore, is INSTANT. A health-audit summary is ROUTINE only when every target is healthy. If D1 is unavailable the alert is sent immediately.
+- **Daily 07:30 AWST (23:30 UTC) digest:** flushed by the existing `*/5 * * * *` cron (no new trigger added to `cloudflare.config.ts`). Sends ONE Telegram digest message plus ONE Paperclip task through the existing alert bridge (`alert-digest:<YYYY-MM-DD>`), The flush first claims the date atomically (`INSERT OR IGNORE` into `alert_digest_sent`), sends, then deletes only the ids it read; a failed Telegram send releases the claim so the next tick retries. More than 50 distinct lines become a `+N more` line. An empty day sends nothing and writes nothing.
+- **Under ESTOP** (active or fail-closed corrupt): keeps today's behaviour and sends immediately.
+- Proof: `node scripts/proof-alert-budget.mjs`.
+## Signed approval records
+
+The approval tables are created at runtime on first use. Configure
+`APPROVAL_PUBLIC_KEYS` as a JSON object mapping key IDs to base64-encoded raw 32-byte Ed25519 public
+keys. An absent or empty map rejects intake and returns no live records.
+
+- `POST /api/approvals` accepts the original signed JSON with the agent bearer token. A repeat of the same record succeeds. A different record with the same ID returns 409.
+- `GET /api/approvals?target=&step=` requires both exact scope values and the same bearer token. The response contains `records` with the full signed payload for agent verification. Treat it as private and keep it out of logs.
+- `POST /api/approvals/<id>/refusal` accepts `agent` and a reason code from the issuer verifier, or `guard-refused`. The first report per record and agent wins. Retry a 503 to complete alert recording. Existing alert delivery settings apply.
+- Single-use and replay checks belong to the agent verifier; the store is idempotent per id. Approval records and refusals expired for more than 30 days are purged by the scheduled cron.
+
+## Needs-you action lines (B11 F1, JOSA-1104)
+- Every Needs-you item has a fixed `action` line chosen by kind (task waiting: "Reply in Paperclip on JOSA-n: approve, deny or answer the question"; prompt: "Open Paperclip approvals and tap Approve or Reject (<type>)"; unknown-state warnings: "Nothing to do; the hub will retry"; anything else: "Open the item to see what is needed"). Only the JOSA id and approval type appear; no task titles or user data.
+- The page shows it under each item ("Do this: ...") with the existing `h()`/`t:` text helper, never `innerHTML`. Items, ids and counts (parity) are unchanged.
+- Proof: `node scripts/proof-needs-you-actions.mjs`.
+
+## Inbox stuck (B8 I23, JOSA-1109)
+`/hub-api/summary` → `tiles.inbox.stuck` = `{count, oldest_age_min}`: paperclip / pc-mail-cmd inbox items and pending alert events waiting longer than 1 h (counts and ages only). The hub page shows a warn line when `count > 0`. The cron flush now picks queued items per target, fewest failed attempts first then oldest first, so poison items and newer items of other targets cannot starve older ones.

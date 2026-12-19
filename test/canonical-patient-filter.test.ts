@@ -1,0 +1,179 @@
+// Shared B3 parity tests for the hub's vendored canonical ai-rules patient filter (JOSA-1060).
+// Vendored fixture: test/fixtures/safety-gate-cases.json
+// Source: BigSimmo/ai-rules main @ ab124b78ab74acb910548f13ac4d84b250e361f4 (unchanged from fccb28fe)
+
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  checkCorePatientData,
+  checkObjectStoreSendPatientData,
+  checkStoreSendPatientData,
+} from "../src/security.ts";
+
+interface SafetyGateCase {
+  id: string;
+  kind: "patient" | "secret";
+  expect: "must_block" | "must_pass" | "bare_id";
+  text?: string;
+  payload?: Record<string, unknown>;
+  secret_parts?: string[];
+  sensitive_from?: number;
+  sensitive?: string;
+}
+
+const FIXTURE_URL = new URL("./fixtures/safety-gate-cases.json", import.meta.url);
+const CASES: SafetyGateCase[] = (JSON.parse(readFileSync(FIXTURE_URL, "utf8")) as SafetyGateCase[]).map((c) => {
+  if (!c.secret_parts) return c;
+  return {
+    ...c,
+    text: c.secret_parts.join(""),
+    sensitive: c.secret_parts.slice(c.sensitive_from ?? 0).join(""),
+  };
+});
+
+describe("B3 shared case parity: hub core check and stricter store_send egress", () => {
+  it("gives exact shared B3 verdicts from checkCorePatientData on every fixture case", () => {
+    assert.ok(CASES.length >= 7, "vendored B3 case fixture is unexpectedly short");
+    for (const fixture of CASES) {
+      const input = fixture.payload ?? fixture.text ?? "";
+      const result = checkCorePatientData(input);
+      assert.equal(result.degraded, false, `${fixture.id}: bundled spec must not be degraded`);
+      const expectedBlocked = fixture.expect === "must_block";
+      assert.equal(
+        result.blocked,
+        expectedBlocked,
+        `${fixture.id} (${fixture.expect}): expected blocked=${expectedBlocked}, got ${result.blocked} [${result.reasons.join(", ")}]`,
+      );
+    }
+  });
+
+  it("keeps store_send egress at least as strict as the B3 cases, including blocking bare labelled UMRNs", () => {
+    for (const fixture of CASES.filter((c) => c.kind === "patient")) {
+      const input = fixture.payload ?? fixture.text ?? "";
+      const result = checkObjectStoreSendPatientData(input);
+      if (fixture.expect === "must_block") {
+        assert.equal(result.blocked, true, `${fixture.id}: egress must block`);
+        assert.ok(
+          result.reasons.includes("read_umrn_and_name"),
+          `${fixture.id}: expected core name+identifier reason, got [${result.reasons.join(", ")}]`,
+        );
+      } else if (fixture.expect === "bare_id") {
+        // Hub egress must stay stricter than core on bare labelled UMRNs (no loosening).
+        assert.equal(result.blocked, true, `${fixture.id}: hub egress must still block bare labelled UMRN`);
+        assert.ok(
+          result.reasons.includes("labelled_umrn_mrn"),
+          `${fixture.id}: expected labelled_umrn_mrn, got [${result.reasons.join(", ")}]`,
+        );
+      } else {
+        assert.equal(
+          result.blocked,
+          false,
+          `${fixture.id}: routine case unexpectedly blocked [${result.reasons.join(", ")}]`,
+        );
+      }
+    }
+  });
+
+  it("keeps every stricter hub rule on top of the vendored filter (no loosening)", () => {
+    const uuid = "9f3e2a10-18e1-40d4-8f1f-0cc9a6d479d2";
+    const mustBlock: Array<[string, string]> = [
+      ["UMRN: A1234567", "labelled_umrn_mrn"],
+      ["MRN 12345", "labelled_umrn_mrn"],
+      ["URN 1234567890", "labelled_umrn_mrn"],
+      [`${uuid}MRN 1234567`, "labelled_umrn_mrn"],
+      [`Jane Citizen ${uuid}B7654321`, "read_umrn_and_name"],
+      [`Patient: Jane Citizen task A1234567${uuid}`, "read_umrn_and_name"],
+      [`Patient: Jane Citizen foo_A1234567${uuid}`, "read_umrn_and_name"],
+      [`Patient: Jane Citizen ${uuid}B7654321_bar`, "read_umrn_and_name"],
+      [`Patient: Jane Citizen A1234567${uuid}${uuid}`, "read_umrn_and_name"],
+      [`Patient: Jane Citizen ${uuid}${uuid}B7654321`, "read_umrn_and_name"],
+      ["Patient: john smith A1234567", "lowercase_name_plus_umrn"],
+      ["Medicare number: 2950 12345 1", "medicare_number"],
+      ["IHI: 800360 1234 5678 90", "ihi_number"],
+      ["NDIS participant number: 430123456", "ndis_id"],
+      ["DVA file number: WX123456A", "dva_id"],
+      ["MHA order ref: MHA-2026-00991", "mha_patient_id"],
+      ["Patient: Jane Citizen, DOB: 14/03/1988", "name_plus_dob"],
+      ["Patient: Jane Citizen admitted for clozapine titration", "name_plus_clinical_detail"],
+    ];
+    for (const [text, expectedReason] of mustBlock) {
+      const res = checkStoreSendPatientData(text);
+      assert.equal(res.blocked, true, `Expected BLOCK for: ${text}`);
+      assert.ok(
+        res.reasons.includes(expectedReason),
+        `Expected reason ${expectedReason} for "${text}", got [${res.reasons.join(", ")}]`,
+      );
+    }
+
+    // Object numeric leaf (canonical filter enhancement): integer MRN alongside a name blocks.
+    const numericMrn = checkObjectStoreSendPatientData({
+      patient: { name: "Avery Example" },
+      mrn: 1234567,
+    });
+    assert.equal(numericMrn.blocked, true);
+    assert.ok(numericMrn.reasons.includes("read_umrn_and_name"));
+
+    // Split object with underscore + glued UUID stays blocked.
+    const splitGlued = checkObjectStoreSendPatientData({
+      patient: "Jane Citizen",
+      id: `foo_A1234567${uuid}`,
+    });
+    assert.equal(splitGlued.blocked, true);
+    assert.ok(splitGlued.reasons.includes("read_umrn_and_name"));
+
+    // Large (1 MB) adversarial object leaf stays fast in both core and store_send object checks.
+    const largeFar = `${"CITIZEN, Jane ".repeat(37_000)}${"x".repeat(300)}${"A1234567 ".repeat(50_000)}`;
+    const tCore = performance.now();
+    const coreObj = checkCorePatientData({ a: largeFar });
+    const coreMs = performance.now() - tCore;
+    assert.equal(coreObj.blocked, false);
+    assert.ok(coreMs < 1000, `checkCorePatientData(1MB object leaf) took ${coreMs.toFixed(0)} ms`);
+
+    const tStore = performance.now();
+    const storeObj = checkObjectStoreSendPatientData({ a: largeFar });
+    const storeMs = performance.now() - tStore;
+    assert.equal(storeObj.blocked, false);
+    assert.ok(storeMs < 1000, `checkObjectStoreSendPatientData(1MB object leaf) took ${storeMs.toFixed(0)} ms`);
+  });
+
+  it("vendors canonical patient-filter.mjs with source sha and runs Worker-safe without Node builtins", () => {
+    const filterPath = fileURLToPath(new URL("../src/vendor/patient-filter.mjs", import.meta.url));
+    const patternsPath = fileURLToPath(new URL("../src/vendor/sensitive-patterns.json", import.meta.url));
+    const header = readFileSync(filterPath, "utf8").slice(0, 600);
+    assert.match(header, /BigSimmo\/ai-rules/i, "vendored patient-filter.mjs must record source repo");
+    assert.match(header, /[0-9a-f]{7,40}/i, "vendored patient-filter.mjs must record source sha");
+
+    const script = `
+      import assert from 'node:assert/strict';
+      import { readFileSync } from 'node:fs';
+      import { registerHooks } from 'node:module';
+      import { pathToFileURL } from 'node:url';
+      const filterUrl = pathToFileURL(${JSON.stringify(filterPath)});
+      const spec = JSON.parse(readFileSync(${JSON.stringify(patternsPath)}, 'utf8')).patient_filter;
+      const cases = JSON.parse(readFileSync(${JSON.stringify(fileURLToPath(FIXTURE_URL))}, 'utf8'))
+        .map(c => c.secret_parts ? { ...c, text: c.secret_parts.join('') } : c);
+      registerHooks({
+        resolve(specifier, context, next) {
+          assert.ok(context.parentURL !== filterUrl.href || !specifier.startsWith('node:'), 'Worker filter imported a Node builtin');
+          return next(specifier, context);
+        },
+      });
+      globalThis.process = undefined;
+      const { checkObjectCoreContent } = await import(filterUrl);
+      for (const fixture of cases) {
+        const res = checkObjectCoreContent(fixture.payload ?? fixture.text, { spec });
+        assert.equal(res.degraded, false, fixture.id);
+        assert.equal(res.blocked, fixture.expect === 'must_block', fixture.id);
+      }
+      assert.throws(() => checkObjectCoreContent('synthetic routine note'), /bundled policy/);
+    `;
+    const run = spawnSync(process.execPath, ["--input-type=module", "--eval", script], {
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    assert.equal(run.status, 0, [run.stdout, run.stderr].join("\n"));
+  });
+});

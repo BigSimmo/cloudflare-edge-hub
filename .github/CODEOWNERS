@@ -1,0 +1,4 @@
+# Keystone files (B2, JOSA-1012): changes need josh's review.
+# Enforced once the default-branch-safety ruleset has require_code_owner_review on.
+/.github/CODEOWNERS @BigSimmo
+/AGENTS.md @BigSimmo

@@ -106,6 +106,7 @@ const HINTS = ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHi
 const EXPECTED: Record<string, [boolean, boolean, boolean, boolean]> = {
   // [readOnly, destructive, idempotent, openWorld]
   edge_status: [true, false, true, true],
+  edge_brief: [true, false, true, true],
   estate_health_summary: [true, false, true, false],
   edge_monitor_check: [false, false, false, true],
   edge_browser_markdown: [true, false, true, true],
