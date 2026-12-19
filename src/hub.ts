@@ -31,6 +31,8 @@ import { servePwaAsset } from "./hubPwa";
 import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
 import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubDocs";
 import { BREAKS_IF_DOWN, NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
+import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
+import { backupKinds, buildNeedsYou, expiryRadar, rulesNeeds } from "./hubPanels";
 
 export const HUB_HOST = "hub.joshsimpson.me";
 export const CHECKIN_MAX_AGENTS = 200;
@@ -234,12 +236,12 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
     safe(() => readEstopState(env, nowMs)),
-    safe(() => listBackups(env, 1)),
+    safe(() => listBackups(env, 30)),
     safe(() => readPaperclipIssueCache(env)),
   ]);
 
   const allCheckins = checkins.value ?? [];
-  const agentItems = allCheckins.filter((a) => a.kind !== "connection" && a.kind !== "service");
+  const agentItems = allCheckins.filter((a) => a.kind !== "connection" && a.kind !== "service" && !isPhaseCheckin(a));
   if (!agentItems.some((a) => a.agent === RULES_SOURCE_ID && a.kind === "source")) {
     agentItems.push(observeCheckin({
       ...validateCheckin({ agent: RULES_SOURCE_ID, kind: "source" }),
@@ -301,9 +303,10 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
 
   const newest = backups.value?.[0] ?? null;
   const backupAgeH = newest ? (nowMs - Date.parse(newest.created_at)) / 3600000 : null;
-  const backupTile: Tile & { newest_at: string | null; age_hours: number | null } = {
+  const backupTile: Tile & { newest_at: string | null; age_hours: number | null; kinds: ReturnType<typeof backupKinds> } = {
     ok: backupAgeH !== null && backupAgeH <= 36,
     as_of: nowIso,
+    kinds: backupKinds(backups.value ?? [], nowMs),
     newest_at: newest?.created_at ?? null,
     age_hours: backupAgeH === null ? null : Math.round(backupAgeH * 10) / 10,
     ...(backups.error ? { error: backups.error } : {}),
@@ -326,7 +329,23 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const problems = Object.entries(tiles)
     .filter(([, t]) => !t.ok)
     .map(([k]) => k);
-  return { ok: problems.length === 0, generated_at: nowIso, problems, tiles, registry };
+  const needs_you = buildNeedsYou({
+    checkins: allCheckins,
+    issues: cache.value?.issues ?? [],
+    backupAgeHours: backupAgeH === null ? null : Math.round(backupAgeH * 10) / 10,
+    estopStopped: estop.value ? Boolean(estop.value.stopped || estop.value.corrupt) : null,
+  });
+  return {
+    ok: problems.length === 0,
+    generated_at: nowIso,
+    problems,
+    tiles,
+    registry,
+    needs_you,
+    plan: phaseStatus(allCheckins),
+    parked_agents: PARKED_AGENTS,
+    expiry: expiryRadar(registry as unknown as Record<string, unknown>, nowMs),
+  };
 }
 
 /**
@@ -406,6 +425,7 @@ export async function buildHubV3(env: Env, nowMs = Date.now()) {
     docs_error: docs.error ?? null,
     threads,
     review,
+    needs_rules: rulesNeeds(rules.value),
     breaks_if_down: BREAKS_IF_DOWN,
     not_connected: NOT_CONNECTED,
   };
@@ -515,8 +535,7 @@ export function renderHubHtml(nonce: string, auth: DashboardAuthResult): Respons
   const csp = [
     "default-src 'none'",
     `script-src 'nonce-${nonce}'`,
-    `style-src 'nonce-${nonce}' https://fonts.googleapis.com`,
-    "font-src https://fonts.gstatic.com",
+    `style-src 'nonce-${nonce}'`,
     "connect-src 'self'",
     "img-src 'self' data:",
     "manifest-src 'self'",
@@ -536,13 +555,11 @@ export function renderHubHtml(nonce: string, auth: DashboardAuthResult): Respons
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="Hub">
 <meta name="robots" content="noindex, nofollow"><title>Josh's hub</title>
 <link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
 <style nonce="${nonce}">${HUB_CSS}</style></head>
 <body data-who="${who}">
 <a class="skip" href="#view">Skip to content</a><div id="live" class="sr" role="status" aria-live="polite"></div>
 <noscript><p>This page needs JavaScript. Status is unavailable without it.</p></noscript>
-<div class="app" id="app"><aside class="side" id="side"></aside><div class="main"><header class="top" id="top"></header><div class="meta" id="meta"></div><main id="view" tabindex="-1"></main></div></div>
+<div class="app" id="app"><aside class="side" id="side"></aside><div class="main"><header class="top" id="top"><div class="tr" id="topbar"></div><p class="sum" id="sum">Loading status…</p><div class="qs"><label class="sr" for="qf">Filter tiles and rows on this page</label><input id="qf" type="search" placeholder="Filter this page…" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search"><span id="qn" class="sm" role="status" aria-live="polite"></span></div></header><div class="meta" id="meta"></div><main id="view" tabindex="-1"></main></div></div>
 <nav class="tabs" id="tabs" aria-label="Primary"></nav>
 <div id="ov" hidden><div class="bd"></div><div class="dlg" role="dialog" aria-modal="true" tabindex="-1"></div></div>
 <script nonce="${nonce}">${HUB_JS}</script>

@@ -71,9 +71,10 @@ describe("hub polish: page wiring", () => {
     assert.match(HUB_JS, /AbortController/);
     assert.match(HUB_JS, /if\(BUSY\)return/);
   });
-  it("keeps font-display swap, reduced motion and a skip link plus live region", async () => {
+  it("uses no external fonts, keeps reduced motion and a skip link plus live region", async () => {
     const html = await renderHubHtml("n0nce", { ok: true, via: "access", user: "a@b.c" }).text();
-    assert.match(html, /display=swap/);
+    assert.doesNotMatch(html, /fonts\.(googleapis|gstatic)/);
+    assert.doesNotMatch(HUB_CSS, /Geist|@import|url\(/);
     assert.match(html, /class="skip"/);
     assert.match(html, /id="live"[^>]*aria-live="polite"/);
     assert.match(HUB_CSS, /prefers-reduced-motion:reduce/);

@@ -205,18 +205,18 @@ describe("hub host", () => {
     assert.ok(!html.includes("</script><b>x"));
   });
 
-  it("allows only Google Fonts externally and no inline style attrs or SAMPLE data", async () => {
+  it("allows no external hosts at all (no fonts, no CDNs) and no inline style attrs or SAMPLE data", async () => {
     const res = renderHubHtml("n0nce", { ok: true, via: "access", user: "josh@example.com" });
     const csp = res.headers.get("content-security-policy") || "";
-    assert.match(csp, /style-src 'nonce-n0nce' https:\/\/fonts\.googleapis\.com(;|$)/);
-    assert.match(csp, /font-src https:\/\/fonts\.gstatic\.com(;|$)/);
+    assert.match(csp, /style-src 'nonce-n0nce'(;|$)/);
+    assert.ok(!/font-src/.test(csp));
     assert.match(csp, /connect-src 'self'/);
     assert.match(csp, /manifest-src 'self'/);
     assert.match(csp, /worker-src 'self'/);
     assert.match(csp, /base-uri 'none'/);
     assert.match(csp, /form-action 'none'/);
     const hosts = csp.match(/https?:\/\/[^\s;]+/g) || [];
-    assert.deepEqual([...new Set(hosts)].sort(), ["https://fonts.googleapis.com", "https://fonts.gstatic.com"]);
+    assert.deepEqual(hosts, []);
     assert.ok(!/unsafe-inline|unsafe-eval/.test(csp));
     const html = await res.text();
     assert.ok(!/SAMPLE/.test(html));

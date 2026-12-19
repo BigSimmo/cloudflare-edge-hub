@@ -3,7 +3,9 @@
  * /manifest.webmanifest, /icon.svg and /apple-touch-icon.png are public (iOS fetches them without cookies);
  * /sw.js is served behind the same auth as /hub.
  */
-export const HUB_SW_VERSION = "hub-shell-v1";
+import { EMERGENCY_FOOT, EMERGENCY_STEPS, EMERGENCY_TITLE } from "./hubEmergency";
+
+export const HUB_SW_VERSION = "hub-shell-v2";
 export const HUB_PUBLIC_ASSET_PATHS = new Set(["/manifest.webmanifest", "/icon.svg", "/apple-touch-icon.png"]);
 
 export const HUB_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180"><rect width="180" height="180" fill="#0e1217"/><rect x="52" y="48" width="20" height="84" rx="3" fill="#e5e9ef"/><rect x="108" y="48" width="20" height="84" rx="3" fill="#e5e9ef"/><rect x="52" y="80" width="76" height="16" fill="#b08d57"/></svg>`;
@@ -30,12 +32,22 @@ export function hubManifest(hostname: string): Record<string, unknown> {
   };
 }
 
+/** Static, public assets are the only things the service worker ever stores. */
+export const HUB_SW_SHELL = ["/icon.svg", "/manifest.webmanifest", "/apple-touch-icon.png"];
+
+const escHtml = (v: string) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+/** Plain offline page (static text only: no data, no email). Shown when the network is down. */
+export const HUB_OFFLINE_HTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>Hub is offline</title></head><body><main><h1>${escHtml(EMERGENCY_TITLE)}</h1><p>The hub could not be reached from this device.</p><ol>${EMERGENCY_STEPS.map(([h, t]) => `<li><strong>${escHtml(h)}.</strong> ${escHtml(t)}</li>`).join("")}</ol><p>${escHtml(EMERGENCY_FOOT)}</p></main></body></html>`;
+
 /**
- * Network-first for the page, network-only for /hub-api/ (JSON is never put in a cache),
- * cache only the app shell (the page itself and the icon/manifest).
+ * The page HTML contains the signed-in address, so the service worker NEVER stores navigations or any
+ * response except the static assets in HUB_SW_SHELL. /hub-api/ is never touched. Offline navigations get a
+ * static emergency page (no data).
  */
 export const HUB_SW_JS = `const CACHE = "__VERSION__";
-const SHELL = ["/icon.svg", "/manifest.webmanifest"];
+const SHELL = __SHELL__;
+const OFFLINE = __OFFLINE__;
 self.addEventListener("install", (e) => {
   self.skipWaiting();
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).catch(() => {}));
@@ -51,22 +63,15 @@ self.addEventListener("fetch", (e) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/hub-api/")) return;
-  if (req.mode === "navigate" && (url.pathname === "/" || url.pathname === "/hub")) {
-    e.respondWith(
-      fetch(req)
-        .then((res) => {
-          if (res.ok && !res.redirected) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req, copy)); }
-          return res;
-        })
-        .catch(() => caches.match(req).then((hit) => hit || Response.error())),
-    );
+  if (req.mode === "navigate") {
+    e.respondWith(fetch(req).catch(() => new Response(OFFLINE, { status: 503, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } })));
     return;
   }
   if (SHELL.includes(url.pathname)) {
     e.respondWith(caches.match(req).then((hit) => hit || fetch(req)));
   }
 });
-`.replace("__VERSION__", HUB_SW_VERSION);
+`.replace("__VERSION__", HUB_SW_VERSION).replace("__SHELL__", JSON.stringify(HUB_SW_SHELL)).replace("__OFFLINE__", () => JSON.stringify(HUB_OFFLINE_HTML));
 
 const ASSET_HEADERS = { "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "x-robots-tag": "noindex, nofollow" };
 

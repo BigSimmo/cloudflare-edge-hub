@@ -1,0 +1,136 @@
+/**
+ * Pure builders for the hub's new panels (Needs you, backups by kind, expiry radar).
+ * Read-only; titles and counts only. Issue titles come from the Paperclip cache, which already withholds
+ * patient-like text; they are trimmed and secret-redacted again here. No emails, no mail content.
+ */
+import type { CachedIssue } from "./paperclipIssueCache";
+import type { CheckinView } from "./hub";
+import type { RulesReport } from "./hubRules";
+import type { BackupSnapshotMeta } from "./types";
+import { isPhaseCheckin } from "./hubPlan";
+import { redactSecrets } from "./security";
+
+export type NeedKind = "estop" | "fault" | "stale" | "waiting_you" | "rules" | "backup";
+export type NeedSev = "bad" | "need" | "warn";
+export interface NeedItem {
+  /** Matches the page's popup registry ids where one exists (agent-<id>, cn-checkin-<id>, rf-<slug>). */
+  id: string;
+  kind: NeedKind;
+  sev: NeedSev;
+  title: string;
+  detail: string;
+  /** ISO time the thing happened or was last seen, when known. */
+  since: string | null;
+}
+export interface NeedsYou { items: NeedItem[]; total: number; hidden: number }
+
+export const BACKUP_MAX_AGE_H = 36;
+const SEV_RANK: Record<NeedSev, number> = { bad: 0, need: 1, warn: 2 };
+const MAX_ITEMS = 24;
+const MAX_TASKS = 8;
+const MAX_RULES = 6;
+
+export const slug = (s: string): string => String(s).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+const clean = (s: string, n = 100): string => redactSecrets(String(s)).replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, n);
+const human = (id: string): string => String(id).replace(/[._-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+
+/** Failing rules checks (guard self-test or weekly consistency read), one item per file. Pure. */
+export function rulesNeeds(report: RulesReport | null | undefined): NeedItem[] {
+  if (!report) return [];
+  const out: NeedItem[] = [];
+  for (const f of report.families) {
+    for (const file of f.files) {
+      const failing = file.agents.filter((a) => a.working === "fail" || a.consistent === "fail");
+      if (!failing.length) continue;
+      out.push({
+        id: `rf-${slug(file.path)}`, kind: "rules", sev: "warn",
+        title: `Rules check failing: ${clean(file.path, 80)}`,
+        detail: `${failing.length} agent${failing.length === 1 ? "" : "s"}: ${failing.slice(0, 3).map((a) => human(a.agent)).join(", ")}${failing.length > 3 ? "…" : ""}`,
+        since: report.as_of,
+      });
+    }
+  }
+  return out.slice(0, MAX_RULES);
+}
+
+export interface NeedsInput {
+  checkins: readonly CheckinView[];
+  issues: readonly CachedIssue[];
+  rules?: RulesReport | null;
+  backupAgeHours: number | null;
+  /** null = unknown (treated as a problem, fail closed). */
+  estopStopped: boolean | null;
+}
+
+/** Pure: the one list at the top of the page. Worst first; "waiting on you" before plain stale items. */
+export function buildNeedsYou(input: NeedsInput): NeedsYou {
+  const items: NeedItem[] = [];
+  if (input.estopStopped !== false) {
+    items.push({ id: "estop", kind: "estop", sev: "bad", title: input.estopStopped === null ? "ESTOP state unavailable" : "ESTOP is on", detail: "Agents may not act until it is cleared.", since: null });
+  }
+  for (const c of input.checkins) {
+    if (c.kind === "source" || isPhaseCheckin(c)) continue;
+    const isConn = c.kind === "connection" || c.kind === "service";
+    const id = isConn ? `cn-checkin-${c.agent}` : `agent-${c.agent}`;
+    if (c.observed === "fail") items.push({ id, kind: "fault", sev: "bad", title: `${human(c.agent)} reported a failure`, detail: c.note ? clean(c.note, 120) : "Check the host and its latest check-in.", since: c.last_seen_at });
+    else if (c.observed === "stale") items.push({ id, kind: "stale", sev: "warn", title: `${human(c.agent)} has gone quiet`, detail: c.age_min === null ? "No usable check-in time." : `No check-in for ${c.age_min} min (expected every ${c.interval_min}).`, since: c.last_seen_at });
+  }
+  const waiting = input.issues.filter((i) => i.status === "in_review");
+  for (const i of waiting.slice(0, MAX_TASKS)) {
+    items.push({ id: `task-${slug(i.identifier ?? i.id)}`, kind: "waiting_you", sev: "need", title: clean(i.title), detail: `Task ${clean(i.identifier ?? i.id, 24)} is waiting on you.`, since: i.updatedAt ?? null });
+  }
+  items.push(...rulesNeeds(input.rules));
+  if (input.backupAgeHours === null || input.backupAgeHours > BACKUP_MAX_AGE_H) {
+    items.push({ id: "backups", kind: "backup", sev: input.backupAgeHours === null ? "bad" : "warn", title: input.backupAgeHours === null ? "No backup on record" : "Newest backup is old", detail: input.backupAgeHours === null ? "No backup record found." : `Newest backup is ${input.backupAgeHours} h old (limit ${BACKUP_MAX_AGE_H} h).`, since: null });
+  }
+  items.sort((a, b) => SEV_RANK[a.sev] - SEV_RANK[b.sev] || (a.kind === b.kind ? 0 : a.kind < b.kind ? -1 : 1));
+  const hiddenTasks = Math.max(0, waiting.length - MAX_TASKS);
+  return { items: items.slice(0, MAX_ITEMS), total: items.length + hiddenTasks, hidden: Math.max(0, items.length - MAX_ITEMS) + hiddenTasks };
+}
+
+export interface BackupKindView { kind: string; label: string; newest_at: string; age_hours: number; stale: boolean; size_bytes: number }
+
+/** "paperclip-db-2026-12-19T03-00" -> "paperclip-db". Labels without a recognisable date keep their text. */
+export function backupKindOf(label: string): string {
+  const k = String(label).toLowerCase().replace(/[\s_]+/g, "-").replace(/-?\d{4}-?\d{2}-?\d{2}.*$/, "").replace(/-?\d+$/, "").replace(/^-+|-+$/g, "");
+  return clean(k || "backup", 40);
+}
+
+/** Pure: newest snapshot per kind with age. Grey (stale) after 36 h. */
+export function backupKinds(snapshots: readonly BackupSnapshotMeta[], nowMs: number): BackupKindView[] {
+  const best = new Map<string, BackupSnapshotMeta>();
+  for (const s of snapshots) {
+    const t = Date.parse(s.created_at);
+    if (!Number.isFinite(t)) continue;
+    const k = backupKindOf(s.label);
+    const cur = best.get(k);
+    if (!cur || t > Date.parse(cur.created_at)) best.set(k, s);
+  }
+  return [...best.entries()]
+    .map(([kind, s]) => {
+      const age = Math.max(0, Math.round(((nowMs - Date.parse(s.created_at)) / 3600000) * 10) / 10);
+      return { kind, label: clean(s.label, 60), newest_at: s.created_at, age_hours: age, stale: age > BACKUP_MAX_AGE_H, size_bytes: Number(s.size_bytes) || 0 };
+    })
+    .sort((a, b) => a.kind.localeCompare(b.kind))
+    .slice(0, 12);
+}
+
+export interface ExpiryItem { id: string; name: string; group: string; expires_on: string; days_left: number }
+export interface ExpiryRadar { connected: boolean; items: ExpiryItem[] }
+
+/** Pure: registry items that carry an expiry date, soonest first. "Not connected" while none carry one. */
+export function expiryRadar(registry: Record<string, unknown>, nowMs: number): ExpiryRadar {
+  const items: ExpiryItem[] = [];
+  for (const [group, list] of Object.entries(registry ?? {})) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      const it = raw as { id?: unknown; name?: unknown; expiresOn?: unknown };
+      if (typeof it?.expiresOn !== "string") continue;
+      const t = Date.parse(it.expiresOn);
+      if (!Number.isFinite(t)) continue;
+      items.push({ id: clean(String(it.id ?? it.name ?? "item"), 48), name: clean(String(it.name ?? it.id ?? "item"), 60), group, expires_on: it.expiresOn.slice(0, 10), days_left: Math.floor((t - nowMs) / 86400000) });
+    }
+  }
+  items.sort((a, b) => a.days_left - b.days_left);
+  return { connected: items.length > 0, items: items.slice(0, 20) };
+}
