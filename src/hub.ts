@@ -524,7 +524,8 @@ export function renderHubHtml(nonce: string, auth: DashboardAuthResult): Respons
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
 <style nonce="${nonce}">${HUB_CSS}</style></head>
 <body data-who="${who}">
-<noscript><p>This page needs JavaScript.</p></noscript>
+<a class="skip" href="#view">Skip to content</a><div id="live" class="sr" role="status" aria-live="polite"></div>
+<noscript><p>This page needs JavaScript. Status is unavailable without it.</p></noscript>
 <div class="app" id="app"><aside class="side" id="side"></aside><div class="main"><header class="top" id="top"></header><div class="meta" id="meta"></div><main id="view" tabindex="-1"></main></div></div>
 <nav class="tabs" id="tabs" aria-label="Primary"></nav>
 <div id="ov" hidden><div class="bd"></div><div class="dlg" role="dialog" aria-modal="true" tabindex="-1"></div></div>
