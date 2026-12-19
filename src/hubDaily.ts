@@ -8,16 +8,17 @@ import type { Env } from "./types";
 const REPORT_KEY = "hub-daily:report";
 const DAY = 86_400_000;
 const ID = /^[a-z][a-z0-9_-]{0,47}$/;
-const EXPIRY_ID = /^(credentials|connections|renewals):[a-z][a-z0-9_-]{0,95}$/;
+const EXPIRY_ID = /^(agents|automations|connections|servers|mailboxes|projects|browser-routes|credentials|renewals):[a-z][a-z0-9_-]{0,95}$/;
+const AGENT_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const VERSION = /^[A-Za-z0-9][A-Za-z0-9._+:/-]{0,63}$/;
 
 interface RegistryChecks {
   agents: { id: string; expectedVersion: string }[];
   connections: string[];
-  expiries: { id: string; expiresOn: string }[];
+  expiries: { id: string; expiresOn: string; ownerAgentId?: string }[];
 }
 
-interface Task { key: string; title: string; description: string }
+interface Task { key: string; title: string; description: string; assigneeAgentId?: string; requiresOwner?: boolean }
 
 function registryChecks(raw: string): RegistryChecks {
   const value = JSON.parse(raw) as RegistryChecks;
@@ -27,6 +28,7 @@ function registryChecks(raw: string): RegistryChecks {
         typeof row.expectedVersion !== "string" || !VERSION.test(row.expectedVersion) || redactSecrets(row.expectedVersion) !== row.expectedVersion) ||
       value.connections.some((id) => typeof id !== "string" || !ID.test(id)) ||
       value.expiries.some((row) => !row || typeof row.id !== "string" || !EXPIRY_ID.test(row.id) ||
+        (row.ownerAgentId !== undefined && (typeof row.ownerAgentId !== "string" || !AGENT_UUID.test(row.ownerAgentId))) ||
         typeof row.expiresOn !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(row.expiresOn) ||
         !Number.isFinite(Date.parse(row.expiresOn)) || new Date(row.expiresOn).toISOString().slice(0, 10) !== row.expiresOn)) {
     throw new Error("invalid_hub_registry_checks");
@@ -38,15 +40,21 @@ export function perthDay(nowMs: number): string {
   return new Date(nowMs + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
+function daysToExpiry(expiresOn: string, day: string): number {
+  return (Date.parse(expiresOn) - Date.parse(day)) / DAY;
+}
+
 export function expiryTasks(rows: RegistryChecks["expiries"], day: string): Task[] {
-  return rows.flatMap(({ id, expiresOn }) => {
-    const days = (Date.parse(expiresOn) - Date.parse(day)) / DAY;
+  return rows.flatMap(({ id, expiresOn, ownerAgentId }) => {
+    const days = daysToExpiry(expiresOn, day);
     if (days > 30) return [];
-    const threshold = days <= 14 ? 14 : 30;
+    const threshold = days < 0 ? "expired" : days <= 14 ? 14 : 30;
     return [{
       key: `expiry:${id}:${expiresOn}:${threshold}`,
-      title: `Hub expiry reminder (${threshold} days)`,
+      title: days < 0 ? "Hub registry item expired" : `Hub expiry reminder (${threshold} days)`,
       description: `Registry item ${id}. Expiry ${expiresOn}. Verify the renewal in the originating service.`,
+      assigneeAgentId: ownerAgentId,
+      requiresOwner: days < 0,
     }];
   });
 }
@@ -156,6 +164,11 @@ export async function runHubDailyChecks(env: Env, loadCheckins: () => Promise<Ch
     }
   }));
   const versions = versionReport(registry.agents, await loadCheckins() ?? []);
+  const expiryRadar = registry.expiries
+    .map(({ id, expiresOn }) => ({ id, days: daysToExpiry(expiresOn, day) }))
+    .filter(({ days }) => days <= 30)
+    .sort((a, b) => a.days - b.days || a.id.localeCompare(b.id))
+    .map(({ id, days }) => ({ id, days, state: days < 0 ? "expired" : "due" }));
   const reminders = expiryTasks(registry.expiries, day);
   const tasks = [...reminders];
   for (const { id, state } of versions) {
@@ -176,10 +189,12 @@ export async function runHubDailyChecks(env: Env, loadCheckins: () => Promise<Ch
     const state = await readEstopState(env);
     if (state.stopped || state.corrupt) return;
     try {
-      if (!pc) throw new Error("paperclip_write_unavailable");
+      if (!pc || (task.requiresOwner && !task.assigneeAgentId)) {
+        throw new Error("paperclip_write_unavailable");
+      }
       const response = await pc("/issues", {
         method: "POST",
-        body: JSON.stringify({ title: task.title, description: task.description, status: "todo", priority: "medium", idempotencyKey: `josa-951:${task.key}` }),
+        body: JSON.stringify({ title: task.title, description: task.description, assigneeAgentId: task.assigneeAgentId, status: "todo", priority: "medium", idempotencyKey: `josa-951:${task.key}` }),
       });
       if (!response.ok || response.status === 202) {
         await response.body?.cancel();
@@ -192,5 +207,5 @@ export async function runHubDailyChecks(env: Env, loadCheckins: () => Promise<Ch
       taskErrors++;
     }
   }
-  await env.OAUTH_KV.put(REPORT_KEY, JSON.stringify({ day, connections, versions, expiryThresholds: reminders.length, taskErrors }));
+  await env.OAUTH_KV.put(REPORT_KEY, JSON.stringify({ day, connections, versions, expiryRadar, expiryThresholds: reminders.length, taskErrors }));
 }

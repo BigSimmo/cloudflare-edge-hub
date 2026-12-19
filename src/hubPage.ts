@@ -338,7 +338,10 @@ li.forEach(i=>{const t=h('tr',{});t.append(h('td',{c:'ag'},h('button',{c:'cell',
 files.forEach(f=>{const s=i.state==='unreported'||i.state==='no_source'?['off','n/a']:i.missing.includes(f)?['bad','Missing']:i.drift.includes(f)?['warn','Differs']:['ok','Aligned'];t.append(h('td',{},h('button',{c:'cell',type:'button','data-d':'rules-'+slug(i.agent),'data-l':f,'aria-label':i.agent+', '+f+': '+s[1]},sg(s[0],s[1]))))});tbd.append(t)});
 tb.append(tbd);out.push(card('Alignment matrix (files that differ or are missing)',R['home-rules'].age,[h('div',{style:'overflow-x:auto'},tb)]))}
 return out}
-function money(){if(!D)return loading();return[h('div',{c:'g'},ncCard('subs'),ncCard('keys'))]}
+function money(){if(!D)return loading();const daily=D.daily_checks,radar=daily&&daily.expiryRadar;
+return[h('div',{c:'g'},ncCard('subs'),radar?h('section',{c:'card'},
+h('h2',{t:'Expiry radar'}),h('p',{c:'sm',t:'Perth date '+daily.day}),
+radar.length?radar.map(v=>h('div',{c:'row'},h('b',{t:v.id}),sg(v.state==='expired'?'bad':'warn',v.days<0?Math.abs(v.days)+' days overdue':v.days+' days left'))):h('p',{c:'empty',t:'No recorded expiries within 30 days.'})):ncCard('keys'))]}
 function backups(){if(!D)return loading();const E=R.estop,priv=['priv-phi','priv-secrets','priv-live','priv-wa'];
 return[h('div',{c:'g'},card('ESTOP',E.age,h('button',{c:'row','data-d':'estop',type:'button',style:'display:block;border:0'},h('div',{style:'display:flex;gap:12px;align-items:center'},ico('power'),h('div',{},h('b',{t:E.facts[0][1],style:'font-size:17px'}),h('div',{c:'sm',t:E.facts[1][1]==='none'?'No reason recorded':E.facts[1][1]}))),h('div',{style:'margin-top:8px'},G('estop')))),
 card('Backups',R.backups.age,listOf([row('backups','Newest backup',R.backups.facts[1][1]+' old',G('backups'))]))),
