@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it, afterEach } from "node:test";
-import { buildMonitorTargetsAsync, probeEndpoint } from "../src/monitor.ts";
+import { buildMonitorTargetsAsync, probeEndpoint, runMonitorCycle } from "../src/monitor.ts";
 import { runIncidentCycle, loadIncident, type IncidentDeps } from "../src/incidents.ts";
 import { EdgeHubState } from "../src/state.ts";
 import type { Env, ProbeTarget } from "../src/types.ts";
@@ -256,8 +256,8 @@ function createCycleFixture() {
   return { env, state, paperclipStats };
 }
 
-describe("real-action monitor targets: none wired yet", () => {
-  it("keeps mail-mcp on /health/deep (Outlook COM check) and clinical-rag/zotero-mcp on plain /health until the MCP path is confirmed live", async () => {
+describe("real-action monitor targets: mail-mcp wired, clinical-rag and zotero-mcp plain", () => {
+  it("mail-mcp keeps the /health/deep gate and adds a POST /mcp tools/list real action; the other two stay plain", async () => {
     const { env } = createCycleFixture();
     const targets = await buildMonitorTargetsAsync(env);
     const mail = targets.find((t) => t.name === "mail-mcp");
@@ -266,11 +266,76 @@ describe("real-action monitor targets: none wired yet", () => {
 
     assert.equal(mail?.url, "https://mail-mcp.joshsimpson.me/health/deep");
     assert.equal(mail?.expectDeepHealth, true);
-    assert.equal(mail?.realAction, undefined);
+    assert.deepEqual(mail?.realAction, {
+      method: "POST",
+      url: "https://mail-mcp.joshsimpson.me/mcp",
+      body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      jsonPath: "result.tools",
+      expect: "non-empty-array",
+    });
+    // Only auth the target already sends.
+    assert.equal(mail?.headers?.["Authorization"], "Bearer mail-mcp-bearer-token");
+    assert.equal(mail?.headers?.["CF-Access-Client-Id"], "access-client-id");
     assert.equal(rag?.url, "https://clinical-rag.joshsimpson.me/health");
     assert.equal(rag?.realAction, undefined);
     assert.equal(zotero?.url, "https://zotero-mcp.joshsimpson.me/health");
     assert.equal(zotero?.realAction, undefined);
-    assert.equal(targets.filter((t) => t.realAction).length, 0);
+    assert.equal(targets.filter((t) => t.realAction).length, 1);
+  });
+
+  it("deep-health failure still fails mail-mcp without calling /mcp", async () => {
+    const { env } = createCycleFixture();
+    const mail = (await buildMonitorTargetsAsync(env)).find((t) => t.name === "mail-mcp")!;
+    const urls: string[] = [];
+    globalThis.fetch = (async (u: unknown) => {
+      urls.push(String(u));
+      return Response.json({ ok: true, com_ok: false });
+    }) as typeof fetch;
+    const r = await probeEndpoint(mail);
+    assert.equal(r.ok, false);
+    assert.deepEqual(urls, ["https://mail-mcp.joshsimpson.me/health/deep"]);
+  });
+});
+
+describe("real-action wired target through runMonitorCycle", () => {
+  it("mail-mcp 200 + empty tools -> down, one repair re-probe, exactly one alert; with tools -> up and recovers", async () => {
+    const { env, paperclipStats } = createCycleFixture();
+    let tools: unknown[] = [];
+    const seen = { mcp: 0, telegram: 0 };
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("api.telegram.org")) { if (String(JSON.parse(String(init?.body ?? "{}")).text ?? "").startsWith("RED:")) seen.telegram++; return Response.json({ ok: true, result: { message_id: 1 } }); }
+      if (url === "https://mail-mcp.joshsimpson.me/mcp") {
+        seen.mcp++;
+        assert.equal(init?.method, "POST");
+        assert.match(String(init?.body), /tools\/list/);
+        return Response.json({ jsonrpc: "2.0", id: 1, result: { tools } });
+      }
+      return Response.json({ status: "ok", ok: true, com_ok: true, name: "OpenClaw" });
+    }) as typeof fetch;
+    const cycle = () => runMonitorCycle(env, { flushInboxIfHealthy: true, notifyOnTransition: true, repairThenAlert: true });
+    const mailResult = (r: Awaited<ReturnType<typeof runMonitorCycle>>) => r.results.find((x) => x.target === "mail-mcp")!;
+
+    const first = await cycle();
+    assert.equal(mailResult(first).ok, false);
+    assert.equal(mailResult(first).status, "down");
+    assert.match(String(mailResult(first).error), /^Real action:/);
+    // Repair is one re-probe (still empty), then exactly one alert in the same cycle.
+    assert.equal(seen.mcp, 2); // cycle probe + one repair re-probe
+    assert.equal((await loadIncident(env, "monitor:mail-mcp"))?.phase, "alerted");
+    assert.equal(paperclipStats.creates, 1);
+    assert.equal(seen.telegram, 1);
+
+    for (let i = 0; i < 3; i++) await cycle();
+    assert.equal(paperclipStats.creates, 1); // no repeats while it stays down
+    assert.equal(seen.telegram, 1);
+    assert.equal(seen.mcp, 2 + 3);
+
+    tools = [{ name: "outlook_stores" }];
+    const ok = await cycle();
+    assert.equal(mailResult(ok).ok, true);
+    assert.equal(mailResult(ok).status, "up");
+    assert.equal(paperclipStats.creates, 1);
+    assert.equal((await loadIncident(env, "monitor:mail-mcp"))?.phase, "closed");
   });
 });

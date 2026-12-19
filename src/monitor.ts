@@ -95,6 +95,16 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
       expectDeepHealth: true,
       tunneled: true,
       headers: mailHeaders,
+      // B8: the deep health check still runs first (Outlook COM gate); then a real read-only tools/list on /mcp,
+      // the same path and auth the daily Outlook read already uses (hubDaily.ts). clinical-rag and zotero-mcp stay
+      // plain: their MCP path and bearer binding are not in this repo.
+      realAction: {
+        method: "POST",
+        url: `${mailMcpBase}/mcp`,
+        body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        jsonPath: "result.tools",
+        expect: "non-empty-array",
+      },
     },
     {
       name: "clinical-rag",
@@ -234,7 +244,7 @@ async function probeRealAction(target: ProbeTarget, check: RealActionCheck, env?
     const post = check.method === "POST";
     const resp = await fetchTarget(
       target.name,
-      target.url,
+      check.url ?? target.url,
       {
         method: check.method,
         redirect: "manual",
@@ -295,7 +305,15 @@ export async function probeEndpoint(target: ProbeTarget, env?: Env): Promise<Pro
       error: "Blocked deferred monitor host (Q79)",
     };
   }
-  if (target.realAction) return probeRealAction(target, target.realAction, env);
+  if (target.realAction) {
+    // A target with its own health expectations (e.g. mail-mcp deep health) must still pass them first.
+    if (target.expectDeepHealth || target.expectJsonOk || target.expectJsonStatusOk || target.expectBodyIncludes) {
+      const { realAction: _skip, ...base } = target;
+      const health = await probeEndpoint(base, env);
+      if (!health.ok) return health;
+    }
+    return probeRealAction(target, target.realAction, env);
+  }
   const started = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);

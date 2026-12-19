@@ -121,6 +121,8 @@ export interface ProbeTarget {
 
 export interface RealActionCheck {
   method: "GET" | "POST";
+  /** Request URL for the action when it differs from the target's health `url` (e.g. an MCP `/mcp` path). */
+  url?: string;
   /** JSON request body (POST only), e.g. an MCP `tools/list` JSON-RPC call. Must be read-only. */
   body?: unknown;
   /** Dot path into the JSON response, numeric segments index arrays, e.g. `result.tools`. */

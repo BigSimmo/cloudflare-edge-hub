@@ -202,7 +202,7 @@ function createFixture(overrides: Partial<Env> = {}) {
       telegramPings.push(String(body.text ?? ""));
       return Response.json({ ok: true, result: { message_id: telegramPings.length } });
     }
-    return Response.json({ ok: true, status: "ok", com_ok: true, name: "OpenClaw" }, { status: 200 });
+    return Response.json({ ok: true, status: "ok", com_ok: true, name: "OpenClaw", result: { tools: [{ name: "stub" }] } }, { status: 200 });
   }) as typeof fetch;
 
   return {

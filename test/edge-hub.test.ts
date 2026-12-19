@@ -384,7 +384,7 @@ describe("monitor targets and probes", () => {
       assert.match(failRes.error || "", /com_ok=false/);
 
       globalThis.fetch = async () =>
-        new Response(JSON.stringify({ ok: true, com_ok: true }), {
+        new Response(JSON.stringify({ ok: true, com_ok: true, result: { tools: [{ name: "stub" }] } }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
