@@ -10,6 +10,8 @@ import { isHealthOnly, isAlertsToPaperclipEnabled, type AlertEventInput } from "
 export const HEALTH_AGENT_ERROR_MINUTES = 30;
 export const HEALTH_BACKUP_MAX_AGE_HOURS = 36;
 export const HEALTH_BACKLOG_MAX = 50;
+const INBOX_STALLED_MINUTES = 30;
+const PC_HEARTBEAT_MAX_AGE_MS = 15 * 60_000;
 const ERROR_SINCE_KEY_PREFIX = "health:agent_error_since:";
 
 export interface AgentHealth {
@@ -30,7 +32,7 @@ export interface HealthReport {
   agents: { ok: boolean; error?: string; items: AgentHealth[]; inError: number };
   pc: { status: "unknown" | "ok" | "stale" | "down"; lastSeenAt: string | null; cpuPercent: number | null; reason?: string };
   backup: { ageHours: number | null; newestUploadedAt: string | null; problem: string | null; ok: boolean; stale: boolean };
-  inbox: { queued: number; overLimit: boolean; known: boolean };
+  inbox: { queued: number; overLimit: boolean; known: boolean; stalledWithoutAttempts: number | null };
   monitors: Array<{ target: string; status: string }>;
   problems: string[];
 }
@@ -85,13 +87,16 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   const persist = options.persist === true;
   const problems: string[] = [];
 
-  const [agentRes, summaryRes, backup, runtime] = await Promise.all([
+  const [agentRes, summaryRes, backup, runtime, stalledWithoutAttempts] = await Promise.all([
     listPaperclipAgents(env),
     getHubState(env).getSummary().then((v) => ({ ok: true as const, v }), () => ({ ok: false as const })),
     checkPaperclipBackupFreshness(env, { nowMs, notify: false }).catch(() => null),
     env.PAPERCLIP_RUNTIME_PULSE === "enabled" && isHealthOnly(env)
       ? (env.PAPERCLIP_BACKUPS_R2 ? privatePaperclipHealth(env.PAPERCLIP_BACKUPS_R2, nowMs) : "down")
       : null,
+    Promise.resolve().then(() => getHubState(env).countStalledInbox(
+      new Date(nowMs - INBOX_STALLED_MINUTES * 60_000).toISOString(),
+    )).catch(() => null),
   ]);
   // Dependency failures surface as fixed codes only, never as exception text.
   const summary = summaryRes.ok ? summaryRes.v : { monitors: [] as Array<{ target: string; last_ok: number; consecutive_failures: number; last_checked_at: string }>, inboxQueued: 0 };
@@ -122,19 +127,21 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   const inError = items.filter((a) => a.error).length;
   for (const a of items) if (a.error) problems.push(`agent ${a.name} in error${a.errorForMinutes ? ` for ${a.errorForMinutes}m` : ""}`);
 
-  // PC: no PC-monitor/watchdog feed is reachable from the edge today, so a monitor row named "pc*" is the only
-  // signal; otherwise report "unknown" rather than guess.
   const pcRow = summary.monitors.find((m) => /^pc[-_]/i.test(m.target));
-  const pcObservation = pcRow && !persist ? observedMonitorStatus(pcRow, nowMs) : null;
-  const pc: HealthReport["pc"] = pcRow
+  const pcObservation = pcRow ? observedMonitorStatus(pcRow, nowMs) : null;
+  const localHeartbeat = items.find((a) => a.name.toLowerCase() === "hermes-local")?.lastHeartbeatAt ?? null;
+  const heartbeatAge = localHeartbeat ? nowMs - Date.parse(localHeartbeat) : NaN;
+  const pc: HealthReport["pc"] = pcRow && (pcObservation === "up" || pcObservation === "down")
     ? {
-        status: pcObservation === "stale" ? "stale"
-          : pcObservation === "unknown" || pcObservation === "degraded" ? "unknown"
-          : pcRow.last_ok ? "ok" : pcRow.consecutive_failures > 0 ? "down" : "unknown",
-        lastSeenAt: pcRow.last_ok && pcObservation !== "unknown" ? toIso(pcRow.last_checked_at) : null,
+        status: pcObservation === "up" ? "ok" : "down",
+        lastSeenAt: pcObservation === "up" ? toIso(pcRow.last_checked_at) : null,
         cpuPercent: null,
       }
-    : { status: "unknown", lastSeenAt: null, cpuPercent: null, reason: "no_pc_feed_reachable_from_edge" };
+    : localHeartbeat && heartbeatAge >= -60_000
+      ? { status: heartbeatAge <= PC_HEARTBEAT_MAX_AGE_MS ? "ok" : "stale",
+          lastSeenAt: localHeartbeat, cpuPercent: null, reason: "hermes_local_heartbeat" }
+      : { status: pcObservation === "stale" ? "stale" : "unknown",
+          lastSeenAt: null, cpuPercent: null, reason: "no_pc_feed_reachable_from_edge" };
 
   // Raw age against the strict threshold (the rounded display value must never move the boundary).
   const newestMs = backup?.newestUploadedAt ? Date.parse(backup.newestUploadedAt) : NaN;
@@ -148,6 +155,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   const queued = summary.inboxQueued;
   const overLimit = queued > HEALTH_BACKLOG_MAX;
   if (overLimit) problems.push(`inbox backlog ${queued}`);
+  if (stalledWithoutAttempts) problems.push(`inbox stalled without attempts: ${stalledWithoutAttempts}`);
 
   // Preserve the scheduler's existing transition thresholds. All read-only
   // views use the same historical, stale and current classifications.
@@ -177,7 +185,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       ok: backup !== null && backupAgeMs !== null && !backupStale,
       stale: backupStale,
     },
-    inbox: { queued, overLimit, known: summaryRes.ok },
+    inbox: { queued, overLimit, known: summaryRes.ok, stalledWithoutAttempts },
     monitors,
     problems,
   };
@@ -232,6 +240,13 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs
     title: "Edge Hub inbox backlog is high",
     detail: `${report.inbox.queued} items are queued in the Edge Hub inbox (threshold ${HEALTH_BACKLOG_MAX}).`,
     recovered: `Inbox backlog is down to ${report.inbox.queued}.`,
+  });
+  if (report.inbox.stalledWithoutAttempts != null) checks.push({
+    key: "inbox-stalled",
+    bad: report.inbox.stalledWithoutAttempts > 0,
+    title: "Edge Hub inbox stalled",
+    detail: `${report.inbox.stalledWithoutAttempts} items have been queued for more than ${INBOX_STALLED_MINUTES} minutes with zero delivery attempts. Check the inbox drain and delivery routes.`,
+    recovered: "No queued items older than 30 minutes remain without a delivery attempt.",
   });
 
   if (isHealthOnly(env)) {

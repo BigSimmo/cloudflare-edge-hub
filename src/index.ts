@@ -17,6 +17,7 @@ import {
 import { EdgeHubState, getHubState } from "./state";
 import { runBrowserAction, type BrowserQuickAction } from "./browser";
 import {
+  INBOX_DRAIN_PULSE_KEY,
   INBOX_TTL_HOURS,
   deliverItemToPaperclip,
   deliverPcMailCommand,
@@ -82,7 +83,8 @@ export default {
     try {
 
     if (method === "GET" && path === "/health") {
-      return jsonResponse({ ok: true, service: "josh-edge-hub" });
+      const inboxDrainCompletedAt = await env.OAUTH_KV?.get(INBOX_DRAIN_PULSE_KEY).catch(() => null);
+      return jsonResponse({ ok: true, service: "josh-edge-hub", inboxDrainCompletedAt: inboxDrainCompletedAt ?? null });
     }
 
     const sharePublicMatch = /^\/s\/([^/]+)$/.exec(path);
@@ -756,7 +758,10 @@ export default {
               `[estop] Scheduled monitor cycle running with flush disabled (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
             );
           }
-          await runMonitorCycle(env, { flushInboxIfHealthy, notifyOnTransition: true });
+          const cycle = await runMonitorCycle(env, { flushInboxIfHealthy, notifyOnTransition: true });
+          if (cycle.inboxDrain && cycle.githubArchived !== null) {
+            await env.OAUTH_KV?.put(INBOX_DRAIN_PULSE_KEY, new Date().toISOString());
+          }
           await evaluateCloudDeadManAlarm(env, { notify: true });
         })().catch(async (err) => {
           await reportWorkerCrash(env, "josh-edge-hub", err, {

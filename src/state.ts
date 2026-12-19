@@ -325,6 +325,31 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     });
   }
 
+  async countStalledInbox(cutoffIso: string): Promise<number> {
+    return Number(this.ctx.storage.sql.exec<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM inbox_items WHERE status = 'queued' AND attempts = 0 AND created_at < ?",
+      cutoffIso,
+    ).one().c);
+  }
+
+  /** In health-only mode these authenticated notices are history. Keep the rows and all delivery records. */
+  async archiveGithubInbox(): Promise<number> {
+    return this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        `UPDATE inbox_items SET status = 'archived'
+         WHERE status = 'queued' AND target = 'inbox' AND source = 'github' AND attempts = 0
+           AND EXISTS (
+             SELECT 1 FROM webhook_events w WHERE w.id = inbox_items.id AND w.source = 'github' AND w.accepted = 1
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM github_workflow_effects e WHERE e.id = inbox_items.id
+               AND e.effect = 'telegram' AND e.status IN ('pending', 'sending', 'uncertain')
+           )`,
+      );
+      return Number(this.ctx.storage.sql.exec<{ c: number }>("SELECT changes() AS c").one().c);
+    });
+  }
+
   // ---- structured alert events + per-source serialization (JOSA-653) ----
 
   /**
