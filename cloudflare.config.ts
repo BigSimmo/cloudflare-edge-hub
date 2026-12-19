@@ -40,6 +40,7 @@ export default defineConfig({
       CF_ACCESS_CLIENT_ID: bindings.secret(),
       CF_ACCESS_CLIENT_SECRET: bindings.secret(),
       MAIL_MCP_TOKEN: bindings.secret(),
+      HEALTHCHECKS_HUB_PING_URL: bindings.secret(),
       SS_EDGE_HUB_TOKEN: bindings.secretsStoreSecret({
         storeId: "9b61e2a4c79046099a180290bca6dfcb",
         secretName: "EDGE_HUB_TOKEN",

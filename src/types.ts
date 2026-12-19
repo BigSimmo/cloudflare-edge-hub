@@ -380,6 +380,8 @@ export interface Env {
   CF_ACCESS_CLIENT_ID?: string;
   CF_ACCESS_CLIENT_SECRET?: string;
   MAIL_MCP_TOKEN?: string;
+  /** Optional Healthchecks.io ping URL (https://hc-ping.com/...) for the outside watch. Unset = do nothing. */
+  HEALTHCHECKS_HUB_PING_URL?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
   SS_EDGE_HUB_TOKEN?: SecretsStoreSecret;
   SS_WEBHOOK_SECRET?: SecretsStoreSecret;

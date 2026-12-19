@@ -114,3 +114,10 @@ Setup step: each repo's edge hub webhook must send the `pull_request`, `deployme
 - `/hub-api/summary` `incidents.open` = `[{key, since, state: repairing|alerted, repair_result}]`.
 - Left alone: dead-man alarm and ESTOP alerts; manual `/status` recheck and workflow monitor runs still use the old transition path (same `monitor:<target>` source key, so no second task).
 - Proof: `node scripts/proof-repair-then-alert.mjs`.
+
+## Outside watch
+- At the end of each 5-minute cron cycle, the hub pings an external dead-man check (`src/outsideWatch.ts`) via `ctx.waitUntil`: `GET` to `HEALTHCHECKS_HUB_PING_URL` when the cycle succeeds, or `<url>/fail` when it errors. Timeout is 10 s; failures are logged and never throw. Only `https://hc-ping.com/...` URLs are accepted; unset secret = do nothing.
+- Deploy-day setup (hub thread):
+  1. Create a Healthchecks.io check named `edge-hub` with period **5 min**, grace **15 min**, alerting to josh's existing Telegram integration.
+  2. Set the Worker secret with `wrangler secret put HEALTHCHECKS_HUB_PING_URL`.
+- Proof: `node scripts/proof-outside-watch.mjs`.
