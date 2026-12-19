@@ -4,7 +4,7 @@
  * latest result are kept (KV key `backup-gate:latest`, overwritten each time, so no growth).
  */
 import type { Env } from "./types";
-import { jsonResponse, parseBoundedJsonObject, redactSecrets } from "./security";
+import { checkStoreSendPatientData, jsonResponse, parseBoundedJsonObject, redactSecrets } from "./security";
 
 export const BACKUP_GATE_KEY = "backup-gate:latest";
 export const BACKUP_GATE_STALE_DAYS = 35;
@@ -40,6 +40,7 @@ const bool = (v: unknown, field: string): boolean => {
 function cleanReason(v: unknown, field: string): string | undefined {
   if (v === undefined || v === null) return undefined;
   if (typeof v !== "string") throw new Error(`invalid_${field}`);
+  if (checkStoreSendPatientData(v).blocked) throw new Error("patient_data_refused");
   const out = redactSecrets(v).trim().slice(0, BACKUP_GATE_REASON_MAX).trim();
   return out || undefined;
 }
@@ -92,7 +93,8 @@ export async function handleBackupGatePost(request: Request, env: Env): Promise<
   try {
     result = validateBackupGate(body);
   } catch (err) {
-    return jsonResponse({ error: err instanceof Error ? err.message : "invalid" }, 400);
+    const code = err instanceof Error ? err.message : "invalid";
+    return jsonResponse({ error: code }, code === "patient_data_refused" ? 422 : 400);
   }
   if (!env.OAUTH_KV) return jsonResponse({ error: "storage_unavailable" }, 503);
   try {
@@ -118,7 +120,7 @@ export type BackupsOpen = {
 export function backupsOpenFrom(result: BackupGateResult | null, nowMs: number, error?: string): BackupsOpen {
   if (!result) return { known: false, ok: null, state: "unknown", checked_at: null, age_days: null, kinds: [], ...(error ? { error } : {}) };
   const ageDays = Math.max(0, Math.round(((nowMs - Date.parse(result.checkedAt)) / DAY_MS) * 100) / 100);
-  const bad = !result.ok || result.kinds.some((k) => !k.ok) || ageDays > BACKUP_GATE_STALE_DAYS;
+  const bad = !result.ok || result.failed > 0 || result.kinds.some((k) => !k.ok) || ageDays > BACKUP_GATE_STALE_DAYS;
   return {
     known: true,
     ok: result.ok,

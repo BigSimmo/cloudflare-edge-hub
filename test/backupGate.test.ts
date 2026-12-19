@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import worker from "../src/index.ts";
 import { buildHubSummary } from "../src/hub.ts";
 import { HUB_JS } from "../src/hubPage.ts";
-import { BACKUP_GATE_KEY, BACKUP_GATE_STALE_DAYS, validateBackupGate } from "../src/backupGate.ts";
+import { BACKUP_GATE_KEY, BACKUP_GATE_STALE_DAYS, backupsOpenFrom, validateBackupGate } from "../src/backupGate.ts";
 import type { Env } from "../src/types.ts";
 
 const NOW = Date.parse("2026-12-19T00:00:00Z");
@@ -190,5 +190,19 @@ describe("hub page backups-open tile", () => {
     assert.match(HUB_JS, /backups-open/);
     assert.match(HUB_JS, /No backup gate result yet/);
     assert.ok(!/backups_open[^;]{0,200}innerHTML/.test(HUB_JS));
+  });
+});
+
+describe("backup gate review fixes", () => {
+  const base = { checkedAt: "2026-12-18T00:00:00Z", ok: true, passed: 4, failed: 0, skipped: 0, kinds: [{ kind: "paperclip", ok: true, files: 3, msElapsed: 10 }] };
+  it("refuses a reason that looks like patient details (top level and per kind)", () => {
+    const phi = "copy failed: D:\\Letters\\URN 1234567 DOB 01/02/1980 discharge.docx";
+    assert.throws(() => validateBackupGate({ ...base, ok: false, reason: phi }, NOW), /patient_data_refused/);
+    assert.throws(() => validateBackupGate({ ...base, kinds: [{ kind: "paperclip", ok: false, files: 0, msElapsed: 1, reason: phi }] }, NOW), /patient_data_refused/);
+  });
+  it("shows red when the failed count is above zero even if ok is true", () => {
+    const r = validateBackupGate({ ...base, failed: 3, kinds: [] }, NOW);
+    assert.equal(backupsOpenFrom(r, NOW).state, "red");
+    assert.equal(backupsOpenFrom(validateBackupGate(base, NOW), NOW).state, "green");
   });
 });
