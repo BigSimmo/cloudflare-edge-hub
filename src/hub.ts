@@ -27,6 +27,9 @@ import type { DashboardAuthResult } from "./dashboard";
 import { HUB_CSS, HUB_JS } from "./hubPage";
 import { readAgentTalk } from "./agentTalk";
 import { servePwaAsset } from "./hubPwa";
+import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
+import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubDocs";
+import { BREAKS_IF_DOWN, NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
 
 export const HUB_HOST = "hub.joshsimpson.me";
 export const CHECKIN_MAX_AGENTS = 200;
@@ -34,8 +37,8 @@ export const CHECKIN_NOTE_MAX = 200;
 const CHECKIN_STATUSES = new Set(["ok", "warn", "fail"]);
 const CHECKIN_KINDS = new Set(["agent", "service", "timer", "host", "connection", "source"]);
 const CHECKIN_LANES = new Set(["system", "personal", "work", "projects"]);
-export const RULES_MAX_FILES = 24;
-const RULE_KEY_RE = /^[A-Za-z0-9._-]{1,48}$/;
+export const RULES_MAX_FILES = 160;
+const RULE_KEY_RE = /^[A-Za-z0-9._/-]{1,96}$/;
 const RULE_HASH_RE = /^[a-f0-9]{7,64}$/i;
 /** The canonical rules source posts kind "source" under this id (e.g. a GitHub Action on ai-rules main). */
 export const RULES_SOURCE_ID = "ai-rules";
@@ -190,7 +193,7 @@ export async function listCheckins(env: Env, nowMs = Date.now()): Promise<Checki
 export async function handleCheckinPost(request: Request, env: Env): Promise<Response> {
   let body: Record<string, unknown>;
   try {
-    body = (await parseBoundedJsonObject(request, 4096)) as Record<string, unknown>;
+    body = (await parseBoundedJsonObject(request, 16384)) as Record<string, unknown>;
   } catch {
     return jsonResponse({ error: "invalid_json" }, 400);
   }
@@ -334,7 +337,7 @@ export function compareRules(rows: CheckinView[], nowIso: string) {
       const mine = parse(r.rules_json);
       if (!mine) return { agent: r.agent, state: "unreported" as const, drift: [] as string[], missing: [] as string[], rules_version: r.rules_version };
       if (!canonical) return { agent: r.agent, state: "no_source" as const, drift: [], missing: [], rules_version: r.rules_version };
-      const drift = Object.keys(mine).filter((k) => k in canonical && canonical[k] !== mine[k]);
+      const drift = Object.keys(mine).filter((k) => k in canonical && !sameFingerprint(canonical[k], mine[k]));
       const missing = Object.keys(canonical).filter((k) => !(k in mine));
       return { agent: r.agent, state: drift.length ? ("drift" as const) : ("aligned" as const), drift, missing, rules_version: r.rules_version };
     });
@@ -348,6 +351,120 @@ export function compareRules(rows: CheckinView[], nowIso: string) {
   };
 }
 
+/** Hub v3 (JOSA-942): rules check, docs index and extras. Counts, paths and statuses only. */
+export async function buildHubV3(env: Env, nowMs = Date.now()) {
+  const nowIso = new Date(nowMs).toISOString();
+  const [checkins, cache, backups, estop] = await Promise.all([
+    safe(() => listCheckins(env, nowMs)),
+    safe(() => readPaperclipIssueCache(env)),
+    safe(() => listBackups(env, 1)),
+    safe(() => readEstopState(env, nowMs)),
+  ]);
+  const rows = checkins.value ?? [];
+  const issues = cache.value?.issues ?? [];
+  const repairs = repairsFromIssues(issues);
+  const rules = await safe(() => loadRulesReport(env, rows, repairs, nowMs));
+  const db = await rulesDb(env).catch(() => null);
+  const shaRows = db ? ((await db.prepare("SELECT path, sha FROM rule_source LIMIT 600").all<{ path: string; sha: string }>()).results ?? []) : [];
+  const docs = await safe(() => loadDocsReport(env, new Map(shaRows.map((r) => [r.path, r.sha] as const)), nowMs));
+  const threads = openThreads(issues);
+  const newest = backups.value?.[0] ?? null;
+  const agentItems = rows.filter((a) => a.kind === "agent" || a.kind === "host" || a.kind === "timer");
+  const review =
+    rules.value && docs.value
+      ? weeklyReview({
+          nowIso,
+          rules: rules.value,
+          docs: docs.value,
+          threads,
+          agentsStale: agentItems.filter((a) => a.observed === "stale").length,
+          agentsFailing: agentItems.filter((a) => a.observed === "fail").length,
+          backupAgeHours: newest ? Math.round(((nowMs - Date.parse(newest.created_at)) / 3600000) * 10) / 10 : null,
+          estopStopped: estop.value ? Boolean(estop.value.stopped || estop.value.corrupt) : true,
+        })
+      : null;
+  return {
+    generated_at: nowIso,
+    rules: rules.value,
+    rules_error: rules.error ?? null,
+    docs: docs.value,
+    docs_error: docs.error ?? null,
+    threads,
+    review,
+    breaks_if_down: BREAKS_IF_DOWN,
+    not_connected: NOT_CONNECTED,
+  };
+}
+
+/** Cron step: pull fingerprints (no token = waiting), keep drift timers current, open at most one overdue-docs task. */
+export async function hubV3Cycle(env: Env, opts: { hourly: boolean }, nowMs = Date.now()) {
+  const source = await refreshRulesSource(env, { nowMs });
+  const checkins = (await listCheckins(env, nowMs)) ?? [];
+  const drift = await reconcileRuleDrift(env, checkins, nowMs);
+  let docs: Awaited<ReturnType<typeof checkDocsOverdue>> | null = null;
+  if (opts.hourly) {
+    const cache = await readPaperclipIssueCache(env).catch(() => null);
+    docs = await checkDocsOverdue(env, cache ? cache.issues : null, nowMs);
+  }
+  return { source: source.state, drift: drift.differing, docs: docs?.outcome ?? "skipped" };
+}
+
+async function postJson(request: Request, max: number): Promise<Record<string, unknown> | Response> {
+  try {
+    return (await parseBoundedJsonObject(request, max)) as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ error: "invalid_json" }, 400);
+  }
+}
+
+const errStatus = (code: string) => (code === "patient_data_refused" ? 422 : code === "too_many_docs" ? 429 : code === "ops_db_unavailable" ? 503 : 400);
+
+/** POST /api/rules-check {agent, check: "working"|"consistent", results: {file: "pass"|"fail"}, detail?} (Bearer). */
+export async function handleRuleResultsPost(request: Request, env: Env): Promise<Response> {
+  const body = await postJson(request, 16384);
+  if (body instanceof Response) return body;
+  try {
+    const n = await recordRuleResults(env, validateRuleResults(body));
+    return jsonResponse({ ok: true, recorded: n });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : "error";
+    return jsonResponse({ error: code }, errStatus(code));
+  }
+}
+
+/** POST /api/rules-manual {key, label, ticked} (Bearer). The manual tick for josh's Claude preferences. */
+export async function handleRuleManualPost(request: Request, env: Env): Promise<Response> {
+  const body = await postJson(request, 1024);
+  if (body instanceof Response) return body;
+  try {
+    await setManualTick(env, String(body.key ?? ""), String(body.label ?? ""), body.ticked === true);
+    return jsonResponse({ ok: true });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : "error";
+    return jsonResponse({ error: code }, errStatus(code));
+  }
+}
+
+/** POST /api/docs {id, shelf, title, owner, last_verified?, review_by, link?, source_path?, source_sha?} (Bearer). */
+export async function handleDocPost(request: Request, env: Env): Promise<Response> {
+  const body = await postJson(request, 2048);
+  if (body instanceof Response) return body;
+  try {
+    const doc = validateDoc(body);
+    await upsertDoc(env, doc);
+    return jsonResponse({ ok: true, id: doc.id });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : "error";
+    return jsonResponse({ error: code }, errStatus(code));
+  }
+}
+
+/** POST /api/rules-refresh (Bearer): force the GitHub pull now. Waiting = no token bound. */
+export async function handleRulesRefreshPost(env: Env): Promise<Response> {
+  const meta = await refreshRulesSource(env, { force: true });
+  return jsonResponse({ ok: meta.state === "ok", state: meta.state, version: meta.version, error: meta.error });
+}
+
 /** On the hub hostname only the hub page, its read-only JSON routes, the PWA assets and /health are served. */
 export function hubHostRouteAllowed(method: string, path: string): boolean {
   if (method !== "GET" && method !== "HEAD") return false;
@@ -355,6 +472,7 @@ export function hubHostRouteAllowed(method: string, path: string): boolean {
     path === "/" ||
     path === "/hub" ||
     path === "/hub-api/summary" ||
+    path === "/hub-api/v3" ||
     path === "/hub-api/agent-talk" ||
     path === "/health" ||
     path === "/manifest.webmanifest" ||
@@ -374,6 +492,7 @@ export async function handleHubRoute(request: Request, env: Env, url: URL, auth:
     return jsonResponse(feed ?? { error: "agent_talk_unavailable" }, feed ? 200 : 503, headers);
   }
   if (url.pathname === "/hub-api/summary") return jsonResponse(await buildHubSummary(env));
+  if (url.pathname === "/hub-api/v3") return jsonResponse(await buildHubV3(env));
   if (url.pathname === "/sw.js") return servePwaAsset("/sw.js", url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
   const nonce = crypto.randomUUID().replace(/-/g, "");
   const resp = renderHubHtml(nonce, auth);

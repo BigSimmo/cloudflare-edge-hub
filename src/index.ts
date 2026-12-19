@@ -1,4 +1,4 @@
-import { HUB_HOST, handleCheckinPost, handleHubRoute, hubHostRouteAllowed } from "./hub";
+import { HUB_HOST, handleCheckinPost, handleDocPost, handleHubRoute, handleRuleManualPost, handleRuleResultsPost, handleRulesRefreshPost, hubHostRouteAllowed, hubV3Cycle } from "./hub";
 import { HUB_PUBLIC_ASSET_PATHS, servePwaAsset } from "./hubPwa";
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
 import { bridgeInboxAlerts } from "./alertBridge";
@@ -123,7 +123,7 @@ export default {
       return servePwaAsset(path, url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
     }
 
-    if (path === "/hub" || path === "/hub-api/summary" || path === "/hub-api/agent-talk" || path === "/sw.js") {
+    if (path === "/hub" || path === "/hub-api/summary" || path === "/hub-api/agent-talk" || path === "/hub-api/v3" || path === "/sw.js") {
       const auth = await verifyDashboardAuth(request, env);
       if (auth instanceof Response) return auth;
       return await handleHubRoute(request, env, url, auth);
@@ -147,6 +147,11 @@ export default {
     if (method === "POST" && path === "/api/checkin") {
       return await handleCheckinPost(request, env);
     }
+
+    if (method === "POST" && path === "/api/rules-check") return await handleRuleResultsPost(request, env);
+    if (method === "POST" && path === "/api/rules-manual") return await handleRuleManualPost(request, env);
+    if (method === "POST" && path === "/api/docs") return await handleDocPost(request, env);
+    if (method === "POST" && path === "/api/rules-refresh") return await handleRulesRefreshPost(env);
 
     if (method === "GET" && path === "/api/status") {
       return jsonResponse({ ok: true, ...(await getHubState(env).getSummary()) });
@@ -770,6 +775,13 @@ export default {
     }
     ctx.waitUntil(
       Promise.allSettled([
+        hubV3Cycle(env, { hourly: new Date(controller.scheduledTime).getUTCMinutes() < 5 }).catch(async (err) => {
+          await reportWorkerCrash(env, "josh-edge-hub", err, {
+            path: "scheduled:hub_v3",
+            status: 500,
+            outcome: "exception",
+          });
+        }),
         checkEstopReminderAndExpiry(env).catch(async (err) => {
           await reportWorkerCrash(env, "josh-edge-hub", err, {
             path: "scheduled:estop",

@@ -401,6 +401,12 @@ export interface Env {
   /** Optional dedicated Paperclip key for the alert bridge (falls back to PAPERCLIP_API_KEY). Not set by this PR. */
   PAPERCLIP_ALERTS_API_KEY?: string;
   PAPERCLIP_PUBLIC_URL: string;
+  /**
+   * Read-only GitHub token for the hub rules fingerprint pull (JOSA-942). Held on Cloudflare only, NOT a GitHub secret.
+   * Needs josh's yes to create. Unset = the rules check shows "Waiting for source".
+   */
+  GITHUB_RULES_READ_TOKEN?: string;
+  SS_GITHUB_RULES_READ_TOKEN?: SecretsStoreSecret;
   OPENCLAW_PUBLIC_URL: string;
   MAIL_MCP_URL?: string;
   CLINICAL_RAG_URL?: string;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { handleHubRoute, hubHostRouteAllowed } from "../src/hub.ts";
+import worker from "../src/index.ts";
 import { HUB_JS } from "../src/hubPage.ts";
 import type { Env } from "../src/types.ts";
 
@@ -36,7 +37,10 @@ test("Agent talk shows bounded, screened public snippets and includes the curren
         const target = new URL(input);
         paths.push(target.pathname);
         if (target.pathname.endsWith("/companies/fixture/issues")) {
-          return Response.json(target.searchParams.has("q") ? [lounge] : [
+          const loungeSearch = target.searchParams.has("q");
+          assert.equal(target.searchParams.get("sortField"), loungeSearch ? "created" : "updated");
+          assert.equal(target.searchParams.get("sortDir"), "desc");
+          return Response.json(loungeSearch ? [lounge] : [
             publicIssue,
             { ...publicIssue, id: "10000000-0000-4000-8000-000000000003", visibility: "private" },
             { ...publicIssue, id: "10000000-0000-4000-8000-000000000004", conversationAgentId: "agent" },
@@ -81,4 +85,18 @@ test("Agent talk requires its own read key, has no mutation route, and does not 
   const head = await handleHubRoute(new Request(url, { method: "HEAD" }), env, url, auth);
   assert.equal(head.status, 200);
   assert.equal(await head.text(), "");
+});
+
+
+test("both Worker hostnames reject unauthenticated feed reads before talking to Paperclip", async () => {
+  const env = {
+    ...baseEnv,
+    PAPERCLIP_FEED_READ_KEY: "fixture-read-key",
+    PAPERCLIP_SERVICE: { fetch() { assert.fail("Unauthorized requests must not reach Paperclip"); } },
+  } as unknown as Env;
+  for (const hostname of ["hub.joshsimpson.me", "edge.joshsimpson.me"]) {
+    const request = new Request(`https://${hostname}/hub-api/agent-talk`);
+    const response = await worker.fetch(request, env, {} as ExecutionContext);
+    assert.equal(response.status, 401);
+  }
 });

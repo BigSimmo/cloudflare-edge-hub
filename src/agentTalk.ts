@@ -59,8 +59,8 @@ export async function readAgentTalk(env: Env): Promise<{
     const company = encodeURIComponent(env.PAPERCLIP_COMPANY_ID);
     const path = `/api/companies/${company}/issues`;
     const [issues, lounges] = await Promise.all([
-      list(`${path}?limit=${ISSUE_LIMIT}`, ISSUE_LIMIT, signal),
-      list(`${path}?limit=${LOUNGE_LIMIT}&q=Agent%20lounge`, LOUNGE_LIMIT, signal).catch(() => []),
+      list(`${path}?sortField=updated&sortDir=desc&limit=${ISSUE_LIMIT}`, ISSUE_LIMIT, signal),
+      list(`${path}?sortField=created&sortDir=desc&limit=${LOUNGE_LIMIT}&q=Agent%20lounge`, LOUNGE_LIMIT, signal).catch(() => []),
     ]);
     const currentLounge = lounges
       .filter(row => typeof field(row, "title") === "string" && LOUNGE_TITLE.test(String(field(row, "title"))) &&
