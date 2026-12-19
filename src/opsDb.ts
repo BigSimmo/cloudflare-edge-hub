@@ -77,6 +77,16 @@ const SCHEMA_STATEMENTS = [
     downloads INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_share_links_expires ON share_links (expires_at)`,
+  `CREATE TABLE IF NOT EXISTS alert_digest_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL,
+    text TEXT NOT NULL,
+    at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS alert_digest_sent (
+    awst_date TEXT PRIMARY KEY,
+    claimed_at INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS approvals (
     id TEXT PRIMARY KEY NOT NULL,
     expires_at_us INTEGER NOT NULL,

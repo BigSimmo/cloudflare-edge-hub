@@ -36,7 +36,7 @@ export async function checkHubSnapshotFreshness(env: Env, nowMs = Date.now()): P
   const message = stale
     ? "RED: Edge Hub has no fresh encrypted snapshot. Check the weekly Estate_Edge_Hub_Backup task and the Hub snapshot listing."
     : "OK: A fresh encrypted Edge Hub snapshot is available.";
-  if (await sendTelegramAlert(env, message)) {
+  if (await sendTelegramAlert(env, message, { category: "failed_backup", nowMs })) {
     await kv.put(HUB_SNAPSHOT_ALERT_KEY, stale ? "1" : "0");
   }
 }
@@ -176,12 +176,13 @@ export async function checkPaperclipBackupFreshness(
   if (!result.ok) {
     const alreadyAlerted = prior?.alerted_problem === result.problem && prior?.alerted_key === episodeKey;
     if (!alreadyAlerted) {
-      result.alertSent = await sendTelegramAlert(env, describe(result.problem, result));
+      result.alertSent = await sendTelegramAlert(env, describe(result.problem, result), { category: "failed_backup", nowMs });
     }
   } else if (prior?.alerted_problem) {
     result.recoverySent = await sendTelegramAlert(
       env,
       `OK: Paperclip backups recovered. Newest backup ${result.newestKey} (${result.newestSizeBytes} bytes, ${result.ageHours}h old).`,
+      { category: "failed_backup", nowMs },
     );
   }
 

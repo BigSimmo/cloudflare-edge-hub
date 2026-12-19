@@ -38,6 +38,7 @@ import { ensureOpsSchema, pruneOpsDb, runReadOnlyOpsQuery, validateReadOnlySelec
 import { putEncryptedBackup } from "../src/backups.ts";
 import { summarizeNonClinicalTriage } from "../src/triage.ts";
 import { checkWatchers, listWatchers, normalizePageText } from "../src/watchers.ts";
+import { awstDigestWindow, flushAlertDigest, readAlertDigestState } from "../src/alertBudget.ts";
 import { createShareLink, revokeShareLink, servePublicShare } from "../src/shares.ts";
 import type { Env, InboxItem } from "../src/types.ts";
 
@@ -772,11 +773,22 @@ describe("Wave 3: D1 Ops, Workers AI Triage, Voice, Watchers, and R2 Shares", ()
       assert.equal(same.changed, 0);
       assert.equal(tgAlerts.length, 0);
 
-      // Content changed -> alerts Telegram once
+      // Content changed -> routine guideline update queues for the 07:30 AWST digest (nothing sent immediately)
       pageVersion = 2;
       const changed = await checkWatchers(env, { ids: ["tga-safety-alerts"], notify: true });
       assert.equal(changed.changed, 1);
       assert.equal(changed.results[0].changed, true);
+      assert.equal(tgAlerts.length, 0);
+      const queued = await readAlertDigestState(env);
+      assert.equal(queued?.items.length, 1);
+      assert.match(queued!.items[0].text, /TGA Safety Alerts/);
+
+      // Flushing the next 07:30 AWST digest delivers the single Telegram message
+      const now = Date.now();
+      const { cutoffMs } = awstDigestWindow(now);
+      const flushAt = now <= cutoffMs ? cutoffMs : cutoffMs + 24 * 3600 * 1000;
+      const flushed = await flushAlertDigest(env, flushAt);
+      assert.equal(flushed.sent, true);
       assert.equal(tgAlerts.length, 1);
       assert.match(tgAlerts[0], /TGA Safety Alerts/);
     } finally {
@@ -830,13 +842,20 @@ describe("Wave 3: D1 Ops, Workers AI Triage, Voice, Watchers, and R2 Shares", ()
       assert.equal(chrome.changed, 0);
       assert.equal(tgAlerts.length, 0);
 
-      // A new alert in the main content -> one alert.
+      // A new alert in the main content -> queued once for the 07:30 AWST digest (nothing sent immediately).
       alertTitle = "Safety warning B";
       const real = await checkWatchers(env, { ids: ["tga-safety-alerts"], notify: true });
       assert.equal(real.changed, 1);
+      assert.equal(tgAlerts.length, 0);
+      const now = Date.now();
+      const { cutoffMs } = awstDigestWindow(now);
+      const flushAt = now <= cutoffMs ? cutoffMs : cutoffMs + 24 * 3600 * 1000;
+      const flushed = await flushAlertDigest(env, flushAt);
+      assert.equal(flushed.sent, true);
       assert.equal(tgAlerts.length, 1);
       assert.match(tgAlerts[0], /TGA Safety Alerts/);
-      assert.match(tgAlerts[0], /SHA-256: [0-9a-f]{12}\.\.\./);
+      assert.match(String(real.results[0].sha256), /^v2:[0-9a-f]{64}$/);
+      assert.doesNotMatch(tgAlerts[0], /Safety warning B/);
     } finally {
       globalThis.fetch = origFetch;
     }

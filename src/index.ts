@@ -5,6 +5,7 @@ import { HUB_HOST, handleCheckinGet, handleCheckinPost, handleDocPost, handleHub
 import { HUB_PUBLIC_ASSET_PATHS, servePwaAsset } from "./hubPwa";
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
 import { bridgeInboxAlerts } from "./alertBridge";
+import { flushAlertDigest } from "./alertBudget";
 import { collectHealth } from "./health";
 import {
   PayloadTooLargeError,
@@ -833,6 +834,13 @@ export default {
               `[estop] Scheduled monitor cycle running with flush disabled (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
             );
           }
+          await flushAlertDigest(env, controller.scheduledTime).catch(async (err) => {
+            await reportWorkerCrash(env, "josh-edge-hub", err, {
+              path: "scheduled:alert_digest",
+              status: 500,
+              outcome: "exception",
+            });
+          });
           const cycle = await runMonitorCycle(env, { flushInboxIfHealthy, notifyOnTransition: true, repairThenAlert: true });
           if (cycle.inboxDrain && cycle.githubArchived !== null) {
             await env.OAUTH_KV?.put(INBOX_DRAIN_PULSE_KEY, new Date().toISOString());
