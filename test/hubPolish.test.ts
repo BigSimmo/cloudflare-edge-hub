@@ -89,3 +89,11 @@ describe("hub polish: page wiring", () => {
     assert.equal((HUB_JS.match(/innerHTML/g) ?? []).length, 2);
   });
 });
+
+describe("refresh countdown", () => {
+  it("counts from the last attempt, so a failed refresh retries once a minute, not every second", () => {
+    assert.match(HUB_JS, /BUSY=true;Ttry=Date\.now\(\)/);
+    assert.match(HUB_JS, /Q\.refresh_s-Math\.floor\(\(Date\.now\(\)-Ttry\)/);
+    assert.doesNotMatch(HUB_JS, /Q\.refresh_s-Math\.floor\(\(Date\.now\(\)-Tref\)/);
+  });
+});

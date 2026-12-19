@@ -249,7 +249,7 @@ const $=s=>document.querySelector(s);
 ${HUB_LOGIC_JS}
 const L={pc:['Paperclip','https://paperclip-mcp.joshsimpson.me'],edge:['Edge Hub dashboard','https://edge.joshsimpson.me/dashboard'],rules:['ai-rules on GitHub','https://github.com/BigSimmo/ai-rules'],drive:['Google Drive','https://drive.google.com'],notion:['Notion','https://www.notion.so'],todo:['Todoist','https://todoist.com/app'],cal:['Google Calendar','https://calendar.google.com'],cf:['Cloudflare','https://dash.cloudflare.com']};
 const Q={refresh_s:60};
-let Tref=Date.now(),S={view:'today',lane:'all',tf:'all'},D=null,ERR=null,BUSY=false,T3=0;
+let Tref=Date.now(),Ttry=Date.now(),S={view:'today',lane:'all',tf:'all'},D=null,ERR=null,BUSY=false,T3=0;
 const A=a=>a+Math.floor((Date.now()-Tref)/6e4);
 const hm=d=>d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false});
 const tm=a=>a>=9999?'—':hm(new Date(Date.now()-A(a)*6e4));
@@ -476,15 +476,15 @@ document.documentElement.dataset.theme=th||(matchMedia('(prefers-color-scheme:da
 addEventListener('popstate',()=>{if(!ov.hidden)closeOv(true)});
 const V3V=['rulescheck','docs','threads','review'];
 async function getJ(u,ms){const ac=new AbortController(),t=setTimeout(()=>ac.abort(),ms);try{const r=await fetch(u,{credentials:'same-origin',cache:'no-store',headers:{accept:'application/json'},signal:ac.signal});if(!r.ok)throw new Error('HTTP '+r.status);return await r.json()}finally{clearTimeout(t)}}
-async function refresh(){if(BUSY)return;BUSY=true;metaBar();let n3=null;
+async function refresh(){if(BUSY)return;BUSY=true;Ttry=Date.now();metaBar();let n3=null;
 try{const want3=!X||V3V.includes(S.view)||Date.now()-T3>3e5,p3=want3?getJ('/hub-api/v3',15000).catch(()=>null):Promise.resolve(null),d=await getJ('/hub-api/summary',15000);n3=await p3;
 if(!d||typeof d!=='object'||!d.tiles)throw new Error('bad response');
 Tref=Date.now();D=build(d);ERR=null;if(n3){X=n3;T3=Date.now()}if(X)build3(X)}
 catch(e){ERR=(e&&e.name==='AbortError'?'timed out':String(e&&e.message||e)).slice(0,80)}
 BUSY=false;metaBar();if(ov.hidden)render();const lv=$('#live');if(lv)lv.textContent=ERR?'Refresh failed. '+sumInfo().text:'Refreshed at '+hm(new Date(Tref))+'. '+sumInfo().text}
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-Tref>=Q.refresh_s*1e3)refresh()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-Ttry>=Q.refresh_s*1e3)refresh()});
 setInterval(()=>{if(document.hidden){const e=$('#nxt');if(e)e.textContent='Auto-refresh paused while this tab is hidden';return}
-let ns=Q.refresh_s-Math.floor((Date.now()-Tref)/1e3);if(ns<=0&&!BUSY){refresh();ns=Q.refresh_s}const e=$('#nxt');if(e)e.textContent='Auto-refresh every '+Q.refresh_s+' s · next in '+Math.max(ns,0)+' s'},1000);
+let ns=Q.refresh_s-Math.floor((Date.now()-Ttry)/1e3);if(ns<=0&&!BUSY){refresh();ns=Q.refresh_s}const e=$('#nxt');if(e)e.textContent='Auto-refresh every '+Q.refresh_s+' s · next in '+Math.max(ns,0)+' s'},1000);
 S.view=VIEWS[location.hash.slice(1)]?location.hash.slice(1):'today';metaBar();render();refresh();
 if('serviceWorker' in navigator)addEventListener('load',()=>{navigator.serviceWorker.register('/sw.js').catch(()=>{})});
 })();
