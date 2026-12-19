@@ -397,6 +397,10 @@ export interface Env {
   TELEGRAM_BOT_TOKEN: string;
   PAPERCLIP_API_KEY: string;
   PAPERCLIP_COMPANY_ID: string;
+  /** Non-secret id of the Paperclip issue (JOSA-770) that holds the daily spend-meter documents. */
+  PAPERCLIP_SPEND_HUB_ISSUE_ID?: string;
+  /** Non-secret JSON of weekly warning budgets per agent, e.g. {"default":{"tokens":10000000,"usd":5}}. */
+  AGENT_WEEKLY_WARN?: string;
   PAPERCLIP_FEED_READ_KEY?: string;
   CF_ACCESS_CLIENT_ID?: string;
   CF_ACCESS_CLIENT_SECRET?: string;
