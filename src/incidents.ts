@@ -368,7 +368,7 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[]): IncidentDeps
     },
     async recovered(inc) {
       if (!viaPaperclip) {
-        await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`);
+        if (!(await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`))) throw new Error("telegram send failed");
         return;
       }
       // Always resolve: the engine can alert after a single failed cron probe (re-probe in the same cycle), before the
@@ -386,7 +386,7 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[]): IncidentDeps
     async flapResolved(inc) {
       const text = `OK: ${cleanText(inc.key, 80)} stable again.`;
       if (!viaPaperclip) {
-        await sendTelegramAlert(env, text);
+        if (!(await sendTelegramAlert(env, text))) throw new Error("telegram send failed");
         return;
       }
       const flapAt = inc.flap_resolve_pending_at ?? inc.flap_alerted_at ?? inc.opened_at;

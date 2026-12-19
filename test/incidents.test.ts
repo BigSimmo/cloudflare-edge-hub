@@ -612,6 +612,43 @@ describe("flapping auto-resolve and reliable resolve retry", () => {
     assert.equal(getKvWrites(), 0);
   });
 
+  it("Telegram-only: a failed OK send is retried next cycle, exactly one OK ping", async () => {
+    const { f, pings, drain } = flapFixture();
+    (f.env as any).ALERTS_TO_PAPERCLIP = "false";
+    const tgDeps = createDefaultDeps(f.env, []); // mode is read when deps are built
+    const step = (k: string, ok: boolean, nowMs: number) => runIncidentCycle(f.env, [{ key: k, ok }], tgDeps, { nowMs });
+    const key = "checkin:tg-only-retry";
+    let t = 6_000_000;
+    await step(key, false, (t += 1000));
+    await step(key, false, (t += 1000));
+    await drain();
+    assert.equal(pings.filter((p) => p.startsWith("RED:")).length, 1);
+    const realFetch = globalThis.fetch;
+    let failedOnce = false;
+    let telegramDown = true; // down for the whole first cycle (the sender may retry internally)
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const text = url.includes("api.telegram.org") ? String(JSON.parse(String(init?.body ?? "{}")).text ?? "") : "";
+      if (text.startsWith("OK:") && telegramDown) { failedOnce = true; return Response.json({ ok: false, description: "x" }, { status: 500 }); }
+      return realFetch(input, init);
+    }) as typeof fetch;
+    const r1 = await step(key, true, (t += 1000));
+    await drain();
+    assert.equal(failedOnce, true);
+    assert.equal(r1.errors, 1);
+    assert.equal((await loadIncident(f.env, key))?.resolve_pending, true);
+    assert.equal(pings.filter((p) => p.startsWith("OK:")).length, 0);
+    telegramDown = false;
+    const r2 = await step(key, true, (t += 300_000));
+    await drain();
+    assert.equal(r2.errors, 0);
+    assert.equal((await loadIncident(f.env, key))?.resolve_pending, false);
+    assert.equal(pings.filter((p) => p.startsWith("OK:")).length, 1);
+    await step(key, true, (t += 300_000));
+    await drain();
+    assert.equal(pings.filter((p) => p.startsWith("OK:")).length, 1);
+  });
+
   it("flap resolve throws once -> next cycle resolves incident-flap:<key> exactly once, one stable-again ping", async () => {
     const { f, h, pings, step, drain, flapEvents, getKvWrites, resetKvWrites } = flapFixture();
     const key = "checkin:flap-retry";
