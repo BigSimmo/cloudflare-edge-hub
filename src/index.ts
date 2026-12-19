@@ -41,7 +41,7 @@ import {
 import { handleWebhook } from "./webhooks";
 import { getAiGatewayInfo, handleMcp } from "./mcp";
 import { EdgeJobWorkflow } from "./workflow";
-import { handleDashboardRoute, verifyDashboardAuth } from "./dashboard";
+import { handleDashboardRoute, verifyDashboardAuth, verifyHubAuth } from "./dashboard";
 import { getEncryptedBackup, listBackups, putEncryptedBackup } from "./backups";
 import { handleIncomingEmail, ingestStructuredEmail } from "./email";
 import { handleVoiceNote } from "./voice";
@@ -90,7 +90,7 @@ export default {
       // Manifest and icons hold no data and are fetched by iOS without cookies, so they skip auth.
       if (HUB_PUBLIC_ASSET_PATHS.has(path)) return servePwaAsset(path, url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
       if (path !== "/health") {
-        const auth = await verifyDashboardAuth(request, env);
+        const auth = await verifyHubAuth(request, env);
         if (auth instanceof Response) return auth;
         return await handleHubRoute(request, env, new URL(path === "/" ? "/hub" : path, url), auth);
       }
