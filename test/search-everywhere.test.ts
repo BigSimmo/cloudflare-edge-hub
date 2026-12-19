@@ -3,6 +3,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { handleHubSearch } from "../src/hubSearch.ts";
 import { HUB_JS } from "../src/hubPage.ts";
+import worker from "../src/index.ts";
+import { hubHostRouteAllowed } from "../src/hub.ts";
 import { handleMcp } from "../src/mcp.ts";
 import { setGlobalEstop } from "../src/estop.ts";
 import { isToolAllowedForClient, CLIENT_TOOL_ALLOWLISTS } from "../src/clientPolicy.ts";
@@ -641,14 +643,55 @@ describe("Hub search", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ query, sources: ["mail_wa_health"] }),
     });
-    const auth = { ok: true, via: "access", user: "owner@example.test" } as const;
     assert.doesNotThrow(() => new Function(HUB_JS));
-    assert.equal((await handleHubSearch(request("roster"), env, { ...auth, via: "bearer" })).status, 403);
-    assert.equal((await handleHubSearch(request("Jane Citizen UMRN A1234567"), env, auth)).status, 422);
-
+    const { generateKeyPairSync, sign } = await import("node:crypto");
+    const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const assertion = (aud: string, email?: string) => {
+      const signed = encode({ alg: "RS256", kid: "fixture" }) + "." + encode({
+        aud, email, iss: "https://hub-fixture.cloudflareaccess.com", exp: Math.floor(Date.now() / 1000) + 60,
+      });
+      return signed + "." + sign("sha256", Buffer.from(signed), privateKey).toString("base64url");
+    };
+    const withJwt = (query: string, jwt?: string) => new Request("https://hub.example.test/hub-api/search", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(jwt ? { "cf-access-jwt-assertion": jwt } : {}) },
+      body: JSON.stringify({ query }),
+    });
+    const hubEnv = { ...env, ACCESS_TEAM_DOMAIN: "hub-fixture.cloudflareaccess.com", HUB_ACCESS_AUD: "hub-aud", ACCESS_AUD: "dash-aud" } as Env;
+    const owner = assertion("hub-aud", "owner@example.test");
     const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input) => {
+      assert.equal(String(input), "https://hub-fixture.cloudflareaccess.com/cdn-cgi/access/certs");
+      return Response.json({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "fixture", alg: "RS256" }] });
+    }) as typeof fetch;
+    try {
+      // Service token (no email) on the hub audience, dashboard-audience token, Bearer and anonymous are all refused.
+      assert.equal((await handleHubSearch(withJwt("roster", assertion("hub-aud")), hubEnv)).status, 401);
+      assert.equal((await handleHubSearch(withJwt("roster", assertion("dash-aud", "owner@example.test")), hubEnv)).status, 401);
+      assert.equal((await handleHubSearch(withJwt("roster"), hubEnv)).status, 401);
+      // Missing HUB_ACCESS_AUD fails closed even with an otherwise valid assertion.
+      assert.equal((await handleHubSearch(withJwt("roster", owner), { ...hubEnv, HUB_ACCESS_AUD: undefined } as Env)).status, 401);
+      assert.equal((await handleHubSearch(withJwt("roster", owner), { ...hubEnv, HUB_ACCESS_AUD: "  " } as Env)).status, 401);
+      // Owner passes auth and reaches the patient-data screen.
+      assert.equal((await handleHubSearch(withJwt("Jane Citizen UMRN A1234567", owner), hubEnv)).status, 422);
+      // The edge host (service tokens accepted by dashboard auth) must not serve it; the hub host still routes the POST.
+      const edgeReq = new Request("https://edge.joshsimpson.me/hub-api/search", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-access-jwt-assertion": assertion("dash-aud") },
+        body: JSON.stringify({ query: "roster" }),
+      });
+      const edgeStatus = (await worker.fetch(edgeReq, hubEnv, {} as ExecutionContext)).status;
+      assert.ok(edgeStatus === 404 || edgeStatus === 401, "edge host refused, got " + edgeStatus);
+      assert.equal(hubHostRouteAllowed("POST", "/hub-api/search"), true);
+      assert.equal(hubHostRouteAllowed("GET", "/hub-api/search"), false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
     const asked: unknown[] = [];
     globalThis.fetch = (async (input, init) => {
+      if (String(input).endsWith("/cdn-cgi/access/certs")) return Response.json({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "fixture", alg: "RS256" }] });
       if (String(input).endsWith("/api/mail/search/hub")) {
         assert.deepEqual(Object.keys(JSON.parse(String(init?.body))).sort(), ["limit", "query"]);
         return Response.json({ results: [
@@ -670,7 +713,7 @@ describe("Hub search", () => {
       });
     }) as typeof fetch;
     try {
-      const response = await handleHubSearch(request("roster"), env, auth);
+      const response = await handleHubSearch(withJwt("roster", owner), hubEnv);
       assert.equal(response.headers.get("cache-control"), "no-store");
       const { sources } = await response.json() as any;
       assert.deepEqual(asked, [["drive", "notion"]]);

@@ -6,8 +6,9 @@ Agreed by josh on 19 Dec 2026 ("Yes to all recommendations" on the central hub d
 - `https://hub.joshsimpson.me/` (and `/hub` on `edge.joshsimpson.me`): the hub page. its own owner-only Cloudflare Access app: with `HUB_ACCESS_AUD` set, only an Access JWT for that app carrying josh's email is accepted (no service tokens, no bearer token on the hub host). Fails closed (401) otherwise. The edge Access app (`ACCESS_AUD`) is separate and unchanged.
 - `GET /hub-api/summary`: the JSON behind the page (refetched every 60 s). Includes status data and rule fingerprints, with no mail text, patient details or secrets.
 - PWA assets: `/manifest.webmanifest`, `/icon.svg`, `/apple-touch-icon.png` (public, no data; iOS fetches them without cookies) and `/sw.js` (same auth as `/hub`). Served on both hosts. The page code lives in `src/hubPage.ts`, PWA assets in `src/hubPwa.ts`.
-- Views not wired yet (calendar, mail, Todoist, subscriptions, keys, Drive, Notion, library, agent talk) show "Not connected yet" with what they will show.
-- On `hub.joshsimpson.me` nothing else on this Worker is reachable (`/`, `/hub`, `/hub-api/summary`, `/health`, `/manifest.webmanifest`, `/sw.js`, `/icon.svg`, `/apple-touch-icon.png` only; all other paths 404).
+- Views not wired yet (calendar, mail, Todoist, subscriptions, keys, Drive, Notion, library) show "Not connected yet" with what they will show.
+- `GET /hub-api/agent-talk` serves a read-only sample of Paperclip discussions. It reads up to five comments each from the recent issue list and the current Agent lounge, skips private issues and conversations, screens complete comments before shortening them, and returns at most 20 previews. It requires a dedicated server-side `PAPERCLIP_FEED_READ_KEY` with GET-only issue and comment access and has no fallback to the general Paperclip key. Bind the scoped secret before activating the feed. Responses are never cached.
+- On `hub.joshsimpson.me` nothing else on this Worker is reachable (`/`, `/hub`, `/hub-api/summary`, `/hub-api/agent-talk`, `/hub-api/v3`, `/health`, `/manifest.webmanifest`, `/sw.js`, `/icon.svg`, `/apple-touch-icon.png` only; all other paths 404).
 
 ## Estate inventory
 
@@ -28,6 +29,7 @@ Record the new revision here and include the generated change in the same PR.
 - Personal and project mail and calendar detail may be shown live on the dashboard but are NEVER stored.
 - Work calendar titles and shift times may be shown.
 - WA Health mail NEVER appears on the dashboard.
+- Hub search (`POST /hub-api/search`) is owner-only: it exists only on the hub hostname, needs `HUB_ACCESS_AUD` plus an Access assertion with an email (no service tokens, no Bearer) and fails closed (401) when `HUB_ACCESS_AUD` is unset. WA Health mail filtering relies on the PC endpoint `/api/mail/search/hub`, which returns only personal mail; the worker does not filter WA Health mail itself.
 - No secrets, no patient details, read-only (no action buttons).
 
 ## Install on iPhone (PWA)
