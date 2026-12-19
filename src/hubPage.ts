@@ -4,6 +4,7 @@
  * Inline <style>/<script> are served with the per-request CSP nonce by renderHubHtml in hub.ts.
  */
 import { EMERGENCY_FOOT, EMERGENCY_STEPS, EMERGENCY_TITLE } from "./hubEmergency";
+import { QUICK_LINKS, QUICK_LINKS_NOTE } from "./hubLinks";
 
 /**
  * Pure hub logic (no DOM). Embedded into HUB_JS and also evaluated directly by tests.
@@ -368,6 +369,8 @@ const $=s=>document.querySelector(s);
 ${HUB_LOGIC_JS}
 const L={pc:['Paperclip','https://paperclip-mcp.joshsimpson.me'],edge:['Edge Hub dashboard','https://edge.joshsimpson.me/dashboard'],rules:['ai-rules on GitHub','https://github.com/BigSimmo/ai-rules'],drive:['Google Drive','https://drive.google.com'],notion:['Notion','https://www.notion.so'],todo:['Todoist','https://todoist.com/app'],cal:['Google Calendar','https://calendar.google.com'],cf:['Cloudflare','https://dash.cloudflare.com']};
 const Q={refresh_s:60};
+const LINKS=${JSON.stringify({items:QUICK_LINKS,note:QUICK_LINKS_NOTE})};
+const linksCard=()=>h('section',{c:'card'},h('div',{c:'hd'},h('h2',{},'Quick links')),h('div',{c:'list'},LINKS.items.map(([t,s,u])=>h('a',{c:'row',href:u,target:'_blank',rel:'noopener noreferrer'},h('span',{c:'rm'},h('b',{t}),h('small',{t:s})),ico('ext')))),h('p',{c:'sm',t:LINKS.note,style:'margin-top:8px'}));
 const EMERGENCY=${JSON.stringify({title:EMERGENCY_TITLE,steps:EMERGENCY_STEPS,foot:EMERGENCY_FOOT})};
 let Tref=Date.now(),Ttry=Date.now(),S={view:'today',lane:'all',tf:'all'},D=null,ERR=null,BUSY=false,T3=0;
 const A=a=>a+Math.floor((performance.now()-receivedAt)/6e4);
@@ -533,7 +536,7 @@ const agentsCard=card('Agents',minAge(agentIds()),[listOf(agentRowsCompact(),S.l
 return[h('div',{c:'g12'},w('c8',needsCard()),w('c4',card('System health',minAge(agentIds().concat(connIds())),hc)),
 w('c5',planCard(true)),w('c7',agentsCard),
 w('c4',backupsCard()),w('c4',expiryCard()),w('c4',changesCard()),w('c4',card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(pcs.total==null?'unknown':pcs.total)+' total',G('paperclip'))].concat(pcRows)))),
-w('c4',card('Edge inbox',R.inbox.age,listOf([row('inbox','Queued items',R.inbox.facts[0][1]+' queued',G('inbox'))]))),w('c4',promptsCard()),w('c4',ncCard('board')),
+w('c4',card('Edge inbox',R.inbox.age,listOf([row('inbox','Queued items',R.inbox.facts[0][1]+' queued',G('inbox'))]))),w('c4',promptsCard()),w('c4',ncCard('board')),w('c4',linksCard()),
 w('c6',openWorkCard()),
 w('c6',ncCard('cal','Next calendar blocks')),w('c6',ncCard('todoist','Today’s to-dos')))]}
 function plan(){if(!D)return loading();return[planCard(false),h('div',{c:'g'},...(D.plan||[]).map(p=>card('Phase '+p.n+' · '+p.name,0,h('div',{c:'stack'},h('p',{t:p.goal}),h('dl',{c:'kv'},h('dt',{t:'Builds'}),h('dd',{c:'mono',t:(p.builds||[]).join(', ')}),h('dt',{t:'Gate test'}),h('dd',{t:p.gate}),h('dt',{t:'Gate'}),h('dd',{t:p.gate_label}),h('dt',{t:'Last report'}),h('dd',{t:p.gate_as_of?perthStamp(p.gate_as_of):'none yet'})),pchip(p)))))]}
