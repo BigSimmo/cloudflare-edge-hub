@@ -126,10 +126,15 @@ export function validateCheckin(body: Record<string, unknown>): CheckinInput {
   };
 }
 
+let checkinReadyDb: D1Database | null = null;
+
 async function checkinDb(env: Env): Promise<D1Database | null> {
   const db = await ensureOpsSchema(env);
   if (!db) return null;
-  await db.prepare(CHECKIN_SCHEMA).run();
+  if (checkinReadyDb !== db) {
+    await db.prepare(CHECKIN_SCHEMA).run();
+    checkinReadyDb = db;
+  }
   return db;
 }
 

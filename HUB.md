@@ -3,7 +3,7 @@
 Agreed by josh on 19 Dec 2026 ("Yes to all recommendations" on the central hub design). Read-only for people.
 
 ## Pages
-- `https://hub.joshsimpson.me/` (and `/hub` on `edge.joshsimpson.me`): the hub page. Cloudflare Access JWT (same `ACCESS_AUD`) or the Edge Hub bearer token. Fails closed (401) without either.
+- `https://hub.joshsimpson.me/` (and `/hub` on `edge.joshsimpson.me`): the hub page. Cloudflare Access JWT (same `ACCESS_AUD`; a separate Access app would have a different AUD and break Access sign-in) or the Edge Hub bearer token. Fails closed (401) without either.
 - `GET /hub-api/summary`: the JSON behind the page. Counts and states only: no mail text, patient details, secrets or shift times.
 - On `hub.joshsimpson.me` nothing else on this Worker is reachable (`/`, `/hub`, `/hub-api/summary`, `/health` only; all other paths 404).
 
