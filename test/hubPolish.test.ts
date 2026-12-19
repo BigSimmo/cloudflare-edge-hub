@@ -163,10 +163,10 @@ describe("JOSA-978 dashboard rendering", () => {
         { agent: "nightly.sync", kind: "timer", observed: "ok", last_seen_at: lastSeen, heartbeat_expires_at: now + 30_000 },
         { agent: "nightly_sync", kind: "timer", observed: "ok", last_seen_at: lastSeen, heartbeat_expires_at: now - 1 },
       ] },
-      connections: { items: [{ name: "paperclip-hub", via: "edge monitor", status: "stale", as_of: null, heartbeat_expires_at: null }] },
+      connections: { items: [{ name: "paperclip-hub", source: "monitor", via: "edge monitor", status: "stale", as_of: null, heartbeat_expires_at: null }] },
     } });
     const items = [...ui.agents(), ...ui.conns()].flatMap(elements).filter(e => e.attrs["data-d"]);
-    for (const [id, name] of [["agent-hermes-cloud", "Hermes Cloud"], ["agent-nightly_sync", "Nightly Sync"], ["cn-0-paperclip-hub", "Paperclip task board"]]) {
+    for (const [id, name] of [["agent-hermes-cloud", "Hermes Cloud"], ["agent-nightly_sync", "Nightly Sync"], ["cn-monitor-paperclip-hub", "Paperclip task board"]]) {
       const item = items.find(e => e.attrs["data-d"] === id)!;
       assert.match(contents(item), new RegExp(name));
       assert.match(contents(item), /no recent heartbeat/i);
@@ -189,6 +189,21 @@ describe("JOSA-978 dashboard rendering", () => {
     assert.equal(badge(drawer).className, "sg bad");
     assert.match(contents(drawer), /Fault: no recent heartbeat/);
     assert.match(contents(drawer), /Check the host and the latest check-in note/);
+  });
+
+  it("keeps a connection drawer bound to its source across refreshes", () => {
+    const checkin = { name: "paperclip-hub", source: "checkin", via: "edge monitor", status: "ok", as_of: new Date(now).toISOString(), heartbeat_expires_at: now + 1000 };
+    const monitor = { ...checkin, source: "monitor", status: "stale" };
+    const load = (items: object[]) => ui.load({ generated_at: new Date(now).toISOString(), tiles: { connections: { items } } });
+    load([monitor, checkin]);
+    ui.openD("cn-checkin-paperclip-hub");
+    assert.equal(badge(drawer).className, "sg ok");
+    load([{ ...checkin, name: "another-service" }, monitor, { ...checkin, status: "stale" }]);
+    ui.refreshHeartbeatView();
+    assert.equal(badge(drawer).className, "sg bad");
+    load([monitor]);
+    ui.refreshHeartbeatView();
+    assert.match(contents(drawer), /Fault: no heartbeat data/);
   });
 
   it("renders only the five allowed task words, including unknown and legacy source states", () => {

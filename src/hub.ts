@@ -274,8 +274,8 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   };
 
   const connItems = [
-    ...monitorItems.map((m) => ({ name: m.target, via: "edge monitor", lane: "system", status: m.status === "up" ? "ok" : m.status === "stale" || m.status === "unknown" ? "stale" : m.status === "degraded" ? "warn" : "fail", as_of: m.last_checked_at, heartbeat_expires_at: m.last_checked_at ? Date.parse(m.last_checked_at) + MONITOR_MAX_AGE_MS : null })),
-    ...connectionCheckins.map((c) => ({ name: c.agent, via: c.host ?? "check-in", lane: c.lane, status: c.observed, as_of: c.last_seen_at, heartbeat_expires_at: c.heartbeat_expires_at })),
+    ...monitorItems.map((m) => ({ name: m.target, source: "monitor", via: "edge monitor", lane: "system", status: m.status === "up" ? "ok" : m.status === "stale" || m.status === "unknown" ? "stale" : m.status === "degraded" ? "warn" : "fail", as_of: m.last_checked_at, heartbeat_expires_at: m.last_checked_at ? Date.parse(m.last_checked_at) + MONITOR_MAX_AGE_MS : null })),
+    ...connectionCheckins.map((c) => ({ name: c.agent, source: "checkin", via: c.host ?? "check-in", lane: c.lane, status: c.observed, as_of: c.last_seen_at, heartbeat_expires_at: c.heartbeat_expires_at })),
   ];
   const connections: Tile & { items: typeof connItems; ok_count: number } = {
     ok: summary.value !== null && checkins.value !== null && connItems.every((c) => c.status === "ok"),
