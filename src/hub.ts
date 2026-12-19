@@ -36,7 +36,8 @@ import { BREAKS_IF_DOWN, NOT_CONNECTED, openThreads, weeklyReview } from "./hubE
 import { listChanges } from "./hubChanges";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
 import { readBackupsOpen } from "./backupGate";
-import { backupKinds, buildNeedsYou, expiryRadar, pendingPrompts, rulesNeeds } from "./hubPanels";
+import { readRegistryStatus } from "./registryStatus";
+import { backupKinds, buildNeedsYou, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds } from "./hubPanels";
 import { isRulesFingerprint, listRulesFingerprints, readCanaryReceipt, RULES_SOURCE_ID, storeRulesFingerprint, validateRulesFingerprint } from "./rulesCheckin";
 
 export { RULES_SOURCE_ID } from "./rulesCheckin";
@@ -274,7 +275,7 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. Counts and states only. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen] = await Promise.all([
+  const [checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, registryStatus] = await Promise.all([
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
     safe(() => readEstopState(env, nowMs)),
@@ -283,6 +284,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     safe(() => listChanges(env, nowMs)),
     safe(() => listOpenIncidents(env)),
     readBackupsOpen(env, nowMs),
+    readRegistryStatus(env, nowMs),
   ]);
 
   const allCheckins = checkins.value ?? [];
@@ -389,13 +391,14 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     problems,
     tiles,
     backups_open: backupsOpen,
+    registry_status: registryStatus,
     registry,
     needs_you,
     prompts,
     incidents: incidentList.value ?? { open: [], ...(incidentList.error ? { error: incidentList.error } : {}) },
     plan: phaseStatus(allCheckins),
     parked_agents: PARKED_AGENTS,
-    expiry: expiryRadar(registry as unknown as Record<string, unknown>, nowMs),
+    expiry: mergeRegistryExpiry(expiryRadar(registry as unknown as Record<string, unknown>, nowMs), registryStatus),
     changes: changes.value
       ? { ...changes.value, ...(changes.error ? { error: changes.error } : {}) }
       : { as_of: nowIso, items: [], error: changes.error ?? "unavailable" },

@@ -171,3 +171,10 @@ export function expiryRadar(registry: Record<string, unknown>, nowMs: number): E
   items.sort((a, b) => a.days_left - b.days_left);
   return { connected: items.length > 0, items: items.slice(0, 20) };
 }
+
+/** Pure: adds the posted registry status view (B11) to the expiry radar without dropping the existing sources. */
+export function mergeRegistryExpiry(radar: ExpiryRadar, rs: { known: boolean; state: string; note?: string; expiring: Array<{ id: string; kind: string; owner: string; expires_on: string; days_left: number }> }): ExpiryRadar & { registry_state: string; registry_note: string | null } {
+  const fromView: ExpiryItem[] = rs.expiring.map((i) => ({ id: "registry:" + i.id, name: clean(i.id, 60), group: "registry · " + i.kind + " · " + i.owner, expires_on: i.expires_on, days_left: i.days_left }));
+  const items = [...radar.items, ...fromView].sort((a, b) => a.days_left - b.days_left).slice(0, 40);
+  return { connected: radar.connected || rs.known, items, registry_state: rs.state, registry_note: rs.note ?? null };
+}
