@@ -125,18 +125,28 @@ describe("JOSA-978 dashboard rendering", () => {
     attrs: Record<string, string> = {};
     append(...children: Array<Element | string>) { this.children.push(...children); }
     setAttribute(key: string, value: string) { this.attrs[key] = value; }
-    querySelector() { return new Element(); }
+    hidden = false;
+    replaceChildren(...children: Array<Element | string>) { this.children = children; }
+    querySelector(selector: string) {
+      const attribute = selector.slice(1, -1);
+      return elements(this).find(e => Object.hasOwn(e.attrs, attribute));
+    }
+    removeAttribute(key: string) { delete this.attrs[key]; }
+    focus() {}
     get style() { return {}; }
   }
+  const overlay = new Element();
+  const drawer = new Element();
   const document = {
-    querySelector: () => new Element(),
+    querySelector: () => overlay,
     createElement: () => new Element(),
     createTextNode: (text: string) => text,
   };
   const now = Date.parse("2026-12-19T20:30:00Z");
-  class Clock extends Date { static now() { return now; } }
-  const ui = new Function("document", "Date", "return " + HUB_JS.split("/* ===== events ===== */")[0] +
-    "return {load:data=>{D=build(data)},agents,conns,tasks,hm,perthStamp,sg,summarySentence};})();")(document, Clock);
+  class Clock extends Date { static now() { return now + 60 * 60_000; } }
+  let elapsed = 0;
+  const ui = new Function("document", "Date", "performance", "drawer", "return " + HUB_JS.split("/* ===== events ===== */")[0].replace("dlg=ov.querySelector('.dlg')", "dlg=drawer") +
+    "return {load:data=>{D=build(data)},agents,conns,tasks,hm,perthStamp,sg,openD,refreshHeartbeatView};})();")(document, Clock, { now: () => elapsed }, drawer);
   const elements = (node: Element | string): Element[] =>
     typeof node === "string" ? [] : [node, ...node.children.flatMap(elements)];
   const contents = (node: Element | string): string =>
@@ -150,12 +160,13 @@ describe("JOSA-978 dashboard rendering", () => {
       agents: { items: [
         { agent: "hermes-cloud", kind: "agent", observed: "stale", last_seen_at: lastSeen, heartbeat_expires_at: now - 1 },
         { agent: "openclaw-local", kind: "agent", observed: "ok", last_seen_at: lastSeen, heartbeat_expires_at: now },
+        { agent: "nightly.sync", kind: "timer", observed: "ok", last_seen_at: lastSeen, heartbeat_expires_at: now + 30_000 },
         { agent: "nightly_sync", kind: "timer", observed: "ok", last_seen_at: lastSeen, heartbeat_expires_at: now - 1 },
       ] },
       connections: { items: [{ name: "paperclip-hub", via: "edge monitor", status: "stale", as_of: null, heartbeat_expires_at: null }] },
     } });
     const items = [...ui.agents(), ...ui.conns()].flatMap(elements).filter(e => e.attrs["data-d"]);
-    for (const [id, name] of [["hermes-cloud", "Hermes Cloud"], ["nightly-sync", "Nightly Sync"], ["cn-paperclip-hub", "Paperclip task board"]]) {
+    for (const [id, name] of [["agent-hermes-cloud", "Hermes Cloud"], ["agent-nightly_sync", "Nightly Sync"], ["cn-0-paperclip-hub", "Paperclip task board"]]) {
       const item = items.find(e => e.attrs["data-d"] === id)!;
       assert.match(contents(item), new RegExp(name));
       assert.match(contents(item), /no recent heartbeat/i);
@@ -163,10 +174,21 @@ describe("JOSA-978 dashboard rendering", () => {
       assert.equal(text(badge(item)), "waiting on an agent");
       assert.doesNotMatch(item.className, /stale/);
     }
-    const fresh = items.find(e => e.attrs["data-d"] === "openclaw-local")!;
+    const fresh = items.find(e => e.attrs["data-d"] === "agent-openclaw-local")!;
     assert.equal(badge(fresh).className, "sg ok");
     assert.match(contents(fresh), /OpenClaw Local/);
     assert.doesNotMatch(contents(fresh), /Agent · Agent/);
+    const sameLabel = items.find(e => e.attrs["data-d"] === "agent-nightly.sync")!;
+    assert.equal(badge(sameLabel).className, "sg ok");
+    ui.openD("agent-openclaw-local");
+    assert.equal(badge(drawer).className, "sg ok");
+    elapsed += 1;
+    const expired = ui.agents().flatMap(elements).find((e: Element) => e.attrs["data-d"] === "agent-openclaw-local")!;
+    assert.equal(badge(expired).className, "sg bad");
+    ui.refreshHeartbeatView();
+    assert.equal(badge(drawer).className, "sg bad");
+    assert.match(contents(drawer), /Fault: no recent heartbeat/);
+    assert.match(contents(drawer), /Check the host and the latest check-in note/);
   });
 
   it("renders only the five allowed task words, including unknown and legacy source states", () => {

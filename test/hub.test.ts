@@ -133,6 +133,9 @@ describe("hub summary heartbeat windows", () => {
     const summary = await buildHubSummary(e, now);
     assert.equal(summary.tiles.agents.items[0].observed, "stale");
     assert.equal(summary.tiles.agents.items[0].heartbeat_expires_at, now - 1);
+    const publisher = summary.tiles.agents.items.find(item => item.agent === RULES_SOURCE_ID);
+    assert.equal(publisher?.observed, "stale");
+    assert.equal(publisher?.heartbeat_expires_at, null);
     const connections = new Map(summary.tiles.connections.items.map(item => [item.name, item]));
     assert.equal(connections.get("paperclip-hub")?.status, "stale");
     assert.equal(connections.get("openclaw-cloud")?.heartbeat_expires_at, now);

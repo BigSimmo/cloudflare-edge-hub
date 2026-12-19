@@ -239,6 +239,13 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
 
   const allCheckins = checkins.value ?? [];
   const agentItems = allCheckins.filter((a) => a.kind !== "connection" && a.kind !== "service");
+  if (!agentItems.some((a) => a.agent === RULES_SOURCE_ID && a.kind === "source")) {
+    agentItems.push(observeCheckin({
+      ...validateCheckin({ agent: RULES_SOURCE_ID, kind: "source" }),
+      first_seen_at: "",
+      last_seen_at: "",
+    }, nowMs));
+  }
   const agents: Tile & { items: CheckinView[]; stale: number; failing: number } = {
     ok: agentItems.length > 0 && agentItems.every((a) => a.observed === "ok"),
     as_of: nowIso,

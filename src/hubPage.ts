@@ -265,8 +265,8 @@ ${HUB_LOGIC_JS}
 const L={pc:['Paperclip','https://paperclip-mcp.joshsimpson.me'],edge:['Edge Hub dashboard','https://edge.joshsimpson.me/dashboard'],rules:['ai-rules on GitHub','https://github.com/BigSimmo/ai-rules'],drive:['Google Drive','https://drive.google.com'],notion:['Notion','https://www.notion.so'],todo:['Todoist','https://todoist.com/app'],cal:['Google Calendar','https://calendar.google.com'],cf:['Cloudflare','https://dash.cloudflare.com']};
 const Q={refresh_s:60};
 let Tref=Date.now(),Ttry=Date.now(),S={view:'today',lane:'all',tf:'all'},D=null,ERR=null,BUSY=false,T3=0;
-const A=a=>a+Math.floor((Date.now()-Tref)/6e4);
-const tm=a=>a>=9999?'—':hm(new Date(Date.now()-A(a)*6e4));
+const A=a=>a+Math.floor((performance.now()-receivedAt)/6e4);
+const tm=a=>a>=9999?'—':hm(heartbeatNow()-A(a)*6e4);
 const ago=m=>m<1?'just now':m<60?m+' m ago':m<1440?Math.round(m/60)+' h ago':Math.round(m/1440)+' d ago';
 const agoS=a=>a>=9999?'no data':ago(A(a));
 const slug=s=>String(s).toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
@@ -278,7 +278,10 @@ const dot=st=>h('span',{c:'sg '+st,'aria-hidden':'true'},h('i',{}));
 /* ===== registry: everything that opens a popup (rebuilt from /hub-api/summary) ===== */
 const R={};
 const add=(id,o)=>(R[id]=Object.assign({id,facts:[],lane:'System',status:'ok',age:9999,link:L.edge,kw:'',nx:''},o),id);
-const heartbeatFault=o=>o.heartbeat&&(o.status==='stale'||missedHeartbeat(o.expires,Date.now()));
+let serverTime=0,receivedAt=0,nextDeadline=Infinity;
+const heartbeatNow=()=>serverTime+performance.now()-receivedAt;
+const heartbeatFault=o=>o.heartbeat&&(o.status==='stale'||missedHeartbeat(o.expires,heartbeatNow()));
+const nextHeartbeatDeadline=()=>Object.values(R).reduce((next,o)=>o.heartbeat&&!heartbeatFault(o)?Math.min(next,o.expires):next,Infinity);
 const isStale=o=>!o.heartbeat&&isStaleAge(o.age,A(0),o.status);
 const es=o=>heartbeatFault(o)?'bad':o.status==='off'?'off':isStale(o)?'stale':o.status;
 const gl=o=>{const color=o.un?'stale':es(o);return sg(color,o.task,heartbeatFault(o)?'Fault: no recent heartbeat':o.un?'Data unavailable':undefined)};
@@ -301,19 +304,20 @@ const NC=[
 ['library','Library search','Library',L.cf,'Projects','Library index status (R2 and AI Search).'],
 ['board','Agent board','Agent talk',L.edge,'System','Where agents talk to each other: unread and needs-reply counts.']];
 let ALERTS=[];
-function build(d0){
+function build(d0,received=performance.now()){
 for(const k in R)delete R[k];
 const d=normalizeSummary(d0),M=k=>d.tiles[k].missing?1:0;
-const ref=Date.parse(d.generated_at)||Date.now(),t=d.tiles,ag=t.agents.items||[],rl=t.rules.items||[],rb={};rl.forEach(r=>rb[r.agent]=r);
+const ref=Date.parse(d.generated_at)||Date.now();serverTime=ref;receivedAt=received;
+const t=d.tiles,ag=t.agents.items||[],rl=t.rules.items||[],rb={};rl.forEach(r=>rb[r.agent]=r);
 const rsrc=t.rules.source_version;
 const kinds={agent:'Agent',host:'Host',timer:'Scheduled job',source:'Check-in source'};
-ag.forEach(a=>{const r=rb[a.agent],o={title:humanName(a.agent),kind:kinds[a.kind]||'Agent',group:'Agents',heartbeat:true,seen:a.last_seen_at,expires:a.heartbeat_expires_at,lane:LN(a.lane),status:observedStatus(a.observed),age:ageOf(a.last_seen_at,ref),link:L.pc,kw:(a.host||'')+' '+a.kind,
-facts:[['Host',a.host||'not reported'],['Version',a.version||'not reported'],['Rules version',(a.rules_version||'not reported')+(rsrc&&a.rules_version?(a.rules_version===rsrc?' (canonical)':' (canonical is '+rsrc+')'):'')],['Rules state',r?CAP(r.state):'unknown'],['Expected check-in','every '+(a.interval_min||'?')+' min'],['Note',a.note||'none']]};
-o.nx=o.status==='ok'?'No action needed.':'Check the host and the latest check-in note.';add(slug(a.agent),o)});
-(t.connections.items||[]).forEach((c,i)=>{let id='cn-'+slug(c.name);if(R[id])id+='-'+i;add(id,{title:humanName(c.name),kind:c.via==='edge monitor'?'Service monitor':'Connection',heartbeat:true,seen:c.as_of,expires:c.heartbeat_expires_at,lane:LN(c.lane),status:observedStatus(c.status),age:ageOf(c.as_of,ref),group:c.via==='edge monitor'?'Edge monitors':'Check-in connections',facts:[['Route',c.via]],kw:c.name+' '+c.via,nx:c.status==='ok'?'No action needed.':'Check the service or its check-in job.'})});
+ag.forEach(a=>{const r=rb[a.agent],o={title:humanName(a.agent),agent:a.agent,kind:kinds[a.kind]||'Agent',group:'Agents',heartbeat:true,seen:a.last_seen_at,expires:a.heartbeat_expires_at,lane:LN(a.lane),status:observedStatus(a.observed),age:ageOf(a.last_seen_at,ref),link:L.pc,kw:(a.host||'')+' '+a.kind,
+facts:[['Host',a.host||'not reported'],['Version',a.version||'not reported'],['Rules version',(a.rules_version||'not reported')+(rsrc&&a.rules_version?(a.rules_version===rsrc?' (canonical)':' (canonical is '+rsrc+')'):'')],['Rules state',r?CAP(r.state):'unknown'],['Expected check-in',a.last_seen_at?'every '+a.interval_min+' min':'not reported'],['Note',a.note||'none']]};
+o.nx='Check the host and the latest check-in note.';add('agent-'+a.agent,o)});
+(t.connections.items||[]).forEach((c,i)=>{const id='cn-'+i+'-'+slug(c.name);add(id,{title:humanName(c.name),kind:c.via==='edge monitor'?'Service monitor':'Connection',heartbeat:true,seen:c.as_of,expires:c.heartbeat_expires_at,lane:LN(c.lane),status:observedStatus(c.status),age:ageOf(c.as_of,ref),group:c.via==='edge monitor'?'Edge monitors':'Check-in connections',facts:[['Route',c.via]],kw:c.name+' '+c.via,nx:'Check the service or its check-in job.'})});
 const rst={aligned:['ok','Aligned'],drift:['warn','Differs'],unreported:['stale','Unreported'],no_source:['off','No source']};
 rl.forEach(r=>{const miss=r.missing.length,s=r.state==='drift'?['warn','Differs']:miss?['bad','Missing files']:rst[r.state]||['stale',r.state],ag1=ag.find(x=>x.agent===r.agent);
-add('rules-'+slug(r.agent),{title:humanName(r.agent)+' rules',kind:'Rules alignment',lane:LN(ag1&&ag1.lane),status:s[0]==='off'?'stale':s[0],g:s,age:ageOf(ag1&&ag1.last_seen_at,ref),link:L.rules,
+add('rules-'+r.agent,{title:humanName(r.agent)+' rules',kind:'Rules alignment',lane:LN(ag1&&ag1.lane),status:s[0]==='off'?'stale':s[0],g:s,age:ageOf(ag1&&ag1.last_seen_at,ref),link:L.rules,
 facts:[['State',CAP(r.state)],['Agent rules version',r.rules_version||'not reported'],['Canonical version',rsrc||'no source yet'],['Files that differ',r.drift.join(', ')||'none'],['Files missing',r.missing.join(', ')||'none']],
 nx:r.state==='aligned'&&!miss?'Aligned. No action needed.':r.state==='unreported'?'This agent does not report rule file hashes yet.':'Re-sync from ai-rules (deploy with a backup and a one-step undo).'})});
 add('home-rules',{title:'ai-rules (canonical rules)',kind:'Home · rules',status:t.rules.ok?'ok':'warn',age:ageOf(t.rules.as_of,ref),link:L.rules,facts:[['Version',rsrc||'no canonical check-in yet'],['Files tracked',t.rules.source_files],['Aligned',rl.filter(i=>i.state==='aligned').length+' of '+rl.length+' agents'],['Error',t.rules.error||'none']],nx:t.rules.ok?'All agents aligned.':'See the Rules section.'});
@@ -329,6 +333,7 @@ const ib=t.inbox;add('inbox',{title:'Edge inbox',kind:'Queue',un:M('inbox'),stat
 add('edge-hub',{title:'Edge Hub',kind:'Cloud hub',status:d.ok?'ok':'warn',age:0,facts:[['Overall',d.ok?'All systems normal':'Needs a look'],['Problem tiles',(d.problems||[]).map(humanName).join(', ')||'none'],['Generated',perthStamp(d.generated_at)]],nx:d.ok?'No action needed.':'See the tiles marked as problems.'});
 NC.forEach(n=>add(n[0],{title:n[1],kind:'Not connected yet',lane:n[4],status:'off',link:n[3],facts:[['State','Not connected yet'],['Will show',n[5]]],nx:'This source is not wired into the hub yet.',kw:n[2]}));
 [['priv-phi','Patient-detail (PHI) guard','Patient details never leave clinical repos or reach this dashboard.'],['priv-secrets','No secrets in Git or on screen','Keys and tokens stay in Cloudflare Secrets.'],['priv-live','Mail and calendar are shown live, never stored','Personal and project mail and calendar detail may be shown; nothing is saved. Work calendar titles and shift times may be shown.'],['priv-wa','WA Health mail never appears here','Excluded from every view, count and popup.']].forEach(p=>add(p[0],{title:p[1],kind:'Privacy rule',age:0,task:'done',facts:[['Rule',p[2]],['Dashboard','Read-only: no action buttons']],nx:'Set by Josh on 19 Dec 2026.'}));
+nextDeadline=nextHeartbeatDeadline();
 return d}
 function alerts(){const o=[],E=R.estop;if(!E)return o;
 if(E.un)o.push(['estop','ESTOP state unavailable',E.lane]);else if(E.status!=='ok')o.push(['estop','ESTOP is on',E.lane]);
@@ -375,7 +380,7 @@ const g=h('div',{c:'g w'}),sc=h('div',{style:'display:flex;flex-direction:column
 g.append(card('Agent tasks (counts)',R.paperclip.age,[listOf(ks.filter(k=>S.tf==='all'||k===S.tf).map(k=>row('pc-'+k,bs[k]+' task'+(bs[k]===1?'':'s'),null,G('pc-'+k))),'No tasks match this filter.'),h('p',{c:'sm',t:'Counts only. Open Paperclip for task titles and detail.',style:'margin-top:8px'})]));
 sc.append(ncCard('suggested'),ncCard('deferred'),ncCard('todoist','Personal to-dos · Todoist'));g.append(sc);return[st,g]}
 function agents(){if(!D)return loading();const g=h('div',{c:'g'});
-agentIds().filter(i=>LF(R[i].lane)).forEach(id=>{const o=R[id],f=k=>(o.facts.find(x=>x[0]===k)||[0,''])[1],rr=R['rules-'+id];
+agentIds().filter(i=>LF(R[i].lane)).forEach(id=>{const o=R[id],f=k=>(o.facts.find(x=>x[0]===k)||[0,''])[1],rr=R['rules-'+o.agent];
 g.append(h('button',{c:'card acard'+(isStale(o)?' stale':''),type:'button','data-d':id},h('div',{c:'ah'},h('div',{},h('b',{t:o.title}),h('div',{c:'sm',t:o.kind+' · '+f('Host')})),G(id)),
 h('dl',{c:'kv'},h('dt',{t:'Check-in'}),h('dd',{t:heartbeatFault(o)?'No recent heartbeat':agoS(o.age)}),h('dt',{t:'Version'}),h('dd',{c:'mono',t:f('Version')}),h('dt',{t:'Rules'}),h('dd',{},rr?rr.g[1]+' · '+f('Rules version'):'unknown'),h('dt',{t:'Note'}),h('dd',{t:f('Note')}))))});
 return[g.children.length?g:h('p',{c:'empty',t:S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'}),ncCard('board')]}
@@ -387,11 +392,11 @@ out.push(ncCard('signins'));return out}
 function rules(){if(!D)return loading();const r=D.tiles.rules,items=r.items||[],ct=items.filter(i=>i.state==='aligned'&&!i.missing.length).length,out=[],files=[];
 items.forEach(i=>i.drift.concat(i.missing).forEach(f=>{if(files.indexOf(f)<0)files.push(f)}));
 out.push(h('div',{c:'g'},card('Canonical ai-rules',R['home-rules'].age,h('div',{},h('div',{c:'stat-row'},h('div',{c:'stat'},h('span',{c:'n',t:r.source_version||'—'}),h('span',{c:'sm',t:'canonical version'})),h('div',{c:'stat'},h('span',{c:'n',t:ct+'/'+items.length}),h('span',{c:'sm',t:'agents aligned'}))),h('div',{c:'mini list'},row('home-rules','ai-rules repository',r.error||(r.source_files+' files tracked'),G('home-rules')))))));
-const li=items.filter(i=>LF(R['rules-'+slug(i.agent)].lane));
-out.push(card('Per agent',r.as_of?ageOf(r.as_of,Date.now()):9999,listOf(li.map(i=>{const id='rules-'+slug(i.agent);return row(id,R[id].title,i.drift.length?'Differs: '+i.drift.join(', '):i.missing.length?'Missing '+i.missing.length+' file(s)':CAP(i.state),G(id))}),'No agents report rules yet.')));
+const li=items.filter(i=>LF(R['rules-'+i.agent].lane));
+out.push(card('Per agent',r.as_of?ageOf(r.as_of,Date.now()):9999,listOf(li.map(i=>{const id='rules-'+i.agent;return row(id,R[id].title,i.drift.length?'Differs: '+i.drift.join(', '):i.missing.length?'Missing '+i.missing.length+' file(s)':CAP(i.state),G(id))}),'No agents report rules yet.')));
 if(files.length){const tb=h('table',{c:'mx'}),tr=h('tr',{},h('th',{t:'Agent'}));files.forEach(f=>tr.append(h('th',{t:f})));tb.append(h('thead',{},tr));const tbd=h('tbody');
-li.forEach(i=>{const t=h('tr',{});t.append(h('td',{c:'ag'},h('button',{c:'cell',type:'button','data-d':'rules-'+slug(i.agent),t:humanName(i.agent)})));
-files.forEach(f=>{const s=i.state==='unreported'||i.state==='no_source'?['off','n/a']:i.missing.includes(f)?['bad','Missing']:i.drift.includes(f)?['warn','Differs']:['ok','Aligned'];t.append(h('td',{},h('button',{c:'cell',type:'button','data-d':'rules-'+slug(i.agent),'data-l':f,'aria-label':humanName(i.agent)+', '+f+': '+s[1]},dot(s[0]),s[1])))});tbd.append(t)});
+li.forEach(i=>{const t=h('tr',{});t.append(h('td',{c:'ag'},h('button',{c:'cell',type:'button','data-d':'rules-'+i.agent,t:humanName(i.agent)})));
+files.forEach(f=>{const s=i.state==='unreported'||i.state==='no_source'?['off','n/a']:i.missing.includes(f)?['bad','Missing']:i.drift.includes(f)?['warn','Differs']:['ok','Aligned'];t.append(h('td',{},h('button',{c:'cell',type:'button','data-d':'rules-'+i.agent,'data-l':f,'aria-label':humanName(i.agent)+', '+f+': '+s[1]},dot(s[0]),s[1])))});tbd.append(t)});
 tb.append(tbd);out.push(card('Alignment matrix (files that differ or are missing)',R['home-rules'].age,[h('div',{style:'overflow-x:auto'},tb)]))}
 return out}
 function money(){if(!D)return loading();return[h('div',{c:'g'},ncCard('subs'),ncCard('keys'))]}
@@ -456,22 +461,34 @@ h('button',{c:'ib',type:'button','data-theme-t':'1','aria-label':'Switch to '+(d
 h('div',{c:'chips',role:'group','aria-label':'Lane'},['all','Personal','Work','Projects','System'].map(l=>h('button',{c:'chip',type:'button','data-lane':l,'aria-pressed':String(S.lane===l),t:l==='all'?'All lanes':l}))));
 $('#tabs').replaceChildren(...[['today','Today','cal'],['tasks','Tasks','check'],['agents','Agents','bot'],['connections','Connections','plug'],['more','More','more']].map(t=>h('a',{href:'#'+t[0],'aria-current':(cur===t[0]||(t[0]==='more'&&!['today','tasks','agents','connections'].includes(cur)))?'page':null},ico(t[2]),t[1])))}
 function sumInfo(){const n=D?alerts().length:0,tot=D?agentIds().length+connIds().length:0,lm=Math.floor((Date.now()-Tref)/6e4);return{text:summarySentence({loaded:!!D,error:ERR,problems:n,total:tot,lastMin:lm}),cls:!D?'':n?'bad':ERR||!tot?'warn':'ok'}}
-function metaBar(){const si=sumInfo();$('#meta').replaceChildren(h('p',{c:'sum '+si.cls,id:'sum'},si.text),h('span',{c:'tag',t:'Live · read-only'}),h('button',{c:'rf',type:'button','data-rf':'1','aria-label':'Refresh now','aria-busy':BUSY?'true':null},ico('refresh'),BUSY?'Refreshing…':D?'Refreshed '+hm(new Date(Tref)):'Not loaded'),h('span',{id:'nxt'}),...(ERR?[h('span',{c:'err',t:'Could not refresh ('+ERR+'). Showing the last data. Missed heartbeats are marked in red.'})]:[]))}
+function metaBar(){const si=sumInfo();$('#meta').replaceChildren(h('p',{c:'sum '+si.cls,id:'sum'},si.text),h('span',{c:'tag',t:'Live · read-only'}),h('button',{c:'rf',type:'button','data-rf':'1','aria-label':'Refresh now','aria-busy':BUSY?'true':null},ico('refresh'),BUSY?'Refreshing…':D?'Refreshed '+hm(serverTime):'Not loaded'),h('span',{id:'nxt'}),...(ERR?[h('span',{c:'err',t:'Could not refresh ('+ERR+'). Showing the last data. Missed heartbeats are marked in red.'})]:[]))}
 const AT=['data-d','data-go','data-tf','data-lane','data-pal','data-theme-t'];
 function render(){const ae=document.activeElement,fk=ae&&ae.closest&&ae.closest('['+AT.join('],[')+']'),at=fk&&AT.find(a=>fk.hasAttribute(a)),sel=at&&ov.hidden?'['+at+'="'+fk.getAttribute(at)+'"]':'',y=scrollY;
 chrome();$('#view').replaceChildren(h('div',{c:'vh'},h('h1',{t:TT(S.view),style:'font-size:22px;font-weight:600;letter-spacing:-.02em'}),h('p',{t:sub1[S.view]})),...VIEWS[S.view]());
 document.title=TT(S.view)+' · Josh’s hub';if(sel){const e=document.querySelector(sel);e&&e.focus({preventScroll:true})}scrollTo(0,y)}
 function nav(v){if(!VIEWS[v])v='today';S.view=v;if(location.hash!=='#'+v)history.replaceState(null,'','#'+v);render();scrollTo(0,0)}
 /* ===== overlay ===== */
-let stack=[],last=null;const ov=$('#ov'),dlg=ov.querySelector('.dlg');
+let stack=[],last=null,refreshUnderOverlay=false;const ov=$('#ov'),dlg=ov.querySelector('.dlg');
 function show(nodes,cls){if(ov.hidden){last=document.activeElement;ov.hidden=false;$('#app').inert=true;$('#tabs').inert=true;document.body.classList.add('ovo');history.pushState({ov:1},'',location.href)}dlg.className='dlg'+(cls?' '+cls:'');dlg.replaceChildren(...nodes)}
-function closeOv(pop){if(ov.hidden)return;ov.hidden=true;stack=[];$('#app').inert=false;$('#tabs').inert=false;document.body.classList.remove('ovo');if(!pop&&history.state&&history.state.ov)history.back();const sel=last&&last.isConnected?last:null;if(sel)sel.focus({preventScroll:true});else $('#view').focus({preventScroll:true})}
+function closeOv(pop){if(ov.hidden)return;ov.hidden=true;stack=[];$('#app').inert=false;$('#tabs').inert=false;document.body.classList.remove('ovo');if(!pop&&history.state&&history.state.ov)history.back();const sel=last&&last.isConnected?last:null;if(sel)sel.focus({preventScroll:true});else $('#view').focus({preventScroll:true});if(refreshUnderOverlay){refreshUnderOverlay=false;render()}}
 const chip=id=>R[id]?h('button',{c:'pc',type:'button','data-d':id,t:R[id].title}):h('span',{c:'pc',t:id});
+const heartbeatDetail=o=>heartbeatFault(o)?'Fault: no recent heartbeat':'Received within the expected window';
+const nextAction=o=>o.heartbeat&&es(o)==='ok'?'No action needed.':o.nx||'No action needed.';
+function refreshHeartbeatView(){
+  if(ov.hidden){render();return}
+  refreshUnderOverlay=true;
+  const o=R[stack.at(-1)],detail=dlg.querySelector('[data-heartbeat-detail]');
+  if(!o||!o.heartbeat||!detail)return;
+  dlg.querySelector('[data-detail-status]').replaceChildren(gl(o));
+  detail.textContent=heartbeatDetail(o);
+  dlg.querySelector('[data-heartbeat-seen]').textContent=o.seen?perthStamp(o.seen):'Never reported';
+  dlg.querySelector('[data-next-action]').textContent=nextAction(o);
+}
 function openD(id){const o=R[id];if(!o)return;stack.push(id);
 const dl=h('dl',{c:'facts'}),f=(k,v)=>dl.append(h('div',{},h('dt',{t:k}),h('dd',{},v)));
-f('Lane',o.lane);if(o.heartbeat){f('Check-in',heartbeatFault(o)?'Fault: no recent heartbeat':'Received within the expected window');f('Last check-in',o.seen?perthStamp(o.seen):'Never reported')}o.facts.forEach(([k,v])=>f(k,String(v)));
-const body=h('div',{c:'db',tabindex:'0','aria-label':o.title+' details'},dl,h('section',{},h('h3',{t:'Suggested next action'}),h('p',{t:o.nx||'No action needed.'})));
-const hd=h('div',{c:'dh'},stack.length>1&&h('button',{c:'ib',type:'button','data-back':'1','aria-label':'Back'},ico('back')),h('div',{c:'tt'},h('div',{c:'ey',t:o.kind||''}),h('h2',{id:'dt',t:o.title}),h('div',{c:'meta2'},gl(o),!o.heartbeat&&asof(o.age))),h('button',{c:'ib',type:'button','data-close':'1','aria-label':'Close'},ico('x')));
+f('Lane',o.lane);if(o.heartbeat){f('Check-in',h('span',{'data-heartbeat-detail':'',t:heartbeatDetail(o)}));f('Last check-in',h('span',{'data-heartbeat-seen':'',t:o.seen?perthStamp(o.seen):'Never reported'}))}o.facts.forEach(([k,v])=>f(k,String(v)));
+const body=h('div',{c:'db',tabindex:'0','aria-label':o.title+' details'},dl,h('section',{},h('h3',{t:'Suggested next action'}),h('p',{'data-next-action':'',t:nextAction(o)})));
+const hd=h('div',{c:'dh'},stack.length>1&&h('button',{c:'ib',type:'button','data-back':'1','aria-label':'Back'},ico('back')),h('div',{c:'tt'},h('div',{c:'ey',t:o.kind||''}),h('h2',{id:'dt',t:o.title}),h('div',{c:'meta2'},h('span',{'data-detail-status':''},gl(o)),!o.heartbeat&&asof(o.age))),h('button',{c:'ib',type:'button','data-close':'1','aria-label':'Close'},ico('x')));
 const ft=h('div',{c:'df'},h('small',{t:'Read-only · live'}),h('a',{c:'btn',href:o.link[1],target:'_blank',rel:'noopener noreferrer'},'Open in '+o.link[0],ico('ext')));
 dlg.removeAttribute('aria-label');dlg.setAttribute('aria-labelledby','dt');show([h('div',{c:'grab','aria-hidden':'true'}),hd,body,ft]);dlg.focus({preventScroll:true})}
 function openPal(){const inp=h('input',{type:'text',placeholder:'Search agents, connections, tasks, keys, mail…','aria-label':'Search everything',role:'combobox','aria-expanded':'true','aria-controls':'pl',autocomplete:'off',autocapitalize:'off',spellcheck:'false'}),pl=h('div',{c:'pl',id:'pl',role:'listbox'});let sel=0,res=[];
@@ -499,13 +516,14 @@ addEventListener('popstate',()=>{if(!ov.hidden)closeOv(true)});
 const V3V=['rulescheck','docs','threads','review'];
 async function getJ(u,ms){const ac=new AbortController(),t=setTimeout(()=>ac.abort(),ms);try{const r=await fetch(u,{credentials:'same-origin',cache:'no-store',headers:{accept:'application/json'},signal:ac.signal});if(!r.ok)throw new Error('HTTP '+r.status);return await r.json()}finally{clearTimeout(t)}}
 async function refresh(){if(BUSY)return;BUSY=true;Ttry=Date.now();metaBar();let n3=null;
-try{const want3=!X||V3V.includes(S.view)||Date.now()-T3>3e5,p3=want3?getJ('/hub-api/v3',15000).catch(()=>null):Promise.resolve(null),d=await getJ('/hub-api/summary',15000);n3=await p3;
+try{const want3=!X||V3V.includes(S.view)||Date.now()-T3>3e5,p3=want3?getJ('/hub-api/v3',15000).catch(()=>null):Promise.resolve(null),d=await getJ('/hub-api/summary',15000),received=performance.now();n3=await p3;
 if(!d||typeof d!=='object'||!d.tiles)throw new Error('bad response');
-Tref=Date.now();D=build(d);ERR=null;if(n3){X=n3;T3=Date.now()}if(X)build3(X)}
+Tref=Date.now();D=build(d,received);ERR=null;if(n3){X=n3;T3=Date.now()}if(X)build3(X)}
 catch(e){ERR=(e&&e.name==='AbortError'?'timed out':String(e&&e.message||e)).slice(0,80)}
-BUSY=false;metaBar();if(ov.hidden)render();const lv=$('#live');if(lv)lv.textContent=ERR?'Refresh failed. '+sumInfo().text:'Refreshed at '+hm(new Date(Tref))+'. '+sumInfo().text}
+BUSY=false;metaBar();refreshHeartbeatView();const lv=$('#live');if(lv)lv.textContent=ERR?'Refresh failed. '+sumInfo().text:'Refreshed at '+hm(serverTime)+'. '+sumInfo().text}
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-Ttry>=Q.refresh_s*1e3)refresh()});
 setInterval(()=>{if(document.hidden){const e=$('#nxt');if(e)e.textContent='Auto-refresh paused while this tab is hidden';return}
+if(heartbeatNow()>nextDeadline){nextDeadline=nextHeartbeatDeadline();metaBar();refreshHeartbeatView()}
 let ns=Q.refresh_s-Math.floor((Date.now()-Ttry)/1e3);if(ns<=0&&!BUSY){refresh();ns=Q.refresh_s}const e=$('#nxt');if(e)e.textContent='Auto-refresh every '+Q.refresh_s+' s · next in '+Math.max(ns,0)+' s'},1000);
 S.view=VIEWS[location.hash.slice(1)]?location.hash.slice(1):'today';metaBar();render();refresh();
 if('serviceWorker' in navigator)addEventListener('load',()=>{navigator.serviceWorker.register('/sw.js').catch(()=>{})});
