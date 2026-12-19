@@ -420,6 +420,8 @@ export interface Env {
   SS_GITHUB_WEBHOOK_TOKEN?: SecretsStoreSecret;
   ACCESS_TEAM_DOMAIN: string;
   ACCESS_AUD?: string;
+  /** Audience of the hub hostname's own owner-only Access app. Unset = hub uses ACCESS_AUD + Bearer fallback. */
+  HUB_ACCESS_AUD?: string;
   AI_GATEWAY_ID: string;
   CF_ACCOUNT_ID: string;
 }

@@ -97,3 +97,21 @@ describe("refresh countdown", () => {
     assert.doesNotMatch(HUB_JS, /Q\.refresh_s-Math\.floor\(\(Date\.now\(\)-Tref\)/);
   });
 });
+
+describe("hub host auth (own Access app)", () => {
+  it("refuses Bearer and bad or missing assertion when HUB_ACCESS_AUD is set", async () => {
+    const { verifyHubAuth } = await import("../src/dashboard.ts");
+    const env = { ACCESS_TEAM_DOMAIN: "example.cloudflareaccess.com", HUB_ACCESS_AUD: "hub-aud", EDGE_HUB_TOKEN: "tok" } as any;
+    for (const headers of [{ authorization: "Bearer tok" }, {}, { "cf-access-jwt-assertion": "a.b.c" }]) {
+      const r = await verifyHubAuth(new Request("https://hub.joshsimpson.me/", { headers }), env);
+      assert.ok(r instanceof Response);
+      assert.equal((r as Response).status, 401);
+    }
+  });
+  it("falls back to dashboard auth (Bearer) when HUB_ACCESS_AUD is unset", async () => {
+    const { verifyHubAuth } = await import("../src/dashboard.ts");
+    const env = { ACCESS_TEAM_DOMAIN: "example.cloudflareaccess.com", EDGE_HUB_TOKEN: "tok" } as any;
+    const r = await verifyHubAuth(new Request("https://hub.joshsimpson.me/", { headers: { authorization: "Bearer tok" } }), env);
+    assert.ok(!(r instanceof Response));
+  });
+});
