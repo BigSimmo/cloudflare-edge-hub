@@ -207,12 +207,12 @@ describe("rules source check-ins", () => {
     const { e, restart } = fixture();
     t.mock.timers.enable({ apis: ["Date"], now: Date.parse(session.reported_utc) });
     const upstream = mock.method(globalThis, "fetch", async (url: string) => {
-      assert.equal(url, "https://api.github.com/repos/BigSimmo/ai-rules/commits/main/status");
-      return Response.json({ statuses: [
+      assert.equal(url, "https://api.github.com/repos/BigSimmo/ai-rules/commits/main/statuses?per_page=100");
+      return Response.json([
         { context: "unrelated", state: "success", description: "manifest " + "c".repeat(64) },
         { context: "cloud-rules/manifest", state: "success", creator: { login: "github-actions[bot]" },
           description: "manifest " + session.manifest_sha256 },
-      ] });
+      ]);
     });
     t.after(() => upstream.mock.restore());
     for (const result of await Promise.all([request(e, "manifest"), request(e, "manifest")])) {
@@ -229,10 +229,10 @@ describe("rules source check-ins", () => {
 
   it("keeps an unsuccessful lookup closed and throttles retries", async (t) => {
     const { e, restart } = fixture();
-    const upstream = mock.method(globalThis, "fetch", async () => Response.json({ statuses: [
+    const upstream = mock.method(globalThis, "fetch", async () => Response.json([
       { context: "cloud-rules/manifest", state: "success", creator: { login: "someone-else" },
         description: "manifest " + session.manifest_sha256 },
-    ] }));
+    ]));
     t.after(() => upstream.mock.restore());
     assert.equal((await request(e, "manifest")).status, 503);
     restart();

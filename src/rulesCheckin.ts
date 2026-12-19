@@ -79,16 +79,17 @@ export async function readCanaryReceipt(db: D1Database, host: string) {
 }
 
 export async function fetchExpectedRulesManifest(): Promise<string | null> {
-  const response = await fetch("https://api.github.com/repos/BigSimmo/ai-rules/commits/main/status", {
+  // The combined status endpoint omits the creator. The list supplies it in the same request.
+  const response = await fetch("https://api.github.com/repos/BigSimmo/ai-rules/commits/main/statuses?per_page=100", {
     headers: { Accept: "application/vnd.github+json", "User-Agent": "josh-edge-hub" },
     redirect: "error",
     signal: AbortSignal.timeout(5000),
   });
   if (!response.ok) return null;
-  const { statuses } = await response.json() as {
-    statuses?: Array<{ context: string; state: string; creator?: { login: string }; description?: string }>;
-  };
-  const latest = statuses?.find((status) => status.context === "cloud-rules/manifest");
+  const statuses = await response.json() as Array<{
+    context: string; state: string; creator?: { login: string }; description?: string;
+  }>;
+  const latest = statuses.find((status) => status.context === "cloud-rules/manifest");
   if (latest?.state !== "success" || latest.creator?.login !== "github-actions[bot]") return null;
   const sha = /^manifest ([a-f0-9]{64})$/i.exec(latest.description ?? "")?.[1];
   return sha?.toLowerCase() ?? null;
