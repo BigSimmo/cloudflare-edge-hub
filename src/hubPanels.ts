@@ -21,6 +21,8 @@ export interface NeedItem {
   detail: string;
   /** ISO time the thing happened or was last seen, when known. */
   since: string | null;
+  /** Fixed, generic instruction for josh (JOSA id and approval type only; never task text). */
+  action?: string;
 }
 /** Exact Paperclip parity (B11 gate): every open task assigned to josh. ids are identifiers only, never titles. */
 export interface WaitingOnYou { known: boolean; count: number; ids: string[] }
@@ -123,6 +125,23 @@ export function pendingPrompts(a: PendingApprovals | null | undefined, nowMs: nu
   return { known: true, count: items.length, items, as_of };
 }
 
+const ACTION_FALLBACK = "Open the item to see what is needed";
+const ACTION_RETRY = "Nothing to do; the hub will retry";
+/** Pure: fixed action line by item kind. `ref` = JOSA id, `type` = approval type; both already cleaned. */
+export function needAction(i: NeedItem, ref?: string, type?: string): string {
+  if (i.id === "waiting-unknown" || i.id === "prompts-unknown") return ACTION_RETRY;
+  switch (i.kind) {
+    case "waiting_you": return ref ? `Reply in Paperclip on ${ref}: approve, deny or answer the question` : ACTION_FALLBACK;
+    case "prompt": return `Open Paperclip approvals and tap Approve or Reject${type ? ` (${type})` : ""}`;
+    case "estop": return "Check ESTOP in the hub; clear it only when it is safe";
+    case "fault": return "Check the host and its latest check-in";
+    case "stale": return "Check the host is running; it should check in again";
+    case "rules": return "Open the Rules view and see which agents drifted";
+    case "backup": return "Open Backups and run the backup on the PC";
+    default: return ACTION_FALLBACK;
+  }
+}
+
 /** Pure: the one list at the top of the page. Worst first; "waiting on you" before plain stale items. */
 export function buildNeedsYou(input: NeedsInput): NeedsYou {
   const items: NeedItem[] = [];
@@ -144,17 +163,18 @@ export function buildNeedsYou(input: NeedsInput): NeedsYou {
   const ids = waiting.map((i) => clean(i.identifier ?? i.id, 24));
   for (const i of waiting) {
     const ref = clean(i.identifier ?? i.id, 24);
-    items.push({ id: `task-${slug(ref)}`, kind: "waiting_you", sev: "need", title: `Paperclip task ${ref} is waiting on you`, detail: `Status: ${clean(String(i.status ?? "unknown"), 20).replace(/_/g, " ")}.`, since: i.updatedAt ?? null });
+    items.push({ id: `task-${slug(ref)}`, kind: "waiting_you", sev: "need", title: `Paperclip task ${ref} is waiting on you`, detail: `Status: ${clean(String(i.status ?? "unknown"), 20).replace(/_/g, " ")}.`, since: i.updatedAt ?? null, action: needAction({ id: "", kind: "waiting_you", sev: "need", title: "", detail: "", since: null }, ref) });
   }
   if (!known) items.push({ id: "waiting-unknown", kind: "waiting_you", sev: "warn", title: "Tasks waiting on you: unknown", detail: "The hub cannot read Paperclip's assignments yet. Check Paperclip directly.", since: null });
   if (input.prompts) {
     if (!input.prompts.known) items.push({ id: "prompts-unknown", kind: "prompt", sev: "warn", title: "Pending prompts: unknown", detail: "The hub cannot read Paperclip approvals yet. Check Paperclip directly.", since: null });
-    for (const p of input.prompts.items) items.push({ id: `prompt-${slug(p.id)}`, kind: "prompt", sev: "need", title: `${p.agent} is waiting for your approval`, detail: `${p.kind}${p.age_hours === null ? "" : `, ${p.age_hours} h old`}.`, since: p.since });
+    for (const p of input.prompts.items) items.push({ id: `prompt-${slug(p.id)}`, kind: "prompt", sev: "need", title: `${p.agent} is waiting for your approval`, detail: `${p.kind}${p.age_hours === null ? "" : `, ${p.age_hours} h old`}.`, since: p.since, action: needAction({ id: "", kind: "prompt", sev: "need", title: "", detail: "", since: null }, undefined, clean(p.kind, 40)) });
   }
   items.push(...rulesNeeds(input.rules));
   if (input.backupAgeHours === null || input.backupAgeHours > BACKUP_MAX_AGE_H) {
     items.push({ id: "backups", kind: "backup", sev: input.backupAgeHours === null ? "bad" : "warn", title: input.backupAgeHours === null ? "No backup on record" : "Newest backup is old", detail: input.backupAgeHours === null ? "No backup record found." : `Newest backup is ${input.backupAgeHours} h old (limit ${BACKUP_MAX_AGE_H} h).`, since: null });
   }
+  for (const it of items) if (!it.action) it.action = needAction(it);
   items.sort((a, b) => SEV_RANK[a.sev] - SEV_RANK[b.sev] || (a.kind === b.kind ? 0 : a.kind < b.kind ? -1 : 1));
   return { items: items.slice(0, MAX_ITEMS), total: items.length, hidden: Math.max(0, items.length - MAX_ITEMS), waiting: { known, count: waiting.length, ids } };
 }
