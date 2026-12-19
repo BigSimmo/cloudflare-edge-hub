@@ -212,7 +212,7 @@ export async function handleCheckinPost(request: Request, env: Env): Promise<Res
     try {
       const db = await checkinDb(env);
       if (!db) return jsonResponse({ error: "ops_db_unavailable" }, 503);
-      if (!await storeRulesFingerprint(db, fingerprint.report, fingerprint.order)) {
+      if (!await storeRulesFingerprint(db, fingerprint.report)) {
         return jsonResponse({ error: "too_many_rules_hosts" }, 429);
       }
       return jsonResponse({ ok: true, agent: RULES_SOURCE_ID });
@@ -252,7 +252,7 @@ export async function handleCheckinGet(url: URL, env: Env): Promise<Response> {
     if (!db) return jsonResponse({ error: "ops_db_unavailable" }, 503);
     if (view === "reports") return jsonResponse(await listRulesFingerprints(db));
     if (!env.CLOUD_RULES_CANARY_HOST) return jsonResponse({ error: "canary_host_unconfigured" }, 503);
-    const receipt = await readCanaryReceipt(db, env.CLOUD_RULES_CANARY_HOST);
+    const receipt = await readCanaryReceipt(db, env.CLOUD_RULES_CANARY_HOST.toLowerCase());
     return receipt ? jsonResponse(receipt) : jsonResponse({ error: "canary_report_not_found" }, 404);
   } catch {
     return jsonResponse({ error: "ops_db_unavailable" }, 503);

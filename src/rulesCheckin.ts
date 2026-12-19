@@ -7,6 +7,8 @@ const COMMIT = /^[a-f0-9]{40}(?![\s\S])/i;
 const TIMESTAMP = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$/;
 const HEALTHY = new Set(["installed", "unchanged"]);
 const STATUSES = new Set([...HEALTHY, "refused", "fetch-failed", "held", "undone", "rolled-back", "waiting-canary"]);
+const MAX_FUTURE_MS = 5 * 60_000;
+const STREAK_GAP_MIN = 45;
 const FINGERPRINT_FIELDS = ["source", "manifest_sha256", "commit", "reported_utc", "hold"];
 const REPORT_FIELDS = new Set(["agent", "kind", "host", "status", ...FINGERPRINT_FIELDS]);
 
@@ -21,10 +23,10 @@ interface RulesFingerprint {
 }
 
 export function isRulesFingerprint(body: Record<string, unknown>): boolean {
-  return FINGERPRINT_FIELDS.some((field) => Object.hasOwn(body, field));
+  return body.agent === RULES_SOURCE_ID && body.kind === "source" && FINGERPRINT_FIELDS.some((field) => Object.hasOwn(body, field));
 }
 
-export function validateRulesFingerprint(body: Record<string, unknown>) {
+export function validateRulesFingerprint(body: Record<string, unknown>, nowMs = Date.now()) {
   const { agent, kind, host, source, manifest_sha256, commit, reported_utc, status, hold } = body;
   if (agent !== RULES_SOURCE_ID || kind !== "source" || Object.keys(body).some((key) => !REPORT_FIELDS.has(key))) return null;
   if (typeof host !== "string" || !HOST.test(host) || (source !== "session" && source !== "file")) return null;
@@ -34,17 +36,20 @@ export function validateRulesFingerprint(body: Record<string, unknown>) {
   if (!stamp || stamp[0] !== reported_utc) return null;
   const date = new Date(stamp[1] + "Z");
   if (!Number.isFinite(date.getTime()) || date.toISOString() !== stamp[1] + ".000Z" || stamp[1].startsWith("0000")) return null;
+  // Sender clocks never drive state; a report dated well ahead of the server is refused.
+  if (date.getTime() > nowMs + MAX_FUTURE_MS) return null;
   const report: RulesFingerprint = {
-    host, source, manifest_sha256: manifest_sha256.toLowerCase(), commit: commit.toLowerCase(), reported_utc, status, hold,
+    host: host.toLowerCase(), source, manifest_sha256: manifest_sha256.toLowerCase(), commit: commit.toLowerCase(), reported_utc, status, hold,
   };
-  return { report, order: stamp[1] + "." + (stamp[2] ?? "").padEnd(9, "0") + "Z" };
+  return { report };
 }
 
-export async function storeRulesFingerprint(db: D1Database, report: RulesFingerprint, order: string): Promise<boolean> {
+export async function storeRulesFingerprint(db: D1Database, report: RulesFingerprint, nowMs = Date.now()): Promise<boolean> {
+  const received = new Date(nowMs).toISOString();
   const healthy = HEALTHY.has(report.status) && !report.hold;
   const key = REPORT_PREFIX + report.host;
   // A reserved key keeps the host row separate from the existing ai-rules source
-  // heartbeat. Version orders sender timestamps and rules_json holds the report.
+  // heartbeat. Version holds the server receive time (ordering) and rules_json the report.
   const result = await db.prepare(
     `INSERT INTO agent_checkins (agent, kind, host, version, rules_version, status, interval_min, rules_json, first_seen_at, last_seen_at)
      SELECT ?, 'source', ?, ?, ?, ?, 30, ?, ?, ?
@@ -55,12 +60,13 @@ export async function storeRulesFingerprint(db: D1Database, report: RulesFingerp
        rules_json = excluded.rules_json, last_seen_at = excluded.last_seen_at,
        first_seen_at = CASE
          WHEN agent_checkins.rules_version = excluded.rules_version
-          AND agent_checkins.status = 'ok' AND excluded.status = 'ok' THEN agent_checkins.first_seen_at
+          AND agent_checkins.status = 'ok' AND excluded.status = 'ok'
+          AND (julianday(excluded.last_seen_at) - julianday(agent_checkins.last_seen_at)) * 1440 <= ${STREAK_GAP_MIN}
+         THEN agent_checkins.first_seen_at
          ELSE excluded.first_seen_at END
-     WHERE excluded.version > agent_checkins.version`,
-  ).bind(key, report.host, order, report.manifest_sha256, healthy ? "ok" : "fail", JSON.stringify(report),
-    report.reported_utc, report.reported_utc, key, REPORT_PREFIX + "*", REPORT_MAX_HOSTS).run();
-  // A late retry is accepted without replacing the newest report.
+     WHERE excluded.version >= agent_checkins.version`,
+  ).bind(key, report.host, received, report.manifest_sha256, healthy ? "ok" : "fail", JSON.stringify(report),
+    received, received, key, REPORT_PREFIX + "*", REPORT_MAX_HOSTS).run();
   return result.meta.changes > 0 || (await db.prepare("SELECT agent FROM agent_checkins WHERE agent = ?").bind(key).first()) !== null;
 }
 
@@ -71,13 +77,14 @@ export async function listRulesFingerprints(db: D1Database): Promise<RulesFinger
 }
 
 export async function readCanaryReceipt(db: D1Database, host: string) {
-  const row = await db.prepare("SELECT rules_json, first_seen_at FROM agent_checkins WHERE agent = ?")
-    .bind(REPORT_PREFIX + host).first<{ rules_json: string; first_seen_at: string }>();
+  const row = await db.prepare("SELECT rules_json, first_seen_at, last_seen_at FROM agent_checkins WHERE agent = ?")
+    .bind(REPORT_PREFIX + host.toLowerCase()).first<{ rules_json: string; first_seen_at: string; last_seen_at: string }>();
   if (!row) return null;
   const { status, manifest_sha256, hold } = JSON.parse(row.rules_json) as RulesFingerprint;
-  return { status, manifest_sha256, installed_utc: row.first_seen_at, hold };
+  return { status, manifest_sha256, installed_utc: row.first_seen_at, checked_utc: row.last_seen_at, hold };
 }
 
+/** Returns null when the status is definitively absent or unsuccessful; throws on transient upstream errors. */
 export async function fetchExpectedRulesManifest(): Promise<string | null> {
   // The combined status endpoint omits the creator. The list supplies it in the same request.
   const response = await fetch("https://api.github.com/repos/BigSimmo/ai-rules/commits/main/statuses?per_page=100", {
@@ -85,7 +92,7 @@ export async function fetchExpectedRulesManifest(): Promise<string | null> {
     redirect: "error",
     signal: AbortSignal.timeout(5000),
   });
-  if (!response.ok) return null;
+  if (!response.ok) throw new Error("rules_manifest_upstream_" + response.status);
   const statuses = await response.json() as Array<{
     context: string; state: string; creator?: { login: string }; description?: string;
   }>;

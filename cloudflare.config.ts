@@ -1,6 +1,8 @@
 import { defineConfig, bindings, exports, triggers } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
+// CLOUD_RULES_CANARY_HOST must be set in the environment at deploy time. If it is
+// missing, /api/checkin?id=ai-rules&view=canary returns 503 (fail-closed).
 const canaryHost = (globalThis as { process?: { env: Record<string, string | undefined> } })
   .process?.env.CLOUD_RULES_CANARY_HOST;
 

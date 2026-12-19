@@ -18,6 +18,7 @@ import { fetchExpectedRulesManifest } from "./rulesCheckin";
 
 const RULES_MANIFEST_CACHE = "rules-manifest";
 const RULES_MANIFEST_TTL_MS = 10 * 60_000;
+const RULES_MANIFEST_STALE_MS = 60 * 60_000;
 
 /** Titles the webhook producer gives queued GitHub failure and security notices (`[github] <event>.<detail> on <repo>`). */
 const LEGACY_GITHUB_ALERT_TITLE_SQL = [
@@ -67,14 +68,20 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
   }
 
   private async refreshExpectedRulesManifest(): Promise<string | null> {
-    const cached = await this.ctx.storage.get<{ attemptedAt: number; manifest: string | null }>(RULES_MANIFEST_CACHE);
-    const attemptedAt = Date.now();
-    if (cached && attemptedAt - cached.attemptedAt < RULES_MANIFEST_TTL_MS) return cached.manifest;
+    const cached = await this.ctx.storage.get<{ attemptedAt: number; goodAt?: number; manifest: string | null }>(RULES_MANIFEST_CACHE);
+    const now = Date.now();
+    const lastGood = (c: typeof cached) => (c?.manifest && c.goodAt !== undefined && now - c.goodAt < RULES_MANIFEST_STALE_MS ? c.manifest : null);
+    if (cached && now - cached.attemptedAt < RULES_MANIFEST_TTL_MS) return lastGood(cached);
     // Persist the attempt before fetching so restarts and upstream failures still respect the quota.
-    await this.ctx.storage.put(RULES_MANIFEST_CACHE, { attemptedAt, manifest: null });
-    const manifest = await fetchExpectedRulesManifest().catch(() => null);
-    if (manifest) await this.ctx.storage.put(RULES_MANIFEST_CACHE, { attemptedAt, manifest });
-    return manifest;
+    await this.ctx.storage.put(RULES_MANIFEST_CACHE, { ...cached, attemptedAt: now, manifest: cached?.manifest ?? null });
+    try {
+      const manifest = await fetchExpectedRulesManifest();
+      // A definitive non-success clears the last good value; only transient errors fall back to it.
+      await this.ctx.storage.put(RULES_MANIFEST_CACHE, { attemptedAt: now, goodAt: now, manifest });
+      return manifest;
+    } catch {
+      return lastGood(cached);
+    }
   }
 
   constructor(ctx: DurableObjectState, env: Env) {
