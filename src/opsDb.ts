@@ -182,6 +182,9 @@ export function validateReadOnlySelectSql(rawSql: string, requestedLimit?: numbe
   if (FORBIDDEN_SQL_KEYWORDS.test(trimmed)) {
     throw new Error("Write, DDL, PRAGMA, and system-table keywords are not permitted");
   }
+  if (/\badmin_audit\b/i.test(trimmed)) {
+    throw new Error("The admin audit table is owner-only");
+  }
   const limit =
     typeof requestedLimit === "number" && Number.isFinite(requestedLimit)
       ? Math.max(1, Math.min(50, Math.floor(requestedLimit)))
