@@ -783,6 +783,78 @@ describe("JOSA-873 silent agents, PC feed, stuck inbox, auto-close", () => {
   });
 });
 
+describe("JOSA-873 review fixes", () => {
+  const H = 3_600_000;
+
+  it("retire never touches legacy_unreconciled or unconfirmed-GitHub-effect rows, or acked rows", async () => {
+    const f = createRealStateFixture();
+    const old = new Date(Date.now() - 80 * H).toISOString();
+    for (const id of ["legacy", "unconfirmed", "plain", "acked"]) {
+      await f.state.enqueueItem({ id, source: "github", title: id, body: "x" });
+      f.setCreatedAt(id, old);
+    }
+    f.db.prepare("INSERT INTO legacy_unreconciled (inbox_item_id, recorded_at) VALUES (?, ?)").run("legacy", old);
+    f.db.prepare("INSERT INTO github_workflow_effects (id, effect, status, updated_at_ms) VALUES (?, 'telegram', 'pending', ?)")
+      .run("unconfirmed", Date.now());
+    await f.state.markDelivered("acked");
+    const dry = await f.state.retireStuckInboxItems({ dryRun: true });
+    assert.deepEqual(dry.ids, ["plain"]);
+    const res = await f.state.retireStuckInboxItems({});
+    assert.equal(res.retired, 1);
+    assert.equal(f.getRow("plain")!.status, "retired");
+    assert.equal(f.getRow("legacy")!.status, "queued");
+    assert.equal(f.getRow("unconfirmed")!.status, "queued");
+    assert.equal(f.getRow("acked")!.status, "delivered");
+  });
+
+  it("retire clamps ttlHours to at least 48h (and at most a year)", async () => {
+    const f = createRealStateFixture();
+    const nowMs = Date.parse("2026-12-19T12:00:00Z");
+    await f.state.enqueueItem({ id: "ten-hours", source: "github", title: "t", body: "x" });
+    f.setCreatedAt("ten-hours", new Date(nowMs - 10 * H).toISOString());
+    for (const ttlHours of [0.001, 1, -5, NaN]) {
+      const r = await f.state.retireStuckInboxItems({ ttlHours, nowMs });
+      assert.equal(r.cutoffIso, new Date(nowMs - 48 * H).toISOString());
+      assert.equal(r.retired, 0);
+    }
+    assert.equal(f.getRow("ten-hours")!.status, "queued");
+    const big = await f.state.retireStuckInboxItems({ ttlHours: 1e9, nowMs, dryRun: true });
+    assert.equal(big.cutoffIso, new Date(nowMs - 24 * 365 * H).toISOString());
+  });
+
+  it("interactive seats are exempt from silent only with a heartbeat on record", async () => {
+    const f = createRealStateFixture();
+    const now = Date.parse("2026-12-19T12:00:00Z");
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json([
+      { id: "1", name: "claude-desktop", status: "idle", lastHeartbeatAt: new Date(now - 100 * H).toISOString() },
+      { id: "2", name: "Dot", status: "idle" },
+    ]) } as unknown as Fetcher;
+    const r = await collectHealth(f.env, { nowMs: now });
+    const by = (n: string) => r.agents.items.find((a) => a.name === n)!;
+    assert.equal(by("claude-desktop").confirmedHealthy, true);
+    assert.equal(by("claude-desktop").silent, false);
+    assert.equal(by("Dot").confirmedHealthy, false);
+    assert.equal(by("Dot").heartbeatStale, true);
+    assert.ok(r.problems.includes("agent Dot no heartbeat on record"));
+    assert.equal(r.ok, false);
+  });
+
+  it("reports one problem line per agent when the heartbeat is already stale or missing", async () => {
+    const f = createRealStateFixture();
+    const now = Date.parse("2026-12-19T12:00:00Z");
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json([
+      { id: "1", name: "old-bot", status: "idle", lastHeartbeatAt: new Date(now - 30 * H).toISOString() },
+      { id: "2", name: "none-bot", status: "running" },
+      { id: "3", name: "quiet-bot", status: "idle", lastHeartbeatAt: new Date(now - 20 * H).toISOString() },
+    ]) } as unknown as Fetcher;
+    const r = await collectHealth(f.env, { nowMs: now });
+    for (const n of ["old-bot", "none-bot"]) assert.equal(r.problems.filter((p) => p.includes(`agent ${n} `)).length, 1, n);
+    assert.equal(r.problems.filter((p) => p.includes("agent quiet-bot ")).length, 1);
+    assert.ok(r.problems.includes("agent old-bot no heartbeat for 30h"));
+    assert.ok(r.problems.includes("agent none-bot no heartbeat on record"));
+  });
+});
+
 describe("JOSA-779 cloud health", () => {
   async function fixture() {
     const f = createRealStateFixture();

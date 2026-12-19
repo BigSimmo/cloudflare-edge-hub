@@ -154,10 +154,12 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       // Only agents that should be working can be silent; paused/terminated/pending ones are quiet by design.
       const expectedToBeat = status === "idle" || status === "running" || status === "active";
       const quiet = expectedToBeat && (heartbeatAgeMs === null || heartbeatAgeMs > HEALTH_HEARTBEAT_HOURS * 3_600_000);
-      const silent = quiet && !interactive;
-      const idleInteractive = quiet && interactive;
-      // Interactive seats are driven by a person, so a quiet heartbeat is never a fault for them.
-      const heartbeatStale = !error && !interactive && statusHealthy && !PARKED_STATUSES.has(status)
+      // Interactive seats are driven by a person, so a quiet heartbeat is not a fault for them, but only when they
+      // have a heartbeat on record; a missing heartbeat is a fault for every agent.
+      const interactiveExempt = interactive && lastHeartbeatAt !== null;
+      const silent = quiet && !interactiveExempt;
+      const idleInteractive = quiet && interactiveExempt;
+      const heartbeatStale = !error && !interactiveExempt && statusHealthy && !PARKED_STATUSES.has(status)
         && (heartbeatAgeMs === null || heartbeatAgeMs > HEALTH_AGENT_HEARTBEAT_MAX_HOURS * 3_600_000);
       // A healthy-looking status with an old or missing heartbeat is not confirmed healthy.
       const confirmedHealthy = statusHealthy && !silent && !heartbeatStale;
@@ -186,7 +188,8 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   const inError = items.filter((a) => a.error).length;
   for (const a of items) if (a.error) problems.push(`agent ${a.name} in error${a.errorForMinutes ? ` for ${a.errorForMinutes}m` : ""}`);
   const silentNames = items.filter((a) => a.silent).map((a) => a.name);
-  for (const a of items) if (a.silent) problems.push(`agent ${a.name} silent${a.heartbeatAgeHours === null ? " (no heartbeat recorded)" : ` for ${a.heartbeatAgeHours}h`}`);
+  // One line per agent: a missing/stale heartbeat is already reported above.
+  for (const a of items) if (a.silent && !a.heartbeatStale) problems.push(`agent ${a.name} silent${a.heartbeatAgeHours === null ? " (no heartbeat recorded)" : ` for ${a.heartbeatAgeHours}h`}`);
 
   const pcRow = summary.monitors.find((m) => /^pc[-_]/i.test(m.target));
   const pcObservation = pcRow ? observedMonitorStatus(pcRow, nowMs) : null;

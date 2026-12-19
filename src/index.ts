@@ -526,7 +526,8 @@ export default {
       const estopBlocked = await checkEstopHttpGate(env);
       if (estopBlocked) return estopBlocked;
       const body = (await parseJsonObject(request)) || {};
-      const ttlHours = typeof body.ttlHours === "number" && Number.isFinite(body.ttlHours) && body.ttlHours > 0 ? body.ttlHours : INBOX_TTL_HOURS;
+      const requested = typeof body.ttlHours === "number" && Number.isFinite(body.ttlHours) ? body.ttlHours : INBOX_TTL_HOURS;
+      const ttlHours = Math.min(24 * 365, Math.max(48, requested));
       const result = await getHubState(env).retireStuckInboxItems({ ttlHours, dryRun: body.dryRun === true });
       return jsonResponse({ ok: true, ttlHours, ...result });
     }

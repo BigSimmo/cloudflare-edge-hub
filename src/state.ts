@@ -32,6 +32,8 @@ const ACCEPTED_GITHUB_WEBHOOK_SQL = `EXISTS (
   SELECT 1 FROM webhook_events w WHERE w.id = inbox_items.id AND w.source = 'github' AND w.accepted = 1
     AND w.reason IN ('queued', 'workflow_completion')
 )`;
+const RETIRE_MIN_TTL_HOURS = 48;
+const RETIRE_MAX_TTL_HOURS = 24 * 365;
 const UNATTEMPTED_GITHUB_INBOX_SQL = "status = 'queued' AND target = 'inbox' AND source = 'github' AND attempts = 0";
 
 export interface AlertSourceRow {
@@ -409,15 +411,17 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
   }
 
   /**
-   * JOSA-873: retire queued 'inbox' rows that were never attempted and are older than the TTL, INCLUDING rows the
-   * normal drain protects (pending alert event / legacy-unreconciled). Those are protected only so a recovery can
-   * still close their issue; once they are this old and nothing ever delivered them, they are log-only noise.
-   * Their pending alert events become 'unmatched' so nothing replays them. Delivered/acked rows are never touched.
+   * JOSA-873: retire queued 'inbox' rows that were never attempted and are older than the TTL. Rows in
+   * legacy_unreconciled (only a person releases them) and rows with an unconfirmed GitHub Telegram/Paperclip effect
+   * are excluded, as in the normal drain. Pending alert events of retired rows become 'unmatched' so nothing
+   * replays them. Delivered/acked rows are never touched. TTL is clamped to [48h, 1 year].
    */
   async retireStuckInboxItems(options: { ttlHours?: number; nowMs?: number; dryRun?: boolean } = {}): Promise<{
     retired: number; eventsClosed: number; dryRun: boolean; cutoffIso: string; ids: string[];
   }> {
-    const ttl = typeof options.ttlHours === "number" && Number.isFinite(options.ttlHours) && options.ttlHours > 0 ? options.ttlHours : 48;
+    const ttl = typeof options.ttlHours === "number" && Number.isFinite(options.ttlHours)
+      ? Math.min(RETIRE_MAX_TTL_HOURS, Math.max(RETIRE_MIN_TTL_HOURS, options.ttlHours))
+      : RETIRE_MIN_TTL_HOURS;
     const nowMs = typeof options.nowMs === "number" && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
     const cutoffIso = new Date(nowMs - ttl * 3600 * 1000).toISOString();
     const dryRun = options.dryRun === true;
@@ -426,6 +430,8 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       const ids = sql
         .exec<{ id: string }>(
           `SELECT id FROM inbox_items WHERE status = 'queued' AND target = 'inbox' AND attempts = 0 AND created_at < ?
+             AND NOT EXISTS (SELECT 1 FROM legacy_unreconciled u WHERE u.inbox_item_id = inbox_items.id)
+             AND NOT ${UNCONFIRMED_GITHUB_NOTIFICATION_SQL}
            ORDER BY created_at ASC LIMIT 1000`,
           cutoffIso,
         )
