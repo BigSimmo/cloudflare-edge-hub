@@ -115,6 +115,20 @@ export interface ProbeTarget {
   expectBodyIncludes?: string;
   tunneled?: boolean;
   headers?: Record<string, string>;
+  /** Real-action check (B8 F21): do real read-only work and check the JSON shape, not just that the endpoint answers. */
+  realAction?: RealActionCheck;
+}
+
+export interface RealActionCheck {
+  method: "GET" | "POST";
+  /** JSON request body (POST only), e.g. an MCP `tools/list` JSON-RPC call. Must be read-only. */
+  body?: unknown;
+  /** Dot path into the JSON response, numeric segments index arrays, e.g. `result.tools`. */
+  jsonPath: string;
+  /** `non-empty-array` (default for tool lists) or `present` (any non-null value). */
+  expect: "non-empty-array" | "present";
+  /** Bounded to 100..12000 ms (default 8000). */
+  timeoutMs?: number;
 }
 
 export interface ProbeResult {
