@@ -244,6 +244,7 @@ export interface EdgeHubStateRpc {
   markDelivered(id: string, remoteId?: string | null): Promise<boolean>;
   markAttemptFailed(id: string, errorText: string): Promise<boolean>;
   ackItem(id: string): Promise<boolean>;
+  retireStuckInboxItems(options?: { ttlHours?: number; nowMs?: number; dryRun?: boolean }): Promise<{ retired: number; eventsClosed: number; dryRun: boolean; cutoffIso: string; ids: string[] }>;
   recordAlertEvent(ev: import("./alertEvents").AlertEventInput, opts?: { suppressRepeatOpen?: boolean }): Promise<{ inserted: boolean }>;
   pruneAlertEvents(olderThanIso: string): Promise<void>;
   listPendingAlertEvents(afterSeq?: number, limit?: number): Promise<Array<import("./alertEvents").AlertEventInput & { seq: number; attempts: number }>>;

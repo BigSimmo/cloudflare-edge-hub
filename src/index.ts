@@ -460,6 +460,15 @@ export default {
       return jsonResponse({ ok: true, ttlHours, ...result });
     }
 
+    if (method === "POST" && path === "/api/inbox/retire") {
+      const estopBlocked = await checkEstopHttpGate(env);
+      if (estopBlocked) return estopBlocked;
+      const body = (await parseJsonObject(request)) || {};
+      const ttlHours = typeof body.ttlHours === "number" && Number.isFinite(body.ttlHours) && body.ttlHours > 0 ? body.ttlHours : INBOX_TTL_HOURS;
+      const result = await getHubState(env).retireStuckInboxItems({ ttlHours, dryRun: body.dryRun === true });
+      return jsonResponse({ ok: true, ttlHours, ...result });
+    }
+
     if (method === "POST" && path === "/api/inbox/bridge") {
       const estopBlocked = await checkEstopHttpGate(env);
       if (estopBlocked) return estopBlocked;

@@ -308,7 +308,7 @@ describe("JOSA-653 health", () => {
     const calls: Call[] = [];
     (f.env as any).ALERTS_TO_PAPERCLIP = "true";
     let agents: unknown[] = [
-      { id: "1", name: "hermes-cloud", status: "idle" },
+      { id: "1", name: "hermes-cloud", status: "idle", lastHeartbeatAt: new Date().toISOString() },
       { id: "2", name: "claude-local", status: "error" },
     ];
     const stub = paperclipStub(calls, agents);
@@ -623,10 +623,139 @@ describe("JOSA-653 review round 3", () => {
     const run = await evaluateHealthAlerts(f.env, reset, t0 + 40 * 60000);
     assert.deepEqual(run.resolved, []);
     assert.deepEqual(run.raised, []);
-    // a confirmed healthy status still resolves
-    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json([{ id: "2", name: "claude-local", status: "idle" }]) } as unknown as Fetcher;
+    // a confirmed healthy status resolves only after it has held for 30 minutes (JOSA-873)
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json([{ id: "2", name: "claude-local", status: "idle", lastHeartbeatAt: new Date().toISOString() }]) } as unknown as Fetcher;
     const ok = await collectHealth(f.env, { nowMs: t0 + 50 * 60000, persist: true });
-    assert.deepEqual((await evaluateHealthAlerts(f.env, ok, t0 + 50 * 60000)).resolved, ["health:agent:claude-local"]);
+    assert.deepEqual((await evaluateHealthAlerts(f.env, ok, t0 + 50 * 60000)).resolved, []);
+    const held = await collectHealth(f.env, { nowMs: t0 + 81 * 60000, persist: true });
+    assert.deepEqual((await evaluateHealthAlerts(f.env, held, t0 + 81 * 60000)).resolved, ["health:agent:claude-local"]);
+  });
+});
+
+describe("JOSA-873 silent agents, PC feed, stuck inbox, auto-close", () => {
+  const H = 3_600_000;
+  const agentsAt = (now: number) => [
+    { id: "1", name: "antigravity", status: "idle", lastHeartbeatAt: new Date(now - 20 * H).toISOString() },
+    { id: "2", name: "codex", status: "running", lastHeartbeatAt: new Date(now - 1 * H).toISOString() },
+    { id: "3", name: "claude-desktop", status: "idle", lastHeartbeatAt: new Date(now - 100 * H).toISOString() },
+    { id: "4", name: "Dot", status: "idle", lastHeartbeatAt: new Date(now - 18 * H).toISOString() },
+    { id: "5", name: "paused-one", status: "paused", lastHeartbeatAt: new Date(now - 90 * H).toISOString() },
+    { id: "6", name: "hermes-local", status: "running", lastHeartbeatAt: new Date(now - 0.2 * H).toISOString() },
+  ];
+
+  it("never reports a quiet agent healthy; interactive seats are idle-interactive; paused is not silent", async () => {
+    const f = createRealStateFixture();
+    const now = Date.now();
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json(agentsAt(now)) } as unknown as Fetcher;
+    const r = await collectHealth(f.env, { nowMs: now });
+    const by = (n: string) => r.agents.items.find((a) => a.name === n)!;
+    assert.deepEqual(r.agents.silent, ["antigravity"]);
+    assert.equal(by("antigravity").confirmedHealthy, false);
+    assert.equal(by("antigravity").heartbeatAgeHours, 20);
+    assert.equal(by("codex").confirmedHealthy, true);
+    assert.deepEqual(r.agents.idleInteractive.sort(), ["Dot", "claude-desktop"]);
+    assert.equal(by("claude-desktop").confirmedHealthy, true);
+    assert.equal(by("paused-one").silent, false);
+    assert.equal(r.ok, false);
+    assert.ok(r.problems.some((p) => p.startsWith("agent antigravity silent")));
+  });
+
+  it("PC is up (from the hermes-local heartbeat) when no PC row exists, and stale when that heartbeat is old", async () => {
+    const f = createRealStateFixture();
+    const now = Date.now();
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json(agentsAt(now)) } as unknown as Fetcher;
+    const up = await collectHealth(f.env, { nowMs: now });
+    assert.equal(up.pc.status, "ok");
+    assert.equal(up.pc.source, "hermes-local-heartbeat");
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json(agentsAt(now).slice(0, 5)) } as unknown as Fetcher;
+    assert.equal((await collectHealth(f.env, { nowMs: now })).pc.status, "unknown");
+    const old = agentsAt(now).map((a) => (a.name === "hermes-local" ? { ...a, lastHeartbeatAt: new Date(now - 9 * H).toISOString() } : a));
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json(old) } as unknown as Fetcher;
+    assert.equal((await collectHealth(f.env, { nowMs: now })).pc.status, "stale");
+  });
+
+  it("raises one deduplicated 'Agent silent' issue, then closes it with proof only after 30 healthy minutes", async () => {
+    const f = createRealStateFixture();
+    const calls: Call[] = [];
+    (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+    const t0 = Date.now();
+    let agents: unknown[] = [{ id: "1", name: "antigravity", status: "idle", lastHeartbeatAt: new Date(t0 - 20 * H).toISOString() }];
+    const stub = paperclipStub(calls, []);
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: (u: string, i: RequestInit) => (i?.method || "GET") === "GET" && u.endsWith("/agents") ? Response.json(agents) : (stub as any).fetch(u, i) } as unknown as Fetcher;
+    for (let i = 0; i < 3; i++) {
+      const rep = await collectHealth(f.env, { nowMs: t0 + i * 60000, persist: true });
+      const run = await evaluateHealthAlerts(f.env, rep, t0 + i * 60000);
+      assert.deepEqual(run.raised, i === 0 ? ["health:silent:antigravity"] : []);
+    }
+    const b = await bridgeInboxAlerts(f.env);
+    assert.equal(b.created, 1);
+    const post = calls.find((c) => c.method === "POST" && c.path.endsWith("/issues"))!;
+    assert.equal(post.body.title, "Agent silent: antigravity");
+    assert.match(post.body.description, /alert=health:silent:antigravity/);
+    // agent reports again
+    const beat = (at: number) => [{ id: "1", name: "antigravity", status: "idle", lastHeartbeatAt: new Date(at).toISOString() }];
+    agents = beat(t0 + 10 * 60000);
+    let rep = await collectHealth(f.env, { nowMs: t0 + 10 * 60000, persist: true });
+    assert.deepEqual((await evaluateHealthAlerts(f.env, rep, t0 + 10 * 60000)).resolved, []);
+    agents = beat(t0 + 39 * 60000);
+    rep = await collectHealth(f.env, { nowMs: t0 + 39 * 60000, persist: true });
+    assert.deepEqual((await evaluateHealthAlerts(f.env, rep, t0 + 39 * 60000)).resolved, []); // 29 min
+    agents = beat(t0 + 41 * 60000);
+    rep = await collectHealth(f.env, { nowMs: t0 + 41 * 60000, persist: true });
+    assert.deepEqual((await evaluateHealthAlerts(f.env, rep, t0 + 41 * 60000)).resolved, ["health:silent:antigravity"]);
+    const b2 = await bridgeInboxAlerts(f.env);
+    assert.equal(b2.closed, 1);
+    const patch = calls.find((c) => c.method === "PATCH")!;
+    assert.equal(patch.body.status, "done");
+    assert.match(patch.body.comment, /Proof: antigravity status=idle/);
+  });
+
+  it("health-only mode closes agent alerts with proof but still never closes other incidents on expiry", async () => {
+    const f = createRealStateFixture();
+    const calls: Call[] = [];
+    f.env.ALERTS_TO_PAPERCLIP = "health-only";
+    f.env.PAPERCLIP_ALERTS_API_KEY = "alerts-test-only";
+    const t0 = Date.now();
+    let agents: unknown[] = [{ id: "1", name: "hermes-cloud", status: "idle", lastHeartbeatAt: new Date(t0 - 20 * H).toISOString() }];
+    const stub = paperclipStub(calls, []);
+    f.env.PAPERCLIP_SERVICE = { fetch: (u: string, i: RequestInit) => (i?.method || "GET") === "GET" && u.endsWith("/agents") ? Response.json(agents) : (stub as any).fetch(u, i) } as unknown as Fetcher;
+    f.env.RECOVERY_QUEUE = { metrics: async () => ({ backlogCount: 0 }) } as Env["RECOVERY_QUEUE"];
+    let rep = await collectHealth(f.env, { nowMs: t0, persist: true });
+    rep.backup.ageHours = 1; rep.backup.stale = false;
+    assert.ok((await evaluateHealthAlerts(f.env, rep, t0)).raised.includes("cloud-health:health:silent:hermes-cloud"));
+    assert.equal((await bridgeInboxAlerts(f.env)).created, 1);
+    agents = [{ id: "1", name: "hermes-cloud", status: "idle", lastHeartbeatAt: new Date(t0 + 1000).toISOString() }];
+    await collectHealth(f.env, { nowMs: t0 + 1000, persist: true });
+    rep = await collectHealth(f.env, { nowMs: t0 + 31 * 60000, persist: true });
+    rep.backup.ageHours = 1; rep.backup.stale = false;
+    agents = [{ id: "1", name: "hermes-cloud", status: "idle", lastHeartbeatAt: new Date(t0 + 30 * 60000).toISOString() }];
+    rep = await collectHealth(f.env, { nowMs: t0 + 31 * 60000, persist: true });
+    rep.backup.ageHours = 1; rep.backup.stale = false;
+    assert.ok((await evaluateHealthAlerts(f.env, rep, t0 + 31 * 60000)).resolved.includes("cloud-health:health:silent:hermes-cloud"));
+    assert.equal((await bridgeInboxAlerts(f.env)).closed >= 1, true);
+    assert.equal(calls.filter((c) => c.method === "PATCH" && c.body.status === "done").length, 1);
+  });
+
+  it("retires stuck never-attempted inbox rows (even protected ones), leaves recent and delivered rows alone", async () => {
+    const f = createRealStateFixture();
+    const old = new Date(Date.now() - 80 * H).toISOString();
+    for (const id of ["a", "b", "c"]) await f.state.enqueueItem({ id, source: "github", title: id, body: "x" });
+    await f.state.enqueueItem({ id: "recent", source: "github", title: "r", body: "x" });
+    for (const id of ["a", "b"]) f.setCreatedAt(id, old);
+    f.setCreatedAt("c", old);
+    await f.state.markDelivered("c"); // attempted: never retired
+    await f.state.recordAlertEvent({ eventId: "e1", sourceKey: "ci:x", op: "open", kind: "ci_failure", title: "t", detail: "d", priority: "high", inboxItemId: "a" });
+    const dry = await f.state.retireStuckInboxItems({ dryRun: true });
+    assert.equal(dry.retired, 2);
+    assert.equal(f.getRow("a")!.status, "queued");
+    const res = await f.state.retireStuckInboxItems({});
+    assert.equal(res.retired, 2);
+    assert.equal(res.eventsClosed, 1);
+    assert.equal(f.getRow("a")!.status, "retired");
+    assert.equal(f.getRow("b")!.status, "retired");
+    assert.equal(f.getRow("recent")!.status, "queued");
+    assert.equal(f.getRow("c")!.status, "delivered");
+    assert.equal((await f.state.alertEventCounts()).pending, 0);
   });
 });
 

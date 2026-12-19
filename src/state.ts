@@ -325,6 +325,43 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     });
   }
 
+  /**
+   * JOSA-873: retire queued 'inbox' rows that were never attempted and are older than the TTL, INCLUDING rows the
+   * normal drain protects (pending alert event / legacy-unreconciled). Those are protected only so a recovery can
+   * still close their issue; once they are this old and nothing ever delivered them, they are log-only noise.
+   * Their pending alert events become 'unmatched' so nothing replays them. Delivered/acked rows are never touched.
+   */
+  async retireStuckInboxItems(options: { ttlHours?: number; nowMs?: number; dryRun?: boolean } = {}): Promise<{
+    retired: number; eventsClosed: number; dryRun: boolean; cutoffIso: string; ids: string[];
+  }> {
+    const ttl = typeof options.ttlHours === "number" && Number.isFinite(options.ttlHours) && options.ttlHours > 0 ? options.ttlHours : 48;
+    const nowMs = typeof options.nowMs === "number" && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+    const cutoffIso = new Date(nowMs - ttl * 3600 * 1000).toISOString();
+    const dryRun = options.dryRun === true;
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const ids = sql
+        .exec<{ id: string }>(
+          `SELECT id FROM inbox_items WHERE status = 'queued' AND target = 'inbox' AND attempts = 0 AND created_at < ?
+           ORDER BY created_at ASC LIMIT 1000`,
+          cutoffIso,
+        )
+        .toArray().map((r) => r.id);
+      let eventsClosed = 0;
+      if (!dryRun) {
+        for (const id of ids) {
+          sql.exec(
+            `UPDATE inbox_items SET status = 'retired', last_error = 'retired_stale_josa873' WHERE id = ? AND status = 'queued'`,
+            id,
+          );
+          sql.exec(`UPDATE alert_events SET status = 'unmatched', last_error = 'retired_stale_josa873' WHERE inbox_item_id = ? AND status = 'pending'`, id);
+          eventsClosed += Number(sql.exec<{ c: number }>("SELECT changes() AS c").one().c);
+        }
+      }
+      return { retired: ids.length, eventsClosed, dryRun, cutoffIso, ids: ids.slice(0, 50) };
+    });
+  }
+
   // ---- structured alert events + per-source serialization (JOSA-653) ----
 
   /**
