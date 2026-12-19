@@ -33,7 +33,7 @@ import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubD
 import { BREAKS_IF_DOWN, NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
 import { listChanges } from "./hubChanges";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
-import { backupKinds, buildNeedsYou, expiryRadar, rulesNeeds } from "./hubPanels";
+import { backupKinds, buildNeedsYou, expiryRadar, pendingPrompts, rulesNeeds } from "./hubPanels";
 
 export const HUB_HOST = "hub.joshsimpson.me";
 export const CHECKIN_MAX_AGENTS = 200;
@@ -331,10 +331,12 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const problems = Object.entries(tiles)
     .filter(([, t]) => !t.ok)
     .map(([k]) => k);
+  const prompts = pendingPrompts(cache.value?.approvals, nowMs);
   const needs_you = buildNeedsYou({
     checkins: allCheckins,
     issues: [...(cache.value?.issues ?? []), ...(cache.value?.owner_withheld ?? []).map((w) => ({ ...w, title: "", snippet: "", text: "" }))],
     issuesKnown: cache.value !== null && cache.value.truncated !== true,
+    prompts,
     backupAgeHours: backupAgeH === null ? null : Math.round(backupAgeH * 10) / 10,
     estopStopped: estop.value ? Boolean(estop.value.stopped || estop.value.corrupt) : null,
   });
@@ -345,6 +347,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     tiles,
     registry,
     needs_you,
+    prompts,
     plan: phaseStatus(allCheckins),
     parked_agents: PARKED_AGENTS,
     expiry: expiryRadar(registry as unknown as Record<string, unknown>, nowMs),
