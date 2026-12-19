@@ -105,6 +105,12 @@ Setup step: each repo's edge hub webhook must send the `pull_request`, `deployme
 - If approvals cannot be read, the tile and Needs-you say "unknown", never "nothing waiting".
 - Proof: `node scripts/proof-pending-prompts.mjs`.
 
+## Open work (B11 F14, JOSA-1074)
+
+- Today groups open root tasks and open tasks whose titles start with `BUILD` or `PHASE` by agent. It counts all eligible tasks and shows the 20 least recently updated across the groups.
+- `/hub-api/summary` includes `open_work` with the cache timestamp, availability and groups. Titles pass the existing patient-detail screen. The Withheld group shows board IDs only.
+- The tile is grey and reads “Unknown” for missing, incomplete or stale snapshots. Snapshots older than 60 minutes are stale. Run `node scripts/proof-open-work.mjs` to verify.
+
 ## Repair then alert (B8 gate)
 - A failing monitor target or connection/service check-in opens an incident (KV `incident:v1:<key>`). First failure: one automatic in-worker repair (monitor target: re-probe once; check-in: recorded no-op, the next 5-min cycle is the self-check). Never retried within an incident.
 - Still failing after the repair: exactly one alert, delivered twice: one Paperclip task ("Connection down after one repair attempt: <key>") and one Telegram RED ping (the pager route is kept). If the Paperclip alert path is off, the Telegram ping alone carries it and a failed send is retried next cycle. Never repeated while it stays down.
