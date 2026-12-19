@@ -695,9 +695,11 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       row.last_checked_at,
       row.last_error,
     );
+    // quiet (repair-then-alert owns the down alert) suppresses only the down event; the recovered event still resolves
+    // any open task for this target, including one opened by the /status recheck or the workflow run.
     // The transition and its durable alert event commit together: a failed event write rolls the state back, so the
     // next probe re-detects the transition instead of losing it.
-    if (transition !== "none" && !quiet) {
+    if (transition !== "none" && !(quiet && transition === "down_alert")) {
       const ev = buildMonitorAlertEvent(res.target, transition, row.consecutive_failures, String(Date.now()));
       if (ev) {
         this.ctx.storage.sql.exec(

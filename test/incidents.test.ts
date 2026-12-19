@@ -326,9 +326,30 @@ describe("repair then alert in the cron cycle", () => {
   it("ESTOP on: no repair re-probe and no alert", async () => {
     const { f, h, cycle } = setup();
     await setGlobalEstop(f.env, { reason: "freeze", setBy: "josh:cli", source: "cli" });
+    (f.env as any).TELEGRAM_BOT_TOKEN = "test-token";
+    (f.env as any).TELEGRAM_CHAT_ID = "1";
+    const pings: string[] = [];
+    const base = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("api.telegram.org")) { pings.push(String(JSON.parse(String(init?.body ?? "{}")).text ?? "")); return Response.json({ ok: true, result: { message_id: 1 } }); }
+      return base(input, init);
+    }) as typeof fetch;
     for (let i = 0; i < 3; i++) await cycle();
-    assert.equal(h.probes, 3);
-    assert.equal(h.creates, 0);
+    assert.equal(h.probes, 3); // no repair re-probe under ESTOP
+    // ESTOP stops actions, not paging: the old transition alert still reaches the pager.
+    assert.equal(pings.filter((p) => p.startsWith("RED:")).length, 1);
+    assert.equal(await loadIncident(f.env, "monitor:paperclip-hub"), null);
+  });
+
+  it("healthy keys cost no KV writes", async () => {
+    const env = createRealStateFixture().env as any;
+    let writes = 0;
+    const kv = env.OAUTH_KV;
+    env.OAUTH_KV = { ...kv, get: kv.get.bind(kv), list: kv.list?.bind(kv), put: async (...a: any[]) => { writes++; return kv.put(...a); }, delete: async (...a: any[]) => { writes++; return kv.delete(...a); } };
+    const deps: IncidentDeps = { async repair() { return { result: "x" }; }, async alert() {}, async recovered() {} };
+    for (let i = 0; i < 5; i++) await runIncidentCycle(env, [{ key: "monitor:a", ok: true }, { key: "checkin:b", ok: true }], deps, { nowMs: 1000 * (i + 1) });
+    assert.equal(writes, 0);
   });
 
   it("an engine error does not break the cron cycle", async () => {

@@ -180,13 +180,21 @@ export async function runIncidentCycle(
     if (!KEY_RE.test(o.key)) continue;
     try {
       let cur = await loadIncident(env, o.key);
+      // Write only on change: a healthy key with no incident, or an unchanged closed record, costs no KV write.
+      let last: string = JSON.stringify(cur);
+      const persist = async (s: IncidentState | null) => {
+        const j = JSON.stringify(s);
+        if (j === last) return;
+        await saveIncident(env, o.key, s);
+        last = j;
+      };
       // A previous cycle crashed after writing the alerted marker but before the alert went out: retry it. The alert
       // event id is stable, so this can never create a second task.
       if (cur?.phase === "alerted" && cur.alert_pending && (cur.alert_kind === "alert" || cur.alert_kind === "flapping")) {
         try {
           await deps.alert(cur, cur.alert_kind);
           cur = { ...cur, alert_pending: false };
-          await saveIncident(env, o.key, cur);
+          await persist(cur);
         } catch {
           out.errors++;
         }
@@ -194,7 +202,7 @@ export async function runIncidentCycle(
       let obs = { key: o.key, ok: o.ok, at };
       for (let pass = 0; pass < 2; pass++) {
         const { next, actions } = stepIncident(cur, obs);
-        await saveIncident(env, o.key, next); // marker first, then the side effects
+        await persist(next); // marker first, then the side effects
         cur = next;
         let reprobe: boolean | undefined;
         if (actions.includes("repair") && cur) {
@@ -206,7 +214,7 @@ export async function runIncidentCycle(
             res = { result: `repair error: ${err instanceof Error ? err.message : String(err)}` };
           }
           cur = { ...cur, repair_result: cleanText(res.result, 200) };
-          await saveIncident(env, o.key, cur);
+          await persist(cur);
           reprobe = res.ok;
         }
         const kind = actions.includes("alert") ? "alert" : actions.includes("flapping") ? "flapping" : null;
@@ -215,7 +223,7 @@ export async function runIncidentCycle(
             await deps.alert(cur, kind);
             out.alerts++;
             cur = { ...cur, alert_pending: false };
-            await saveIncident(env, o.key, cur);
+            await persist(cur);
           } catch {
             out.errors++; // stays alert_pending; retried next cycle, idempotent
           }
@@ -283,7 +291,11 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[]): IncidentDeps
         // so a failed send is never retried into a second ping.
         try { await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(detail, 300)}`); } catch { /* task already holds the alert */ }
       };
-      if (!viaPaperclip) { await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(detail, 300)}`); return; }
+      if (!viaPaperclip) {
+        // Telegram is the only route here: a failed send throws so the alert stays pending and is retried next cycle.
+        if (!(await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(detail, 300)}`))) throw new Error("telegram send failed");
+        return;
+      }
       const ev: AlertEventInput = {
         eventId: `${eventBase(inc)}:${kind}`,
         sourceKey: kind === "flapping" ? `incident-flap:${inc.key}`.toLowerCase() : sourceKey(inc.key),
@@ -298,13 +310,17 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[]): IncidentDeps
         await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`);
         return;
       }
-      await getHubState(env).recordAlertEvent({
-        eventId: `${eventBase(inc)}:recovered`,
-        sourceKey: sourceKey(inc.key),
-        op: "resolve", kind: "monitor_down", priority: "high",
-        title: cleanText(`Connection recovered: ${inc.key}`, 140),
-        detail: cleanText(`${inc.key} is reachable again.`, 200),
-      });
+      // Monitor targets: the monitor's own durable recovered event resolves the task (it also closes a task opened by
+      // the /status recheck or the workflow run), so the engine adds only the OK ping. Check-ins resolve here.
+      if (!inc.key.startsWith("monitor:")) {
+        await getHubState(env).recordAlertEvent({
+          eventId: `${eventBase(inc)}:recovered`,
+          sourceKey: sourceKey(inc.key),
+          op: "resolve", kind: "monitor_down", priority: "high",
+          title: cleanText(`Connection recovered: ${inc.key}`, 140),
+          detail: cleanText(`${inc.key} is reachable again.`, 200),
+        });
+      }
       try { await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`); } catch { /* best effort */ }
     },
   };
