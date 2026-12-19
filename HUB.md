@@ -198,6 +198,28 @@ keys. An absent or empty map rejects intake and returns no live records.
 - `POST /api/approvals/<id>/refusal` accepts `agent` and a reason code from the issuer verifier, or `guard-refused`. The first report per record and agent wins. Retry a 503 to complete alert recording. Existing alert delivery settings apply.
 - Single-use and replay checks belong to the agent verifier; the store is idempotent per id. Approval records and refusals expired for more than 30 days are purged by the scheduled cron.
 
+### Approval notary (Telegram, any agent)
+
+`src/notaryWorker.ts` is a separate Worker, `josh-approval-notary` (`notary/wrangler.jsonc`), and the only holder of
+the owner-approval signing key (`NOTARY_SIGNING_KEY`, base64 raw 32-byte Ed25519 seed, set once by piping into
+`wrangler secret put`; never written to disk). Agents keep their own Telegram bots and simply set the Bot API base URL
+to `https://tg-notary.joshsimpson.me/bot` (Hermes: `platforms.telegram.extra.base_url`). Every call passes through to
+`api.telegram.org` unchanged. The notary reads the responses:
+
+- An ask is a bot message to the owner's private chat with one line `Approval ref: target=<target> step=<step>`
+  (optional ` hard=<hard-line class>`). The question is the message minus that line, exactly as he saw it. An edit
+  re-dates the ask; an edit that drops the line voids it. Owner-only switches (ESTOP, pause, resume) are never asks.
+- An update fetched with `getUpdates` from an allowlisted owner id (`NOTARY_OWNER_TELEGRAM_IDS`), in his private
+  chat, not forwarded, edited or from a bot, that replies to the ask (or is his first message after it while it is
+  the bot's latest message, with only one ask open) is checked with the `channel_approval` rules (affirmative, no
+  negation, hard lines need typed words naming the action) and signed into one record in the `approvals` table.
+- Agents read records with `GET /api/approvals?target=&step=`. Add the notary's public key to `APPROVAL_PUBLIC_KEYS`
+  and to each verifier's `OWNER_APPROVAL_PUBKEYS_PATH` file. Bots are listed in `NOTARY_BOTS` (`{bot id: agent}`);
+  unlisted bots pass through untouched. Decline codes (no message text) go to `notary_events`.
+- Limits: typed replies only (button taps are not signed yet); polling only (a bot in webhook mode bypasses it); a
+  bot that calls `api.telegram.org` directly is not seen, which only means no record. Anyone who can deploy this
+  Worker can change what it signs, so deploys stay owner-approved.
+
 ## Needs-you action lines (B11 F1, JOSA-1104)
 - Every Needs-you item has a fixed `action` line chosen by kind (task waiting: "Reply in Paperclip on JOSA-n: approve, deny or answer the question"; prompt: "Open Paperclip approvals and tap Approve or Reject (<type>)"; unknown-state warnings: "Nothing to do; the hub will retry"; anything else: "Open the item to see what is needed"). Only the JOSA id and approval type appear; no task titles or user data.
 - The page shows it under each item ("Do this: ...") with the existing `h()`/`t:` text helper, never `innerHTML`. Items, ids and counts (parity) are unchanged.

@@ -1,0 +1,21 @@
+// Approval notary (B4, JOSA-993). Separate Worker so the signing key and bot-token paths stay out of the hub.
+// Deploy (owner-approved step only): npx wrangler deploy -c notary/wrangler.jsonc
+// Secret (set once, piped, never written to disk): npx wrangler secret put NOTARY_SIGNING_KEY -c notary/wrangler.jsonc
+{
+  "name": "josh-approval-notary",
+  "main": "../src/notaryWorker.ts",
+  "compatibility_date": "2026-11-28",
+  "account_id": "3595a7fd319d3f70688957006273406a",
+  "workers_dev": false,
+  "routes": [{ "pattern": "tg-notary.joshsimpson.me", "custom_domain": true }],
+  // Bot API paths carry the bot token, so no invocation or request logs for this Worker.
+  "observability": { "enabled": false, "logs": { "enabled": false, "invocation_logs": false } },
+  "d1_databases": [{ "binding": "OPS_DB", "database_name": "josh-edge-ops", "database_id": "fc69c9a3-d747-49cc-a134-f20b766b6829" }],
+  "vars": {
+    "NOTARY_KEY_ID": "notary-1",
+    // {"<bot numeric id>": "<agent>"}; filled at switch-on with each agent's bot id (not secret).
+    "NOTARY_BOTS": "{}",
+    // The owner's numeric Telegram user id (same value as the hub's TELEGRAM_APPROVAL_CHAT_ID).
+    "NOTARY_OWNER_TELEGRAM_IDS": "7094862245"
+  }
+}
