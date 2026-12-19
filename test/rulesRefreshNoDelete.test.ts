@@ -117,6 +117,12 @@ describe("source check-in alert", () => {
     assert.deepEqual(obs, [{ key: "checkin:ai-rules", ok: true }]);
     assert.equal((await listCheckins(env, NOW))!.length, 1);
   });
+  it("phase-N gate check-ins (also kind source) never become incidents", async () => {
+    const env = mkEnv();
+    await recordCheckin(env, validateCheckin({ agent: "phase-1", kind: "source" }), NOW);
+    const obs = await collectCheckinObservations(env, NOW + 30 * 24 * 3600 * 1000);
+    assert.deepEqual(obs, []);
+  });
   it("a stale source check-in raises one repair then exactly one alert", async () => {
     const env = mkEnv();
     await recordCheckin(env, validateCheckin({ agent: RULES_SOURCE_ID, kind: "source" }), NOW);

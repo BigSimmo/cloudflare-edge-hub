@@ -5,6 +5,7 @@ import { listCheckins } from "./hub";
 import { incidentKeyImpact } from "./impacts";
 import { getHubState } from "./state";
 import { readEstopState } from "./estop";
+import { RULES_SOURCE_ID } from "./rulesCheckin";
 
 /**
  * Repair then alert (B8 gate; plan F78/F79/F111/I87): "a broken connection raises exactly one alert, after one
@@ -321,7 +322,8 @@ export function checkinIncidentKey(agent: string): string {
 export async function collectCheckinObservations(env: Env, nowMs: number): Promise<Array<{ key: string; ok: boolean }>> {
   const rows = (await listCheckins(env, nowMs).catch(() => null)) ?? [];
   return rows
-    .filter((c) => c.kind === "connection" || c.kind === "service" || c.kind === "source")
+    // Only the ai-rules source heartbeat; phase-N gate check-ins are also kind "source" but are one-off, never alerted.
+    .filter((c) => c.kind === "connection" || c.kind === "service" || (c.kind === "source" && c.agent === RULES_SOURCE_ID))
     .map((c) => ({ key: checkinIncidentKey(c.agent), ok: c.observed === "ok" || c.observed === "warn" }));
 }
 

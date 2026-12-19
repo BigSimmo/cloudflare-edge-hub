@@ -220,5 +220,5 @@ Perth check date and unconfirmed task writes. The daily job observes ESTOP.
 ## Rules refresh never deletes (B8 F78b, JOSA-1146)
 - `refreshRulesSource` upserts `rule_source` (`INSERT ... ON CONFLICT DO UPDATE`) and flags paths missing from the newest GitHub snapshot `stale = 1`; a path that returns is revived. It never deletes. Readers (rules report, drift, docs sha map) only read `stale = 0`.
 - `stale` and `snap` are added at runtime by `ensureOpsSchema` (`ALTER TABLE ADD COLUMN`, "duplicate column" tolerated on existing D1 tables).
-- The incident collector also watches `source` check-ins, so a stale `checkin:ai-rules` gets one no-op repair then exactly one alert. No repair exists for check-in keys.
+- The incident collector also watches the `ai-rules` source check-in (not the one-off `phase-N` gate check-ins, which are also kind `source`), so a stale `checkin:ai-rules` gets one no-op repair then exactly one alert. No repair exists for check-in keys.
 - Proof: `node scripts/proof-rules-refresh-nodelete.mjs`.
