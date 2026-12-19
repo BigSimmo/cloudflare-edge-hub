@@ -1,5 +1,6 @@
 import type { Env } from "./types";
 import { sendTelegramAlert } from "./monitor";
+import { listBackups } from "./backups";
 
 /**
  * Missed-backup alarm for the Paperclip board (JOSA-307 change 1 / JOSA-316).
@@ -17,6 +18,28 @@ export const PAPERCLIP_BACKUP_MAX_AGE_HOURS = 26;
 export const PAPERCLIP_BACKUP_MIN_SIZE_RATIO = 0.5;
 export const PAPERCLIP_BACKUP_STATE_KEY = "paperclip_backup_freshness_v1";
 const RECENT_WINDOW = 7;
+const HUB_SNAPSHOT_ALERT_KEY = "hub_snapshot_alert_active";
+// The PC uploads weekly. Allow two hours for the scheduled upload to finish.
+const HUB_SNAPSHOT_MAX_AGE_HOURS = 7 * 24 + 2;
+
+export async function checkHubSnapshotFreshness(env: Env, nowMs = Date.now()): Promise<void> {
+  const kv = env.OAUTH_KV;
+  if (!kv) throw new Error("Hub snapshot alarm state is unavailable");
+
+  const [newest] = await listBackups(env, 1);
+  const createdMs = newest ? Date.parse(newest.created_at) : NaN;
+  const ageHours = (nowMs - createdMs) / 3_600_000;
+  const stale = !Number.isFinite(ageHours) || ageHours < 0 || ageHours > HUB_SNAPSHOT_MAX_AGE_HOURS;
+  const alertActive = (await kv.get(HUB_SNAPSHOT_ALERT_KEY)) === "1";
+  if (stale === alertActive) return;
+
+  const message = stale
+    ? "RED: Edge Hub has no fresh encrypted snapshot. Check the weekly Estate_Edge_Hub_Backup task and the Hub snapshot listing."
+    : "OK: A fresh encrypted Edge Hub snapshot is available.";
+  if (await sendTelegramAlert(env, message)) {
+    await kv.put(HUB_SNAPSHOT_ALERT_KEY, stale ? "1" : "0");
+  }
+}
 
 export type PaperclipBackupProblem = "binding_missing" | "no_backups" | "stale" | "too_small" | null;
 
