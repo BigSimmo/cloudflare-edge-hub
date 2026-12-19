@@ -97,3 +97,77 @@ describe("refresh countdown", () => {
     assert.doesNotMatch(HUB_JS, /Q\.refresh_s-Math\.floor\(\(Date\.now\(\)-Tref\)/);
   });
 });
+
+describe("JOSA-978 dashboard rendering", () => {
+  class Element {
+    nodeType = 1;
+    className = "";
+    textContent = "";
+    children: Array<Element | string> = [];
+    attrs: Record<string, string> = {};
+    append(...children: Array<Element | string>) { this.children.push(...children); }
+    setAttribute(key: string, value: string) { this.attrs[key] = value; }
+    querySelector() { return new Element(); }
+    get style() { return {}; }
+  }
+  const document = {
+    querySelector: () => new Element(),
+    createElement: () => new Element(),
+    createTextNode: (text: string) => text,
+  };
+  const now = Date.parse("2026-12-19T20:30:00Z");
+  class Clock extends Date { static now() { return now; } }
+  const ui = new Function("document", "Date", "return " + HUB_JS.split("/* ===== events ===== */")[0] +
+    "return {load:data=>{D=build(data)},agents,conns,tasks,hm,perthStamp,sg,summarySentence};})();")(document, Clock);
+  const elements = (node: Element | string): Element[] =>
+    typeof node === "string" ? [] : [node, ...node.children.flatMap(elements)];
+  const contents = (node: Element | string): string =>
+    typeof node === "string" ? node : node.textContent + node.children.map(contents).join("");
+  const badge = (item: Element) => elements(item).find(e => e.className.startsWith("sg "))!;
+  const text = (item: Element) => item.children.filter(c => typeof c === "string").join("");
+
+  it("renders stale, missing and newly expired heartbeats in red, while respecting a longer window", () => {
+    const lastSeen = new Date(now - 30 * 60_000).toISOString();
+    ui.load({ generated_at: new Date(now).toISOString(), tiles: {
+      agents: { items: [
+        { agent: "hermes-cloud", kind: "agent", observed: "stale", last_seen_at: lastSeen, heartbeat_expires_at: now - 1 },
+        { agent: "openclaw-local", kind: "agent", observed: "ok", last_seen_at: lastSeen, heartbeat_expires_at: now },
+        { agent: "nightly_sync", kind: "timer", observed: "ok", last_seen_at: lastSeen, heartbeat_expires_at: now - 1 },
+      ] },
+      connections: { items: [{ name: "paperclip-hub", via: "edge monitor", status: "stale", as_of: null, heartbeat_expires_at: null }] },
+    } });
+    const items = [...ui.agents(), ...ui.conns()].flatMap(elements).filter(e => e.attrs["data-d"]);
+    for (const [id, name] of [["hermes-cloud", "Hermes Cloud"], ["nightly-sync", "Nightly Sync"], ["cn-paperclip-hub", "Paperclip task board"]]) {
+      const item = items.find(e => e.attrs["data-d"] === id)!;
+      assert.match(contents(item), new RegExp(name));
+      assert.match(contents(item), /no recent heartbeat/i);
+      assert.equal(badge(item).className, "sg bad");
+      assert.equal(text(badge(item)), "waiting on an agent");
+      assert.doesNotMatch(item.className, /stale/);
+    }
+    const fresh = items.find(e => e.attrs["data-d"] === "openclaw-local")!;
+    assert.equal(badge(fresh).className, "sg ok");
+    assert.match(contents(fresh), /OpenClaw Local/);
+    assert.doesNotMatch(contents(fresh), /Agent · Agent/);
+  });
+
+  it("renders only the five allowed task words, including unknown and legacy source states", () => {
+    ui.load({ generated_at: new Date(now).toISOString(), tiles: { paperclip: {
+      ok: true, as_of: new Date(now).toISOString(),
+      by_status: { todo: 3, blocked: 5, in_progress: 2, in_review: 1, done: 4, cancelled: 6, invented: 7 },
+    } } });
+    const labels = ui.tasks().flatMap(elements).filter((e: Element) => e.attrs["data-d"]?.startsWith("pc-")).map((e: Element) => {
+      assert.equal(elements(e).filter(child => child.className.startsWith("sg ")).length, 1);
+      return text(badge(e));
+    });
+    assert.deepEqual(labels.sort(), ["working", "waiting on you", "waiting on an agent", "done", "dropped"].sort());
+    assert.equal(text(ui.sg("ok", "anything")), "waiting on an agent");
+    assert.equal(text(ui.sg("ok", "constructor")), "waiting on an agent");
+  });
+
+  it("formats a UTC timestamp across midnight in Perth", () => {
+    const instant = "2026-12-19T20:30:00Z";
+    assert.equal(ui.hm(instant), "04:30 AWST");
+    assert.equal(ui.perthStamp(instant), "20 Dec 2026 04:30 AWST");
+  });
+});

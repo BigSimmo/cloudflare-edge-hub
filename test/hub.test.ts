@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import {
   RULES_SOURCE_ID,
+  buildHubSummary,
   compareRules,
   hubHostRouteAllowed,
   listCheckins,
@@ -107,6 +108,37 @@ describe("hub check-ins", () => {
     const t = Date.parse("2026-12-19T00:00:00Z");
     assert.equal(observeCheckin(row, t + 19 * 60000).observed, "ok");
     assert.equal(observeCheckin(row, t + 21 * 60000).observed, "stale");
+  });
+});
+
+describe("hub summary heartbeat windows", () => {
+  it("includes never-seen configured monitors and preserves the status of fresh and stale heartbeats", async () => {
+    const now = Date.parse("2026-12-19T20:30:00Z");
+    const e = Object.assign(env(), {
+      PAPERCLIP_PUBLIC_URL: "https://paperclip.example",
+      OPENCLAW_PUBLIC_URL: "https://openclaw.example",
+      HUB_STATE: {
+        idFromName: () => "primary",
+        get: () => ({
+          getSummary: async () => ({
+            monitors: [
+              { target: "paperclip-hub", last_ok: 1, last_checked_at: new Date(now - 900_001).toISOString() },
+              { target: "openclaw-cloud", last_ok: 1, last_checked_at: new Date(now - 900_000).toISOString() },
+            ],
+          }),
+        }),
+      },
+    }) as Env;
+    await recordCheckin(e, validateCheckin({ agent: "codex", interval_min: 30 }), now - 3_600_001);
+    const summary = await buildHubSummary(e, now);
+    assert.equal(summary.tiles.agents.items[0].observed, "stale");
+    assert.equal(summary.tiles.agents.items[0].heartbeat_expires_at, now - 1);
+    const connections = new Map(summary.tiles.connections.items.map(item => [item.name, item]));
+    assert.equal(connections.get("paperclip-hub")?.status, "stale");
+    assert.equal(connections.get("openclaw-cloud")?.heartbeat_expires_at, now);
+    assert.equal(connections.get("openclaw-cloud")?.status, "ok");
+    assert.equal(connections.get("bedchart")?.status, "stale");
+    assert.equal(connections.get("bedchart")?.as_of, null);
   });
 });
 

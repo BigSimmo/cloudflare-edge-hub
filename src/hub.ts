@@ -19,7 +19,8 @@ import type { Env } from "./types";
 import { checkStoreSendPatientData, jsonResponse, parseBoundedJsonObject, redactSecrets } from "./security";
 import { ensureOpsSchema } from "./opsDb";
 import { getHubState } from "./state";
-import { observedMonitorStatus } from "./monitorStatus";
+import { MONITOR_MAX_AGE_MS, observedMonitorStatus } from "./monitorStatus";
+import { buildMonitorTargets } from "./monitor";
 import { readEstopState } from "./estop";
 import { listBackups } from "./backups";
 import { readPaperclipIssueCache } from "./paperclipIssueCache";
@@ -81,6 +82,7 @@ export interface CheckinRow extends CheckinInput {
 export interface CheckinView extends CheckinRow {
   observed: "ok" | "warn" | "fail" | "stale";
   age_min: number | null;
+  heartbeat_expires_at: number | null;
 }
 
 function optShort(body: Record<string, unknown>, key: string): string | null {
@@ -178,8 +180,10 @@ export function observeCheckin(row: CheckinRow, nowMs: number): CheckinView {
   const seen = Date.parse(row.last_seen_at);
   const ageMs = Number.isFinite(seen) ? nowMs - seen : NaN;
   const age_min = Number.isFinite(ageMs) ? Math.max(0, Math.round(ageMs / 60000)) : null;
-  const stale = !Number.isFinite(ageMs) || ageMs > row.interval_min * 2 * 60000;
-  return { ...row, observed: stale ? "stale" : row.status, age_min };
+  const expiresAt = seen + row.interval_min * 2 * 60_000;
+  const valid = Number.isFinite(expiresAt) && ageMs >= 0;
+  const stale = !valid || nowMs > expiresAt;
+  return { ...row, observed: stale ? "stale" : row.status, age_min, heartbeat_expires_at: valid ? expiresAt : null };
 }
 
 export async function listCheckins(env: Env, nowMs = Date.now()): Promise<CheckinView[] | null> {
@@ -234,9 +238,9 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   ]);
 
   const allCheckins = checkins.value ?? [];
-  const agentItems = allCheckins.filter((a) => a.kind === "agent" || a.kind === "host" || a.kind === "timer");
+  const agentItems = allCheckins.filter((a) => a.kind !== "connection" && a.kind !== "service");
   const agents: Tile & { items: CheckinView[]; stale: number; failing: number } = {
-    ok: checkins.value !== null && agentItems.every((a) => a.observed === "ok"),
+    ok: agentItems.length > 0 && agentItems.every((a) => a.observed === "ok"),
     as_of: nowIso,
     items: agentItems,
     stale: agentItems.filter((a) => a.observed === "stale").length,
@@ -246,10 +250,13 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const rules = compareRules(allCheckins, nowIso);
   const connectionCheckins = allCheckins.filter((a) => a.kind === "connection" || a.kind === "service");
 
-  const monitorRows = summary.value?.monitors ?? [];
-  const monitorItems = monitorRows
-    .map((m) => ({ target: m.target, status: observedMonitorStatus(m, nowMs), last_checked_at: m.last_checked_at }))
-    .filter((m) => m.status !== "retired");
+  const monitorRows = new Map((summary.value?.monitors ?? []).map((m) => [m.target, m]));
+  const targets = new Set([...buildMonitorTargets(env).map((t) => t.name), ...monitorRows.keys()]);
+  const monitorItems = [...targets].flatMap((target) => {
+    const row = monitorRows.get(target);
+    const status = row ? observedMonitorStatus(row, nowMs) : "unknown";
+    return status === "retired" ? [] : [{ target, status, last_checked_at: row?.last_checked_at ?? null }];
+  });
   const newestCheck = monitorItems.map((m) => m.last_checked_at).filter(Boolean).sort().pop() ?? null;
   const monitors: Tile & { items: typeof monitorItems; up: number } = {
     ok: summary.value !== null && monitorItems.every((m) => m.status === "up"),
@@ -260,8 +267,8 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   };
 
   const connItems = [
-    ...monitorItems.map((m) => ({ name: m.target, via: "edge monitor", lane: "system", status: m.status === "up" ? "ok" : m.status === "stale" || m.status === "unknown" ? "stale" : m.status === "degraded" ? "warn" : "fail", as_of: m.last_checked_at })),
-    ...connectionCheckins.map((c) => ({ name: c.agent, via: c.host ?? "check-in", lane: c.lane, status: c.observed, as_of: c.last_seen_at })),
+    ...monitorItems.map((m) => ({ name: m.target, via: "edge monitor", lane: "system", status: m.status === "up" ? "ok" : m.status === "stale" || m.status === "unknown" ? "stale" : m.status === "degraded" ? "warn" : "fail", as_of: m.last_checked_at, heartbeat_expires_at: m.last_checked_at ? Date.parse(m.last_checked_at) + MONITOR_MAX_AGE_MS : null })),
+    ...connectionCheckins.map((c) => ({ name: c.agent, via: c.host ?? "check-in", lane: c.lane, status: c.observed, as_of: c.last_seen_at, heartbeat_expires_at: c.heartbeat_expires_at })),
   ];
   const connections: Tile & { items: typeof connItems; ok_count: number } = {
     ok: summary.value !== null && checkins.value !== null && connItems.every((c) => c.status === "ok"),
