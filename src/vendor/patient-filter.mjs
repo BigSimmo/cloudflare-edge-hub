@@ -1,5 +1,5 @@
-// Vendored from BigSimmo/ai-rules main @ ab124b78ab74acb910548f13ac4d84b250e361f4 (unchanged from fccb28fe)
-// Companion policy file: ./sensitive-patterns.json (same source sha)
+// Vendored from BigSimmo/ai-rules claude/b3-assign-regex-linear @ 628a6b459279988eb4e4e3d389bbc8a1393356d3 (ai-rules PR 663: main @ 067c253f + linear CORE_ASSIGN rewrite)
+// Companion policy file: ./sensitive-patterns.json (unchanged; still ai-rules main @ ab124b78ab74acb910548f13ac4d84b250e361f4)
 // Do not edit locally; sync from BigSimmo/ai-rules.
 // Shared zero-dependency two-tier patient data filter (Phase A4, S1a-calibrated).
 // Canonical spec: ./sensitive-patterns.json (v2.0.0). Fails closed to embedded v2 spec
@@ -307,7 +307,65 @@ const CORE_PROVIDER_TOKEN_RE = /(?<![A-Za-z0-9_])(?:sk-(?:proj-|ant-)?[A-Za-z0-9
 const CORE_JWT_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/g;
 const CORE_BEARER_RE = /\bBearer\s+([A-Za-z0-9._~+/=-]{16,})(?![A-Za-z0-9._~+/=-])/gi;
 const CORE_URL_PASSWORD_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@:<>"'`]*:([^\s/@<>"'`]+)@/gi;
-const CORE_ASSIGN_RE = /\b((?:[A-Za-z][A-Za-z0-9]*[_-])*(?:api[_-]?key|access[_-]?key[_-]?id|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|password|passwd|pwd|secret|client[_-]?secret|private[_-]?key))["']?\s*[:=]\s*("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;"'`<>]+)/gi;
+// Secret assignments such as `db_password = ...` or `API-KEY: ...`. This is an exact, linear-time rewrite of the
+// regex /\b((?:[A-Za-z][A-Za-z0-9]*[_-])*(?:KEYWORD))["']?\s*[:=]\s*(VALUE)/gi, whose repeated name prefix
+// backtracked quadratically on long identifier runs. The tail after the keyword is the same regex as before. A
+// keyword is always followed by a quote, whitespace, ':' or '=', so it must end where the run of name characters
+// [A-Za-z0-9_-] ends. Each such run is checked once: the tail at the run's end, the keyword suffixes before it, and
+// then the leftmost start (with a word boundary) from which whole name segments lead to a keyword.
+// test-patient-filter-assign-linear.mjs checks it against the original regex (spans and groups).
+const CORE_ASSIGN_KEYWORDS = String.raw`api[_-]?key|access[_-]?key[_-]?id|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|password|passwd|pwd|secret|client[_-]?secret|private[_-]?key`;
+const CORE_ASSIGN_HIT_RE = new RegExp(`(?:${CORE_ASSIGN_KEYWORDS})(?=["'\\s:=])`, 'gi');
+const CORE_ASSIGN_KEYWORD_RE = new RegExp(`^(?:${CORE_ASSIGN_KEYWORDS})$`, 'i');
+const CORE_ASSIGN_KEYWORD_MAX = 17; // 'secret_access_key', the longest keyword
+const CORE_ASSIGN_TAIL_RE = /["']?\s*[:=]\s*("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;"'`<>]+)/iy;
+
+function isAsciiLetter(c) { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122); }
+function isAsciiAlnum(c) { return isAsciiLetter(c) || (c >= 48 && c <= 57); }
+function isAsciiWord(c) { return isAsciiAlnum(c) || c === 95; }
+function isNameChar(c) { return isAsciiAlnum(c) || c === 95 || c === 45; }
+
+/** Same matches, in the same order, as text.matchAll(original CORE_ASSIGN_RE): [whole, name, value] with .index. */
+export function coreAssignMatches(text) {
+  const out = [];
+  let from = 0;
+  CORE_ASSIGN_HIT_RE.lastIndex = 0;
+  let hit;
+  while ((hit = CORE_ASSIGN_HIT_RE.exec(text)) !== null) {
+    // The hit ends where its run of name characters ends; nothing in a run is examined twice.
+    const end = CORE_ASSIGN_HIT_RE.lastIndex;
+    let runStart = hit.index;
+    while (runStart > from && isNameChar(text.charCodeAt(runStart - 1))) runStart--;
+    from = end;
+    CORE_ASSIGN_TAIL_RE.lastIndex = end;
+    const tail = CORE_ASSIGN_TAIL_RE.exec(text);
+    if (!tail) continue;
+    // reach[i - runStart]: whole [A-Za-z][A-Za-z0-9]*[_-] segments lead from i to a keyword that ends the run.
+    const reach = new Uint8Array(end - runStart + 1);
+    for (let p = Math.max(runStart, end - CORE_ASSIGN_KEYWORD_MAX); p < end; p++) {
+      if (CORE_ASSIGN_KEYWORD_RE.test(text.slice(p, end))) reach[p - runStart] = 1;
+    }
+    let sep = end;
+    for (let i = end - 1; i >= runStart; i--) {
+      const c = text.charCodeAt(i);
+      if (!isAsciiAlnum(c)) { sep = i; continue; }
+      if (!reach[i - runStart] && isAsciiLetter(c) && sep < end && reach[sep + 1 - runStart]) reach[i - runStart] = 1;
+    }
+    let start = -1;
+    for (let i = runStart; i < end; i++) {
+      if (reach[i - runStart] && (i === 0 || !isAsciiWord(text.charCodeAt(i - 1)))) { start = i; break; }
+    }
+    if (start < 0) continue;
+    const stop = CORE_ASSIGN_TAIL_RE.lastIndex;
+    const m = [text.slice(start, stop), text.slice(start, end), tail[1]];
+    m.index = start;
+    out.push(m);
+    from = stop;
+    CORE_ASSIGN_HIT_RE.lastIndex = stop;
+  }
+  return out;
+}
+
 const CORE_CLI_SECRET_RE = /--(?:password|passwd|token|api[-_]?key|access[-_]?token|auth[-_]?token|secret|client[-_]?secret|private[-_]?key)(?:\s*=\s*|\s+)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;"'`<>]+)/gi;
 // Cursor and page tokens are not secrets.
 const CORE_NOT_SECRET_NAME_RE = /(?:^|[_-])(?:page|next|prev|previous|cursor|continuation|sync|resume|csrf|xsrf|max|min|num|count)[_-]?token$/i;
@@ -318,6 +376,7 @@ const CORE_IBAN_RE = /\bIBAN\s*[:#-]?\s*[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\
 const CORE_TFN_RE = /\b(?:TFN|tax\s+file\s+(?:no\.?|num(?:ber)?|#))\s*(?:is\s+)?[:#-]?\s*\d{3}[ -]?\d{3}[ -]?\d{2,3}\b/gi;
 const CORE_MEDICARE_RE = /\bmedicare(?:\s*(?:card|no\.?|num(?:ber)?|#|id))*\s*(?:is\s+)?[:#-]?\s*[2-6]\d{3}[ -]?\d{5}[ -]?\d(?:[ /-]?\d)?\b/gi;
 const CORE_PASSPORT_RE = /\bpassport(?:\s*(?:no\.?|num(?:ber)?|#|id))*\s*(?:is\s+)?[:#-]?\s*[A-Z]{1,2}\d{6,8}\b/gi;
+
 
 function unquote(raw) {
   return (raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'")) ? raw.slice(1, -1) : raw;
@@ -360,7 +419,7 @@ export function findCoreSpans(text) {
     ...matchAllSpans(CORE_JWT_RE, text),
     ...matchAllSpans(CORE_BEARER_RE, text, m => isSecretValue(m[1], 16)),
     ...matchAllSpans(CORE_URL_PASSWORD_RE, text, m => isSecretValue(m[1], 3)),
-    ...matchAllSpans(CORE_ASSIGN_RE, text, m => !CORE_NOT_SECRET_NAME_RE.test(m[1]) && isSecretValue(unquote(m[2]), 8)),
+    ...coreAssignMatches(text).filter(m => !CORE_NOT_SECRET_NAME_RE.test(m[1]) && isSecretValue(unquote(m[2]), 8)).map(m => [m.index, m.index + m[0].length]),
     ...matchAllSpans(CORE_CLI_SECRET_RE, text, m => { const v = unquote(m[1]); return !v.startsWith('-') && isSecretValue(v, 6); }),
   ]);
   add(CORE_REASONS.card, matchAllSpans(CORE_CARD_RE, text, m => luhnOk(m[0].replace(/\D/g, ''))));
