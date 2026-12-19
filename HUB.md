@@ -4,8 +4,21 @@ Agreed by josh on 19 Dec 2026 ("Yes to all recommendations" on the central hub d
 
 ## Pages
 - `https://hub.joshsimpson.me/` (and `/hub` on `edge.joshsimpson.me`): the hub page. Cloudflare Access JWT (same `ACCESS_AUD`; a separate Access app would have a different AUD and break Access sign-in) or the Edge Hub bearer token. Fails closed (401) without either.
-- `GET /hub-api/summary`: the JSON behind the page. Counts and states only: no mail text, patient details, secrets or shift times.
-- On `hub.joshsimpson.me` nothing else on this Worker is reachable (`/`, `/hub`, `/hub-api/summary`, `/health` only; all other paths 404).
+- `GET /hub-api/summary`: the JSON behind the page (refetched every 60 s). Counts and states only today: no mail text, patient details or secrets.
+- PWA assets: `/manifest.webmanifest`, `/icon.svg`, `/apple-touch-icon.png` (public, no data; iOS fetches them without cookies) and `/sw.js` (same auth as `/hub`). Served on both hosts. The page code lives in `src/hubPage.ts`, PWA assets in `src/hubPwa.ts`.
+- Views not wired yet (calendar, mail, Todoist, subscriptions, keys, Drive, Notion, library, agent talk) show "Not connected yet" with what they will show.
+- On `hub.joshsimpson.me` nothing else on this Worker is reachable (`/`, `/hub`, `/hub-api/summary`, `/health`, `/manifest.webmanifest`, `/sw.js`, `/icon.svg`, `/apple-touch-icon.png` only; all other paths 404).
+
+## Privacy rules (josh, 19 Dec 2026 14:57 AWST)
+- Personal and project mail and calendar detail may be shown live on the dashboard but are NEVER stored.
+- Work calendar titles and shift times may be shown.
+- WA Health mail NEVER appears on the dashboard.
+- No secrets, no patient details, read-only (no action buttons).
+
+## Install on iPhone (PWA)
+1. Open `https://hub.joshsimpson.me/` in Safari and sign in once with your Cloudflare Access passkey.
+2. Tap Share, then Add to Home Screen, then Add. It opens full-screen as "Hub".
+3. If it shows signed out later, open it and sign in again; the page and icon are cached, status data is always fetched live (never cached).
 
 ## Check-ins
 `POST /api/checkin` (Bearer `EDGE_HUB_TOKEN`) or MCP tool `edge_checkin`. One row per id in D1 `agent_checkins`, overwritten each time (no growth; max 200 ids).

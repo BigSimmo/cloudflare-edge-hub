@@ -11,6 +11,7 @@ import {
   renderHubHtml,
   validateCheckin,
 } from "../src/hub.ts";
+import { HUB_PUBLIC_ASSET_PATHS, HUB_SW_JS, hubManifest, servePwaAsset } from "../src/hubPwa.ts";
 import type { Env } from "../src/types.ts";
 
 function createMemoryD1(): D1Database {
@@ -146,6 +147,11 @@ describe("hub host", () => {
     assert.equal(hubHostRouteAllowed("GET", "/dashboard"), false);
     assert.equal(hubHostRouteAllowed("POST", "/api/checkin"), false);
     assert.equal(hubHostRouteAllowed("POST", "/hub"), false);
+    for (const p of ["/manifest.webmanifest", "/sw.js", "/icon.svg", "/apple-touch-icon.png"]) {
+      assert.equal(hubHostRouteAllowed("GET", p), true, p);
+      assert.equal(hubHostRouteAllowed("POST", p), false, p);
+    }
+    assert.equal(hubHostRouteAllowed("GET", "/sw.js.map"), false);
   });
 
   it("renders with a strict CSP and escapes the user label", async () => {
@@ -155,5 +161,56 @@ describe("hub host", () => {
     assert.match(csp, /frame-ancestors 'none'/);
     const html = await res.text();
     assert.ok(!html.includes("</script><b>x"));
+  });
+
+  it("allows only Google Fonts externally and no inline style attrs or SAMPLE data", async () => {
+    const res = renderHubHtml("n0nce", { ok: true, via: "access", user: "josh@example.com" });
+    const csp = res.headers.get("content-security-policy") || "";
+    assert.match(csp, /style-src 'nonce-n0nce' https:\/\/fonts\.googleapis\.com(;|$)/);
+    assert.match(csp, /font-src https:\/\/fonts\.gstatic\.com(;|$)/);
+    assert.match(csp, /connect-src 'self'/);
+    assert.match(csp, /manifest-src 'self'/);
+    assert.match(csp, /worker-src 'self'/);
+    assert.match(csp, /base-uri 'none'/);
+    assert.match(csp, /form-action 'none'/);
+    const hosts = csp.match(/https?:\/\/[^\s;]+/g) || [];
+    assert.deepEqual([...new Set(hosts)].sort(), ["https://fonts.googleapis.com", "https://fonts.gstatic.com"]);
+    assert.ok(!/unsafe-inline|unsafe-eval/.test(csp));
+    const html = await res.text();
+    assert.ok(!/SAMPLE/.test(html));
+    assert.ok(html.includes('<style nonce="n0nce">') && html.includes('<script nonce="n0nce">'));
+    assert.match(html, /apple-mobile-web-app-capable/);
+    assert.match(html, /black-translucent/);
+    assert.match(html, /viewport-fit=cover/);
+    assert.match(html, /rel="manifest"/);
+    assert.match(html, /\/sw\.js/);
+    assert.match(html, /data-who="josh@example\.com"/);
+  });
+
+  it("serves a valid manifest and public icons", async () => {
+    const m = servePwaAsset("/manifest.webmanifest", "hub.joshsimpson.me", "GET")!;
+    assert.match(m.headers.get("content-type") || "", /manifest\+json/);
+    const j = JSON.parse(await m.text());
+    assert.equal(j.name, "Josh's hub");
+    assert.equal(j.short_name, "Hub");
+    assert.equal(j.display, "standalone");
+    assert.equal(j.start_url, "/");
+    assert.equal(hubManifest("edge.joshsimpson.me").start_url, "/hub");
+    assert.ok(Array.isArray(j.icons) && j.icons.length >= 2);
+    const png = servePwaAsset("/apple-touch-icon.png", "hub.joshsimpson.me", "GET")!;
+    const bytes = new Uint8Array(await png.arrayBuffer());
+    assert.deepEqual([...bytes.slice(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+    assert.match((servePwaAsset("/icon.svg", "x", "GET")!.headers.get("content-type")) || "", /svg/);
+    assert.deepEqual([...HUB_PUBLIC_ASSET_PATHS].sort(), ["/apple-touch-icon.png", "/icon.svg", "/manifest.webmanifest"]);
+    assert.equal(servePwaAsset("/hub", "x", "GET"), null);
+  });
+
+  it("service worker never caches /hub-api and versions its cache", () => {
+    assert.match(HUB_SW_JS, /hub-shell-v\d+/);
+    assert.match(HUB_SW_JS, /skipWaiting/);
+    assert.match(HUB_SW_JS, /clients\.claim/);
+    assert.match(HUB_SW_JS, /startsWith\("\/hub-api\/"\)\) return;/);
+    assert.ok(!/cache\.add|c\.add\(.*hub-api/.test(HUB_SW_JS));
+    assert.ok(!HUB_SW_JS.includes('"/hub-api/summary"'));
   });
 });

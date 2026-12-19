@@ -6,8 +6,14 @@
  *     (Bearer EDGE_HUB_TOKEN). One row per agent in D1 (upsert), so the table never grows.
  *     Observed state lives here, never in the GitHub registry files.
  *  2. The hub page at hub.joshsimpson.me (and /hub on the edge host), behind Cloudflare Access.
- *     It shows only status: no mail text, no patient details, no secrets, no shift times.
- *     Every tile carries an "as of" time and greys out when stale.
+ *     Read-only (no action buttons). Every tile carries an "as of" time and greys out when stale.
+ *     Installable as an iPhone web app (PWA: manifest, service worker, icons in hubPwa.ts).
+ *
+ * Privacy rules (josh decided 19 Dec 2026 14:57 AWST):
+ *  - Personal and project mail and calendar detail may be shown live, but is NEVER stored.
+ *  - Work calendar titles and shift times may be shown.
+ *  - WA Health mail NEVER appears on the dashboard.
+ *  - No secrets and no patient details, ever.
  */
 import type { Env } from "./types";
 import { checkStoreSendPatientData, jsonResponse, parseBoundedJsonObject, redactSecrets } from "./security";
@@ -18,6 +24,8 @@ import { readEstopState } from "./estop";
 import { listBackups } from "./backups";
 import { readPaperclipIssueCache } from "./paperclipIssueCache";
 import type { DashboardAuthResult } from "./dashboard";
+import { HUB_CSS, HUB_JS } from "./hubPage";
+import { servePwaAsset } from "./hubPwa";
 
 export const HUB_HOST = "hub.joshsimpson.me";
 export const CHECKIN_MAX_AGENTS = 200;
@@ -339,98 +347,70 @@ export function compareRules(rows: CheckinView[], nowIso: string) {
   };
 }
 
-/** On the hub hostname only the hub page, its one JSON route and /health are served. */
+/** On the hub hostname only the hub page, its one JSON route, the PWA assets and /health are served. */
 export function hubHostRouteAllowed(method: string, path: string): boolean {
   if (method !== "GET" && method !== "HEAD") return false;
-  return path === "/" || path === "/hub" || path === "/hub-api/summary" || path === "/health";
+  return (
+    path === "/" ||
+    path === "/hub" ||
+    path === "/hub-api/summary" ||
+    path === "/health" ||
+    path === "/manifest.webmanifest" ||
+    path === "/sw.js" ||
+    path === "/icon.svg" ||
+    path === "/apple-touch-icon.png"
+  );
 }
 
 export async function handleHubRoute(request: Request, env: Env, url: URL, auth: DashboardAuthResult): Promise<Response> {
   const method = request.method;
   if (method !== "GET" && method !== "HEAD") return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "GET, HEAD" });
   if (url.pathname === "/hub-api/summary") return jsonResponse(await buildHubSummary(env));
+  if (url.pathname === "/sw.js") return servePwaAsset("/sw.js", url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
   const nonce = crypto.randomUUID().replace(/-/g, "");
   const resp = renderHubHtml(nonce, auth);
   return method === "HEAD" ? new Response(null, { status: resp.status, headers: resp.headers }) : resp;
+}
+
+function escapeHtmlAttr(v: string): string {
+  return v.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 export function renderHubHtml(nonce: string, auth: DashboardAuthResult): Response {
   const csp = [
     "default-src 'none'",
     `script-src 'nonce-${nonce}'`,
-    `style-src 'nonce-${nonce}'`,
+    `style-src 'nonce-${nonce}' https://fonts.googleapis.com`,
+    "font-src https://fonts.gstatic.com",
     "connect-src 'self'",
     "img-src 'self' data:",
+    "manifest-src 'self'",
+    "worker-src 'self'",
     "base-uri 'none'",
     "form-action 'none'",
     "frame-ancestors 'none'",
   ].join("; ");
-  const who = JSON.stringify(auth.via === "access" ? auth.user : "bearer token").replace(/</g, "\\u003c").replace(/>/g, "\\u003e");
+  const who = escapeHtmlAttr(auth.via === "access" ? String(auth.user) : "bearer token");
   const html = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark"><meta name="robots" content="noindex, nofollow"><title>Josh's hub</title>
-<style nonce="${nonce}">
-:root{--bg:#f5f6f8;--card:#fff;--text:#111827;--muted:#6b7280;--line:#e5e7eb;--ok:#15803d;--warn:#b45309;--bad:#b91c1c;--stale:#9ca3af}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b21;--text:#e5e7eb;--muted:#9ca3af;--line:#2a2f37}}
-*{box-sizing:border-box}body{margin:0;font:15px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;background:var(--bg);color:var(--text)}
-header{padding:20px 20px 8px}h1{margin:0;font-size:22px}.sub{color:var(--muted);font-size:13px}
-.lane{padding:4px 20px 0;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-top:14px}
-.grid{display:grid;gap:12px;padding:8px 20px;grid-template-columns:repeat(auto-fill,minmax(260px,1fr))}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
-.card h2{margin:0 0 6px;font-size:15px;display:flex;justify-content:space-between;gap:8px}
-.big{font-size:26px;font-weight:650}.asof{color:var(--muted);font-size:12px;margin-top:6px}
-.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;vertical-align:middle}
-.ok{background:var(--ok)}.warn{background:var(--warn)}.fail{background:var(--bad)}.stale{background:var(--stale)}
-.card.is-stale{opacity:.55}.card.todo{border-style:dashed;color:var(--muted)}
-ul{margin:6px 0 0;padding:0;list-style:none}li{padding:3px 0;border-top:1px solid var(--line);font-size:13px;display:flex;justify-content:space-between;gap:8px}
-li:first-child{border-top:0}.m{color:var(--muted)}#banner{margin:8px 20px;padding:10px 12px;border-radius:10px;font-weight:600}
-</style></head><body>
-<header><h1>Josh's hub</h1><div class="sub">Read-only preview. Signed in as <span id="who"></span>. Refreshes every minute. <span id="gen"></span></div></header>
-<div id="banner" role="status">Loading…</div>
-<div class="lane">⚙️ System</div><div class="grid" id="system"></div>
-<div class="lane">🗺️ System map</div><div class="grid">
-<div class="card"><h2>☁️ Cloud centre</h2><ul><li>Edge Hub<span class="m">status, check-ins, inbox</span></li><li>Paperclip (GCP VM)<span class="m">agent tasks</span></li><li>R2 + D1<span class="m">backups, library index</span></li></ul></div>
-<div class="card"><h2>🤖 Agents</h2><ul><li>Hermes Cloud<span class="m">coordinator</span></li><li>Hermes Local<span class="m">PC hands, mail</span></li><li>OpenClaw Cloud / Local<span class="m">browser worker</span></li><li>Codex · Claude · Dot · Antigravity<span class="m">code, review, chat</span></li></ul></div>
-<div class="card"><h2>🧭 Homes</h2><ul><li>Rules<span class="m">ai-rules on GitHub</span></li><li>Files<span class="m">Google Drive</span></li><li>Docs<span class="m">Notion</span></li><li>Memory<span class="m">Supermemory</span></li><li>Your to-dos<span class="m">Todoist</span></li></ul></div>
-</div>
-<div class="lane">👤 Personal · 🏥 Work · 🚀 Projects</div>
-<div class="grid">
-<div class="card todo"><h2>📅 Calendars</h2>Not connected yet. Will show busy/free only, no event details.</div>
-<div class="card todo"><h2>✉️ Mail</h2>Not connected yet. Counts only, never message text.</div>
-<div class="card todo"><h2>📁 Google Drive</h2>Not connected yet. Folder links for Personal, Work, Projects, System, Library, Archive.</div>
-<div class="card todo"><h2>📚 Library search</h2>Not connected yet (R2 + AI Search index status).</div>
-</div>
-<script nonce="${nonce}">
-const WHO=${who};document.getElementById("who").textContent=WHO;
-const STALE_MS=15*60*1000;
-function el(t,c,txt){const e=document.createElement(t);if(c)e.className=c;if(txt!=null)e.textContent=txt;return e}
-function dot(s){return el("span","dot "+(s==="ok"||s==="up"?"ok":s==="stale"||s==="unknown"?"stale":s==="warn"||s==="degraded"?"warn":"fail"))}
-function when(iso){if(!iso)return"no data";const d=new Date(iso);return d.toLocaleString(undefined,{dateStyle:"medium",timeStyle:"short"})}
-function card(title,tile,big,rows){const c=el("div","card");const h=el("h2");h.append(el("span",null,title));const s=el("span");s.append(dot(tile.ok?"ok":"fail"));h.append(s);c.append(h);
- if(big!=null)c.append(el("div","big",big));if(tile.error)c.append(el("div","m","Could not read: "+tile.error));
- if(rows&&rows.length){const u=el("ul");for(const r of rows){const li=el("li");const l=el("span");l.append(dot(r[1]),document.createTextNode(r[0]));li.append(l,el("span","m",r[2]||""));u.append(li)}c.append(u)}
- const old=!tile.as_of||Date.now()-Date.parse(tile.as_of)>STALE_MS;if(old)c.classList.add("is-stale");
- c.append(el("div","asof","As of "+when(tile.as_of)+(old?" (stale)":"")));return c}
-async function load(){
- const b=document.getElementById("banner");
- try{const r=await fetch("/hub-api/summary",{credentials:"same-origin",headers:{accept:"application/json"}});if(!r.ok)throw new Error("HTTP "+r.status);
-  const d=await r.json();const t=d.tiles;const g=document.getElementById("system");g.replaceChildren();
-  b.textContent=d.ok?"✅ All systems normal":"⚠️ Needs a look: "+d.problems.join(", ");b.style.background=d.ok?"rgba(21,128,61,.12)":"rgba(185,28,28,.12)";
-  g.append(card("🤖 Agent check-ins",t.agents,t.agents.items.length?(t.agents.items.length-t.agents.stale-t.agents.failing)+" / "+t.agents.items.length+" fresh":"None yet",
-   t.agents.items.map(a=>[a.agent,a.observed,(a.age_min==null?"":a.age_min+" min ago")+(a.rules_version?" · rules "+a.rules_version:"")])));
-  g.append(card("🔌 Connections",t.connections,t.connections.ok_count+" / "+t.connections.items.length+" healthy",t.connections.items.map(c=>[c.name+" ("+c.lane+")",c.status,c.via])));
-  const ri=t.rules.items||[];g.append(card("📜 Rules alignment",t.rules,t.rules.source_files?ri.filter(i=>i.state==="aligned").length+" / "+ri.length+" aligned":"Waiting for source",
-   ri.map(i=>[i.agent,i.state==="aligned"?"ok":i.state==="drift"?"fail":"stale",i.state==="drift"?"differs: "+i.drift.join(", "):i.state.replace("_"," ")+(i.missing.length?" · missing "+i.missing.length:"")])));
-  g.append(card("🌐 Monitors",t.monitors,t.monitors.up+" / "+t.monitors.items.length+" up",t.monitors.items.map(m=>[m.target,m.status,""])));
-  const pc=t.paperclip.by_status||{};g.append(card("📋 Paperclip tasks",t.paperclip,t.paperclip.total==null?"—":(pc.blocked||0)+" blocked",
-   ["in_progress","todo","in_review","blocked"].filter(k=>pc[k]).map(k=>[k.replace("_"," "),k==="blocked"?"warn":"ok",String(pc[k])])));
-  g.append(card("💾 Backups",t.backups,t.backups.age_hours==null?"None found":t.backups.age_hours+" h old",[]));
-  g.append(card("🛑 Emergency stop",t.estop,t.estop.stopped?"STOPPED":"Off",t.estop.reason?[["reason","fail",t.estop.reason]]:[]));
-  g.append(card("📥 Edge inbox",t.inbox,t.inbox.queued==null?"—":t.inbox.queued+" queued",[]));
-  document.getElementById("gen").textContent="Last refresh "+when(d.generated_at)+".";
- }catch(e){b.textContent="⚠️ Could not load status ("+e.message+")";b.style.background="rgba(185,28,28,.12)"}}
-load();setInterval(load,60000);
-</script></body></html>`;
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#eceff3" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e1217" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="Hub">
+<meta name="robots" content="noindex, nofollow"><title>Josh's hub</title>
+<link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
+<style nonce="${nonce}">${HUB_CSS}</style></head>
+<body data-who="${who}">
+<noscript><p>This page needs JavaScript.</p></noscript>
+<div class="app" id="app"><aside class="side" id="side"></aside><div class="main"><header class="top" id="top"></header><div class="meta" id="meta"></div><main id="view" tabindex="-1"></main></div></div>
+<nav class="tabs" id="tabs" aria-label="Primary"></nav>
+<div id="ov" hidden><div class="bd"></div><div class="dlg" role="dialog" aria-modal="true" tabindex="-1"></div></div>
+<script nonce="${nonce}">${HUB_JS}</script>
+</body></html>`;
   return new Response(html, {
     headers: {
       "content-type": "text/html; charset=utf-8",
