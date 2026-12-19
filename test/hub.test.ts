@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import {
   RULES_SOURCE_ID,
+  buildHubSummary,
   compareRules,
   hubHostRouteAllowed,
   listCheckins,
@@ -140,6 +141,13 @@ describe("rules alignment", () => {
 });
 
 describe("hub host", () => {
+  it("includes the generated registry in the summary without the work mailbox", async () => {
+    const summary = await buildHubSummary({} as Env);
+    assert.ok(summary.registry.agents.some((agent) => agent.id === "codex"));
+    assert.ok(!summary.registry.mailboxes.some((mailbox) => mailbox.id === "wa-health"));
+    assert.equal(summary.tiles.agents.ok, false);
+  });
+
   it("serves only the hub routes", () => {
     assert.equal(hubHostRouteAllowed("GET", "/"), true);
     assert.equal(hubHostRouteAllowed("GET", "/hub-api/summary"), true);

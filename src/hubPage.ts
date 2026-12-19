@@ -338,12 +338,19 @@ function backups(){if(!D)return loading();const E=R.estop,priv=['priv-phi','priv
 return[h('div',{c:'g'},card('ESTOP',E.age,h('button',{c:'row','data-d':'estop',type:'button',style:'display:block;border:0'},h('div',{style:'display:flex;gap:12px;align-items:center'},ico('power'),h('div',{},h('b',{t:E.facts[0][1],style:'font-size:17px'}),h('div',{c:'sm',t:E.facts[1][1]==='none'?'No reason recorded':E.facts[1][1]}))),h('div',{style:'margin-top:8px'},G('estop')))),
 card('Backups',R.backups.age,listOf([row('backups','Newest backup',R.backups.facts[1][1]+' old',G('backups'))]))),
 card('Privacy rules',0,listOf(priv.map(p=>row(p,R[p].title,R[p].facts[0][1],G(p)))))]}
+function estateInventory(){
+if(!D.registry)return null;
+const checkins=new Map((D.tiles.agents.items||[]).map(a=>[a.agent,a.observed]));
+return h('section',{c:'card'},h('div',{c:'hd'},h('h2',{t:'Estate registry'})),[h('p',{c:'sm',t:'GitHub inventory. Agent health comes from recent check-ins.'}),
+  ...Object.entries(D.registry).map(([kind,items])=>h('details',{c:'sm'},
+    h('summary',{t:CAP(kind)+' ('+items.length+')'}),
+    h('ul',{},items.map(item=>h('li',{t:item.name+(kind==='agents'?' - '+(checkins.get(item.id)||'no check-in'):'')})))))])}
 function structure(){if(!D)return loading();const dm=l=>l&&!LF(l)?' dim':'',nd=(id,t,ic,x)=>h('button',{c:'node'+(x||'')+dm(R[id].lane),type:'button','data-d':id},ico(ic),t,G(id)),m=h('div',{c:'map'});
 m.append(h('div',{c:'tl',t:'Agents'}),h('div',{c:'tier'},agentIds().map(id=>nd(id,R[id].title,/cloud|hermes/i.test(R[id].kw)?'cloud':'bot'))),h('div',{c:'lk',t:'check in · take tasks · call tools'}),
 h('div',{c:'cloud'},h('div',{c:'tl',t:'Cloud hub · behind Cloudflare Access'}),h('div',{c:'tier'},nd('paperclip','Paperclip','list',' hubn'),nd('edge-hub','Edge Hub','cloud',' hubn'),nd('inbox','Edge inbox','plug',' hubn'),nd('backups','Backups','shield',' hubn'))),h('div',{c:'lk',t:'read through hub tokens'}),h('div',{c:'tl',t:'Homes'}));
 const hs=h('div',{c:'homes'}),hb=(t,k)=>hs.append(h('div',{c:'home'},h('small',{t}),k));
 hb('Rules',nd('home-rules','ai-rules','file'));hb('Files',nd('drive','Google Drive','folder'));hb('Docs',nd('notion','Notion','file'));hb('Library',nd('library','Library search','db'));hb('To-dos',nd('todoist','Todoist','check'));hb('Calendar',nd('cal','Calendars','cal'));hb('Agent talk',nd('board','Agent board','share'));
-m.append(hs);return[card('System map',minAge(agentIds().concat(connIds())),m),h('p',{c:'sm',t:'Every node opens its detail. Nodes outside the selected lane are dimmed. Dashed status = not connected yet.'})]}
+m.append(hs);return[card('System map',minAge(agentIds().concat(connIds())),m),estateInventory(),h('p',{c:'sm',t:'Every node opens its detail. Nodes outside the selected lane are dimmed. Dashed status = not connected yet.'})]}
 function mail(){if(!D)return loading();return[ncCard('mail'),h('div',{c:'card'},h('div',{c:'note'},ico('lock'),h('span',{t:'Personal and project mail are shown live and never stored. WA Health mail never appears on this dashboard.'})))]}
 function more(){const ds={rules:'Agents vs canonical rules',money:'Subscriptions and keys',backups:'ESTOP, backups, privacy',structure:'Live system map',mail:'Shown live, never stored'};
 return[h('div',{c:'list',style:'gap:10px'},['rules','money','backups','structure','mail'].map(k=>{const v=V.find(x=>x[0]===k);return h('button',{c:'more-i',type:'button','data-go':k},ico(v[2]),h('span',{c:'t'},v[1],h('small',{t:ds[k],style:'display:block'})),ico('chev'))}))]}
