@@ -139,6 +139,20 @@ describe("B3 shared case parity: hub core check and stricter store_send egress",
     assert.ok(storeMs < 1000, `checkObjectStoreSendPatientData(1MB object leaf) took ${storeMs.toFixed(0)} ms`);
   });
 
+  it("store_send stays fast on slow-regex adversarial 100 KB inputs (ai-rules #666)", () => {
+    const inputs: Array<[string, string]> = [
+      ["whitespace after UMRN:", `UMRN:${" ".repeat(100_000)}`],
+      ["repeated a-b-", "a-b-".repeat(25_000)],
+    ];
+    for (const [label, text] of inputs) {
+      const t0 = performance.now();
+      const res = checkStoreSendPatientData(text);
+      const ms = performance.now() - t0;
+      assert.equal(typeof res.blocked, "boolean", label);
+      assert.ok(ms < 500, `checkStoreSendPatientData(${label}) took ${ms.toFixed(0)} ms`);
+    }
+  });
+
   it("vendors canonical patient-filter.mjs with source sha and runs Worker-safe without Node builtins", () => {
     const filterPath = fileURLToPath(new URL("../src/vendor/patient-filter.mjs", import.meta.url));
     const patternsPath = fileURLToPath(new URL("../src/vendor/sensitive-patterns.json", import.meta.url));
