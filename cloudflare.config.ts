@@ -77,6 +77,7 @@ export default defineConfig({
       ZOTERO_MCP_URL: bindings.text("https://zotero-mcp.joshsimpson.me"),
       ACCESS_TEAM_DOMAIN: bindings.text("young-star-3948.cloudflareaccess.com"),
       ACCESS_AUD: bindings.text("233da966180a3cab3fd16249cc5e9be9e02a86d842303828979e9def6c9a16e8"),
+      HUB_ACCESS_AUD: bindings.text("ff8f5baac20700c8f2821ab0c31322114e9fe400c9a46ad75ff555c3f0862272"),
       AI_GATEWAY_ID: bindings.text("josh-ai-gateway"),
       CF_ACCOUNT_ID: bindings.text("3595a7fd319d3f70688957006273406a"),
     },
