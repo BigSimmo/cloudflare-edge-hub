@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildMoney, parseAgentCosts, parseSpendDoc, parseWeeklyWarn, perthDate, refreshMoneyIfDue, readMoneyCache, DEFAULT_WARN } from "../src/hubMoney.ts";
+import { buildMoney, parseAgentCosts, parseSpendDoc, parseWeeklyWarn, perthDate, refreshMoneyIfDue, readMoneyCache, moneyForHub, MONEY_MAX_BODY_BYTES, DEFAULT_WARN } from "../src/hubMoney.ts";
 import type { Env } from "../src/types.ts";
 
 const D = "2026-12-19";
@@ -138,5 +138,55 @@ describe("money refresh", () => {
     const m = await buildMoney(env());
     assert.ok(!m.spend.connected && /HTTP 403/.test(m.spend.reason));
     assert.ok(!m.agents.connected && /HTTP 403/.test(m.agents.reason));
+  });
+});
+
+describe("money refresh keeps good data (review fixes)", () => {
+  const T0 = Date.parse("2026-12-19T01:00:00Z");
+  const good = (u: string) => {
+    if (u.includes("spend-meter-2026-12-19")) return Response.json(doc([...head, "<!-- spend-forecast-aud=30 -->"]));
+    if (u.includes("by-agent")) return Response.json([{ agentName: "codex", inputTokens: 5 }]);
+    return new Response("no", { status: 404 });
+  };
+  it("a failing refresh keeps the cached tiles, records the reason and keeps each tile's own as_of", async (t) => {
+    const store = new Map<string, string>(); const e = env({}, store);
+    const m = t.mock.method(globalThis, "fetch", async (i: unknown) => good(String(i)));
+    assert.equal(await refreshMoneyIfDue(e, T0), "refreshed");
+    m.mock.restore();
+    t.mock.method(globalThis, "fetch", async () => new Response("no", { status: 503 }));
+    assert.equal(await refreshMoneyIfDue(e, T0 + 31 * 60_000), "refreshed");
+    const c = await readMoneyCache(e);
+    assert.ok(c && c.spend.connected && c.agents.connected);
+    assert.equal(c.spend.as_of, T0); assert.equal(c.agents.as_of, T0);
+    assert.match(c.spend.last_error!.reason, /HTTP 503|not found/); assert.equal(c.spend.last_error!.at, T0 + 31 * 60_000);
+    assert.match(c.agents.last_error!.reason, /HTTP 503/);
+    assert.equal(c.built_at, T0 + 31 * 60_000);
+  });
+  it("a later good read clears the error and renews as_of", async (t) => {
+    const store = new Map<string, string>(); const e = env({}, store);
+    let ok = true;
+    t.mock.method(globalThis, "fetch", async (i: unknown) => (ok ? good(String(i)) : new Response("no", { status: 503 })));
+    await refreshMoneyIfDue(e, T0); ok = false; await refreshMoneyIfDue(e, T0 + 31 * 60_000); ok = true;
+    await refreshMoneyIfDue(e, T0 + 62 * 60_000);
+    const c = await readMoneyCache(e);
+    assert.ok(c && c.spend.connected && c.spend.last_error === undefined && c.spend.as_of === T0 + 62 * 60_000);
+  });
+  it("a tile is marked stale once its own as_of is older than the max age", async (t) => {
+    const store = new Map<string, string>(); const e = env({}, store);
+    const m = t.mock.method(globalThis, "fetch", async (i: unknown) => good(String(i)));
+    await refreshMoneyIfDue(e, T0); m.mock.restore();
+    t.mock.method(globalThis, "fetch", async () => new Response("no", { status: 503 }));
+    for (let k = 1; k <= 13; k++) await refreshMoneyIfDue(e, T0 + k * 31 * 60_000); // built_at keeps renewing
+    const late = T0 + 13 * 31 * 60_000;
+    const v = await moneyForHub(e, late);
+    assert.ok(v.spend.connected && v.spend.stale === true && v.agents.connected && v.agents.stale === true && v.stale === true);
+    const early = await moneyForHub(e, T0 + 60_000);
+    assert.ok(early.spend.connected && early.spend.stale === false && early.stale === undefined);
+  });
+  it("an oversize response is treated as not connected", async (t) => {
+    t.mock.method(globalThis, "fetch", async () => new Response("x".repeat(MONEY_MAX_BODY_BYTES + 10), { status: 200 }));
+    const m = await buildMoney(env(), T0);
+    assert.ok(!m.spend.connected && /too large/.test(m.spend.reason));
+    assert.ok(!m.agents.connected && /too large/.test(m.agents.reason));
   });
 });

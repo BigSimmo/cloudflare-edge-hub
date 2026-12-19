@@ -7,12 +7,13 @@
  */
 import type { Env } from "./types";
 import { redactSecrets, resolveSecret } from "./security";
-import { fetchTarget } from "./monitor";
+import { fetchTarget, readCappedText } from "./monitor";
 
 export const MONEY_CACHE_KEY = "cache:hub-money:v1";
 export const MONEY_REFRESH_MS = 30 * 60 * 1000;
 export const MONEY_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 20_000;
+export const MONEY_MAX_BODY_BYTES = 1024 * 1024;
 const SUMMARY_CHARS = 200;
 const MAX_AGENTS = 60;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -21,13 +22,15 @@ export const SPEND_NOTE = "Alert only: nothing stops automatically. Going over t
 export const AGENT_NOTE = "Token counts come from agent run reports; subscription runs show tokens with no dollar cost.";
 
 export interface WeeklyBudget { tokens: number; usd: number }
+/** Per tile freshness: as_of is the time of the last successful read; last_error is the latest failed refresh since. */
+export interface TileMeta { as_of?: number; stale?: boolean; last_error?: { reason: string; at: number } }
 export type SpendLevel = "ok" | "warn" | "bad" | "unknown";
 export type SpendTile =
-  | { connected: true; date: string; summary: string; forecast_aud: number | null; cap_aud: number | null; pct: number | null; level: SpendLevel; note: string }
+  | ({ connected: true; date: string; summary: string; forecast_aud: number | null; cap_aud: number | null; pct: number | null; level: SpendLevel; note: string } & TileMeta)
   | { connected: false; reason: string };
 export interface AgentCostRow { agent: string; tokens: number; cost_usd: number; events: number; over: boolean }
 export type AgentTile =
-  | { connected: true; from: string; to: string; rows: AgentCostRow[]; budget: WeeklyBudget; note: string }
+  | ({ connected: true; from: string; to: string; rows: AgentCostRow[]; budget: WeeklyBudget; note: string } & TileMeta)
   | { connected: false; reason: string };
 export interface MoneyCache { built_at: number; spend: SpendTile; agents: AgentTile }
 
@@ -129,7 +132,7 @@ export function parseAgentCosts(raw: unknown, warnRaw: string | undefined, windo
   return { connected: true, from: window.from, to: window.to, rows: out.slice(0, MAX_AGENTS), budget: warn.fallback, note: AGENT_NOTE };
 }
 
-async function getJson(env: Env, apiKey: string, url: string): Promise<{ status: number; json?: unknown }> {
+async function getJson(env: Env, apiKey: string, url: string): Promise<{ status: number; json?: unknown; tooLarge?: boolean }> {
   const resp = await fetchTarget("paperclip-hub", url, {
     method: "GET",
     redirect: "manual",
@@ -137,7 +140,9 @@ async function getJson(env: Env, apiKey: string, url: string): Promise<{ status:
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   }, env);
   if (!resp.ok) return { status: resp.status };
-  return { status: resp.status, json: await resp.json() };
+  const text = await readCappedText(resp, MONEY_MAX_BODY_BYTES);
+  if (text === null) return { status: resp.status, tooLarge: true };
+  return { status: resp.status, json: JSON.parse(text) };
 }
 
 export async function buildMoney(env: Env, now = Date.now()): Promise<MoneyCache> {
@@ -156,9 +161,10 @@ export async function buildMoney(env: Env, now = Date.now()): Promise<MoneyCache
       try {
         const r = await getJson(env, apiKey, `${base}/api/issues/${encodeURIComponent(issueId)}/documents/spend-meter-${date}`);
         if (r.status === 404) continue;
+        if (r.tooLarge) { last = "spend meter response too large"; continue; }
         if (r.json === undefined) { last = `spend meter read failed (HTTP ${r.status})`; continue; }
         const tile = parseSpendDoc(r.json, date);
-        if (tile.connected) return tile;
+        if (tile.connected) return { ...tile, as_of: now };
         last = tile.reason;
       } catch { last = "spend meter read failed"; }
     }
@@ -169,8 +175,10 @@ export async function buildMoney(env: Env, now = Date.now()): Promise<MoneyCache
     const window = { from: new Date(now - 7 * DAY_MS).toISOString(), to: new Date(now).toISOString() };
     try {
       const r = await getJson(env, apiKey, `${base}/api/companies/${encodeURIComponent(company)}/costs/by-agent?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}`);
+      if (r.tooLarge) return { connected: false, reason: "costs response too large" };
       if (r.json === undefined) return { connected: false, reason: `costs read failed (HTTP ${r.status})` };
-      return parseAgentCosts(r.json, env.AGENT_WEEKLY_WARN, window);
+      const tile = parseAgentCosts(r.json, env.AGENT_WEEKLY_WARN, window);
+      return tile.connected ? { ...tile, as_of: now } : tile;
     } catch { return { connected: false, reason: "costs read failed" }; }
   };
   const [spend, agents] = await Promise.all([spendTask(), agentTask()]);
@@ -187,14 +195,34 @@ export async function readMoneyCache(env: Env): Promise<MoneyCache | null> {
   } catch { return null; }
 }
 
-/** What the hub data endpoint serves: the cached copy, or an honest not-connected pair when none or too old. */
+/**
+ * A failed read must not wipe a good cached tile. Per tile: a new good read wins (as_of = now); a failed read keeps the
+ * cached tile if it was connected and records why the latest refresh failed; otherwise the honest not-connected tile.
+ */
+function mergeTile<T extends SpendTile | AgentTile>(prev: T | undefined, next: T, now: number): T {
+  if (next.connected) return { ...next, as_of: now, last_error: undefined } as T;
+  if (prev && prev.connected) return { ...prev, last_error: { reason: redactSecrets(next.reason).slice(0, SUMMARY_CHARS), at: now } } as T;
+  return next;
+}
+
+export function mergeMoney(prev: MoneyCache | null, next: MoneyCache): MoneyCache {
+  return { built_at: next.built_at, spend: mergeTile(prev?.spend, next.spend, next.built_at), agents: mergeTile(prev?.agents, next.agents, next.built_at) };
+}
+
+const withStale = <T extends SpendTile | AgentTile>(t: T, fallbackAsOf: number, now: number): T =>
+  t.connected ? { ...t, stale: now - (t.as_of ?? fallbackAsOf) > MONEY_MAX_AGE_MS } : t;
+
+/** What the hub data endpoint serves: the cached copy with each tile marked stale by its own as_of, or an honest not-connected pair. */
 export async function moneyForHub(env: Env, now = Date.now()): Promise<MoneyCache & { stale?: boolean }> {
   const c = await readMoneyCache(env);
   if (!c) {
     const reason = "no spend or cost data cached yet";
     return { built_at: now, spend: { connected: false, reason }, agents: { connected: false, reason } };
   }
-  return now - c.built_at > MONEY_MAX_AGE_MS ? { ...c, stale: true } : c;
+  const spend = withStale(c.spend, c.built_at, now);
+  const agents = withStale(c.agents, c.built_at, now);
+  const stale = (spend.connected && spend.stale) || (agents.connected && agents.stale) || now - c.built_at > MONEY_MAX_AGE_MS;
+  return { ...c, spend, agents, ...(stale ? { stale: true } : {}) };
 }
 
 /** Cron hook: refreshes at most every 30 minutes. Skips with no fetch when config is missing. */
@@ -202,6 +230,6 @@ export async function refreshMoneyIfDue(env: Env, now = Date.now()): Promise<"sk
   if (!env.PAPERCLIP_PUBLIC_URL || !env.OAUTH_KV || !(env.PAPERCLIP_SPEND_HUB_ISSUE_ID || env.PAPERCLIP_COMPANY_ID)) return "skipped";
   const current = await readMoneyCache(env);
   if (current && now - current.built_at < MONEY_REFRESH_MS) return "fresh";
-  await env.OAUTH_KV.put(MONEY_CACHE_KEY, JSON.stringify(await buildMoney(env, now)));
+  await env.OAUTH_KV.put(MONEY_CACHE_KEY, JSON.stringify(mergeMoney(current, await buildMoney(env, now))));
   return "refreshed";
 }
