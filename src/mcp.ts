@@ -1,3 +1,4 @@
+import { recordCheckin, validateCheckin } from "./hub";
 import type { Env, JobPayload } from "./types";
 import { collectHealth } from "./health";
 import { buildEstateHealthSummary } from "./estateHealth";
@@ -70,6 +71,29 @@ const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "edge_checkin",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    description:
+      "Record this agent's heartbeat on the central hub (one row per agent, overwritten each time). Call every interval_min minutes. Optional rules = {file: short hash} for rules-alignment checks. Status only: never put mail text, patient details or secrets in note.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        agent: { type: "string", description: "Lower-case id, e.g. hermes-cloud" },
+        kind: { type: "string", enum: ["agent", "service", "timer", "host", "connection", "source"] },
+        lane: { type: "string", enum: ["system", "personal", "work", "projects"] },
+        status: { type: "string", enum: ["ok", "warn", "fail"] },
+        host: { type: "string" },
+        version: { type: "string" },
+        rules_version: { type: "string" },
+        rules: { type: "object", additionalProperties: { type: "string" } },
+        note: { type: "string", maxLength: 200 },
+        interval_min: { type: "integer", minimum: 1, maximum: 1440 },
+      },
+      required: ["agent"],
       additionalProperties: false,
     },
   },
@@ -465,6 +489,11 @@ async function executeTool(
   switch (name) {
     case "edge_status":
       return { ...(await getHubState(env).getSummary()), health: await collectHealth(env) };
+
+    case "edge_checkin": {
+      const row = await recordCheckin(env, validateCheckin(args as Record<string, unknown>));
+      return { ok: true, agent: row.agent, last_seen_at: row.last_seen_at };
+    }
 
     case "estate_health_summary":
       return await buildEstateHealthSummary(env);

@@ -1,3 +1,4 @@
+import { HUB_HOST, handleCheckinPost, handleHubRoute, hubHostRouteAllowed } from "./hub";
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
 import { bridgeInboxAlerts } from "./alertBridge";
 import { collectHealth } from "./health";
@@ -39,7 +40,7 @@ import {
 import { handleWebhook } from "./webhooks";
 import { getAiGatewayInfo, handleMcp } from "./mcp";
 import { EdgeJobWorkflow } from "./workflow";
-import { handleDashboardRoute } from "./dashboard";
+import { handleDashboardRoute, verifyDashboardAuth } from "./dashboard";
 import { getEncryptedBackup, listBackups, putEncryptedBackup } from "./backups";
 import { handleIncomingEmail, ingestStructuredEmail } from "./email";
 import { handleVoiceNote } from "./voice";
@@ -82,6 +83,16 @@ export default {
     const method = request.method;
     try {
 
+    if (url.hostname === HUB_HOST) {
+      // The hub hostname serves only the read-only hub. Nothing else on this Worker is reachable through it.
+      if (!hubHostRouteAllowed(method, path)) return jsonResponse({ error: "not_found" }, 404);
+      if (path !== "/health") {
+        const auth = await verifyDashboardAuth(request, env);
+        if (auth instanceof Response) return auth;
+        return await handleHubRoute(request, env, new URL(path === "/" ? "/hub" : path, url), auth);
+      }
+    }
+
     if (method === "GET" && path === "/health") {
       const inboxDrainCompletedAt = await env.OAUTH_KV?.get(INBOX_DRAIN_PULSE_KEY).catch(() => null);
       return jsonResponse({ ok: true, service: "josh-edge-hub", inboxDrainCompletedAt: inboxDrainCompletedAt ?? null });
@@ -105,6 +116,12 @@ export default {
       return Response.redirect(new URL("/dashboard", url).toString(), 302);
     }
 
+    if (path === "/hub" || path === "/hub-api/summary") {
+      const auth = await verifyDashboardAuth(request, env);
+      if (auth instanceof Response) return auth;
+      return await handleHubRoute(request, env, url, auth);
+    }
+
     if (path === "/dashboard" || path === "/dashboard/" || path === "/dashboard/health" || path.startsWith("/dashboard-api/")) {
       return await handleDashboardRoute(request, env, url);
     }
@@ -118,6 +135,10 @@ export default {
 
     if (method === "POST" && path === "/api/test-tail-error") {
       throw new Error("Synthetic tail-monitor verification error (POST /api/test-tail-error)");
+    }
+
+    if (method === "POST" && path === "/api/checkin") {
+      return await handleCheckinPost(request, env);
     }
 
     if (method === "GET" && path === "/api/status") {
