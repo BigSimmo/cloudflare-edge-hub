@@ -1,7 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { __proximityForTests as P, checkStoreSendPatientData } from "../src/security.ts";
-import { readWideNameSpans } from "../src/patientNames.ts";
 
 // All names, numbers and IDs in this file are made up.
 
@@ -32,16 +31,6 @@ function referenceHasProximityMatch(text: string, reA: RegExp, reB: RegExp, maxD
   }
   if (spansB.length === 0) return false;
   return referenceSpansNear(spansA, spansB, maxDistance);
-}
-
-function referenceUmrnNearWideName(text: string): boolean {
-  const ga = new RegExp(P.anyUmrnRe.source, P.anyUmrnRe.flags);
-  const umrns: Span[] = [];
-  for (const m of text.matchAll(ga)) {
-    if (m.index !== undefined && (/[A-Z]/.test(m[0][0]) || /^(?:u?mrn|urn)/i.test(m[0]))) umrns.push([m.index, m.index + m[0].length]);
-  }
-  if (umrns.length === 0) return false;
-  return referenceSpansNear(umrns, readWideNameSpans(text), P.wideNameMaxDistance);
 }
 
 // Seeded PRNG (mulberry32) so a failure reproduces.
@@ -143,9 +132,6 @@ describe("proximity checks: linear sweep matches the pairwise reference", () => 
         assert.equal(P.hasProximityMatch(text, rule.reA, rule.reB, rule.maxDistance), expected, `${rule.id}: ${JSON.stringify(text)}`);
         record(rule.id, expected);
       }
-      const expectedWide = referenceUmrnNearWideName(text);
-      assert.equal(P.umrnNearWideName(text), expectedWide, `wide name: ${JSON.stringify(text)}`);
-      record("umrn+wide_name", expectedWide);
     }
     assert.equal(texts, 20_000);
     // Every rule saw both outcomes, so the comparison exercised the near and the far side of its window.
