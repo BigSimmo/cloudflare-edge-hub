@@ -3,11 +3,38 @@
  * The page fetches /hub-api/summary and renders everything with textContent / DOM nodes (no innerHTML of data).
  * Inline <style>/<script> are served with the per-request CSP nonce by renderHubHtml in hub.ts.
  */
+/**
+ * Pure hub logic (no DOM). Embedded into HUB_JS and also evaluated directly by tests.
+ * Staleness, the top-line summary sentence, severity ordering and defensive normalising of /hub-api/summary.
+ */
+export const HUB_LOGIC_JS = String.raw`const STALE_MIN=15;
+const ageOf=(iso,ref)=>{const t=Date.parse(iso);return isFinite(t)?Math.max(0,Math.round((ref-t)/6e4)):9999};
+const isStaleAge=(age,elapsedMin,status)=>status==='stale'||(status!=='off'&&age+elapsedMin>STALE_MIN);
+const SEV={bad:0,warn:1,stale:2,need:2,info:3,off:4,ok:5};
+const sevRank=s=>s in SEV?SEV[s]:2;
+const TILES=['agents','connections','rules','monitors','inbox','estop','backups','paperclip'];
+function normalizeSummary(d){const x=d&&typeof d==='object'?d:{},t=x.tiles&&typeof x.tiles==='object'?x.tiles:{},miss=[],out={};
+TILES.forEach(k=>{const v=t[k];if(v&&typeof v==='object')out[k]=Object.assign({},v);else{miss.push(k);out[k]={ok:false,as_of:null,error:'unavailable',missing:true}}});
+['agents','connections','monitors'].forEach(k=>{if(!Array.isArray(out[k].items))out[k].items=[]});
+if(!Array.isArray(out.rules.items))out.rules.items=[];
+out.rules.items=out.rules.items.map(i=>Object.assign({drift:[],missing:[]},i,{drift:Array.isArray(i.drift)?i.drift:[],missing:Array.isArray(i.missing)?i.missing:[]}));
+if(!out.paperclip.by_status||typeof out.paperclip.by_status!=='object')out.paperclip.by_status={};
+return Object.assign({},x,{tiles:out,missing:miss,problems:Array.isArray(x.problems)?x.problems:[],generated_at:x.generated_at||null})}
+function summarySentence(o){const n=o.problems||0,tot=o.total||0;
+if(!o.loaded)return o.error?'Status unavailable: the hub could not be reached.':'Loading status…';
+const base=n===0?(tot?'All good: '+tot+' systems checked.':'All good: nothing reported a problem.'):n+(n===1?' problem needs':' problems need')+' a look.';
+return o.error?base+' Last refresh failed; showing data from '+(o.lastMin<1?'under a minute':o.lastMin+' min')+' ago.':base}
+`;
+
 export const HUB_CSS = String.raw`:root{color-scheme:light;--bg:#eceff3;--s1:#f6f8fa;--s2:#fff;--s3:#e3e8ee;--ln:#d5dce4;--ln2:#e4e9ef;--ink:#18202c;--mu:#566173;--brass:#b08d57;--brassT:#7a5f26;--ok:#23704f;--warn:#8f5d0a;--bad:#a8382e;--off:#667180;--info:#3d5a80;--sh:0 1px 2px rgba(20,32,50,.05),0 10px 26px -14px rgba(20,32,50,.16);--f:"Geist",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;--m:"Geist Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--r:12px}
 [data-theme=dark]{color-scheme:dark;--bg:#0e1217;--s1:#131921;--s2:#19202a;--s3:#232c38;--ln:#2b3441;--ln2:#212a35;--ink:#e5e9ef;--mu:#9aa5b4;--brass:#c9a66b;--brassT:#d6b880;--ok:#5cc29a;--warn:#e2ac52;--bad:#ee8176;--off:#8a94a3;--info:#8fb0d8;--sh:0 1px 2px rgba(0,0,0,.3),0 12px 30px -16px rgba(0,0,0,.7)}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
-body{margin:0;font:14px/1.5 var(--f);color:var(--ink);background:var(--bg);-webkit-font-smoothing:antialiased;min-height:100vh}
+body{margin:0;font:14px/1.5 var(--f);color:var(--ink);background:var(--bg);-webkit-font-smoothing:antialiased;min-height:100vh;min-height:100dvh;overflow-x:hidden}
+body.ovo{overflow:hidden}
+.sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.skip{position:fixed;left:8px;top:-60px;z-index:80;background:var(--ink);color:var(--bg);padding:10px 14px;border-radius:8px;font-weight:600}
+.skip:focus{top:calc(8px + env(safe-area-inset-top))}
 button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:inherit}
 a{color:inherit}
 h1,h2,h3,p,ul,dl,dd{margin:0;padding:0}ul{list-style:none}
@@ -31,7 +58,7 @@ small,.sm{font-size:12.5px;color:var(--mu)}
 .tr{display:flex;align-items:center;gap:10px;min-height:44px}
 .tr h1{font-size:19px;font-weight:600;letter-spacing:-.015em;white-space:nowrap}
 .tr .sp{flex:1}
-.pill{display:inline-flex;align-items:center;gap:8px;height:36px;padding:0 12px;border-radius:999px;border:1px solid var(--ln);background:var(--s2);font-weight:500;font-size:13px;white-space:nowrap;text-decoration:none}
+.pill{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:36px;min-width:44px;padding:0 12px;border-radius:999px;border:1px solid var(--ln);background:var(--s2);font-weight:500;font-size:13px;white-space:nowrap;text-decoration:none}
 .pill.need{border-color:color-mix(in srgb,var(--brass) 55%,var(--ln))}
 .pill.need i{width:8px;height:8px;border-radius:50%;background:var(--brass);box-shadow:0 0 0 3px color-mix(in srgb,var(--brass) 25%,transparent)}
 .ib{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:36px;min-width:36px;padding:0 9px;border-radius:10px;border:1px solid var(--ln);background:var(--s2);color:var(--ink)}
@@ -44,6 +71,10 @@ small,.sm{font-size:12.5px;color:var(--mu)}
 .chip[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 .meta{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:16px 24px 0;font-size:12.5px;color:var(--mu)}
 .tag{display:inline-flex;align-items:center;height:24px;padding:0 9px;border-radius:6px;border:1px dashed var(--mu);font-weight:500;color:var(--mu)}
+.sum{flex:1 1 100%;display:flex;align-items:center;gap:8px;font-size:15px;font-weight:600;color:var(--ink);margin:0}
+.sum.bad{color:var(--bad)}.sum.warn{color:var(--warn)}.sum.ok{color:var(--ok)}
+.rf[aria-busy=true] .ic{animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
 .rf{display:inline-flex;align-items:center;gap:7px;min-height:32px;padding:0 6px;border-radius:8px;color:var(--mu)}
 .rf:hover{color:var(--ink);background:var(--s3)}
 #view{padding:14px 24px 48px;display:flex;flex-direction:column;gap:16px}
@@ -55,9 +86,10 @@ small,.sm{font-size:12.5px;color:var(--mu)}
 .card h2{font-size:13.5px;font-weight:600}
 .asof{font:400 12px var(--m);color:var(--mu);white-space:nowrap}
 .asof b{font-weight:500;border:1px solid currentColor;border-radius:5px;padding:0 5px;margin-left:6px;font-family:var(--f);font-size:12px}
-.card.stale>*:not(.hd){opacity:.55;filter:grayscale(1)}
+.card.stale>*:not(.hd){opacity:.85;filter:grayscale(1)}
+.card.stale{border-style:dashed}
 .stale .asof{color:var(--warn)}
-.row.stale{opacity:.62;filter:grayscale(.9)}
+.row.stale{opacity:.85;filter:grayscale(1)}
 .need-strip{border-color:color-mix(in srgb,var(--brass) 45%,var(--ln));position:relative;background:linear-gradient(90deg,color-mix(in srgb,var(--brass) 9%,var(--s2)),var(--s2) 40%)}
 .need-strip::before{content:"";position:absolute;left:0;top:14px;bottom:14px;width:3px;border-radius:0 3px 3px 0;background:var(--brass)}
 .need-strip h2{color:var(--brassT)}
@@ -93,7 +125,7 @@ button.stat:hover{background:var(--s3)}
 .lane{font-size:12px;color:var(--mu);border:1px solid var(--ln);border-radius:5px;padding:0 6px;white-space:nowrap}
 .acard{display:flex;flex-direction:column;gap:10px;width:100%;transition:transform .15s,box-shadow .15s}
 .acard:hover{transform:translateY(-1px);box-shadow:0 1px 2px rgba(20,32,50,.06),0 14px 28px -14px rgba(20,32,50,.28)}
-.acard.stale{opacity:.7;filter:grayscale(.85)}
+.acard.stale{opacity:.85;filter:grayscale(1);border-style:dashed}
 .ah{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}
 .ah b{font-size:15px;font-weight:600;letter-spacing:-.01em}
 .kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:13px}
@@ -146,7 +178,7 @@ button.stat:hover{background:var(--s3)}
 .dh .ey{font-size:12px;color:var(--mu);text-transform:uppercase;letter-spacing:.06em}
 .dh h2{font-size:19px;font-weight:600;letter-spacing:-.015em;line-height:1.25;overflow-wrap:anywhere;margin:2px 0 6px}
 .dh .meta2{display:flex;gap:6px 12px;flex-wrap:wrap;align-items:center}
-.db{overflow:auto;padding:0 18px 16px;display:flex;flex-direction:column;gap:16px;-webkit-overflow-scrolling:touch}
+.db{overflow:auto;overscroll-behavior:contain;min-height:0;padding:0 18px 16px;display:flex;flex-direction:column;gap:16px;-webkit-overflow-scrolling:touch}
 .db h3{font-size:12px;font-weight:600;color:var(--mu);text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px}
 .facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px 16px}
 .facts dt{font-size:12px;color:var(--mu)}.facts dd{font-weight:500;overflow-wrap:anywhere}
@@ -164,6 +196,7 @@ button.pc:hover{border-color:var(--ink)}
 .btn:hover{opacity:.9}
 .pi{display:flex;align-items:center;gap:10px;padding:0 10px 0 16px;border-bottom:1px solid var(--ln);color:var(--mu)}
 .pi input{flex:1;height:52px;border:0;background:none;color:var(--ink);font:inherit;font-size:16px;outline:none;min-width:0}
+.pi:focus-within{box-shadow:inset 0 -2px 0 var(--info)}
 .pl{overflow:auto;padding:6px}
 .po{display:flex;align-items:center;gap:10px;min-height:44px;padding:6px 10px;border-radius:9px;width:100%}
 .po[aria-selected=true]{background:var(--s3)}
@@ -175,15 +208,18 @@ button.pc:hover{border-color:var(--ink)}
 .top{padding:6px 12px}.tr h1{display:none}.tr{gap:6px}
 .meta{padding:12px 12px 0}#view{padding:12px 12px 96px;gap:14px}
 .tabs{display:grid;grid-template-columns:repeat(5,1fr);position:fixed;left:0;right:0;bottom:0;z-index:30;background:color-mix(in srgb,var(--s1) 94%,transparent);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-top:1px solid var(--ln);padding:4px 4px calc(4px + env(safe-area-inset-bottom))}
-.tabs a{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:52px;border-radius:10px;color:var(--mu);font-size:12px;font-weight:500;text-decoration:none;position:relative}
+.tabs a{min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:52px;border-radius:10px;color:var(--mu);font-size:12px;font-weight:500;text-decoration:none;position:relative}
 .tabs a[aria-current=page]{color:var(--ink)}
 .tabs a[aria-current=page]::before{content:"";position:absolute;top:0;width:22px;height:3px;border-radius:0 0 3px 3px;background:var(--brass)}
 .ib kbd{display:none}
 .chip{height:44px;padding:0 16px}.ib,.rf{min-height:44px;min-width:44px}.pill{height:44px;padding:0 10px;gap:6px}
 .row{min-height:52px}
+.pc{min-height:44px}.po{min-height:48px}
+.tabs{padding-left:max(4px,env(safe-area-inset-left));padding-right:max(4px,env(safe-area-inset-right))}
 }
 @media(max-width:700px){
 #ov{align-items:flex-end;padding:0}
+.df{padding-bottom:calc(12px + env(safe-area-inset-bottom))}
 .dlg{width:100%;max-height:90dvh;border-radius:20px 20px 0 0;border-bottom:0;animation:up .22s ease-out}
 .dlg.pal{align-self:flex-start;margin:8px;width:calc(100% - 16px);border-radius:16px;max-height:calc(100dvh - 16px);border-bottom:1px solid var(--ln)}
 .grab{display:block}.pal .grab{display:none}
@@ -199,6 +235,7 @@ button.pc:hover{border-color:var(--ink)}
 .row.blk{grid-template-columns:auto minmax(0,1fr) 16px}.row.blk .rt{display:none}
 .row.blk time{min-width:84px}
 }
+@media(max-width:380px){.tr{gap:4px}.pill{padding:0 8px;gap:5px}.pill .hx,.pill.need span:last-child{display:none}.ib{padding:0 6px}.tabs a{font-size:12px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 .top{padding-top:calc(8px + env(safe-area-inset-top));padding-left:max(24px,env(safe-area-inset-left));padding-right:max(24px,env(safe-area-inset-right))}
 body::before{content:"";position:fixed;top:0;left:0;right:0;height:env(safe-area-inset-top);background:#0e1217;z-index:70}
@@ -209,9 +246,10 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:env(safe-area
 
 export const HUB_JS = String.raw`(()=>{'use strict';
 const $=s=>document.querySelector(s);
+${HUB_LOGIC_JS}
 const L={pc:['Paperclip','https://paperclip-mcp.joshsimpson.me'],edge:['Edge Hub dashboard','https://edge.joshsimpson.me/dashboard'],rules:['ai-rules on GitHub','https://github.com/BigSimmo/ai-rules'],drive:['Google Drive','https://drive.google.com'],notion:['Notion','https://www.notion.so'],todo:['Todoist','https://todoist.com/app'],cal:['Google Calendar','https://calendar.google.com'],cf:['Cloudflare','https://dash.cloudflare.com']};
 const Q={refresh_s:60};
-let Tref=Date.now(),S={view:'today',lane:'all',tf:'all'},D=null,ERR=null;
+let Tref=Date.now(),Ttry=Date.now(),S={view:'today',lane:'all',tf:'all'},D=null,ERR=null,BUSY=false,T3=0;
 const A=a=>a+Math.floor((Date.now()-Tref)/6e4);
 const hm=d=>d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false});
 const tm=a=>a>=9999?'—':hm(new Date(Date.now()-A(a)*6e4));
@@ -226,14 +264,13 @@ const sg=(st,w)=>h('span',{c:'sg '+st},h('i',{'aria-hidden':'true'}),w===undefin
 /* ===== registry: everything that opens a popup (rebuilt from /hub-api/summary) ===== */
 const R={};
 const add=(id,o)=>(R[id]=Object.assign({id,facts:[],lane:'System',status:'ok',age:9999,link:L.edge,kw:'',nx:''},o),id);
-const isStale=o=>o.status==='stale'||(o.status!=='off'&&A(o.age)>15);
+const isStale=o=>isStaleAge(o.age,A(0),o.status);
 const es=o=>o.status==='off'?'off':isStale(o)?'stale':o.status;
-const gl=o=>isStale(o)?sg('stale'):o.g?sg(o.g[0],o.g[1]):sg(es(o));
+const gl=o=>o.un||(o.age>=9999&&o.status!=='off')?sg('stale','Unavailable'):isStale(o)?sg('stale'):o.g?sg(o.g[0],o.g[1]):sg(es(o));
 const G=id=>gl(R[id]);
 const OS={ok:'ok',up:'ok',warn:'warn',degraded:'warn',fail:'bad',down:'bad',stale:'stale',unknown:'stale'};
 const LN=s=>s?s[0].toUpperCase()+s.slice(1):'System';
 const CAP=s=>String(s).replace(/_/g,' ').replace(/^./,c=>c.toUpperCase());
-const ageOf=(iso,ref)=>{const t=Date.parse(iso);return isFinite(t)?Math.max(0,Math.round((ref-t)/6e4)):9999};
 const NC=[
 ['cal','Calendars','Calendar',L.cal,'Personal','Personal and project calendar detail (shown live, never stored). Work calendar titles and shift times.'],
 ['mail','Mail','Mail',L.edge,'Personal','Personal and project mail (shown live, never stored). WA Health mail never appears on this dashboard.'],
@@ -248,12 +285,13 @@ const NC=[
 ['library','Library search','Library',L.cf,'Projects','Library index status (R2 and AI Search).'],
 ['board','Agent board','Agent talk',L.edge,'System','Where agents talk to each other: unread and needs-reply counts.']];
 let ALERTS=[];
-function build(d){
+function build(d0){
 for(const k in R)delete R[k];
+const d=normalizeSummary(d0),M=k=>d.tiles[k].missing?1:0;
 const ref=Date.parse(d.generated_at)||Date.now(),t=d.tiles,ag=t.agents.items||[],rl=t.rules.items||[],rb={};rl.forEach(r=>rb[r.agent]=r);
 const rsrc=t.rules.source_version;
-ag.forEach(a=>{const r=rb[a.agent],o={title:a.agent,kind:'Agent · '+CAP(a.kind),lane:LN(a.lane),status:OS[a.observed]||'stale',age:ageOf(a.last_seen_at,ref),link:L.pc,kw:(a.host||'')+' '+a.kind,
-facts:[['Host',a.host||'not reported'],['Version',a.version||'not reported'],['Rules version',(a.rules_version||'not reported')+(rsrc&&a.rules_version?(a.rules_version===rsrc?' (canonical)':' (canonical is '+rsrc+')'):'')],['Rules state',r?CAP(r.state):'unknown'],['Expected check-in','every '+a.interval_min+' min'],['Note',a.note||'none']]};
+ag.forEach(a=>{const r=rb[a.agent],o={title:a.agent,kind:'Agent · '+(a.kind==='agent'?'Agent':CAP(a.kind)),lane:LN(a.lane),status:OS[a.observed]||'stale',age:ageOf(a.last_seen_at,ref),link:L.pc,kw:(a.host||'')+' '+a.kind,
+facts:[['Host',a.host||'not reported'],['Version',a.version||'not reported'],['Rules version',(a.rules_version||'not reported')+(rsrc&&a.rules_version?(a.rules_version===rsrc?' (canonical)':' (canonical is '+rsrc+')'):'')],['Rules state',r?CAP(r.state):'unknown'],['Expected check-in','every '+(a.interval_min||'?')+' min'],['Note',a.note||'none']]};
 o.nx=o.status==='ok'?'No action needed.':o.status==='bad'?'The agent reported a failure. Open Paperclip and check its note.':'No recent check-in. Check the host is on and the agent is running.';add(slug(a.agent),o)});
 (t.connections.items||[]).forEach((c,i)=>{let id='cn-'+slug(c.name);if(R[id])id+='-'+i;add(id,{title:c.name,kind:'Connection · '+c.via,lane:LN(c.lane),status:OS[c.status]||'stale',age:ageOf(c.as_of,ref),group:c.via==='edge monitor'?'Edge monitors':'Check-in connections',facts:[['Route',c.via],['Status',CAP(c.status)]],kw:c.via,nx:c.status==='ok'?'No action needed.':'Check the service or its check-in job.'})});
 const rst={aligned:['ok','Aligned'],drift:['warn','Differs'],unreported:['stale','Unreported'],no_source:['off','No source']};
@@ -263,36 +301,37 @@ facts:[['State',CAP(r.state)],['Agent rules version',r.rules_version||'not repor
 nx:r.state==='aligned'&&!miss?'Aligned. No action needed.':r.state==='unreported'?'This agent does not report rule file hashes yet.':'Re-sync from ai-rules (deploy with a backup and a one-step undo).'})});
 add('home-rules',{title:'ai-rules (canonical rules)',kind:'Home · rules',status:t.rules.ok?'ok':'warn',age:ageOf(t.rules.as_of,ref),link:L.rules,facts:[['Version',rsrc||'no canonical check-in yet'],['Files tracked',t.rules.source_files],['Aligned',rl.filter(i=>i.state==='aligned').length+' of '+rl.length+' agents'],['Error',t.rules.error||'none']],nx:t.rules.ok?'All agents aligned.':'See the Rules section.'});
 const pb=t.paperclip.by_status||{};
-add('paperclip',{title:'Paperclip tasks',kind:'Agent tasks',status:t.paperclip.ok?'ok':'warn',age:ageOf(t.paperclip.as_of,ref),link:L.pc,facts:[['Total',t.paperclip.total==null?'unknown':t.paperclip.total]].concat(Object.keys(pb).map(k=>[CAP(k),pb[k]])).concat(t.paperclip.error?[['Error',t.paperclip.error]]:[]),nx:(pb.blocked||0)?'Unblock the blocked tasks in Paperclip.':'No action needed.'});
+add('paperclip',{title:'Paperclip tasks',kind:'Agent tasks',un:M('paperclip'),status:t.paperclip.ok?'ok':'warn',age:ageOf(t.paperclip.as_of,ref),link:L.pc,facts:[['Total',t.paperclip.total==null?'unknown':t.paperclip.total]].concat(Object.keys(pb).map(k=>[CAP(k),pb[k]])).concat(t.paperclip.error?[['Error',t.paperclip.error]]:[]),nx:(pb.blocked||0)?'Unblock the blocked tasks in Paperclip.':'No action needed.'});
 Object.keys(pb).forEach(k=>add('pc-'+k,{title:CAP(k)+' tasks',kind:'Agent tasks',status:k==='blocked'?'bad':'ok',g:k==='blocked'?['bad','Blocked']:k==='in_review'?['info','In review']:['ok',CAP(k)],age:ageOf(t.paperclip.as_of,ref),link:L.pc,facts:[['Count',pb[k]],['Status',CAP(k)],['Note','Counts only. Open Paperclip for task detail.']],nx:k==='blocked'?'Unblock the dependency, or defer the task.':'No action needed.'}));
-const bk=t.backups;add('backups',{title:'Backups',kind:'Backup',status:bk.ok?'ok':'warn',age:ageOf(bk.newest_at,ref),link:L.edge,facts:[['Newest backup',bk.newest_at?new Date(bk.newest_at).toLocaleString():'none found'],['Age',bk.age_hours==null?'unknown':bk.age_hours+' h'],['Policy','Backup under 36 h old'],['Error',bk.error||'none']],nx:bk.ok?'No action needed.':'Run a backup and check the backup job.'});
-const e=t.estop;add('estop',{title:'ESTOP',kind:'Safety',status:e.ok?'ok':'bad',g:e.ok?['ok','Clear']:['bad','Stopped'],age:ageOf(e.as_of,ref),facts:[['State',e.stopped?'Stopped: agents may not act':'Clear: agents may run'],['Reason',e.reason||'none']],nx:e.ok?'Pull ESTOP only if an agent misbehaves.':'Clear the stop in the Edge Hub once the cause is fixed.'});
-const ib=t.inbox;add('inbox',{title:'Edge inbox',kind:'Queue',status:ib.ok?'ok':'warn',age:ageOf(ib.as_of,ref),facts:[['Queued',ib.queued==null?'unknown':ib.queued],['Threshold','50 queued']],nx:ib.ok?'No action needed.':'The inbox queue is long. Check the drain job.'});
+const bk=t.backups;add('backups',{title:'Backups',kind:'Backup',un:M('backups'),status:bk.ok?'ok':'warn',age:ageOf(bk.as_of,ref),link:L.edge,facts:[['Newest backup',bk.newest_at?new Date(bk.newest_at).toLocaleString():'none found'],['Age',bk.age_hours==null?'unknown':bk.age_hours+' h'],['Policy','Backup under 36 h old'],['Error',bk.error||'none']],nx:bk.ok?'No action needed.':'Run a backup and check the backup job.'});
+const e=t.estop;add('estop',{title:'ESTOP',kind:'Safety',un:M('estop'),status:e.ok?'ok':'bad',g:e.ok?['ok','Clear']:['bad','Stopped'],age:ageOf(e.as_of,ref),facts:[['State',M('estop')?'Unavailable: ESTOP state was not reported':e.stopped?'Stopped: agents may not act':'Clear: agents may run'],['Reason',e.reason||'none']],nx:e.ok?'Pull ESTOP only if an agent misbehaves.':'Clear the stop in the Edge Hub once the cause is fixed.'});
+const ib=t.inbox;add('inbox',{title:'Edge inbox',kind:'Queue',un:M('inbox'),status:ib.ok?'ok':'warn',age:ageOf(ib.as_of,ref),facts:[['Queued',ib.queued==null?'unknown':ib.queued],['Threshold','50 queued']],nx:ib.ok?'No action needed.':'The inbox queue is long. Check the drain job.'});
 add('edge-hub',{title:'Edge Hub',kind:'Cloud hub',status:d.ok?'ok':'warn',age:0,facts:[['Overall',d.ok?'All systems normal':'Needs a look'],['Problem tiles',(d.problems||[]).join(', ')||'none'],['Generated',new Date(d.generated_at).toLocaleString()]],nx:d.ok?'No action needed.':'See the tiles marked as problems.'});
 NC.forEach(n=>add(n[0],{title:n[1],kind:'Not connected yet',lane:n[4],status:'off',g:['off','Not connected yet'],link:n[3],facts:[['State','Not connected yet'],['Will show',n[5]]],nx:'This source is not wired into the hub yet.',kw:n[2]}));
 [['priv-phi','Patient-detail (PHI) guard','Patient details never leave clinical repos or reach this dashboard.'],['priv-secrets','No secrets in Git or on screen','Keys and tokens stay in Cloudflare Secrets.'],['priv-live','Mail and calendar are shown live, never stored','Personal and project mail and calendar detail may be shown; nothing is saved. Work calendar titles and shift times may be shown.'],['priv-wa','WA Health mail never appears here','Excluded from every view, count and popup.']].forEach(p=>add(p[0],{title:p[1],kind:'Privacy rule',age:0,g:['info','Policy'],facts:[['Rule',p[2]],['Dashboard','Read-only: no action buttons']],nx:'Set by Josh on 19 Dec 2026.'}));
-}
+return d}
 function alerts(){const o=[],E=R.estop;if(!E)return o;
-if(E.status!=='ok')o.push(['estop','ESTOP is on',E.lane]);
+if(E.un)o.push(['estop','ESTOP state unavailable',E.lane]);else if(E.status!=='ok')o.push(['estop','ESTOP is on',E.lane]);
 for(const id in R){const x=R[id];if(id==='estop')continue;
 if(/^cn-/.test(id)||(x.kind||'').indexOf('Agent ·')===0){if(es(x)!=='ok')o.push([id,x.title+' · '+(es(x)==='stale'?'no recent check-in':es(x)==='bad'?'failing':'attention'),x.lane])}
 else if(/^rules-/.test(id)){if(x.g&&x.g[0]!=='ok'&&x.g[0]!=='stale'&&x.g[0]!=='off')o.push([id,x.title+' · '+x.g[1],x.lane])}}
 ['pc-blocked','backups','inbox'].forEach(id=>{const x=R[id];if(x&&x.status!=='ok')o.push([id,id==='pc-blocked'?(R[id].facts[0][1]+' blocked Paperclip tasks'):x.title+' needs a look',x.lane])});
-return o}
+o.sort((a,b)=>sevRank(es(R[a[0]]))-sevRank(es(R[b[0]])));return o}
 /* ===== helpers ===== */
 const LF=l=>S.lane==='all'||l===S.lane;
-const asof=a=>h('span',{c:'asof'},'as of '+tm(a),(a>=9999||A(a)>15)&&h('b',{t:'stale'}));
-const card=(t,a,kids,c)=>h('section',{c:'card'+(a==null||a>=9999||A(a)>15?' stale':'')+(c?' '+c:'')},h('div',{c:'hd'},h('h2',{t}),asof(a==null?9999:a)),kids);
+const asof=a=>a==='nc'?h('span',{c:'asof',t:'not connected'}):h('span',{c:'asof'},a>=9999?'as of unknown':'as of '+tm(a),(a>=9999||A(a)>STALE_MIN)&&h('b',{t:a>=9999?'unavailable':'stale'}));
+const card=(t,a,kids,c)=>h('section',{c:'card'+(a!=='nc'&&(a==null||a>=9999||A(a)>STALE_MIN)?' stale':'')+(c?' '+c:'')},h('div',{c:'hd'},h('h2',{t}),asof(a==null?9999:a)),kids);
 const lane=l=>h('span',{c:'lane',t:l});
 const row=(id,main,sub,right)=>{const o=R[id];return h('button',{c:'row'+(o&&isStale(o)?' stale':''),type:'button','data-d':id},h('span',{c:'rm'},h('b',{t:main}),sub&&h('small',{t:sub})),h('span',{c:'rt'},right),ico('chev'))};
 const goRow=(v,t,s,r)=>h('button',{c:'row',type:'button','data-go':v},h('span',{c:'rm'},h('b',{t}),h('small',{t:s})),h('span',{c:'rt'},r),ico('chev'));
 const listOf=(a,e)=>a.length?h('div',{c:'list'},a):h('p',{c:'empty',t:e||'Nothing here for this lane.'});
 const minAge=ids=>ids.length?Math.min(...ids.map(i=>R[i].age)):9999;
-const agentIds=()=>Object.keys(R).filter(i=>(R[i].kind||'').indexOf('Agent ·')===0);
-const connIds=()=>Object.keys(R).filter(i=>/^cn-/.test(i));
+const bySev=(a,b)=>sevRank(es(R[a]))-sevRank(es(R[b]));
+const agentIds=()=>Object.keys(R).filter(i=>(R[i].kind||'').indexOf('Agent ·')===0).sort(bySev);
+const connIds=()=>Object.keys(R).filter(i=>/^cn-/.test(i)).sort(bySev);
 function health(){const c={ok:0,warn:0,bad:0,off:0,stale:0},ids=agentIds().concat(connIds());ids.forEach(i=>c[es(R[i])]++);return{c,n:ids.length,p:ids.length?Math.round(c.ok/ids.length*100):0}}
-const ncCard=(id,title)=>{const o=R[id];return card(title||o.title,null,h('div',{c:'nc'},h('div',{c:'note'},ico('lock'),h('span',{t:'Not connected yet'})),h('p',{c:'sm',t:'Will show: '+o.facts[1][1],style:'margin:8px 0'}),h('div',{c:'list'},row(id,o.title,'Details',sg('off','Not connected yet')))))};
-const loading=()=>[h('div',{c:'card'},h('p',{c:'empty',t:ERR?'Could not load status ('+ERR+'). Retrying every minute.':'Loading…'}))];
+const ncCard=(id,title)=>{const o=R[id];return card(title||o.title,'nc',h('div',{c:'nc'},h('div',{c:'note'},ico('lock'),h('span',{t:'Not connected yet'})),h('p',{c:'sm',t:'Will show: '+o.facts[1][1],style:'margin:8px 0'}),h('div',{c:'list'},row(id,o.title,'Details',sg('off','Not connected yet')))))};
+const loading=()=>[h('div',{c:'card'},h('p',{c:'empty',t:ERR?'Unavailable: could not load status ('+ERR+'). Retrying every minute.':'Loading…',role:ERR?'alert':null}))];
 /* ===== views ===== */
 const V=[['today','Today','cal'],['tasks','Tasks','check'],['agents','Agents','bot'],['connections','Connections','plug'],['rules','Rules','list'],['rulescheck','Rules check','list'],['docs','Docs','file'],['threads','Open threads','check'],['review','Weekly review','shield'],['money','Money & keys','key'],['backups','Backups & safety','shield'],['structure','Structure','share'],['mail','Mail','mail']];
 const sub1={today:'What needs a look, and how the system is doing',tasks:'Agent task counts, suggestions, deferred work and your to-dos',agents:'Where each agent runs and when it last checked in',connections:'Every service and monitor, and how it is doing',rules:'Are all agents running the same rules?',rulescheck:'Every rule, guard, agent and tool file: present, current, working, consistent',docs:'The six documentation shelves, owners and review dates',threads:'What is in progress or blocked, and who owns it',review:'One page for the week',money:'Subscriptions, the monthly cap and anything expiring',backups:'Backups, ESTOP and privacy rules',structure:'The live map of how the whole system fits together',mail:'Shown live, never stored',more:'Everything else'};
@@ -361,7 +400,7 @@ const dc=x.docs;
 if(dc)dc.shelves.forEach(s=>s.docs.forEach(d=>add('doc-'+slug(d.id),{title:d.title,kind:'Doc · '+s.label,status:d.state==='overdue'?'bad':d.state==='due_soon'||d.behind_source?'warn':'ok',age:ageOf(dc.as_of,Date.now()),link:d.link?[s.label,d.link]:L.edge,facts:[['Shelf',s.label],['Owner',d.owner],['Last verified',d.last_verified||'never'],['Review by',d.review_by+' ('+(d.days_to_review<0?Math.abs(d.days_to_review)+' days overdue':d.days_to_review+' days left')+')'],['Source',d.source_path?d.source_path+(d.behind_source?' (source has changed since this was generated)':''):'not generated from GitHub']],kw:s.label+' '+d.owner,nx:d.state==='overdue'?'Verify it, then update last-verified and review-by. One Paperclip task covers all overdue docs.':d.behind_source?'Regenerate from the GitHub source.':'No action needed.'})));
 const bk=x.breaks_if_down||[];
 Object.keys(R).filter(i=>/^cn-/.test(i)).forEach(i=>{const t=R[i].title.toLowerCase(),m=bk.find(b=>t.indexOf(b.match)>=0);R[i].facts.push(['What breaks if this is down',m?m.breaks:'Not connected yet'])})}
-const nc3=(t,w)=>card(t,null,h('div',{c:'nc'},h('div',{c:'note'},ico('lock'),h('span',{t:'Not connected yet'})),h('p',{c:'sm',t:'Will show: '+w,style:'margin:8px 0'})));
+const nc3=(t,w)=>card(t,'nc',h('div',{c:'nc'},h('div',{c:'note'},ico('lock'),h('span',{t:'Not connected yet'})),h('p',{c:'sm',t:'Will show: '+w,style:'margin:8px 0'})));
 const worst=file=>{const b=file.agents.filter(badRow).length;return b?sg('warn',b+' to fix'):file.agents.length?sg('ok','OK'):sg('off','No agents')};
 function rulescheck(){if(!X)return loading();const r=X.rules;if(!r)return[h('div',{c:'card'},h('p',{c:'empty',t:'Rules check unavailable ('+(X.rules_error||'no data')+').'}))];
 const out=[],s=r.source;
@@ -394,7 +433,8 @@ h('button',{c:'ib',type:'button','data-pal':'1','aria-label':'Search everything'
 h('button',{c:'ib',type:'button','data-theme-t':'1','aria-label':'Switch to '+(dk?'light':'dark')+' theme'},ico(dk?'sun':'moon'))),
 h('div',{c:'chips',role:'group','aria-label':'Lane'},['all','Personal','Work','Projects','System'].map(l=>h('button',{c:'chip',type:'button','data-lane':l,'aria-pressed':String(S.lane===l),t:l==='all'?'All lanes':l}))));
 $('#tabs').replaceChildren(...[['today','Today','cal'],['tasks','Tasks','check'],['agents','Agents','bot'],['connections','Connections','plug'],['more','More','more']].map(t=>h('a',{href:'#'+t[0],'aria-current':(cur===t[0]||(t[0]==='more'&&!['today','tasks','agents','connections'].includes(cur)))?'page':null},ico(t[2]),t[1])))}
-function metaBar(){$('#meta').replaceChildren(h('span',{c:'tag',t:'Live · read-only'}),h('button',{c:'rf',type:'button','data-rf':'1','aria-label':'Refresh now'},ico('refresh'),D?'Refreshed '+hm(new Date(Tref)):'Not loaded'),h('span',{id:'nxt'}),...(ERR?[h('span',{c:'err',t:'Could not refresh ('+ERR+'). Showing the last data.'})]:[]))}
+function sumInfo(){const n=D?alerts().length:0,tot=D?agentIds().length+connIds().length:0,lm=Math.floor((Date.now()-Tref)/6e4);return{text:summarySentence({loaded:!!D,error:ERR,problems:n,total:tot,lastMin:lm}),cls:!D?'':ERR||n?(n?'bad':'warn'):'ok'}}
+function metaBar(){const si=sumInfo();$('#meta').replaceChildren(h('p',{c:'sum '+si.cls,id:'sum'},si.text),h('span',{c:'tag',t:'Live · read-only'}),h('button',{c:'rf',type:'button','data-rf':'1','aria-label':'Refresh now','aria-busy':BUSY?'true':null},ico('refresh'),BUSY?'Refreshing…':D?'Refreshed '+hm(new Date(Tref)):'Not loaded'),h('span',{id:'nxt'}),...(ERR?[h('span',{c:'err',t:'Could not refresh ('+ERR+'). Showing the last data, greyed out as it ages.'})]:[]))}
 const AT=['data-d','data-go','data-tf','data-lane','data-pal','data-theme-t'];
 function render(){const ae=document.activeElement,fk=ae&&ae.closest&&ae.closest('['+AT.join('],[')+']'),at=fk&&AT.find(a=>fk.hasAttribute(a)),sel=at&&ov.hidden?'['+at+'="'+fk.getAttribute(at)+'"]':'',y=scrollY;
 chrome();$('#view').replaceChildren(h('div',{c:'vh'},h('h1',{t:TT(S.view),style:'font-size:22px;font-weight:600;letter-spacing:-.02em'}),h('p',{t:sub1[S.view]})),...VIEWS[S.view]());
@@ -402,13 +442,13 @@ document.title=TT(S.view)+' · Josh’s hub';if(sel){const e=document.querySelec
 function nav(v){if(!VIEWS[v])v='today';S.view=v;if(location.hash!=='#'+v)history.replaceState(null,'','#'+v);render();scrollTo(0,0)}
 /* ===== overlay ===== */
 let stack=[],last=null;const ov=$('#ov'),dlg=ov.querySelector('.dlg');
-function show(nodes,cls){if(ov.hidden){last=document.activeElement;ov.hidden=false;$('#app').inert=true;$('#tabs').inert=true;history.pushState({ov:1},'',location.href)}dlg.className='dlg'+(cls?' '+cls:'');dlg.replaceChildren(...nodes)}
-function closeOv(pop){if(ov.hidden)return;ov.hidden=true;stack=[];$('#app').inert=false;$('#tabs').inert=false;if(!pop&&history.state&&history.state.ov)history.back();const sel=last&&last.isConnected?last:null;if(sel)sel.focus({preventScroll:true});else $('#view').focus({preventScroll:true})}
+function show(nodes,cls){if(ov.hidden){last=document.activeElement;ov.hidden=false;$('#app').inert=true;$('#tabs').inert=true;document.body.classList.add('ovo');history.pushState({ov:1},'',location.href)}dlg.className='dlg'+(cls?' '+cls:'');dlg.replaceChildren(...nodes)}
+function closeOv(pop){if(ov.hidden)return;ov.hidden=true;stack=[];$('#app').inert=false;$('#tabs').inert=false;document.body.classList.remove('ovo');if(!pop&&history.state&&history.state.ov)history.back();const sel=last&&last.isConnected?last:null;if(sel)sel.focus({preventScroll:true});else $('#view').focus({preventScroll:true})}
 const chip=id=>R[id]?h('button',{c:'pc',type:'button','data-d':id,t:R[id].title}):h('span',{c:'pc',t:id});
 function openD(id){const o=R[id];if(!o)return;stack.push(id);
 const dl=h('dl',{c:'facts'}),f=(k,v)=>dl.append(h('div',{},h('dt',{t:k}),h('dd',{},v)));
 f('Status',gl(o));f('Lane',o.lane);f('As of',o.age>=9999?'no data':new Date(Date.now()-A(o.age)*6e4).toLocaleString());o.facts.forEach(([k,v])=>f(k,String(v)));
-const body=h('div',{c:'db'},dl,h('section',{},h('h3',{t:'Suggested next action'}),h('p',{t:o.nx||'No action needed.'})));
+const body=h('div',{c:'db',tabindex:'0','aria-label':o.title+' details'},dl,h('section',{},h('h3',{t:'Suggested next action'}),h('p',{t:o.nx||'No action needed.'})));
 const hd=h('div',{c:'dh'},stack.length>1&&h('button',{c:'ib',type:'button','data-back':'1','aria-label':'Back'},ico('back')),h('div',{c:'tt'},h('div',{c:'ey',t:o.kind||''}),h('h2',{id:'dt',t:o.title}),h('div',{c:'meta2'},gl(o),asof(o.age))),h('button',{c:'ib',type:'button','data-close':'1','aria-label':'Close'},ico('x')));
 const ft=h('div',{c:'df'},h('small',{t:'Read-only · live'}),h('a',{c:'btn',href:o.link[1],target:'_blank',rel:'noopener noreferrer'},'Open in '+o.link[0],ico('ext')));
 dlg.removeAttribute('aria-label');dlg.setAttribute('aria-labelledby','dt');show([h('div',{c:'grab','aria-hidden':'true'}),hd,body,ft]);dlg.focus({preventScroll:true})}
@@ -434,8 +474,17 @@ function setTheme(t){document.documentElement.dataset.theme=t;try{localStorage.s
 let th;try{th=localStorage.getItem('hub-theme')}catch(e){}
 document.documentElement.dataset.theme=th||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');
 addEventListener('popstate',()=>{if(!ov.hidden)closeOv(true)});
-async function refresh(){try{const r=await fetch('/hub-api/summary',{credentials:'same-origin',headers:{accept:'application/json'}});if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();Tref=Date.now();build(d);D=d;ERR=null;try{const r3=await fetch('/hub-api/v3',{credentials:'same-origin',headers:{accept:'application/json'}});if(r3.ok)build3(await r3.json())}catch(e){}}catch(e){ERR=String(e&&e.message||e).slice(0,80)}metaBar();if(ov.hidden)render()}
-setInterval(()=>{let ns=Q.refresh_s-Math.floor((Date.now()-Tref)/1e3);if(ns<=0){refresh();ns=Q.refresh_s}const e=$('#nxt');if(e)e.textContent='Auto-refresh every '+Q.refresh_s+' s · next in '+ns+' s'},1000);
+const V3V=['rulescheck','docs','threads','review'];
+async function getJ(u,ms){const ac=new AbortController(),t=setTimeout(()=>ac.abort(),ms);try{const r=await fetch(u,{credentials:'same-origin',cache:'no-store',headers:{accept:'application/json'},signal:ac.signal});if(!r.ok)throw new Error('HTTP '+r.status);return await r.json()}finally{clearTimeout(t)}}
+async function refresh(){if(BUSY)return;BUSY=true;Ttry=Date.now();metaBar();let n3=null;
+try{const want3=!X||V3V.includes(S.view)||Date.now()-T3>3e5,p3=want3?getJ('/hub-api/v3',15000).catch(()=>null):Promise.resolve(null),d=await getJ('/hub-api/summary',15000);n3=await p3;
+if(!d||typeof d!=='object'||!d.tiles)throw new Error('bad response');
+Tref=Date.now();D=build(d);ERR=null;if(n3){X=n3;T3=Date.now()}if(X)build3(X)}
+catch(e){ERR=(e&&e.name==='AbortError'?'timed out':String(e&&e.message||e)).slice(0,80)}
+BUSY=false;metaBar();if(ov.hidden)render();const lv=$('#live');if(lv)lv.textContent=ERR?'Refresh failed. '+sumInfo().text:'Refreshed at '+hm(new Date(Tref))+'. '+sumInfo().text}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-Ttry>=Q.refresh_s*1e3)refresh()});
+setInterval(()=>{if(document.hidden){const e=$('#nxt');if(e)e.textContent='Auto-refresh paused while this tab is hidden';return}
+let ns=Q.refresh_s-Math.floor((Date.now()-Ttry)/1e3);if(ns<=0&&!BUSY){refresh();ns=Q.refresh_s}const e=$('#nxt');if(e)e.textContent='Auto-refresh every '+Q.refresh_s+' s · next in '+Math.max(ns,0)+' s'},1000);
 S.view=VIEWS[location.hash.slice(1)]?location.hash.slice(1):'today';metaBar();render();refresh();
 if('serviceWorker' in navigator)addEventListener('load',()=>{navigator.serviceWorker.register('/sw.js').catch(()=>{})});
 })();
