@@ -245,8 +245,7 @@ const NC=[
 ['signins','Sign-in methods','Connections',L.cf,'System','How each connection signs in, and its token health.'],
 ['drive','Google Drive','Files',L.drive,'System','Folder links for Personal, Work, Projects, System, Library and Archive.'],
 ['notion','Notion','Docs',L.notion,'Projects','Workspace pages and recent changes.'],
-['library','Library search','Library',L.cf,'Projects','Library index status (R2 and AI Search).'],
-['board','Agent board','Agent talk',L.edge,'System','Where agents talk to each other: unread and needs-reply counts.']];
+['library','Library search','Library',L.cf,'Projects','Library index status (R2 and AI Search).']];
 let ALERTS=[];
 function build(d){
 for(const k in R)delete R[k];
@@ -294,8 +293,8 @@ function health(){const c={ok:0,warn:0,bad:0,off:0,stale:0},ids=agentIds().conca
 const ncCard=(id,title)=>{const o=R[id];return card(title||o.title,null,h('div',{c:'nc'},h('div',{c:'note'},ico('lock'),h('span',{t:'Not connected yet'})),h('p',{c:'sm',t:'Will show: '+o.facts[1][1],style:'margin:8px 0'}),h('div',{c:'list'},row(id,o.title,'Details',sg('off','Not connected yet')))))};
 const loading=()=>[h('div',{c:'card'},h('p',{c:'empty',t:ERR?'Could not load status ('+ERR+'). Retrying every minute.':'Loading…'}))];
 /* ===== views ===== */
-const V=[['today','Today','cal'],['tasks','Tasks','check'],['agents','Agents','bot'],['connections','Connections','plug'],['rules','Rules','list'],['money','Money & keys','key'],['backups','Backups & safety','shield'],['structure','Structure','share'],['mail','Mail','mail']];
-const sub1={today:'What needs a look, and how the system is doing',tasks:'Agent task counts, suggestions, deferred work and your to-dos',agents:'Where each agent runs and when it last checked in',connections:'Every service and monitor, and how it is doing',rules:'Are all agents running the same rules?',money:'Subscriptions, the monthly cap and anything expiring',backups:'Backups, ESTOP and privacy rules',structure:'The live map of how the whole system fits together',mail:'Shown live, never stored',more:'Everything else'};
+const V=[['today','Today','cal'],['tasks','Tasks','check'],['agents','Agents','bot'],['connections','Connections','plug'],['rules','Rules','list'],['money','Money & keys','key'],['backups','Backups & safety','shield'],['structure','Structure','share'],['mail','Mail','mail'],['talk','Agent talk','share']];
+const sub1={today:'What needs a look, and how the system is doing',tasks:'Agent task counts, suggestions, deferred work and your to-dos',agents:'Where each agent runs and when it last checked in',connections:'Every service and monitor, and how it is doing',rules:'Are all agents running the same rules?',money:'Subscriptions, the monthly cap and anything expiring',backups:'Backups, ESTOP and privacy rules',structure:'The live map of how the whole system fits together',mail:'Shown live, never stored',talk:'Recent Paperclip comments',more:'Everything else'};
 function today(){if(!D)return loading();const n=alerts().filter(x=>LF(x[2])),hl=health(),k=2*Math.PI*40,dash=(hl.p/100*k).toFixed(1),out=[];
 out.push(card('Needs a look',R.estop.age,n.length?listOf(n.map(x=>row(x[0],x[1],R[x[0]].kind,G(x[0])))):h('div',{c:'note'},ico('ok'),h('span',{t:'Nothing needs a look in this lane.'})),'need-strip'));
 const ring=h('div',{c:'ring'}),rs=h('span');rs.innerHTML='<svg width="108" height="108" viewBox="0 0 108 108" role="img" aria-label="'+hl.p+' percent healthy"><circle cx="54" cy="54" r="40" fill="none" stroke="var(--s3)" stroke-width="9"/><circle cx="54" cy="54" r="40" fill="none" stroke="var(--ok)" stroke-width="9" stroke-linecap="round" stroke-dasharray="'+dash+' '+k.toFixed(1)+'" transform="rotate(-90 54 54)"/><text x="54" y="60" text-anchor="middle" font-family="Geist Mono,monospace" font-size="22" font-weight="500" fill="var(--ink)">'+hl.p+'%</text></svg>';
@@ -317,7 +316,7 @@ function agents(){if(!D)return loading();const g=h('div',{c:'g'});
 agentIds().filter(i=>LF(R[i].lane)).forEach(id=>{const o=R[id],f=k=>(o.facts.find(x=>x[0]===k)||[0,''])[1],rr=R['rules-'+id];
 g.append(h('button',{c:'card acard'+(isStale(o)?' stale':''),type:'button','data-d':id},h('div',{c:'ah'},h('div',{},h('b',{t:o.title}),h('div',{c:'sm',t:o.kind.replace('Agent · ','').toLowerCase()+' · '+f('Host')})),G(id)),
 h('dl',{c:'kv'},h('dt',{t:'Check-in'}),h('dd',{t:agoS(o.age)}),h('dt',{t:'Version'}),h('dd',{c:'mono',t:f('Version')}),h('dt',{t:'Rules'}),h('dd',{},rr?sg(rr.g[0]==='off'?'stale':rr.g[0],rr.g[1]+' · '+f('Rules version')):'unknown'),h('dt',{t:'Note'}),h('dd',{t:f('Note')}))))});
-return[g.children.length?g:h('p',{c:'empty',t:'No agents in this lane.'}),ncCard('board')]}
+return[g.children.length?g:h('p',{c:'empty',t:'No agents in this lane.'}),h('a',{href:'#talk',t:'Agent talk'})]}
 function conns(){if(!D)return loading();const out=[h('div',{c:'card'},h('div',{c:'note'},ico('lock'),h('span',{t:'One sign-in: Cloudflare Access (passkey) covers every *.joshsimpson.me app. Per-connection token expiry is not wired yet.'})))];
 ['Edge monitors','Check-in connections'].forEach(gr=>{const it=connIds().filter(i=>R[i].group===gr&&LF(R[i].lane));if(!it.length)return;
 out.push(card(gr,minAge(it),listOf(it.map(id=>{const o=R[id];return h('button',{c:'row cn'+(isStale(o)?' stale':''),type:'button','data-d':id},h('span',{c:'rm'},h('b',{t:o.title}),h('small',{t:'via '+o.facts[0][1]+' · '+o.lane})),h('span',{c:'rt'},G(id)),h('span',{c:'rt r2'},h('small',{c:'mono',t:agoS(o.age)})),ico('chev'))}))))});
@@ -342,12 +341,36 @@ function structure(){if(!D)return loading();const dm=l=>l&&!LF(l)?' dim':'',nd=(
 m.append(h('div',{c:'tl',t:'Agents'}),h('div',{c:'tier'},agentIds().map(id=>nd(id,R[id].title,/cloud|hermes/i.test(R[id].kw)?'cloud':'bot'))),h('div',{c:'lk',t:'check in · take tasks · call tools'}),
 h('div',{c:'cloud'},h('div',{c:'tl',t:'Cloud hub · behind Cloudflare Access'}),h('div',{c:'tier'},nd('paperclip','Paperclip','list',' hubn'),nd('edge-hub','Edge Hub','cloud',' hubn'),nd('inbox','Edge inbox','plug',' hubn'),nd('backups','Backups','shield',' hubn'))),h('div',{c:'lk',t:'read through hub tokens'}),h('div',{c:'tl',t:'Homes'}));
 const hs=h('div',{c:'homes'}),hb=(t,k)=>hs.append(h('div',{c:'home'},h('small',{t}),k));
-hb('Rules',nd('home-rules','ai-rules','file'));hb('Files',nd('drive','Google Drive','folder'));hb('Docs',nd('notion','Notion','file'));hb('Library',nd('library','Library search','db'));hb('To-dos',nd('todoist','Todoist','check'));hb('Calendar',nd('cal','Calendars','cal'));hb('Agent talk',nd('board','Agent board','share'));
+hb('Rules',nd('home-rules','ai-rules','file'));hb('Files',nd('drive','Google Drive','folder'));hb('Docs',nd('notion','Notion','file'));hb('Library',nd('library','Library search','db'));hb('To-dos',nd('todoist','Todoist','check'));hb('Calendar',nd('cal','Calendars','cal'));hb('Agent talk',h('a',{href:'#talk',t:'Recent Paperclip comments'}));
 m.append(hs);return[card('System map',minAge(agentIds().concat(connIds())),m),h('p',{c:'sm',t:'Every node opens its detail. Nodes outside the selected lane are dimmed. Dashed status = not connected yet.'})]}
 function mail(){if(!D)return loading();return[ncCard('mail'),h('div',{c:'card'},h('div',{c:'note'},ico('lock'),h('span',{t:'Personal and project mail are shown live and never stored. WA Health mail never appears on this dashboard.'})))]}
-function more(){const ds={rules:'Agents vs canonical rules',money:'Subscriptions and keys',backups:'ESTOP, backups, privacy',structure:'Live system map',mail:'Shown live, never stored'};
-return[h('div',{c:'list',style:'gap:10px'},['rules','money','backups','structure','mail'].map(k=>{const v=V.find(x=>x[0]===k);return h('button',{c:'more-i',type:'button','data-go':k},ico(v[2]),h('span',{c:'t'},v[1],h('small',{t:ds[k],style:'display:block'})),ico('chev'))}))]}
-const VIEWS={today,tasks,agents,connections:conns,rules,money,backups,structure,mail,more};
+function more(){const ds={rules:'Agents vs canonical rules',money:'Subscriptions and keys',backups:'ESTOP, backups, privacy',structure:'Live system map',mail:'Shown live, never stored',talk:'Recent Paperclip comments'};
+return[h('div',{c:'list',style:'gap:10px'},['rules','money','backups','structure','mail','talk'].map(k=>{const v=V.find(x=>x[0]===k);return h('button',{c:'more-i',type:'button','data-go':k},ico(v[2]),h('span',{c:'t'},v[1],h('small',{t:ds[k],style:'display:block'})),ico('chev'))}))]}
+let talkFeed=null,talkPending=false,talkError=false;
+async function refreshTalk(){
+  if(talkPending)return;
+  talkPending=true;
+  try{
+    const r=await fetch('/hub-api/agent-talk',{credentials:'same-origin',cache:'no-store'});
+    if(!r.ok)throw new Error();
+    talkFeed=await r.json();talkError=false;
+  }catch{talkFeed=null;talkError=true}
+  finally{talkPending=false;if(S.view==='talk'&&ov.hidden)render()}
+}
+function talk(){
+  if(talkError)return[h('p',{c:'empty',t:'Paperclip comments are unavailable.'})];
+  if(!talkFeed)return loading();
+  const {comments,withheld,unavailable}=talkFeed;
+  const summary=comments.length+' shown · '+withheld+' withheld'+(unavailable?' · '+unavailable+' tasks unavailable':'');
+  return[card('Recent comments',0,[
+    h('p',{c:'sm',t:summary}),
+    comments.length?h('ul',{c:'list'},comments.map(c=>h('li',{},
+      h('a',{href:'https://paperclip.joshsimpson.me/JOSA/issues/'+c.issue,t:c.issue}),
+      h('time',{datetime:c.createdAt,c:'sm',t:' · '+new Date(c.createdAt).toLocaleString()}),
+      h('p',{t:c.text})))):h('p',{c:'empty',t:'No recent comments to show.'})
+  ])];
+}
+const VIEWS={today,tasks,agents,connections:conns,rules,money,backups,structure,mail,talk,more};
 const TT=v=>(V.find(x=>x[0]===v)||['','More'])[1];
 /* ===== chrome ===== */
 function chrome(){const n=D?alerts().length:0,hl=D?health():{c:{bad:0,warn:0,stale:0},p:0},cur=S.view,dk=document.documentElement.dataset.theme==='dark';
@@ -364,7 +387,7 @@ const AT=['data-d','data-go','data-tf','data-lane','data-pal','data-theme-t'];
 function render(){const ae=document.activeElement,fk=ae&&ae.closest&&ae.closest('['+AT.join('],[')+']'),at=fk&&AT.find(a=>fk.hasAttribute(a)),sel=at&&ov.hidden?'['+at+'="'+fk.getAttribute(at)+'"]':'',y=scrollY;
 chrome();$('#view').replaceChildren(h('div',{c:'vh'},h('h1',{t:TT(S.view),style:'font-size:22px;font-weight:600;letter-spacing:-.02em'}),h('p',{t:sub1[S.view]})),...VIEWS[S.view]());
 document.title=TT(S.view)+' · Josh’s hub';if(sel){const e=document.querySelector(sel);e&&e.focus({preventScroll:true})}scrollTo(0,y)}
-function nav(v){if(!VIEWS[v])v='today';S.view=v;if(location.hash!=='#'+v)history.replaceState(null,'','#'+v);render();scrollTo(0,0)}
+function nav(v){if(!Object.hasOwn(VIEWS,v))v='today';S.view=v;if(v==='talk')refreshTalk();if(location.hash!=='#'+v)history.replaceState(null,'','#'+v);render();scrollTo(0,0)}
 /* ===== overlay ===== */
 let stack=[],last=null;const ov=$('#ov'),dlg=ov.querySelector('.dlg');
 function show(nodes,cls){if(ov.hidden){last=document.activeElement;ov.hidden=false;$('#app').inert=true;$('#tabs').inert=true;history.pushState({ov:1},'',location.href)}dlg.className='dlg'+(cls?' '+cls:'');dlg.replaceChildren(...nodes)}
@@ -399,9 +422,9 @@ function setTheme(t){document.documentElement.dataset.theme=t;try{localStorage.s
 let th;try{th=localStorage.getItem('hub-theme')}catch(e){}
 document.documentElement.dataset.theme=th||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');
 addEventListener('popstate',()=>{if(!ov.hidden)closeOv(true)});
-async function refresh(){try{const r=await fetch('/hub-api/summary',{credentials:'same-origin',headers:{accept:'application/json'}});if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();Tref=Date.now();build(d);D=d;ERR=null}catch(e){ERR=String(e&&e.message||e).slice(0,80)}metaBar();if(ov.hidden)render()}
+async function refresh(){if(S.view==='talk')refreshTalk();try{const r=await fetch('/hub-api/summary',{credentials:'same-origin',headers:{accept:'application/json'}});if(!r.ok)throw new Error('HTTP '+r.status);const d=await r.json();Tref=Date.now();build(d);D=d;ERR=null}catch(e){ERR=String(e&&e.message||e).slice(0,80)}metaBar();if(ov.hidden)render()}
 setInterval(()=>{let ns=Q.refresh_s-Math.floor((Date.now()-Tref)/1e3);if(ns<=0){refresh();ns=Q.refresh_s}const e=$('#nxt');if(e)e.textContent='Auto-refresh every '+Q.refresh_s+' s · next in '+ns+' s'},1000);
-S.view=VIEWS[location.hash.slice(1)]?location.hash.slice(1):'today';metaBar();render();refresh();
+S.view=Object.hasOwn(VIEWS,location.hash.slice(1))?location.hash.slice(1):'today';metaBar();render();refresh();
 if('serviceWorker' in navigator)addEventListener('load',()=>{navigator.serviceWorker.register('/sw.js').catch(()=>{})});
 })();
 `;

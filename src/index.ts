@@ -123,7 +123,7 @@ export default {
       return servePwaAsset(path, url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
     }
 
-    if (path === "/hub" || path === "/hub-api/summary" || path === "/sw.js") {
+    if (path === "/hub" || path === "/hub-api/summary" || path === "/hub-api/agent-talk" || path === "/sw.js") {
       const auth = await verifyDashboardAuth(request, env);
       if (auth instanceof Response) return auth;
       return await handleHubRoute(request, env, url, auth);
