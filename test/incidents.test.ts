@@ -165,7 +165,7 @@ function setup() {
   const h = { healthy: false, probes: 0, creates: 0, patches: [] as Array<{ status?: string; comment?: string }> };
   (f.env as any).ALERTS_TO_PAPERCLIP = "true";
   (f.env as any).PAPERCLIP_SERVICE = paperclip(h);
-  globalThis.fetch = (async () => new Response(JSON.stringify({ status: "ok", ok: true, com_ok: true, name: "OpenClaw" }), { status: 200 })) as typeof fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ status: "ok", ok: true, com_ok: true, name: "OpenClaw", result: { tools: [{ name: "stub" }] } }), { status: 200 })) as typeof fetch;
   const cycle = () => runMonitorCycle(f.env, { flushInboxIfHealthy: true, notifyOnTransition: true, repairThenAlert: true });
   return { f, h, cycle };
 }
@@ -337,7 +337,7 @@ describe("repair then alert in the cron cycle", () => {
       if (new URL(u).pathname === "/api/health") { probe++; return probe === 1 ? new Response("x", { status: 503 }) : Response.json({ status: "ok" }); }
       return (inner as any).fetch(u, i);
     } };
-    globalThis.fetch = (async () => new Response(JSON.stringify({ status: "ok", ok: true, com_ok: true, name: "OpenClaw" }), { status: 200 })) as typeof fetch;
+    globalThis.fetch = (async () => new Response(JSON.stringify({ status: "ok", ok: true, com_ok: true, name: "OpenClaw", result: { tools: [{ name: "stub" }] } }), { status: 200 })) as typeof fetch;
     await runMonitorCycle(f.env, { flushInboxIfHealthy: true, notifyOnTransition: true, repairThenAlert: true });
     const inc = await loadIncident(f.env, "monitor:paperclip-hub");
     assert.equal(inc?.phase, "closed");

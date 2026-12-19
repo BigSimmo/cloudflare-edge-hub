@@ -229,7 +229,7 @@ describe("Edge Hub 48h inbox TTL drain", () => {
     const authHeaders = { authorization: "Bearer test-edge-hub-token", "content-type": "application/json" };
 
     try {
-      globalThis.fetch = async () => new Response(JSON.stringify({ status: "ok", ok: true, com_ok: true }), { status: 200 });
+      globalThis.fetch = async () => new Response(JSON.stringify({ status: "ok", ok: true, com_ok: true, result: { tools: [{ name: "stub" }] } }), { status: 200 });
 
       await setGlobalEstop(f.env, { reason: "Freeze queue state", setBy: "josh:cli", source: "cli" });
       const activeCycle = await runMonitorCycle(f.env, { flushInboxIfHealthy: true, notifyOnTransition: false });

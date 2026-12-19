@@ -97,6 +97,22 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
       headers: mailHeaders,
     },
     {
+      // Real-action check (JOSA-1068): the deep check above only proves the bridge is alive; this proves the MCP
+      // endpoint can list tools. Same Access + MAIL_MCP_TOKEN headers as mail-mcp, no new bindings. Kept as its own
+      // target so mail-mcp keeps its Outlook COM check and the pc-cmd flush gate.
+      name: "mail-mcp-tools",
+      url: `${mailMcpBase}/mcp`,
+      expectedStatuses: [200],
+      tunneled: true,
+      headers: mailHeaders,
+      realAction: {
+        method: "POST",
+        body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        jsonPath: "result.tools",
+        expect: "non-empty-array",
+      },
+    },
+    {
       name: "clinical-rag",
       url: `${clinicalRagBase}/health`,
       expectedStatuses: [200],
