@@ -588,7 +588,16 @@ function rules(){
   const matrix=h('div',{c:'rules-matrix'},h('table',{c:'mx','aria-label':'Rule families by agent'},h('thead',{},header),h('tbody',{},rows)));
   return [source,card('Rule families by agent',age,rows.length?matrix:h('p',{c:'empty',t:'No agents in this lane.'}))];
 }
-function money(){if(!D)return loading();return[h('div',{c:'g'},ncCard('subs'),expiryCard())]}
+const ncWhy=(id,title,why)=>{const o=R[id];return card(title||o.title,'nc',h('div',{c:'nc'},h('div',{c:'note'},ico('lock'),h('span',{t:'Not connected yet'})),h('p',{c:'sm',t:'Reason: '+(why||'no data yet'),style:'margin:8px 0'}),h('p',{c:'sm',t:'Will show: '+o.facts[1][1],style:'margin:8px 0'})))};
+const moneyAge=(m,t)=>{const ms=(t&&t.as_of)||(m&&m.built_at);return ms?ageOf(new Date(ms).toISOString(),serverTime):null};
+const moneyNote=t=>{const o=[];if(t.last_error)o.push('Last refresh failed ('+t.last_error.reason+'); showing copy from '+(t.as_of?perthStamp(new Date(t.as_of).toISOString()):'an earlier read')+'.');if(t.stale)o.push('Cached copy is old.');return o.length?h('p',{c:'sm',t:o.join(' '),style:'margin-top:4px'}):null};
+const fmtTok=n=>n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?Math.round(n/1e3)+'k':String(n);
+const spendCard=()=>{const m=D.money,s=m&&m.spend;if(!s||!s.connected)return ncWhy('subs','Subscriptions and spend',s&&s.reason);
+const lv=s.level==='unknown'?'off':s.level,word={ok:'Under 80% of cap',warn:'80% of cap or more',bad:'At or over the cap',off:'Forecast or cap unknown'}[lv];
+return card('Subscriptions and spend',moneyAge(m,s),[h('p',{c:'sm',t:s.summary,style:'margin-bottom:8px'}),h('div',{c:'list'},h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:'Forecast vs cap'}),h('small',{t:(s.forecast_aud==null?'Forecast unknown':'AUD '+s.forecast_aud.toFixed(2))+' of '+(s.cap_aud==null?'cap unknown':'AUD '+s.cap_aud.toFixed(2))+(s.pct==null?'':' · '+s.pct+'%')})),h('span',{c:'rt'},h('span',{c:'sg '+lv},h('i',{'aria-hidden':'true'}),word)))),h('p',{c:'sm',t:s.note,style:'margin-top:8px'}),h('p',{c:'sm',t:'Meter document dated '+s.date+'',style:'margin-top:4px'}),moneyNote(s)])};
+const agentCostCard=()=>{const m=D.money,a=m&&m.agents;if(!a||!a.connected)return ncWhy('subs','Tokens and cost per agent',a&&a.reason);
+return card('Tokens and cost per agent · 7 days',moneyAge(m,a),[listOf(arr(a.rows).map(r=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:r.agent}),h('small',{t:fmtTok(r.tokens)+' tokens · '+(r.cost_usd>0?'US$'+r.cost_usd.toFixed(2):'no dollar cost')})),h('span',{c:'rt'},h('span',{c:'sg '+(r.over?'warn':'ok')},h('i',{'aria-hidden':'true'}),r.over?'Over weekly warning':'Within warning')))),'No agent usage reported in the last 7 days.'),h('p',{c:'sm',t:'Warning budget: '+fmtTok(a.budget.tokens)+' tokens or US$'+a.budget.usd+' a week (warning only, nothing stops). '+a.note,style:'margin-top:8px'}),moneyNote(a)])};
+function money(){if(!D)return loading();return[h('div',{c:'g'},spendCard(),agentCostCard(),expiryCard())]}
 function backups(){if(!D)return loading();const E=R.estop,priv=['priv-phi','priv-secrets','priv-live','priv-wa'];
 return[h('div',{c:'g'},card('ESTOP',E.age,h('button',{c:'row','data-d':'estop',type:'button',style:'display:block;border:0'},h('div',{style:'display:flex;gap:12px;align-items:center'},ico('power'),h('div',{},h('b',{t:E.facts[0][1],style:'font-size:17px'}),h('div',{c:'sm',t:E.facts[1][1]==='none'?'No reason recorded':E.facts[1][1]}))),h('div',{style:'margin-top:8px'},G('estop')))),
 backupsCard(),expiryCard()),
@@ -666,7 +675,7 @@ return out}
 function review(){if(!X)return loading();const v=X.review;if(!v)return[h('div',{c:'card'},h('p',{c:'empty',t:'Review unavailable.'}))];
 const nc=X.not_connected||{};
 return[card('This week · '+(v.headline==='ok'?'all clear':'needs attention'),ageOf(v.as_of,serverTime),listOf(v.lines.map(l=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:l.area}),h('small',{t:l.text})),h('span',{c:'rt'},sg(l.status)))))),
-h('div',{c:'g'},nc3('Pending prompts',(nc.pending_prompts||{}).will_show||'Prompts waiting on you.'),nc3('Shift mode',(nc.shift_mode||{}).will_show||'Shift filtering.'),nc3('Token and cost per agent',(nc.cost_per_agent||{}).will_show||'Usage and cost.'))]}
+h('div',{c:'g'},nc3('Pending prompts',(nc.pending_prompts||{}).will_show||'Prompts waiting on you.'),nc3('Shift mode',(nc.shift_mode||{}).will_show||'Shift filtering.'))]}
 let talkFeed=null,talkPending=false,talkError=false;
 async function refreshTalk(){
   if(talkPending)return;

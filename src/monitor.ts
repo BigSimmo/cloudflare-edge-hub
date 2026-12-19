@@ -189,7 +189,7 @@ const REAL_ACTION_MAX_BODY_BYTES = 512 * 1024;
 const REAL_ACTION_DEFAULT_TIMEOUT_MS = 8000;
 
 /** Read at most `max` bytes of a response body as text; returns null when it is larger. */
-async function readCappedText(resp: Response, max: number): Promise<string | null> {
+export async function readCappedText(resp: Response, max: number): Promise<string | null> {
   if (!resp.body) return await resp.text();
   const reader = resp.body.getReader();
   const chunks: Uint8Array[] = [];

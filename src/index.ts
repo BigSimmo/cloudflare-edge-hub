@@ -54,6 +54,7 @@ import { checkWatchers, listWatchers } from "./watchers";
 import { pruneOpsDb } from "./opsDb";
 import { checkHubSnapshotFreshness, checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { refreshPaperclipIssueCacheIfDue } from "./paperclipIssueCache";
+import { refreshMoneyIfDue } from "./hubMoney";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
 import { handleBackupGatePost } from "./backupGate";
 import { handleRegistryStatusPost } from "./registryStatus";
@@ -872,6 +873,10 @@ export default {
         // search falls back to the live Paperclip search once the copy is over an hour old.
         refreshPaperclipIssueCacheIfDue(env).catch((err) => {
           console.log(`[paperclip-cache] refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+        }),
+        // Money tiles (spend meter and per-agent cost), at most every 30 min. A failed read keeps the last good tile per tile, marked with the failure reason and its own as_of.
+        refreshMoneyIfDue(env).catch((err) => {
+          console.log(`[hub-money] refresh failed: ${err instanceof Error ? err.message : String(err)}`);
         }),
       ]).then((results) => pingOutsideWatch(env, results.every((r) => r.status === "fulfilled"))),
     );

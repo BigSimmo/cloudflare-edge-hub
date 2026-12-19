@@ -36,6 +36,7 @@ import { servePwaAsset } from "./hubPwa";
 import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
 import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubDocs";
 import { IMPACTS, impactFor } from "./impacts";
+import { moneyForHub } from "./hubMoney";
 import { NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
 import { listChanges } from "./hubChanges";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
@@ -280,7 +281,7 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [stuckRes, checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, registryStatus, daily] = await Promise.all([
+  const [stuckRes, checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, registryStatus, daily, money] = await Promise.all([
     safe(() => getHubState(env).getInboxStuck(nowMs)),
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
@@ -292,6 +293,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     readBackupsOpen(env, nowMs),
     readRegistryStatus(env, nowMs),
     safe(() => readHubDailyReport(env)),
+    safe(() => moneyForHub(env, nowMs)),
   ]);
 
   const allCheckins = checkins.value ?? [];
@@ -413,6 +415,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
       ? { ...changes.value, ...(changes.error ? { error: changes.error } : {}) }
       : { as_of: nowIso, items: [], error: changes.error ?? "unavailable" },
     daily_checks: daily.value,
+    money: money.value,
   };
 }
 
