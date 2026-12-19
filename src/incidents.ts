@@ -310,17 +310,16 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[]): IncidentDeps
         await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`);
         return;
       }
-      // Monitor targets: the monitor's own durable recovered event resolves the task (it also closes a task opened by
-      // the /status recheck or the workflow run), so the engine adds only the OK ping. Check-ins resolve here.
-      if (!inc.key.startsWith("monitor:")) {
-        await getHubState(env).recordAlertEvent({
-          eventId: `${eventBase(inc)}:recovered`,
-          sourceKey: sourceKey(inc.key),
-          op: "resolve", kind: "monitor_down", priority: "high",
-          title: cleanText(`Connection recovered: ${inc.key}`, 140),
-          detail: cleanText(`${inc.key} is reachable again.`, 200),
-        });
-      }
+      // Always resolve: the engine can alert after a single failed cron probe (re-probe in the same cycle), before the
+      // monitor row reaches its own down threshold, so the monitor may never emit a recovered event. A resolve is
+      // ignored unless the latest event for the source is an open, so this never double-closes.
+      await getHubState(env).recordAlertEvent({
+        eventId: `${eventBase(inc)}:recovered`,
+        sourceKey: sourceKey(inc.key),
+        op: "resolve", kind: "monitor_down", priority: "high",
+        title: cleanText(`Connection recovered: ${inc.key}`, 140),
+        detail: cleanText(`${inc.key} is reachable again.`, 200),
+      });
       try { await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`); } catch { /* best effort */ }
     },
   };

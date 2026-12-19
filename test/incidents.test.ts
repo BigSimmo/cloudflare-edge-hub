@@ -302,6 +302,21 @@ describe("repair then alert in the cron cycle", () => {
     assert.equal(pings.length, 2);
   });
 
+  it("a one-cycle outage still closes its task, and a later outage opens a new one", async () => {
+    const { h, cycle } = setup();
+    h.healthy = false;
+    await cycle(); // probe fails, repair re-probe fails -> alert after one cron probe
+    assert.equal(h.creates, 1);
+    h.healthy = true;
+    await cycle();
+    await cycle();
+    assert.equal(h.patches.length, 1);
+    assert.match(String(h.patches[0].comment), /Recovered/);
+    h.healthy = false;
+    await cycle();
+    assert.equal(h.creates, 2);
+  });
+
   it("repair fixes it -> zero alerts and zero tasks", async () => {
     // fail on the cycle probe, healthy by the time of the repair re-probe
     let probe = 0;
