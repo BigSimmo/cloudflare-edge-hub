@@ -249,10 +249,13 @@ export async function verifyDashboardAuth(
  * (no service tokens, no Bearer fallback). When it is unset, the shared dashboard auth applies.
  */
 export async function verifyHubAuth(request: Request, env: Env): Promise<DashboardAuthResult | Response> {
+  return env.HUB_ACCESS_AUD?.trim() ? verifyOwnerHubAuth(request, env) : verifyDashboardAuth(request, env);
+}
+
+export async function verifyOwnerHubAuth(request: Request, env: Env): Promise<DashboardAuthResult | Response> {
   const hubAud = (env.HUB_ACCESS_AUD || "").trim();
-  if (!hubAud) return verifyDashboardAuth(request, env);
   const jwt = (request.headers.get("cf-access-jwt-assertion") || "").trim();
-  if (jwt) {
+  if (hubAud && jwt) {
     const ok = await verifyAccessJwt(jwt, env, hubAud, true);
     if (ok) return ok;
   }

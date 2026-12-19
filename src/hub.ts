@@ -16,6 +16,7 @@
  *  - No secrets and no patient details, ever.
  */
 import type { Env } from "./types";
+import { handleAdminAuditCheckin } from "./adminAudit";
 import { checkStoreSendPatientData, jsonResponse, parseBoundedJsonObject, redactSecrets } from "./security";
 import { ensureOpsSchema } from "./opsDb";
 import { getHubState } from "./state";
@@ -209,6 +210,7 @@ export async function handleCheckinPost(request: Request, env: Env): Promise<Res
   } catch {
     return jsonResponse({ error: "invalid_json" }, 400);
   }
+  if (body?.kind === "admin-audit") return handleAdminAuditCheckin(body, env);
   if (isRulesFingerprint(body)) {
     const fingerprint = validateRulesFingerprint(body);
     if (!fingerprint) return jsonResponse({ error: "invalid_rules_fingerprint" }, 400);

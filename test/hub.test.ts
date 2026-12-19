@@ -605,3 +605,98 @@ describe("hub host", () => {
     assert.ok(!HUB_SW_JS.includes('"/hub-api/summary"'));
   });
 });
+
+describe("admin audit check-ins", () => {
+  const token = "synthetic-audit-agent-token";
+  const record = {
+    kind: "admin-audit", ts: "2026-12-19T00:00:00.000Z", host: "fixture-pc",
+    agent: "fixture-agent", command: "service_status", tier: "routine",
+    requester: "fixture-user@example.test", approver: null, outcome: "succeeded",
+    args_sha256: "a".repeat(64),
+  };
+  const setup = () => ({
+    ...env(), EDGE_HUB_TOKEN: token, ACCESS_TEAM_DOMAIN: "audit-fixture.cloudflareaccess.com",
+    HUB_ACCESS_AUD: "fixture-owner-audience", ACCESS_AUD: "fixture-dashboard-audience",
+  });
+  const write = (e: Env, body: object, authenticated = true) => worker.fetch(
+    new Request("https://edge.example/api/checkin", {
+      method: "POST", body: JSON.stringify(body),
+      headers: authenticated ? { authorization: "Bearer " + token } : {},
+    }), e, {} as ExecutionContext,
+  );
+  const read = (e: Env, headers: Record<string, string>, query = "", host = "hub.joshsimpson.me") =>
+    worker.fetch(new Request("https://" + host + "/hub-api/admin-audit" + query, { headers }), e, {} as ExecutionContext);
+
+  it("stores only audit metadata and lists newest first with the requested limit", async (t) => {
+    const { generateKeyPairSync, sign } = await import("node:crypto");
+    const e = setup();
+    const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      assert.equal(url, "https://audit-fixture.cloudflareaccess.com/cdn-cgi/access/certs");
+      return Response.json({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "fixture", alg: "RS256" }] });
+    });
+    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const assertion = (aud: string, email?: string) => {
+      const header = encode({ alg: "RS256", kid: "fixture" });
+      const claims = encode({
+        aud, email, iss: "https://audit-fixture.cloudflareaccess.com",
+        exp: Math.floor(Date.now() / 1000) + 60,
+      });
+      const signed = header + "." + claims;
+      return { "cf-access-jwt-assertion": signed + "." + sign("sha256", Buffer.from(signed), privateKey).toString("base64url") };
+    };
+    const newer = { ...record, ts: "2026-12-19T00:01:00.000Z", tier: "risky", approver: "fixture-owner@example.test" };
+    for (const entry of [newer, record]) {
+      assert.equal((await write(e, entry)).status, 200);
+    }
+    const owner = assertion(e.HUB_ACCESS_AUD, "fixture-owner@example.test");
+    const response = await read(e, owner);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const { kind: newerKind, ...newerRow } = newer;
+    const { kind: olderKind, ...olderRow } = record;
+    assert.deepEqual(await response.json(), [newerRow, olderRow]);
+    assert.deepEqual(await (await read(e, owner, "?limit=1")).json(), [newerRow]);
+    assert.equal((await read(e, owner, "?limit=-1")).status, 400);
+    assert.equal((await read(e, assertion(e.ACCESS_AUD, "fixture-owner@example.test"))).status, 401);
+    assert.equal((await read(e, assertion(e.HUB_ACCESS_AUD))).status, 401);
+  });
+
+  it("refuses extra fields, including args and secret, before touching D1", async () => {
+    const e = setup();
+    for (const field of ["args", "argv", "env", "token", "secret", "password", "key", "extra", "__proto__"]) {
+      const response = await write(e, { ...record, [field]: "synthetic" });
+      assert.equal(response.status, 400, field);
+      assert.deepEqual(await response.json(), { error: "invalid_admin_audit" }, field);
+    }
+  });
+
+  it("refuses command lines, malformed metadata, and unauthenticated writes", async () => {
+    const e = setup();
+    for (const invalid of [
+      { command: "service_status --detail" }, { command: "C:/scripts/status.ps1" },
+      { requester: { secret: "synthetic" } }, { args_sha256: "not-a-digest" },
+      { tier: "other" }, { ts: "2026-02-30T00:00:00.000Z" },
+    ]) {
+      const response = await write(e, { ...record, ...invalid });
+      assert.equal(response.status, 400);
+      assert.deepEqual(await response.json(), { error: "invalid_admin_audit" });
+    }
+    assert.equal((await write(e, record, false)).status, 401);
+  });
+
+  it("requires owner Access even when the dashboard allows agent tokens", async () => {
+    const e = setup();
+    const agent = { authorization: "Bearer " + token };
+    assert.equal((await read(e, {})).status, 401);
+    assert.equal((await read(e, agent)).status, 401);
+    assert.equal((await read({ ...e, HUB_ACCESS_AUD: undefined }, agent)).status, 401);
+    assert.equal((await read(e, agent, "", "edge.example")).status, 404);
+    assert.equal((await read(e, { "cf-access-jwt-assertion": "x.y.z" })).status, 401);
+  });
+
+  it("excludes the audit table from generic agent SQL queries", async () => {
+    const { validateReadOnlySelectSql } = await import("../src/opsDb.ts");
+    assert.throws(() => validateReadOnlySelectSql('SELECT * FROM "ADMIN_AUDIT"'), /owner-only/);
+  });
+});

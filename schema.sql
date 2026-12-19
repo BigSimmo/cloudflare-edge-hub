@@ -46,3 +46,15 @@ CREATE TABLE IF NOT EXISTS share_links (
   downloads INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_share_links_expires ON share_links (expires_at);
+CREATE TABLE IF NOT EXISTS admin_audit (
+  ts TEXT NOT NULL,
+  host TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  command TEXT NOT NULL,
+  tier TEXT NOT NULL CHECK (tier IN ('routine', 'risky')),
+  requester TEXT NOT NULL,
+  approver TEXT,
+  outcome TEXT NOT NULL,
+  args_sha256 TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_ts ON admin_audit (ts DESC);

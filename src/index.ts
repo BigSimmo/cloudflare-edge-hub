@@ -1,4 +1,5 @@
 import { getAgentBrief } from "./agentBrief";
+import { handleAdminAuditGet } from "./adminAudit";
 import { HUB_HOST, handleCheckinGet, handleCheckinPost, handleDocPost, handleHubRoute, handleRuleManualPost, handleRuleResultsPost, handleRulesRefreshPost, hubHostRouteAllowed, hubV3Cycle } from "./hub";
 import { HUB_PUBLIC_ASSET_PATHS, servePwaAsset } from "./hubPwa";
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
@@ -42,7 +43,7 @@ import {
 import { handleWebhook } from "./webhooks";
 import { getAiGatewayInfo, handleMcp } from "./mcp";
 import { EdgeJobWorkflow } from "./workflow";
-import { handleDashboardRoute, verifyDashboardAuth, verifyHubAuth } from "./dashboard";
+import { handleDashboardRoute, verifyDashboardAuth, verifyHubAuth, verifyOwnerHubAuth } from "./dashboard";
 import { getEncryptedBackup, listBackups, putEncryptedBackup } from "./backups";
 import { handleIncomingEmail, ingestStructuredEmail } from "./email";
 import { handleVoiceNote } from "./voice";
@@ -90,6 +91,11 @@ export default {
 
     if (url.hostname === HUB_HOST) {
       // The hub hostname serves only the read-only hub. Nothing else on this Worker is reachable through it.
+      if (method === "GET" && path === "/hub-api/admin-audit") {
+        const auth = await verifyOwnerHubAuth(request, env);
+        if (auth instanceof Response) return auth;
+        return await handleAdminAuditGet(url, env);
+      }
       if (!hubHostRouteAllowed(method, path)) return jsonResponse({ error: "not_found" }, 404);
       // Manifest and icons hold no data and are fetched by iOS without cookies, so they skip auth.
       if (HUB_PUBLIC_ASSET_PATHS.has(path)) return servePwaAsset(path, url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
