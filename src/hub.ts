@@ -353,14 +353,12 @@ export function compareRules(rows: CheckinView[], nowIso: string) {
 /** Hub v3 (JOSA-942): rules check, docs index and extras. Counts, paths and statuses only. */
 export async function buildHubV3(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [checkins, cache, summary, backups, estop] = await Promise.all([
+  const [checkins, cache, backups, estop] = await Promise.all([
     safe(() => listCheckins(env, nowMs)),
     safe(() => readPaperclipIssueCache(env)),
-    safe(() => getHubState(env).getSummary()),
     safe(() => listBackups(env, 1)),
     safe(() => readEstopState(env, nowMs)),
   ]);
-  void summary;
   const rows = checkins.value ?? [];
   const issues = cache.value?.issues ?? [];
   const repairs = repairsFromIssues(issues);
