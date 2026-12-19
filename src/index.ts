@@ -52,6 +52,7 @@ import { checkHubSnapshotFreshness, checkPaperclipBackupFreshness } from "./pape
 import { refreshPaperclipIssueCacheIfDue } from "./paperclipIssueCache";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
 import { checkEstopReminderAndExpiry, readEstopState, setGlobalEstop } from "./estop";
+import { pingOutsideWatch } from "./outsideWatch";
 
 export { EdgeHubState, EdgeJobWorkflow };
 
@@ -829,7 +830,7 @@ export default {
         refreshPaperclipIssueCacheIfDue(env).catch((err) => {
           console.log(`[paperclip-cache] refresh failed: ${err instanceof Error ? err.message : String(err)}`);
         }),
-      ]),
+      ]).then((results) => pingOutsideWatch(env, results.every((r) => r.status === "fulfilled"))),
     );
   },
 
