@@ -227,6 +227,10 @@ export async function ingestStructuredEmail(env: Env, input: EmailIngestInput): 
     alertSent = await sendTelegramAlert(
       env,
       `[EMAIL:${priority.toUpperCase()}] ${safeSubject}\nFrom: ${safeFrom}\n${triage.summary}`,
+      {
+        category: "email_notice",
+        digestText: `${priority === "critical" ? "Critical" : "High-priority"} inbound email queued in inbox`,
+      },
     );
   }
 

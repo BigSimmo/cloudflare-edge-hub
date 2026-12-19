@@ -171,3 +171,11 @@ After `python3 registry/build.py status --as-of <date>` in agent-estate, the PC 
 - `/hub-api/summary` gains `registry_status: {known, generated_at, age_days, counts, expiring[], state, note?}`. `state` is `red` if `counts.expired > 0`, `warn` if `counts.expiring14 > 0`, else `green`; `unknown` if nothing is stored. A view older than 8 days turns green into `warn` with note "registry view is old". (The existing `registry` key, the agent list, is unchanged.)
 - The existing `expiry` radar keeps its current sources and now also lists the view's expiring items (ids prefixed `registry:`); the Expiry radar card leads with a "Registry view" row showing the counts and state.
 - Proof: `node scripts/proof-registry-status.mjs`.
+
+## Alert budget (B11 F22, JOSA-1070)
+- Keeps ALL Telegram routes; changes timing only (`src/alertBudget.ts`, `src/telegram.ts`).
+- **INSTANT** (sent immediately, exactly as before): outages (`incidents.ts` down/flapping/recovery, dead-man alarm, monitor down), ESTOP changes (`estop.ts`, DM `/stop`/`/go`), guard trips, patient-detail (PHI) stops, key/secret leak alerts, failed backup (`paperclipBackups.ts`), failed restore, and any unclear/unclassified alert type.
+- **ROUTINE** (guideline page watchers, all-healthy health-audit summaries, URL research ready, high-priority inbound email notices, routine GitHub PR/issue notices): stored in KV `alert-budget:digest:v1` as short fixed text with no raw payloads (secrets redacted, patient-like text withheld).
+- **Daily 07:30 AWST (23:30 UTC) digest:** flushed by the existing `*/5 * * * *` cron (no new trigger added to `cloudflare.config.ts`). Sends ONE Telegram digest message plus ONE Paperclip task through the existing alert bridge (`alert-digest:<YYYY-MM-DD>`), then clears the flushed items. An empty day sends nothing and performs zero KV writes.
+- **Under ESTOP** (active or fail-closed corrupt): keeps today's behaviour and sends immediately.
+- Proof: `node scripts/proof-alert-budget.mjs`.
