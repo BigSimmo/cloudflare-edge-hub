@@ -3,6 +3,7 @@ import { getHubState } from "./state";
 import { observedMonitorStatus } from "./monitorStatus";
 import { checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { listPaperclipAgents } from "./alertBridge";
+import { parkedWorkerIds } from "./estateRegistry";
 import { buildStalledInboxAlert, INBOX_STALLED_MINUTES, isHealthOnly, isAlertsToPaperclipEnabled, type AlertEventInput } from "./alertEvents";
 
 /** Read-only health aggregate + Paperclip alert issues for sustained problems (JOSA-653). */
@@ -105,6 +106,13 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   if (agentRes.ok) {
     for (const [index, a] of agentRes.agents.entries()) {
       const name = safeAgentName(a.name, index);
+      if (parkedWorkerIds.has(name.toLowerCase())) {
+        items.push({
+          name, status: "parked", error: false, confirmedHealthy: false,
+          lastHeartbeatAt: null, errorForMinutes: null, errorForMs: null,
+        });
+        continue;
+      }
       const rawStatus = typeof a.status === "string" ? a.status.trim().toLowerCase() : "unknown";
       const status = AGENT_STATUSES.has(rawStatus) ? rawStatus : "unknown";
       const error = status === "error";

@@ -26,14 +26,13 @@ import { listBackups } from "./backups";
 import { readPaperclipIssueCache } from "./paperclipIssueCache";
 import type { DashboardAuthResult } from "./dashboard";
 import { HUB_CSS, HUB_JS } from "./hubPage";
-import registry from "./estate-registry.generated.json" with { type: "json" };
+import { parkedWorkerIds, registry } from "./estateRegistry";
 import { servePwaAsset } from "./hubPwa";
 import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
 import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubDocs";
 import { BREAKS_IF_DOWN, NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
 
 export const HUB_HOST = "hub.joshsimpson.me";
-const parkedWorkerIds = new Set(registry.agents.filter((agent) => agent.status === "parked").map(({ id }) => id));
 export const CHECKIN_MAX_AGENTS = 200;
 export const CHECKIN_NOTE_MAX = 200;
 const CHECKIN_STATUSES = new Set(["ok", "warn", "fail"]);

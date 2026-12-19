@@ -303,6 +303,25 @@ describe("JOSA-653 email body boundary", () => {
 });
 
 describe("JOSA-653 health", () => {
+  it("skips parked workers in scheduled agent alerts", async () => {
+    const f = createRealStateFixture();
+    (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+    (f.env as any).PAPERCLIP_SERVICE = paperclipStub([], [
+      { id: "1", name: "grokbot", status: "error" },
+      { id: "2", name: "antigravity", status: "error" },
+      { id: "3", name: "codex", status: "error" },
+    ]);
+    const first = Date.now();
+    await collectHealth(f.env, { nowMs: first, persist: true });
+    const later = first + 31 * 60_000;
+    const report = await collectHealth(f.env, { nowMs: later, persist: true });
+    assert.deepEqual(report.agents.items.map(({ name, status }) => [name, status]),
+      [["grokbot", "parked"], ["antigravity", "parked"], ["codex", "error"]]);
+    assert.equal(report.agents.inError, 1);
+    const alerts = await evaluateHealthAlerts(f.env, report, later);
+    assert.deepEqual(alerts.raised, ["health:agent:codex"]);
+    assert.deepEqual(alerts.resolved, []);
+  });
   it("opens once after >30 min in error, never repeats on unchanged samples, resolves once on recovery", async () => {
     const f = createRealStateFixture();
     const calls: Call[] = [];
