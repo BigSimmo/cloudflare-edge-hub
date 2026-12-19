@@ -28,6 +28,7 @@ import { listBackups } from "./backups";
 import { readPaperclipIssueCache } from "./paperclipIssueCache";
 import type { DashboardAuthResult } from "./dashboard";
 import { HUB_CSS, HUB_JS } from "./hubPage";
+import { readAgentTalk } from "./agentTalk";
 import registry from "./estate-registry.generated.json" with { type: "json" };
 import { servePwaAsset } from "./hubPwa";
 import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
@@ -593,7 +594,7 @@ export async function handleRulesRefreshPost(env: Env): Promise<Response> {
   return jsonResponse({ ok: meta.state === "ok", state: meta.state, version: meta.version, error: meta.error });
 }
 
-/** On the hub hostname only the hub page, its one JSON route, the PWA assets and /health are served. */
+/** On the hub hostname only the hub page, its read-only JSON routes, the PWA assets and /health are served. */
 export function hubHostRouteAllowed(method: string, path: string): boolean {
   if (method !== "GET" && method !== "HEAD") return false;
   return (
@@ -601,6 +602,7 @@ export function hubHostRouteAllowed(method: string, path: string): boolean {
     path === "/hub" ||
     path === "/hub-api/summary" ||
     path === "/hub-api/v3" ||
+    path === "/hub-api/agent-talk" ||
     path === "/health" ||
     path === "/manifest.webmanifest" ||
     path === "/sw.js" ||
@@ -612,6 +614,12 @@ export function hubHostRouteAllowed(method: string, path: string): boolean {
 export async function handleHubRoute(request: Request, env: Env, url: URL, auth: DashboardAuthResult): Promise<Response> {
   const method = request.method;
   if (method !== "GET" && method !== "HEAD") return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "GET, HEAD" });
+  if (url.pathname === "/hub-api/agent-talk") {
+    const headers = { "cache-control": "no-store" };
+    if (method === "HEAD") return new Response(null, { headers });
+    const feed = await readAgentTalk(env);
+    return jsonResponse(feed ?? { error: "agent_talk_unavailable" }, feed ? 200 : 503, headers);
+  }
   if (url.pathname === "/hub-api/summary") return jsonResponse(await buildHubSummary(env));
   if (url.pathname === "/hub-api/v3") return jsonResponse(await buildHubV3(env));
   if (url.pathname === "/sw.js") return servePwaAsset("/sw.js", url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
