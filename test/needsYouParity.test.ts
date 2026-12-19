@@ -51,3 +51,36 @@ describe("Needs-you parity with Paperclip", () => {
     assert.ok(n.items.some((i) => i.id === "waiting-unknown"));
   });
 });
+
+describe("Paperclip cache keeps Needs-you exact", () => {
+  const env = { PAPERCLIP_PUBLIC_URL: "https://pc.example", PAPERCLIP_COMPANY_ID: "co", PAPERCLIP_API_KEY: "k" } as any;
+  const withFetch = async (pages: unknown[][], fn: () => Promise<void>) => {
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const off = Number(new URL(String(input instanceof Request ? input.url : input)).searchParams.get("offset") ?? 0);
+      return new Response(JSON.stringify(pages[off / 500] ?? []), { status: 200 });
+    }) as typeof fetch;
+    try { await fn(); } finally { globalThis.fetch = orig; }
+  };
+  it("keeps an id-only stub for an owner task withheld by the patient check", async () => {
+    const { buildPaperclipIssueCache } = await import("../src/paperclipIssueCache.ts");
+    await withFetch([[
+      { id: "a", identifier: "JOSA-1", title: "Fix for patient John Smith DOB 01/02/1980 MRN 1234567", status: "todo", assigneeUserId: "u" },
+      { id: "b", identifier: "JOSA-2", title: "plain", status: "todo", assigneeUserId: "u" },
+    ]], async () => {
+      const c = await buildPaperclipIssueCache(env, 0);
+      assert.equal(c.withheld, 1);
+      assert.deepEqual(c.owner_withheld!.map((w) => w.identifier), ["JOSA-1"]);
+      assert.ok(!JSON.stringify(c.owner_withheld).includes("Smith"));
+      assert.equal(c.truncated, false);
+    });
+  });
+  it("flags a copy cut off at the page limit as truncated", async () => {
+    const { buildPaperclipIssueCache } = await import("../src/paperclipIssueCache.ts");
+    const pages = Array.from({ length: 9 }, (_, p) => Array.from({ length: 500 }, (_, i) => ({ id: `p${p}-${i}`, title: "t" })));
+    await withFetch(pages, async () => {
+      const c = await buildPaperclipIssueCache(env, 0);
+      assert.equal(c.truncated, true);
+    });
+  });
+});

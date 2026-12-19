@@ -15,7 +15,7 @@ const isStaleAge=(age,elapsedMin,status)=>status==='stale'||(status!=='off'&&age
 const WORD={working:'working',you:'waiting on you',agent:'waiting on an agent',done:'done',dropped:'dropped'};
 const HEALTH_WORD={ok:'working',warn:'agent',bad:'agent',off:'agent',info:'done',stale:'agent',need:'you'};
 const statusWord=key=>Object.hasOwn(WORD,key)?WORD[key]:WORD.agent;
-const taskState=s=>s==='in_progress'?'working':s==='done'?'done':s==='cancelled'?'dropped':s==='in_review'?'you':'agent';
+const taskState=s=>s==='in_progress'?'working':s==='done'?'done':s==='cancelled'?'dropped':'agent';
 const taskColor=s=>s==='you'?'need':s==='agent'?'warn':s==='dropped'?'off':'ok';
 const NAME={'ai-rules':'Rules publisher','paperclip-hub':'Paperclip task board','mail-mcp':'Mail tools','zotero-mcp':'Zotero library','bedchart':'BedChart','openclaw-cloud':'OpenClaw Cloud','openclaw-local':'OpenClaw Local','grokbot':'Grok Bot','paperclip-vm-guard-lease':'Paperclip VM guard check-in'};
 const humanName=id=>Object.hasOwn(NAME,id)?NAME[id]:String(id).replace(/[._-]+/g,' ').replace(/\b\w/g,c=>c.toUpperCase());
@@ -427,6 +427,7 @@ add('home-rules',{title:'ai-rules (canonical rules)',kind:'Home · rules',status
 const rawCounts=t.paperclip.by_status;
 const pb={};
 Object.entries(rawCounts).forEach(([key,count])=>{const state=taskState(key);pb[state]=(pb[state]||0)+count});
+const wy=d.needs_you&&d.needs_you.waiting;if(wy&&wy.known)pb.you=wy.count;
 t.paperclip.by_status=pb;
 add('paperclip',{title:'Paperclip tasks',kind:'Agent tasks',un:M('paperclip'),status:t.paperclip.ok?'ok':'warn',age:ageOf(t.paperclip.as_of,ref),link:L.pc,facts:[['Total',t.paperclip.total==null?'unknown':t.paperclip.total]].concat(Object.keys(pb).map(k=>[statusWord(k),pb[k]])).concat(t.paperclip.error?[['Error',t.paperclip.error]]:[]),nx:(rawCounts.blocked||0)?'Unblock the blocked tasks in Paperclip.':'No action needed.'});
 Object.keys(pb).forEach(k=>add('pc-'+k,{title:'Paperclip tasks',kind:'Task count',status:k==='agent'&&rawCounts.blocked?'bad':taskColor(k),task:k,age:ageOf(t.paperclip.as_of,ref),link:L.pc,facts:[['Count',pb[k]],['Blocked',k==='agent'?rawCounts.blocked||0:0]],nx:k==='agent'&&rawCounts.blocked?'Check the blocked dependencies in Paperclip.':'Open Paperclip for task detail.'}));
@@ -492,6 +493,7 @@ const needsCard=()=>{const n=needsList().filter(x=>LF(x.lane)),hid=D.needs_you&&
 return card(h('span',{},'Needs you ',n.length?h('span',{c:'need-n',t:n.length}):null),0,[n.length?listOf(n.slice(0,12).map(needRow)):h('div',{c:'note'},ico('ok'),h('span',{t:'Nothing needs you right now.'})),n.length>12||hid?h('p',{c:'sm',t:'+'+(Math.max(0,n.length-12)+hid)+' more not shown. Open the sections for the full lists.',style:'margin-top:8px'}):null],'need-strip')};
 const backupRows=()=>{const ks=(D.tiles.backups.kinds||[]);if(ks.length)return ks.map(b=>{const id='bk-'+slug(b.kind);return row(id,b.kind,'as of '+perthStamp(b.newest_at)+' · '+b.age_hours+' h old',G(id))});
 const bk=R.backups;return D.tiles.backups.newest_at?[row('backups','Newest backup','as of '+perthStamp(D.tiles.backups.newest_at),G('backups'))]:[]};
+const changesCard=()=>{const c=D.changes||{items:[]};const it=arr(c.items);return card('What changed (24 h)',0,listOf(it.map(i=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:i.title}),h('small',{t:(i.kind==='merge'?'Merged · ':'Deployed · ')+i.repo+(i.ref?' · '+i.ref:'')+' · '+perthStamp(i.at)})),h('span',{c:'rt'},h('span',{c:'sg '+(i.kind==='merge'?'ok':'warn')},h('i',{'aria-hidden':'true'}),i.kind==='merge'?'Merge':'Deploy')))),c.error?'Change feed unavailable: '+c.error:'No merges or deploys in the last 24 h'))};
 const backupsCard=()=>card('Backups',R.backups.age,listOf(backupRows(),'No backup record found.'));
 const expiryCard=()=>{const x=D.expiry;if(!x||!x.connected||!(x.items||[]).length)return ncCard('keys','Expiry radar');
 return card('Expiry radar',0,listOf(x.items.map(i=>{const id='xp-'+slug(i.id);return h('button',{c:'row',type:'button','data-d':id},h('span',{c:'rm'},h('b',{t:i.name}),h('small',{t:i.group+' · '+dmY(i.expires_on)})),h('span',{c:'rt'},h('span',{c:'days',t:i.days_left<0?'expired':i.days_left+' d'}),h('span',{c:'sg '+(i.days_left<0?'bad':i.days_left<=14?'warn':'ok')},h('i',{'aria-hidden':'true'}),i.days_left<0?'Expired':i.days_left<=14?'Renew soon':'OK')),ico('chev'))})))};
@@ -506,7 +508,7 @@ const w=(c,n)=>{n.className+=' '+c;return n};
 const agentsCard=card('Agents',minAge(agentIds()),[listOf(agentRowsCompact(),S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'),goRow('agents','All agents','Last seen, lane, version, parked',ico('bot'))]);
 return[h('div',{c:'g12'},w('c8',needsCard()),w('c4',card('System health',minAge(agentIds().concat(connIds())),hc)),
 w('c5',planCard(true)),w('c7',agentsCard),
-w('c4',backupsCard()),w('c4',expiryCard()),w('c4',card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(pcs.total==null?'unknown':pcs.total)+' total',G('paperclip'))].concat(pcRows)))),
+w('c4',backupsCard()),w('c4',expiryCard()),w('c4',changesCard()),w('c4',card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(pcs.total==null?'unknown':pcs.total)+' total',G('paperclip'))].concat(pcRows)))),
 w('c4',card('Edge inbox',R.inbox.age,listOf([row('inbox','Queued items',R.inbox.facts[0][1]+' queued',G('inbox'))]))),w('c4',ncCard('prompts')),w('c4',ncCard('board')),
 w('c6',ncCard('cal','Next calendar blocks')),w('c6',ncCard('todoist','Today’s to-dos')))]}
 function plan(){if(!D)return loading();return[planCard(false),h('div',{c:'g'},...(D.plan||[]).map(p=>card('Phase '+p.n+' · '+p.name,0,h('div',{c:'stack'},h('p',{t:p.goal}),h('dl',{c:'kv'},h('dt',{t:'Builds'}),h('dd',{c:'mono',t:(p.builds||[]).join(', ')}),h('dt',{t:'Gate test'}),h('dd',{t:p.gate}),h('dt',{t:'Gate'}),h('dd',{t:p.gate_label}),h('dt',{t:'Last report'}),h('dd',{t:p.gate_as_of?perthStamp(p.gate_as_of):'none yet'})),pchip(p)))))]}

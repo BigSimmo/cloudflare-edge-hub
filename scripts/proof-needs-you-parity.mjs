@@ -19,7 +19,8 @@ const rows = (v) => (Array.isArray(v) ? v : v?.issues ?? v?.items ?? v?.data ?? 
 
 try {
   const want = new Set();
-  for (let page = 0; page < 8; page++) {
+  let ended = false;
+  for (let page = 0; page < 40; page++) {
     const list = rows(await json(`${pc}/api/companies/${encodeURIComponent(env.PAPERCLIP_COMPANY_ID)}/issues?limit=500&offset=${page * 500}`, env.PAPERCLIP_API_KEY));
     let fresh = 0;
     for (const i of list) {
@@ -28,8 +29,9 @@ try {
       fresh++;
       if (i.assigneeUserId && !CLOSED.has(i.status)) want.add(ref);
     }
-    if (!list.length || !fresh) break;
+    if (!list.length || !fresh) { ended = true; break; }
   }
+  if (!ended) throw new Error("Paperclip list longer than 20000 issues; not checked");
   const s = await json(`${hub}/hub-api/summary`, env.EDGE_HUB_TOKEN);
   const w = s?.needs_you?.waiting;
   if (!w || w.known !== true) { console.log("[PROOF] needs-you-parity: UNKNOWN (hub cannot read Paperclip assignments)"); process.exit(2); }

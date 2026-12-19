@@ -88,6 +88,11 @@ One small JSON (under 6 KB) for agents instead of paging the full summary. Read-
 
 Fields: `generated_at`, `ok`, `problems` (from the health report), `agents` (counts ok/warn/stale/fail, plus only stale/failing ones as `{id, observed, age_min, lane}`), `needs_you` (title, kind, sev, since; no detail text; waiting tasks show a generic title, never a Paperclip issue title), `paperclip` (task counts only), `backups` (newest age per kind), `estop`, `rules` (aligned/drift counts). Every list is cut to 10 items with a `more` count. Built from `buildHubSummary` and `collectHealth` (no persistence); see `src/agentBrief.ts`.
 
+## Change feed
+
+The Today view shows a read-only "What changed (24 h)" panel (also `changes` in the hub summary): merged pull requests and successful deploys, newest first, max 50. Source is the GitHub webhooks the worker already receives (no outbound GitHub calls, no new secret); rows live in the `change_feed` D1 table, are de-duplicated by id and pruned after 7 days. PR titles pass through secret redaction and the patient-data check (a blocked title is stored as `PR #n`).
+
+Setup step: each repo's edge hub webhook must send the `pull_request`, `deployment_status` and `workflow_run` events. Deploys are `deployment_status` success or a successful `workflow_run` whose name contains "deploy".
 ## Needs-you parity (B11 gate, JOSA-1020)
 - A Paperclip task is "waiting on you" exactly when Paperclip assigns it to josh (`assigneeUserId` set) and its status is not `done` or `cancelled`. Tasks assigned to agents (even `in_review`) are not listed.
 - Titles are generic ("Paperclip task JOSA-n is waiting on you"); task text never reaches the page or the agent brief. The user id is reduced to a yes/no flag in the cache.
