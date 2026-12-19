@@ -17,9 +17,9 @@
     "s1a_umrn_slot": {
       "s1a_calibrated": true,
       "notes": "S1a-calibrated WA Health WebPAS UMRN format (1 letter + 7 digits, case-insensitive on prefix/letter, plus labelled UMRN/MRN/URN 6-8 digits) paired with patient-name rule within 240 chars. Zero blanket WA Health / health.wa.gov.au / MHA blocks.",
-      "umrn_regex": "\\b(?:UMRN\\s*(?:no\\.?|number|#)?\\s*[:#-]?\\s*)?(?:[G-Z]\\d{7}\\b|[A-F]\\d{7}\\b(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b))",
+      "umrn_regex": "\\b(?:UMRN\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?)?(?:[G-Z]\\d{7}\\b|[A-F]\\d{7}\\b(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b))",
       "umrn_flags": "i",
-      "labelled_umrn_regex": "\\b(?:UMRN|MRN|URN)\\s*(?:no\\.?|number|#)?\\s*[:#-]?\\s*[A-Z]?\\d{6,8}\\b",
+      "labelled_umrn_regex": "\\b(?:UMRN|MRN|URN)\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?[A-Z]?\\d{6,8}\\b",
       "labelled_umrn_flags": "i",
       "patient_name_regex": "(?:\\b(?:[Pp]atient|PATIENT|[Pp]t|PT)\\s+[A-Z][a-z'’-]{1,24}(?:\\s+[A-Z][a-z'’-]{1,24}){1,2}\\b|\\b(?:[Pp]atient|PATIENT|[Pp]t|PT|[Nn]ame|NAME|[Cc]lient|CLIENT|[Ss]urname|SURNAME|[Gg]iven\\s+[Nn]ame|GIVEN\\s+NAME|[Rr]e|RE)\\s*[:#-]\\s*[A-Z][a-z'’-]{1,24}(?:\\s+[A-Z][a-z'’-]{1,24}){1,2}\\b|\\b(?!(?:CRP|ECG|EEG|EMG|FBC|CBC|LFT|TSH|ANC|WBC|WCC|RBC|ESR|CK|BNP|INR|BMI|GFR|AST|ALT|GGT|LDH|PSA|CT|MRI|PET|MHA|ECT|TMS|NMS|DVT|PE|MI|AF|OSA|COPD|CKD|AKI|UTI|ICU|ED|GP|IV|IM|PO|SC|PRN|BD|TDS|QID|OD|BP|HR|RR|ULN|GCS|UEC|WA|AU|UK|US|USA|NSW|VIC|QLD|SA|NT|ACT|TAS|SOP|PBS|TGA|RANZCP|NMHS|EMHS|SMHS|WACHS|CAHS|RPH|FSH|SCGH|KEMH|PCH|AKG)\\s*,\\s*(?:Echo|Echocardiogram|Troponin|Baseline|Weekly|Monthly|Daily|Repeat|Monitor|Monitoring|Check|Review|Start|Stop|Table|Figure|Appendix|Section|Form|Clozapine|Lithium|Olanzapine|Risperidone|Quetiapine|Haloperidol|Sodium|Potassium|Glucose|Creatinine|Magnesium|Prolactin|Neutrophils|Platelets|Lipids|Thyroid|Renal|Liver|Blood|Pulse|Temp|Temperature|Weight|Height|Oral|Chest|Urine|Serum|Fasting|Metabolic|Physical|Vital)\\b)[A-Z]{2,20},\\s*[A-Z][a-z'’-]{1,20}\\b)",
       "patient_name_flags": "",
@@ -37,33 +37,33 @@
       "patterns": [
         {
           "id": "labelled_umrn_mrn",
-          "regex": "\\b(?:UMRN|MRN|URN)\\s*(?:no\\.?|number|#)?\\s*[:#-]?\\s*(?:[A-Z][\\s-]?)?(?:\\d[\\s-]?){4,9}\\d\\b",
+          "regex": "\\b(?:UMRN|MRN|URN)\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?(?:[A-Z][\\s-]?)?(?:\\d[\\s-]?){4,9}\\d\\b",
           "flags": "i"
         },
         {
           "id": "medicare_number",
-          "regex": "\\b(?:medicare(?:\\s*(?:no\\.?|num|number|#|id|card))?\\s*[:#-]?\\s*)?[2-6]\\d{3}[\\s-]?\\d{5}[\\s-]?\\d(?:[\\s/-]?\\d)?\\b",
+          "regex": "\\b(?:medicare(?:\\s*(?:no\\.?|num|number|#|id|card))?\\s*(?:[:#-]\\s*)?)?[2-6]\\d{3}[\\s-]?\\d{5}[\\s-]?\\d(?:[\\s/-]?\\d)?\\b",
           "flags": "i",
           "require_keyword_context": "\\bmedicare\\b"
         },
         {
           "id": "ihi_number",
-          "regex": "\\b(?:IHI\\s*(?:no\\.?|number|#)?\\s*[:#-]?\\s*)?800360(?:[\\s-]?\\d{4}){2}[\\s-]?\\d{2}\\b",
+          "regex": "\\b(?:IHI\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?)?800360(?:[\\s-]?\\d{4}){2}[\\s-]?\\d{2}\\b",
           "flags": "i"
         },
         {
           "id": "ndis_id",
-          "regex": "\\bNDIS\\s*(?:participant\\s*)?(?:no\\.?|number|id|#)?\\s*[:#-]?\\s*\\d{9}\\b",
+          "regex": "\\bNDIS\\s*(?:participant\\s*)?(?:(?:no\\.?|number|id|#)\\s*)?(?:[:#-]\\s*)?\\d{9}\\b",
           "flags": "i"
         },
         {
           "id": "dva_id",
-          "regex": "\\bDVA\\s*(?:(?:file|card)\\s*)?(?:no\\.?|number|id|#)?\\s*[:#-]?\\s*[A-Z]{1,2}\\d{5,8}[A-Z]?\\b",
+          "regex": "\\bDVA\\s*(?:(?:file|card)\\s*)?(?:(?:no\\.?|number|id|#)\\s*)?(?:[:#-]\\s*)?[A-Z]{1,2}\\d{5,8}[A-Z]?\\b",
           "flags": "i"
         },
         {
           "id": "mha_patient_id",
-          "regex": "\\b(?:MHA\\s*(?:order\\s+ref|order\\s+no\\.?|order\\s+number|id|no\\.?|number|order|ref)\\s*[:#-]?\\s*[A-Z0-9-]{4,14}|Form\\s+(?:1[A-D]|2|3[A-D]|4[A-B]|5[A-B]|6[A-D]|7[A-D]|8[A-B]|9|10[A-B]|11[A-B])\\b[^\\n]{0,80}\\b(?:UMRN|DOB|patient\\s*name|surname)\\b)",
+          "regex": "\\b(?:MHA\\s*(?:order\\s+ref|order\\s+no\\.?|order\\s+number|id|no\\.?|number|order|ref)\\s*(?:[:#-]\\s*)?[A-Z0-9-]{4,14}|Form\\s+(?:1[A-D]|2|3[A-D]|4[A-B]|5[A-B]|6[A-D]|7[A-D]|8[A-B]|9|10[A-B]|11[A-B])\\b[^\\n]{0,80}\\b(?:UMRN|DOB|patient\\s*name|surname)\\b)",
           "flags": "i"
         }
       ],
@@ -72,7 +72,7 @@
           "id": "name_plus_dob",
           "a_regex": "(?:\\b(?:[Pp]atient\\s+[Nn]ame|PATIENT\\s+NAME|[Pp]t\\s+[Nn]ame|PT\\s+NAME|[Cc]lient\\s+[Nn]ame|CLIENT\\s+NAME|[Ss]urname|SURNAME|[Gg]iven\\s+[Nn]ame|GIVEN\\s+NAME)\\s*[:#-]\\s*[A-Z][a-z'’-]{1,24}(?:\\s+[A-Z][a-z'’-]{1,24}){0,2}\\b|\\b(?:[Pp]atient|PATIENT|[Pp]t|PT|[Nn]ame|NAME|[Cc]lient|CLIENT|[Rr]e|RE)\\s*[:#-]\\s*[A-Z][a-z'’-]{1,24}(?:\\s+[A-Z][a-z'’-]{1,24}){1,2}\\b|\\b(?!(?:CRP|ECG|EEG|EMG|FBC|CBC|LFT|TSH|ANC|WBC|WCC|RBC|ESR|CK|BNP|INR|BMI|GFR|AST|ALT|GGT|LDH|PSA|CT|MRI|PET|MHA|ECT|TMS|NMS|DVT|PE|MI|AF|OSA|COPD|CKD|AKI|UTI|ICU|ED|GP|IV|IM|PO|SC|PRN|BD|TDS|QID|OD|BP|HR|RR|ULN|GCS|UEC|WA|AU|UK|US|USA|NSW|VIC|QLD|SA|NT|ACT|TAS|SOP|PBS|TGA|RANZCP|NMHS|EMHS|SMHS|WACHS|CAHS|RPH|FSH|SCGH|KEMH|PCH|AKG)\\s*,\\s*(?:Echo|Echocardiogram|Troponin|Baseline|Weekly|Monthly|Daily|Repeat|Monitor|Monitoring|Check|Review|Start|Stop|Table|Figure|Appendix|Section|Form|Clozapine|Lithium|Olanzapine|Risperidone|Quetiapine|Haloperidol|Sodium|Potassium|Glucose|Creatinine|Magnesium|Prolactin|Neutrophils|Platelets|Lipids|Thyroid|Renal|Liver|Blood|Pulse|Temp|Temperature|Weight|Height|Oral|Chest|Urine|Serum|Fasting|Metabolic|Physical|Vital)\\b)[A-Z]{2,20},\\s*[A-Z][a-z'’-]{1,20}\\b)",
           "a_flags": "",
-          "b_regex": "\\b(?:DOB|D\\.O\\.B\\.?|date\\s+of\\s+birth)\\s*[:#-]?\\s*(?:\\d{1,2}[/.-]\\d{1,2}[/.-]\\d{2,4}|\\d{4}-\\d{2}-\\d{2}|\\d{1,2}\\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\s+\\d{2,4})\\b",
+          "b_regex": "\\b(?:DOB|D\\.O\\.B\\.?|date\\s+of\\s+birth)\\s*(?:[:#-]\\s*)?(?:\\d{1,2}[/.-]\\d{1,2}[/.-]\\d{2,4}|\\d{4}-\\d{2}-\\d{2}|\\d{1,2}\\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\s+\\d{2,4})\\b",
           "b_flags": "i",
           "proximity_chars": 240
         },
@@ -86,7 +86,7 @@
         },
         {
           "id": "dob_plus_clinical_detail",
-          "a_regex": "\\b(?:DOB|D\\.O\\.B\\.?|date\\s+of\\s+birth)\\s*[:#-]?\\s*(?:\\d{1,2}[/.-]\\d{1,2}[/.-]\\d{2,4}|\\d{4}-\\d{2}-\\d{2}|\\d{1,2}\\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\s+\\d{2,4})\\b",
+          "a_regex": "\\b(?:DOB|D\\.O\\.B\\.?|date\\s+of\\s+birth)\\s*(?:[:#-]\\s*)?(?:\\d{1,2}[/.-]\\d{1,2}[/.-]\\d{2,4}|\\d{4}-\\d{2}-\\d{2}|\\d{1,2}\\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\s+\\d{2,4})\\b",
           "a_flags": "i",
           "b_regex": "\\b(?:diagnos(?:is|ed)|schizophrenia|bipolar|psychosis|suicid(?:al|e)|involuntary|inpatient|admitted|discharged|prescribed|clozapine|lithium|olanzapine|risperidone|depot|MSE|mental\\s+state\\s+exam|risk\\s+assessment|triage\\s+note|discharge\\s+summary|referral\\s+letter|ward\\b|chart\\b)\\b",
           "b_flags": "i",
@@ -96,7 +96,7 @@
           "id": "lowercase_name_plus_umrn",
           "a_regex": "\\b(?:[Pp]atient(?:\\s*[Nn]ame)?|PATIENT(?:\\s*NAME)?|[Pp]t|PT|name|[Ss]urname|SURNAME|[Gg]iven\\s+[Nn]ame|GIVEN\\s+NAME)\\s*[:#]+\\s*[a-z\u00c0-\u024f][a-z\u00c0-\u024f'’-]{1,24}\\s+[A-Za-z\u00c0-\u024f][a-z\u00c0-\u024f'’-]{1,24}(?:\\s+[A-Za-z\u00c0-\u024f][a-z\u00c0-\u024f'’-]{1,24})?\\b",
           "a_flags": "",
-          "b_regex": "\\b(?:UMRN|MRN|URN)?\\s*(?:no\\.?|number|#)?\\s*[:#-]?\\s*(?:[G-Z]\\d{7}\\b|[A-F]\\d{7}\\b(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b))|\\b(?:UMRN|MRN|URN)\\s*(?:no\\.?|number|#)?\\s*[:#-]?\\s*[A-Z]?\\d{6,8}\\b",
+          "b_regex": "\\b(?:UMRN|MRN|URN)?\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?(?:[G-Z]\\d{7}\\b|[A-F]\\d{7}\\b(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b))|\\b(?:UMRN|MRN|URN)\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?[A-Z]?\\d{6,8}\\b",
           "b_flags": "i",
           "proximity_chars": 240
         }
