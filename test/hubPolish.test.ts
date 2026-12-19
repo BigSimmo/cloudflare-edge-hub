@@ -115,3 +115,130 @@ describe("hub host auth (own Access app)", () => {
     assert.ok(!(r instanceof Response));
   });
 });
+
+describe("JOSA-978 dashboard rendering", () => {
+  class Element {
+    nodeType = 1;
+    className = "";
+    textContent = "";
+    children: Array<Element | string> = [];
+    attrs: Record<string, string> = {};
+    append(...children: Array<Element | string>) { this.children.push(...children); }
+    setAttribute(key: string, value: string) { this.attrs[key] = value; }
+    hidden = false;
+    replaceChildren(...children: Array<Element | string>) { this.children = children; }
+    querySelector(selector: string) {
+      const attribute = selector.slice(1, -1);
+      return elements(this).find(e => Object.hasOwn(e.attrs, attribute));
+    }
+    removeAttribute(key: string) { delete this.attrs[key]; }
+    focus() {}
+    addEventListener() {}
+    get style() { return {}; }
+  }
+  const overlay = new Element();
+  const drawer = new Element();
+  const document = {
+    querySelector: () => overlay,
+    createElement: () => new Element(),
+    createTextNode: (text: string) => text,
+  };
+  const now = Date.parse("2026-12-19T20:30:00Z");
+  class Clock extends Date { static now() { return now + 60 * 60_000; } }
+  let elapsed = 0;
+  const ui = new Function("document", "Date", "performance", "drawer", "return " + HUB_JS.split("/* ===== events ===== */")[0].replace("dlg=ov.querySelector('.dlg')", "dlg=drawer") +
+    "return {load:data=>{D=build(data)},agents,conns,tasks,estateInventory,hm,perthStamp,sg,openD,refreshHeartbeatView};})();")(document, Clock, { now: () => elapsed }, drawer);
+  const elements = (node: Element | string): Element[] =>
+    typeof node === "string" ? [] : [node, ...node.children.flatMap(elements)];
+  const contents = (node: Element | string): string =>
+    typeof node === "string" ? node : node.textContent + node.children.map(contents).join("");
+  const badge = (item: Element) => elements(item).find(e => e.className.startsWith("sg "))!;
+  const text = (item: Element) => item.children.filter(c => typeof c === "string").join("");
+
+  it("renders stale, missing and newly expired heartbeats in red, while respecting a longer window", () => {
+    const lastSeen = new Date(now - 30 * 60_000).toISOString();
+    ui.load({ generated_at: new Date(now).toISOString(), tiles: {
+      agents: { items: [
+        { agent: "hermes-cloud", kind: "agent", observed: "stale", last_seen_at: lastSeen, heartbeat_expires_at: now - 1 },
+        { agent: "openclaw-local", kind: "agent", observed: "ok", last_seen_at: lastSeen, heartbeat_expires_at: now },
+        { agent: "nightly.sync", kind: "timer", observed: "ok", last_seen_at: lastSeen, heartbeat_expires_at: now + 30_000 },
+        { agent: "nightly_sync", kind: "timer", observed: "ok", last_seen_at: lastSeen, heartbeat_expires_at: now - 1 },
+      ] },
+      connections: { items: [{ name: "paperclip-hub", source: "monitor", via: "edge monitor", status: "stale", as_of: null, heartbeat_expires_at: null }] },
+    } });
+    const items = [...ui.agents(), ...ui.conns()].flatMap(elements).filter(e => e.attrs["data-d"]);
+    for (const [id, name] of [["agent-hermes-cloud", "Hermes Cloud"], ["agent-nightly_sync", "Nightly Sync"], ["cn-monitor-paperclip-hub", "Paperclip task board"]]) {
+      const item = items.find(e => e.attrs["data-d"] === id)!;
+      assert.match(contents(item), new RegExp(name));
+      assert.match(contents(item), /no recent heartbeat/i);
+      assert.equal(badge(item).className, "sg bad");
+      assert.equal(text(badge(item)), "waiting on an agent");
+      assert.doesNotMatch(item.className, /stale/);
+    }
+    const fresh = items.find(e => e.attrs["data-d"] === "agent-openclaw-local")!;
+    assert.equal(badge(fresh).className, "sg ok");
+    assert.match(contents(fresh), /OpenClaw Local/);
+    assert.doesNotMatch(contents(fresh), /Agent · Agent/);
+    const sameLabel = items.find(e => e.attrs["data-d"] === "agent-nightly.sync")!;
+    assert.equal(badge(sameLabel).className, "sg ok");
+    ui.openD("agent-openclaw-local");
+    assert.equal(badge(drawer).className, "sg ok");
+    elapsed += 1;
+    const expired = ui.agents().flatMap(elements).find((e: Element) => e.attrs["data-d"] === "agent-openclaw-local")!;
+    assert.equal(badge(expired).className, "sg bad");
+    ui.refreshHeartbeatView();
+    assert.equal(badge(drawer).className, "sg bad");
+    assert.match(contents(drawer), /Fault: no recent heartbeat/);
+    assert.match(contents(drawer), /Check the host and the latest check-in note/);
+  });
+
+  it("keeps a connection drawer bound to its source across refreshes", () => {
+    const checkin = { name: "paperclip-hub", source: "checkin", via: "edge monitor", status: "ok", as_of: new Date(now).toISOString(), heartbeat_expires_at: now + 1000 };
+    const monitor = { ...checkin, source: "monitor", status: "stale" };
+    const load = (items: object[]) => ui.load({ generated_at: new Date(now).toISOString(), tiles: { connections: { items } } });
+    load([monitor, checkin]);
+    ui.openD("cn-checkin-paperclip-hub");
+    assert.equal(badge(drawer).className, "sg ok");
+    load([{ ...checkin, name: "another-service" }, monitor, { ...checkin, status: "stale" }]);
+    ui.refreshHeartbeatView();
+    assert.equal(badge(drawer).className, "sg bad");
+    load([monitor]);
+    ui.refreshHeartbeatView();
+    assert.match(contents(drawer), /Fault: no heartbeat data/);
+  });
+
+  it("uses the live heartbeat badge and readable names in the estate registry", () => {
+    ui.load({ generated_at: new Date(now).toISOString(), registry: {
+      agents: [{ id: "openclaw-cloud", name: "openclaw-cloud" }],
+      connections: [{ id: "paperclip-hub", name: "paperclip-hub" }],
+      servers: [{ id: "openclaw-cloud", name: "OpenClaw Cloud host" }],
+    }, tiles: {
+      agents: { items: [{ agent: "openclaw-cloud", observed: "stale" }] },
+      connections: { items: [{ name: "paperclip-hub", source: "monitor", status: "stale" }] },
+    } });
+    const rows = ui.estateInventory().flatMap(elements).filter((e: Element) => e.className.startsWith("sg "));
+    assert.equal(rows.length, 3);
+    assert.ok(rows.every((e: Element) => e.className === "sg bad" && text(e) === "waiting on an agent"));
+    assert.match(ui.estateInventory().map(contents).join(" "), /OpenClaw Cloud.*Paperclip task board/);
+  });
+
+  it("renders only the five allowed task words, including unknown and legacy source states", () => {
+    ui.load({ generated_at: new Date(now).toISOString(), tiles: { paperclip: {
+      ok: true, as_of: new Date(now).toISOString(),
+      by_status: { todo: 3, blocked: 5, in_progress: 2, in_review: 1, done: 4, cancelled: 6, invented: 7 },
+    } } });
+    const labels = ui.tasks().flatMap(elements).filter((e: Element) => e.attrs["data-d"]?.startsWith("pc-")).map((e: Element) => {
+      assert.equal(elements(e).filter(child => child.className.startsWith("sg ")).length, 1);
+      return text(badge(e));
+    });
+    assert.deepEqual(labels.sort(), ["working", "waiting on you", "waiting on an agent", "done", "dropped"].sort());
+    assert.equal(text(ui.sg("ok", "anything")), "waiting on an agent");
+    assert.equal(text(ui.sg("ok", "constructor")), "waiting on an agent");
+  });
+
+  it("formats a UTC timestamp across midnight in Perth", () => {
+    const instant = "2026-12-19T20:30:00Z";
+    assert.equal(ui.hm(instant), "04:30 AWST");
+    assert.equal(ui.perthStamp(instant), "20 Dec 2026 04:30 AWST");
+  });
+});

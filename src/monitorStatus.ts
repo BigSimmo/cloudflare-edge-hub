@@ -16,7 +16,7 @@ export function classifyMonitor(row: Pick<MonitorRow, "last_ok" | "consecutive_f
 
 // The monitor runs every five minutes. Retain historical evidence without
 // reporting a result older than three scheduled cycles as current.
-const MONITOR_MAX_AGE_MS = 3 * 5 * 60_000;
+export const MONITOR_MAX_AGE_MS = 3 * 5 * 60_000;
 
 export function observedMonitorStatus(
   row: Pick<MonitorRow, "last_ok" | "consecutive_failures" | "last_checked_at"> & { target?: string },

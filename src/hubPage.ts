@@ -10,6 +10,21 @@
 export const HUB_LOGIC_JS = String.raw`const STALE_MIN=15;
 const ageOf=(iso,ref)=>{const t=Date.parse(iso);return isFinite(t)?Math.max(0,Math.round((ref-t)/6e4)):9999};
 const isStaleAge=(age,elapsedMin,status)=>status==='stale'||(status!=='off'&&age+elapsedMin>STALE_MIN);
+const WORD={working:'working',you:'waiting on you',agent:'waiting on an agent',done:'done',dropped:'dropped'};
+const HEALTH_WORD={ok:'working',warn:'agent',bad:'agent',off:'agent',info:'done',stale:'agent',need:'you'};
+const statusWord=key=>Object.hasOwn(WORD,key)?WORD[key]:WORD.agent;
+const taskState=s=>s==='in_progress'?'working':s==='done'?'done':s==='cancelled'?'dropped':s==='in_review'?'you':'agent';
+const taskColor=s=>s==='you'?'need':s==='agent'?'warn':s==='dropped'?'off':'ok';
+const NAME={'ai-rules':'Rules publisher','paperclip-hub':'Paperclip task board','mail-mcp':'Mail tools','zotero-mcp':'Zotero library','bedchart':'BedChart','openclaw-cloud':'OpenClaw Cloud','openclaw-local':'OpenClaw Local','grokbot':'Grok Bot','paperclip-vm-guard-lease':'Paperclip VM guard check-in'};
+const humanName=id=>Object.hasOwn(NAME,id)?NAME[id]:String(id).replace(/[._-]+/g,' ').replace(/\b\w/g,c=>c.toUpperCase());
+const perthFormat=options=>new Intl.DateTimeFormat('en-AU',{timeZone:'Australia/Perth',...options});
+const perthTime=perthFormat({hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+const perthDate=perthFormat({day:'numeric',month:'short',year:'numeric'});
+const fmt=(value,formatter)=>{const d=new Date(value);return value!=null&&Number.isFinite(+d)?formatter.format(d):'unknown'};
+const hm=value=>fmt(value,perthTime)+' AWST';
+const dmY=value=>fmt(value,perthDate);
+const perthStamp=value=>dmY(value)+' '+hm(value);
+const missedHeartbeat=(expires,now)=>!Number.isFinite(expires)||now>expires;
 const SEV={bad:0,warn:1,stale:2,need:2,info:3,off:4,ok:5};
 const sevRank=s=>s in SEV?SEV[s]:2;
 const TILES=['agents','connections','rules','monitors','inbox','estop','backups','paperclip'];
@@ -22,7 +37,7 @@ if(!out.paperclip.by_status||typeof out.paperclip.by_status!=='object')out.paper
 return Object.assign({},x,{tiles:out,missing:miss,problems:Array.isArray(x.problems)?x.problems:[],generated_at:x.generated_at||null})}
 function summarySentence(o){const n=o.problems||0,tot=o.total||0;
 if(!o.loaded)return o.error?'Status unavailable: the hub could not be reached.':'Loading status…';
-const base=n===0?(tot?'All good: '+tot+' systems checked.':'All good: nothing reported a problem.'):n+(n===1?' problem needs':' problems need')+' a look.';
+const base=n===0?(tot?'All good: '+tot+' systems checked.':'No heartbeat data reported.'):n+(n===1?' problem needs':' problems need')+' a look.';
 return o.error?base+' Last refresh failed; showing data from '+(o.lastMin<1?'under a minute':o.lastMin+' min')+' ago.':base}
 `;
 
@@ -86,7 +101,7 @@ small,.sm{font-size:12.5px;color:var(--mu)}
 .card h2{font-size:13.5px;font-weight:600}
 .asof{font:400 12px var(--m);color:var(--mu);white-space:nowrap}
 .asof b{font-weight:500;border:1px solid currentColor;border-radius:5px;padding:0 5px;margin-left:6px;font-family:var(--f);font-size:12px}
-.card.stale>*:not(.hd){opacity:.85;filter:grayscale(1)}
+.card.stale>*:not(.hd){opacity:.85}
 .card.stale{border-style:dashed}
 .stale .asof{color:var(--warn)}
 .row.stale{opacity:.85;filter:grayscale(1)}
@@ -250,25 +265,29 @@ ${HUB_LOGIC_JS}
 const L={pc:['Paperclip','https://paperclip-mcp.joshsimpson.me'],edge:['Edge Hub dashboard','https://edge.joshsimpson.me/dashboard'],rules:['ai-rules on GitHub','https://github.com/BigSimmo/ai-rules'],drive:['Google Drive','https://drive.google.com'],notion:['Notion','https://www.notion.so'],todo:['Todoist','https://todoist.com/app'],cal:['Google Calendar','https://calendar.google.com'],cf:['Cloudflare','https://dash.cloudflare.com']};
 const Q={refresh_s:60};
 let Tref=Date.now(),Ttry=Date.now(),S={view:'today',lane:'all',tf:'all'},D=null,ERR=null,BUSY=false,T3=0;
-const A=a=>a+Math.floor((Date.now()-Tref)/6e4);
-const hm=d=>d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false});
-const tm=a=>a>=9999?'—':hm(new Date(Date.now()-A(a)*6e4));
+const A=a=>a+Math.floor((performance.now()-receivedAt)/6e4);
+const tm=a=>a>=9999?'—':hm(heartbeatNow()-A(a)*6e4);
 const ago=m=>m<1?'just now':m<60?m+' m ago':m<1440?Math.round(m/60)+' h ago':Math.round(m/1440)+' d ago';
 const agoS=a=>a>=9999?'no data':ago(A(a));
 const slug=s=>String(s).toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
 const h=(t,a,...k)=>{const e=document.createElement(t);for(const n in a||{}){const v=a[n];if(v==null||v===false)continue;if(n==='c')e.className=v;else if(n==='t')e.textContent=v;else if(n==='style')e.style.cssText=v;else e.setAttribute(n,v===true?'':v)}for(const c of k.flat(9))if(c!=null&&c!==false)e.append(c.nodeType?c:document.createTextNode(String(c)));return e};
 const P={cal:'<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',check:'<path d="m9 11 3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>',bot:'<path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/>',plug:'<path d="M12 22v-5M9 8V2M15 8V2M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>',more:'<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',list:'<path d="m3 17 2 2 4-4M3 7l2 2 4-4M13 6h8M13 12h8M13 18h8"/>',key:'<path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/><circle cx="7.5" cy="15.5" r="5.5"/>',shield:'<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',share:'<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.59 13.51 6.83 3.98M15.41 6.51l-6.82 3.98"/>',mail:'<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>',refresh:'<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8M21 3v5h-5M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16M8 16H3v5"/>',x:'<path d="M18 6 6 18M6 6l12 12"/>',ext:'<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',chev:'<path d="m9 18 6-6-6-6"/>',back:'<path d="m15 18-6-6 6-6"/>',lock:'<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',power:'<path d="M12 2v10M18.4 6.6a9 9 0 1 1-12.77.04"/>',sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',moon:'<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',search:'<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',db:'<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5M3 12a9 3 0 0 0 18 0"/>',folder:'<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',cloud:'<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',file:'<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',ok:'<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>'};
 const ico=(n,c)=>{const s=h('span',{c:'ic'+(c?' '+c:'')});s.innerHTML='<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+P[n]+'</svg>';return s};
-const WORD={ok:'OK',warn:'Attention',bad:'Failing',off:'Offline',info:'In review',stale:'Stale',need:'Needs you'};
-const sg=(st,w)=>h('span',{c:'sg '+st},h('i',{'aria-hidden':'true'}),w===undefined?WORD[st]:w);
+const sg=(st,key=HEALTH_WORD[st],reason)=>h('span',{c:'sg '+st,title:reason},h('i',{'aria-hidden':'true'}),statusWord(key),reason&&h('span',{c:'sr',t:' — '+reason}));
+const dot=st=>h('span',{c:'sg '+st,'aria-hidden':'true'},h('i',{}));
 /* ===== registry: everything that opens a popup (rebuilt from /hub-api/summary) ===== */
 const R={};
 const add=(id,o)=>(R[id]=Object.assign({id,facts:[],lane:'System',status:'ok',age:9999,link:L.edge,kw:'',nx:''},o),id);
-const isStale=o=>isStaleAge(o.age,A(0),o.status);
-const es=o=>o.status==='off'?'off':isStale(o)?'stale':o.status;
-const gl=o=>o.un||(o.age>=9999&&o.status!=='off')?sg('stale','Unavailable'):isStale(o)?sg('stale'):o.g?sg(o.g[0],o.g[1]):sg(es(o));
+let serverTime=0,receivedAt=0,nextDeadline=Infinity;
+const heartbeatNow=()=>serverTime+performance.now()-receivedAt;
+const heartbeatFault=o=>o.heartbeat&&(o.status==='stale'||missedHeartbeat(o.expires,heartbeatNow()));
+const nextHeartbeatDeadline=()=>Object.values(R).reduce((next,o)=>o.heartbeat&&!heartbeatFault(o)?Math.min(next,o.expires):next,Infinity);
+const isStale=o=>!o.heartbeat&&isStaleAge(o.age,A(0),o.status);
+const es=o=>heartbeatFault(o)?'bad':o.status==='off'?'off':isStale(o)?'stale':o.status;
+const gl=o=>{const color=o.un?'stale':es(o);return sg(color,o.task,heartbeatFault(o)?'Fault: no recent heartbeat':o.un?'Data unavailable':undefined)};
 const G=id=>gl(R[id]);
-const OS={ok:'ok',up:'ok',warn:'warn',degraded:'warn',fail:'bad',down:'bad',stale:'stale',unknown:'stale'};
+const OS={ok:'ok',warn:'warn',fail:'bad'};
+const observedStatus=s=>Object.hasOwn(OS,s)?OS[s]:'stale';
 const LN=s=>s?s[0].toUpperCase()+s.slice(1):'System';
 const CAP=s=>String(s).replace(/_/g,' ').replace(/^./,c=>c.toUpperCase());
 const NC=[
@@ -285,37 +304,45 @@ const NC=[
 ['library','Library search','Library',L.cf,'Projects','Library index status (R2 and AI Search).'],
 ['board','Agent board','Agent talk',L.edge,'System','Where agents talk to each other: unread and needs-reply counts.']];
 let ALERTS=[];
-function build(d0){
+function build(d0,received=performance.now()){
 for(const k in R)delete R[k];
 const d=normalizeSummary(d0),M=k=>d.tiles[k].missing?1:0;
-const ref=Date.parse(d.generated_at)||Date.now(),t=d.tiles,ag=t.agents.items||[],rl=t.rules.items||[],rb={};rl.forEach(r=>rb[r.agent]=r);
+const ref=Date.parse(d.generated_at)||Date.now();serverTime=ref;receivedAt=received;
+const t=d.tiles,ag=t.agents.items||[],rl=t.rules.items||[],rb={};rl.forEach(r=>rb[r.agent]=r);
 const rsrc=t.rules.source_version;
-ag.forEach(a=>{const r=rb[a.agent],o={title:a.agent,kind:'Agent · '+(a.kind==='agent'?'Agent':CAP(a.kind)),lane:LN(a.lane),status:OS[a.observed]||'stale',age:ageOf(a.last_seen_at,ref),link:L.pc,kw:(a.host||'')+' '+a.kind,
-facts:[['Host',a.host||'not reported'],['Version',a.version||'not reported'],['Rules version',(a.rules_version||'not reported')+(rsrc&&a.rules_version?(a.rules_version===rsrc?' (canonical)':' (canonical is '+rsrc+')'):'')],['Rules state',r?CAP(r.state):'unknown'],['Expected check-in','every '+(a.interval_min||'?')+' min'],['Note',a.note||'none']]};
-o.nx=o.status==='ok'?'No action needed.':o.status==='bad'?'The agent reported a failure. Open Paperclip and check its note.':'No recent check-in. Check the host is on and the agent is running.';add(slug(a.agent),o)});
-(t.connections.items||[]).forEach((c,i)=>{let id='cn-'+slug(c.name);if(R[id])id+='-'+i;add(id,{title:c.name,kind:'Connection · '+c.via,lane:LN(c.lane),status:OS[c.status]||'stale',age:ageOf(c.as_of,ref),group:c.via==='edge monitor'?'Edge monitors':'Check-in connections',facts:[['Route',c.via],['Status',CAP(c.status)]],kw:c.via,nx:c.status==='ok'?'No action needed.':'Check the service or its check-in job.'})});
+const kinds={agent:'Agent',host:'Host',timer:'Scheduled job',source:'Check-in source'};
+ag.forEach(a=>{const r=rb[a.agent],o={title:humanName(a.agent),agent:a.agent,kind:kinds[a.kind]||'Agent',group:'Agents',heartbeat:true,seen:a.last_seen_at,expires:a.heartbeat_expires_at,lane:LN(a.lane),status:observedStatus(a.observed),age:ageOf(a.last_seen_at,ref),link:L.pc,kw:(a.host||'')+' '+a.kind,
+facts:[['Host',a.host||'not reported'],['Version',a.version||'not reported'],['Rules version',(a.rules_version||'not reported')+(rsrc&&a.rules_version?(a.rules_version===rsrc?' (canonical)':' (canonical is '+rsrc+')'):'')],['Rules state',r?CAP(r.state):'unknown'],['Expected check-in',a.last_seen_at?'every '+a.interval_min+' min':'not reported'],['Note',a.note||'none']]};
+o.nx='Check the host and the latest check-in note.';add('agent-'+a.agent,o)});
+(t.connections.items||[]).forEach(c=>{const id='cn-'+c.source+'-'+c.name;add(id,{title:humanName(c.name),kind:c.source==='monitor'?'Service monitor':'Connection',heartbeat:true,seen:c.as_of,expires:c.heartbeat_expires_at,lane:LN(c.lane),status:observedStatus(c.status),age:ageOf(c.as_of,ref),group:c.source==='monitor'?'Edge monitors':'Check-in connections',facts:[['Route',c.via]],kw:c.name+' '+c.via,nx:'Check the service or its check-in job.'})});
 const rst={aligned:['ok','Aligned'],drift:['warn','Differs'],unreported:['stale','Unreported'],no_source:['off','No source']};
 rl.forEach(r=>{const miss=r.missing.length,s=r.state==='drift'?['warn','Differs']:miss?['bad','Missing files']:rst[r.state]||['stale',r.state],ag1=ag.find(x=>x.agent===r.agent);
-add('rules-'+slug(r.agent),{title:r.agent+' · rules',kind:'Rules alignment',lane:LN(ag1&&ag1.lane),status:s[0]==='off'?'stale':s[0],g:s,age:ageOf(ag1&&ag1.last_seen_at,ref),link:L.rules,
+add('rules-'+r.agent,{title:humanName(r.agent)+' rules',kind:'Rules alignment',lane:LN(ag1&&ag1.lane),status:s[0]==='off'?'stale':s[0],g:s,age:ageOf(ag1&&ag1.last_seen_at,ref),link:L.rules,
 facts:[['State',CAP(r.state)],['Agent rules version',r.rules_version||'not reported'],['Canonical version',rsrc||'no source yet'],['Files that differ',r.drift.join(', ')||'none'],['Files missing',r.missing.join(', ')||'none']],
 nx:r.state==='aligned'&&!miss?'Aligned. No action needed.':r.state==='unreported'?'This agent does not report rule file hashes yet.':'Re-sync from ai-rules (deploy with a backup and a one-step undo).'})});
 add('home-rules',{title:'ai-rules (canonical rules)',kind:'Home · rules',status:t.rules.ok?'ok':'warn',age:ageOf(t.rules.as_of,ref),link:L.rules,facts:[['Version',rsrc||'no canonical check-in yet'],['Files tracked',t.rules.source_files],['Aligned',rl.filter(i=>i.state==='aligned').length+' of '+rl.length+' agents'],['Error',t.rules.error||'none']],nx:t.rules.ok?'All agents aligned.':'See the Rules section.'});
-const pb=t.paperclip.by_status||{};
-add('paperclip',{title:'Paperclip tasks',kind:'Agent tasks',un:M('paperclip'),status:t.paperclip.ok?'ok':'warn',age:ageOf(t.paperclip.as_of,ref),link:L.pc,facts:[['Total',t.paperclip.total==null?'unknown':t.paperclip.total]].concat(Object.keys(pb).map(k=>[CAP(k),pb[k]])).concat(t.paperclip.error?[['Error',t.paperclip.error]]:[]),nx:(pb.blocked||0)?'Unblock the blocked tasks in Paperclip.':'No action needed.'});
-Object.keys(pb).forEach(k=>add('pc-'+k,{title:CAP(k)+' tasks',kind:'Agent tasks',status:k==='blocked'?'bad':'ok',g:k==='blocked'?['bad','Blocked']:k==='in_review'?['info','In review']:['ok',CAP(k)],age:ageOf(t.paperclip.as_of,ref),link:L.pc,facts:[['Count',pb[k]],['Status',CAP(k)],['Note','Counts only. Open Paperclip for task detail.']],nx:k==='blocked'?'Unblock the dependency, or defer the task.':'No action needed.'}));
-const bk=t.backups;add('backups',{title:'Backups',kind:'Backup',un:M('backups'),status:bk.ok?'ok':'warn',age:ageOf(bk.as_of,ref),link:L.edge,facts:[['Newest backup',bk.newest_at?new Date(bk.newest_at).toLocaleString():'none found'],['Age',bk.age_hours==null?'unknown':bk.age_hours+' h'],['Policy','Backup under 36 h old'],['Error',bk.error||'none']],nx:bk.ok?'No action needed.':'Run a backup and check the backup job.'});
-const e=t.estop;add('estop',{title:'ESTOP',kind:'Safety',un:M('estop'),status:e.ok?'ok':'bad',g:e.ok?['ok','Clear']:['bad','Stopped'],age:ageOf(e.as_of,ref),facts:[['State',M('estop')?'Unavailable: ESTOP state was not reported':e.stopped?'Stopped: agents may not act':'Clear: agents may run'],['Reason',e.reason||'none']],nx:e.ok?'Pull ESTOP only if an agent misbehaves.':'Clear the stop in the Edge Hub once the cause is fixed.'});
+const rawCounts=t.paperclip.by_status;
+const pb={};
+Object.entries(rawCounts).forEach(([key,count])=>{const state=taskState(key);pb[state]=(pb[state]||0)+count});
+t.paperclip.by_status=pb;
+add('paperclip',{title:'Paperclip tasks',kind:'Agent tasks',un:M('paperclip'),status:t.paperclip.ok?'ok':'warn',age:ageOf(t.paperclip.as_of,ref),link:L.pc,facts:[['Total',t.paperclip.total==null?'unknown':t.paperclip.total]].concat(Object.keys(pb).map(k=>[statusWord(k),pb[k]])).concat(t.paperclip.error?[['Error',t.paperclip.error]]:[]),nx:(rawCounts.blocked||0)?'Unblock the blocked tasks in Paperclip.':'No action needed.'});
+Object.keys(pb).forEach(k=>add('pc-'+k,{title:'Paperclip tasks',kind:'Task count',status:k==='agent'&&rawCounts.blocked?'bad':taskColor(k),task:k,age:ageOf(t.paperclip.as_of,ref),link:L.pc,facts:[['Count',pb[k]],['Blocked',k==='agent'?rawCounts.blocked||0:0]],nx:k==='agent'&&rawCounts.blocked?'Check the blocked dependencies in Paperclip.':'Open Paperclip for task detail.'}));
+const bk=t.backups;add('backups',{title:'Backups',kind:'Backup',un:M('backups'),status:bk.ok?'ok':'warn',age:ageOf(bk.as_of,ref),link:L.edge,facts:[['Newest backup',bk.newest_at?perthStamp(bk.newest_at):'none found'],['Age',bk.age_hours==null?'unknown':bk.age_hours+' h'],['Policy','Backup under 36 h old'],['Error',bk.error||'none']],nx:bk.ok?'No action needed.':'Run a backup and check the backup job.'});
+const e=t.estop;add('estop',{title:'ESTOP',kind:'Safety',un:M('estop'),status:e.ok?'ok':'bad',age:ageOf(e.as_of,ref),facts:[['State',M('estop')?'Unavailable: ESTOP state was not reported':e.stopped?'Stopped: agents may not act':'Clear: agents may run'],['Reason',e.reason||'none']],nx:e.ok?'Pull ESTOP only if an agent misbehaves.':'Clear the stop in the Edge Hub once the cause is fixed.'});
 const ib=t.inbox;add('inbox',{title:'Edge inbox',kind:'Queue',un:M('inbox'),status:ib.ok?'ok':'warn',age:ageOf(ib.as_of,ref),facts:[['Queued',ib.queued==null?'unknown':ib.queued],['Threshold','50 queued']],nx:ib.ok?'No action needed.':'The inbox queue is long. Check the drain job.'});
-add('edge-hub',{title:'Edge Hub',kind:'Cloud hub',status:d.ok?'ok':'warn',age:0,facts:[['Overall',d.ok?'All systems normal':'Needs a look'],['Problem tiles',(d.problems||[]).join(', ')||'none'],['Generated',new Date(d.generated_at).toLocaleString()]],nx:d.ok?'No action needed.':'See the tiles marked as problems.'});
-NC.forEach(n=>add(n[0],{title:n[1],kind:'Not connected yet',lane:n[4],status:'off',g:['off','Not connected yet'],link:n[3],facts:[['State','Not connected yet'],['Will show',n[5]]],nx:'This source is not wired into the hub yet.',kw:n[2]}));
-[['priv-phi','Patient-detail (PHI) guard','Patient details never leave clinical repos or reach this dashboard.'],['priv-secrets','No secrets in Git or on screen','Keys and tokens stay in Cloudflare Secrets.'],['priv-live','Mail and calendar are shown live, never stored','Personal and project mail and calendar detail may be shown; nothing is saved. Work calendar titles and shift times may be shown.'],['priv-wa','WA Health mail never appears here','Excluded from every view, count and popup.']].forEach(p=>add(p[0],{title:p[1],kind:'Privacy rule',age:0,g:['info','Policy'],facts:[['Rule',p[2]],['Dashboard','Read-only: no action buttons']],nx:'Set by Josh on 19 Dec 2026.'}));
+add('edge-hub',{title:'Edge Hub',kind:'Cloud hub',status:d.ok?'ok':'warn',age:0,facts:[['Overall',d.ok?'All systems normal':'Needs a look'],['Problem tiles',(d.problems||[]).map(humanName).join(', ')||'none'],['Generated',perthStamp(d.generated_at)]],nx:d.ok?'No action needed.':'See the tiles marked as problems.'});
+NC.forEach(n=>add(n[0],{title:n[1],kind:'Not connected yet',lane:n[4],status:'off',link:n[3],facts:[['State','Not connected yet'],['Will show',n[5]]],nx:'This source is not wired into the hub yet.',kw:n[2]}));
+[['priv-phi','Patient-detail (PHI) guard','Patient details never leave clinical repos or reach this dashboard.'],['priv-secrets','No secrets in Git or on screen','Keys and tokens stay in Cloudflare Secrets.'],['priv-live','Mail and calendar are shown live, never stored','Personal and project mail and calendar detail may be shown; nothing is saved. Work calendar titles and shift times may be shown.'],['priv-wa','WA Health mail never appears here','Excluded from every view, count and popup.']].forEach(p=>add(p[0],{title:p[1],kind:'Privacy rule',age:0,task:'done',facts:[['Rule',p[2]],['Dashboard','Read-only: no action buttons']],nx:'Set by Josh on 19 Dec 2026.'}));
+nextDeadline=nextHeartbeatDeadline();
 return d}
 function alerts(){const o=[],E=R.estop;if(!E)return o;
 if(E.un)o.push(['estop','ESTOP state unavailable',E.lane]);else if(E.status!=='ok')o.push(['estop','ESTOP is on',E.lane]);
 for(const id in R){const x=R[id];if(id==='estop')continue;
-if(/^cn-/.test(id)||(x.kind||'').indexOf('Agent ·')===0){if(es(x)!=='ok')o.push([id,x.title+' · '+(es(x)==='stale'?'no recent check-in':es(x)==='bad'?'failing':'attention'),x.lane])}
+if(x.heartbeat){if(es(x)!=='ok')o.push([id,x.title+' · '+(heartbeatFault(x)?'no recent heartbeat':es(x)==='bad'?'reported a failure':'needs a look'),x.lane])}
 else if(/^rules-/.test(id)){if(x.g&&x.g[0]!=='ok'&&x.g[0]!=='stale'&&x.g[0]!=='off')o.push([id,x.title+' · '+x.g[1],x.lane])}}
-['pc-blocked','backups','inbox'].forEach(id=>{const x=R[id];if(x&&x.status!=='ok')o.push([id,id==='pc-blocked'?(R[id].facts[0][1]+' blocked Paperclip tasks'):x.title+' needs a look',x.lane])});
+const tasks=R['pc-agent'];
+if(tasks&&tasks.status==='bad')o.push(['pc-agent',tasks.facts[1][1]+' blocked Paperclip tasks',tasks.lane]);
+['backups','inbox'].forEach(id=>{const x=R[id];if(x&&x.status!=='ok')o.push([id,x.title+' needs a look',x.lane])});
 o.sort((a,b)=>sevRank(es(R[a[0]]))-sevRank(es(R[b[0]])));return o}
 /* ===== helpers ===== */
 const LF=l=>S.lane==='all'||l===S.lane;
@@ -327,10 +354,10 @@ const goRow=(v,t,s,r)=>h('button',{c:'row',type:'button','data-go':v},h('span',{
 const listOf=(a,e)=>a.length?h('div',{c:'list'},a):h('p',{c:'empty',t:e||'Nothing here for this lane.'});
 const minAge=ids=>ids.length?Math.min(...ids.map(i=>R[i].age)):9999;
 const bySev=(a,b)=>sevRank(es(R[a]))-sevRank(es(R[b]));
-const agentIds=()=>Object.keys(R).filter(i=>(R[i].kind||'').indexOf('Agent ·')===0).sort(bySev);
+const agentIds=()=>Object.keys(R).filter(i=>R[i].group==='Agents').sort(bySev);
 const connIds=()=>Object.keys(R).filter(i=>/^cn-/.test(i)).sort(bySev);
 function health(){const c={ok:0,warn:0,bad:0,off:0,stale:0},ids=agentIds().concat(connIds());ids.forEach(i=>c[es(R[i])]++);return{c,n:ids.length,p:ids.length?Math.round(c.ok/ids.length*100):0}}
-const ncCard=(id,title)=>{const o=R[id];return card(title||o.title,'nc',h('div',{c:'nc'},h('div',{c:'note'},ico('lock'),h('span',{t:'Not connected yet'})),h('p',{c:'sm',t:'Will show: '+o.facts[1][1],style:'margin:8px 0'}),h('div',{c:'list'},row(id,o.title,'Details',sg('off','Not connected yet')))))};
+const ncCard=(id,title)=>{const o=R[id];return card(title||o.title,'nc',h('div',{c:'nc'},h('div',{c:'note'},ico('lock'),h('span',{t:'Not connected yet'})),h('p',{c:'sm',t:'Will show: '+o.facts[1][1],style:'margin:8px 0'}),h('div',{c:'list'},row(id,o.title,'Details',G(id)))))};
 const loading=()=>[h('div',{c:'card'},h('p',{c:'empty',t:ERR?'Unavailable: could not load status ('+ERR+'). Retrying every minute.':'Loading…',role:ERR?'alert':null}))];
 /* ===== views ===== */
 const V=[['today','Today','cal'],['tasks','Tasks','check'],['agents','Agents','bot'],['connections','Connections','plug'],['rules','Rules','list'],['rulescheck','Rules check','list'],['docs','Docs','file'],['threads','Open threads','check'],['review','Weekly review','shield'],['money','Money & keys','key'],['backups','Backups & safety','shield'],['structure','Structure','share'],['mail','Mail','mail']];
@@ -338,39 +365,39 @@ const sub1={today:'What needs a look, and how the system is doing',tasks:'Agent 
 function today(){if(!D)return loading();const n=alerts().filter(x=>LF(x[2])),hl=health(),k=2*Math.PI*40,dash=(hl.p/100*k).toFixed(1),out=[];
 out.push(card('Needs a look',R.estop.age,n.length?listOf(n.map(x=>row(x[0],x[1],R[x[0]].kind,G(x[0])))):h('div',{c:'note'},ico('ok'),h('span',{t:'Nothing needs a look in this lane.'})),'need-strip'));
 const ring=h('div',{c:'ring'}),rs=h('span');rs.innerHTML='<svg width="108" height="108" viewBox="0 0 108 108" role="img" aria-label="'+hl.p+' percent healthy"><circle cx="54" cy="54" r="40" fill="none" stroke="var(--s3)" stroke-width="9"/><circle cx="54" cy="54" r="40" fill="none" stroke="var(--ok)" stroke-width="9" stroke-linecap="round" stroke-dasharray="'+dash+' '+k.toFixed(1)+'" transform="rotate(-90 54 54)"/><text x="54" y="60" text-anchor="middle" font-family="Geist Mono,monospace" font-size="22" font-weight="500" fill="var(--ink)">'+hl.p+'%</text></svg>';
-const lg=h('div',{c:'lg'});[['ok','OK'],['warn','Attention'],['bad','Failing'],['off','Offline'],['stale','Stale']].forEach(([s,w])=>lg.append(h('div',{},sg(s,w),h('span',{c:'cnt',t:hl.c[s]}))));
+const lg=h('div',{c:'lg'});[['ok','OK'],['warn','Attention'],['bad','Faults'],['off','Offline'],['stale','Stale']].forEach(([s,w])=>lg.append(h('div',{},dot(s),h('span',{t:w}),h('span',{c:'cnt',t:hl.c[s]}))));
 ring.append(rs,lg);
-const na=agentIds().length,on=agentIds().filter(i=>es(R[i])==='ok').length,E=R.estop;
-const hc=h('div',{},ring,h('div',{c:'mini list'},goRow('agents','Agents',on+' of '+na+' online and fresh',sg(on===na&&na?'ok':'warn')),goRow('connections','Connections',hl.c.ok+' of '+(hl.n-na)+' OK or fresh',sg(hl.c.bad?'bad':hl.c.warn||hl.c.stale?'warn':'ok')),goRow('backups','Backups',R.backups.facts[1][1],G('backups')),goRow('backups','ESTOP',E.facts[0][1],G('estop'))));
+const ai=agentIds(),na=ai.length,on=ai.filter(i=>es(R[i])==='ok').length,cn=connIds(),cnOK=cn.filter(i=>es(R[i])==='ok').length,E=R.estop;
+const hc=h('div',{},ring,h('div',{c:'mini list'},goRow('agents','Agents',on+' of '+na+' online and fresh',sg(ai.some(i=>es(R[i])==='bad')?'bad':on===na&&na?'ok':'warn')),goRow('connections','Connections',cnOK+' of '+cn.length+' responding',sg(cn.some(i=>es(R[i])==='bad')?'bad':cnOK<cn.length||!cn.length?'warn':'ok')),goRow('backups','Backups',R.backups.facts[1][1],G('backups')),goRow('backups','ESTOP',E.facts[0][1],G('estop'))));
 const g=h('div',{c:'g'});g.append(card('System health',minAge(agentIds().concat(connIds())),hc));
-g.append(card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(D.tiles.paperclip.total==null?'unknown':D.tiles.paperclip.total)+' total',G('paperclip'))].concat(Object.keys(D.tiles.paperclip.by_status||{}).map(k=>row('pc-'+k,CAP(k),'Count',h('span',{c:'cnt',t:D.tiles.paperclip.by_status[k]})))))));
+g.append(card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(D.tiles.paperclip.total==null?'unknown':D.tiles.paperclip.total)+' total',G('paperclip'))].concat(Object.keys(D.tiles.paperclip.by_status||{}).map(k=>row('pc-'+k,D.tiles.paperclip.by_status[k]+' tasks',null,G('pc-'+k)))))));
 g.append(card('Edge inbox',R.inbox.age,listOf([row('inbox','Queued items',R.inbox.facts[0][1]+' queued',G('inbox'))])));
 g.append(ncCard('cal','Next calendar blocks'),ncCard('todoist','Today’s to-dos'));
 out.push(g);return out}
 function tasks(){if(!D)return loading();const bs=D.tiles.paperclip.by_status||{},ks=Object.keys(bs),tot=ks.reduce((a,k)=>a+bs[k],0),st=h('div',{c:'stat-row'});
-[['all','All',tot]].concat(ks.map(k=>[k,CAP(k),bs[k]])).forEach(([k,l,n])=>st.append(h('button',{c:'stat',type:'button','data-tf':k,'aria-pressed':String(S.tf===k)},h('span',{c:'n',t:n}),h('span',{c:'sm',t:l}))));
+[['all','All',tot]].concat(ks.map(k=>[k,statusWord(k),bs[k]])).forEach(([k,l,n])=>st.append(h('button',{c:'stat',type:'button','data-tf':k,'aria-pressed':String(S.tf===k)},h('span',{c:'n',t:n}),h('span',{c:'sm',t:l}))));
 const g=h('div',{c:'g w'}),sc=h('div',{style:'display:flex;flex-direction:column;gap:16px;min-width:0'});
-g.append(card('Agent tasks (counts)',R.paperclip.age,[listOf(ks.filter(k=>S.tf==='all'||k===S.tf).map(k=>row('pc-'+k,CAP(k),bs[k]+' task'+(bs[k]===1?'':'s'),G('pc-'+k))),'No tasks match this filter.'),h('p',{c:'sm',t:'Counts only. Open Paperclip for task titles and detail.',style:'margin-top:8px'})]));
+g.append(card('Agent tasks (counts)',R.paperclip.age,[listOf(ks.filter(k=>S.tf==='all'||k===S.tf).map(k=>row('pc-'+k,bs[k]+' task'+(bs[k]===1?'':'s'),null,G('pc-'+k))),'No tasks match this filter.'),h('p',{c:'sm',t:'Counts only. Open Paperclip for task titles and detail.',style:'margin-top:8px'})]));
 sc.append(ncCard('suggested'),ncCard('deferred'),ncCard('todoist','Personal to-dos · Todoist'));g.append(sc);return[st,g]}
 function agents(){if(!D)return loading();const g=h('div',{c:'g'});
-agentIds().filter(i=>LF(R[i].lane)).forEach(id=>{const o=R[id],f=k=>(o.facts.find(x=>x[0]===k)||[0,''])[1],rr=R['rules-'+id];
-g.append(h('button',{c:'card acard'+(isStale(o)?' stale':''),type:'button','data-d':id},h('div',{c:'ah'},h('div',{},h('b',{t:o.title}),h('div',{c:'sm',t:o.kind.replace('Agent · ','').toLowerCase()+' · '+f('Host')})),G(id)),
-h('dl',{c:'kv'},h('dt',{t:'Check-in'}),h('dd',{t:agoS(o.age)}),h('dt',{t:'Version'}),h('dd',{c:'mono',t:f('Version')}),h('dt',{t:'Rules'}),h('dd',{},rr?sg(rr.g[0]==='off'?'stale':rr.g[0],rr.g[1]+' · '+f('Rules version')):'unknown'),h('dt',{t:'Note'}),h('dd',{t:f('Note')}))))});
-return[g.children.length?g:h('p',{c:'empty',t:'No agents in this lane.'}),ncCard('board')]}
+agentIds().filter(i=>LF(R[i].lane)).forEach(id=>{const o=R[id],f=k=>(o.facts.find(x=>x[0]===k)||[0,''])[1],rr=R['rules-'+o.agent];
+g.append(h('button',{c:'card acard'+(isStale(o)?' stale':''),type:'button','data-d':id},h('div',{c:'ah'},h('div',{},h('b',{t:o.title}),h('div',{c:'sm',t:o.kind+' · '+f('Host')})),G(id)),
+h('dl',{c:'kv'},h('dt',{t:'Check-in'}),h('dd',{t:heartbeatFault(o)?'No recent heartbeat':agoS(o.age)}),h('dt',{t:'Version'}),h('dd',{c:'mono',t:f('Version')}),h('dt',{t:'Rules'}),h('dd',{},rr?rr.g[1]+' · '+f('Rules version'):'unknown'),h('dt',{t:'Note'}),h('dd',{t:f('Note')}))))});
+return[g.children.length?g:h('p',{c:'empty',t:S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'}),ncCard('board')]}
 function conns(){if(!D)return loading();const out=[h('div',{c:'card'},h('div',{c:'note'},ico('lock'),h('span',{t:'One sign-in: Cloudflare Access (passkey) covers every *.joshsimpson.me app. Recorded sign-in methods and expiry dates are listed below.'})))];
 ['Edge monitors','Check-in connections'].forEach(gr=>{const it=connIds().filter(i=>R[i].group===gr&&LF(R[i].lane));if(!it.length)return;
-out.push(card(gr,minAge(it),listOf(it.map(id=>{const o=R[id];return h('button',{c:'row cn'+(isStale(o)?' stale':''),type:'button','data-d':id},h('span',{c:'rm'},h('b',{t:o.title}),h('small',{t:'via '+o.facts[0][1]+' · '+o.lane})),h('span',{c:'rt'},G(id)),h('span',{c:'rt r2'},h('small',{c:'mono',t:agoS(o.age)})),ico('chev'))}))))});
+out.push(card(gr,minAge(it),listOf(it.map(id=>{const o=R[id];return h('button',{c:'row cn'+(isStale(o)?' stale':''),type:'button','data-d':id},h('span',{c:'rm'},h('b',{t:o.title}),h('small',{t:'via '+o.facts[0][1]+' · '+o.lane})),h('span',{c:'rt'},G(id)),h('span',{c:'rt r2'},h('small',{c:'mono',t:heartbeatFault(o)?'No recent heartbeat':agoS(o.age)})),ico('chev'))}))))});
 if(out.length===1)out.push(h('p',{c:'empty',t:'No connection check-ins reported yet.'}));
-out.push(estateInventory(['connections','servers','browser-routes']));
+out.push(...estateInventory(['connections','servers','browser-routes']));
 out.push(ncCard('signins'));return out}
 function rules(){if(!D)return loading();const r=D.tiles.rules,items=r.items||[],ct=items.filter(i=>i.state==='aligned'&&!i.missing.length).length,out=[],files=[];
 items.forEach(i=>i.drift.concat(i.missing).forEach(f=>{if(files.indexOf(f)<0)files.push(f)}));
 out.push(h('div',{c:'g'},card('Canonical ai-rules',R['home-rules'].age,h('div',{},h('div',{c:'stat-row'},h('div',{c:'stat'},h('span',{c:'n',t:r.source_version||'—'}),h('span',{c:'sm',t:'canonical version'})),h('div',{c:'stat'},h('span',{c:'n',t:ct+'/'+items.length}),h('span',{c:'sm',t:'agents aligned'}))),h('div',{c:'mini list'},row('home-rules','ai-rules repository',r.error||(r.source_files+' files tracked'),G('home-rules')))))));
-const li=items.filter(i=>LF(R['rules-'+slug(i.agent)].lane));
-out.push(card('Per agent',r.as_of?ageOf(r.as_of,Date.now()):9999,listOf(li.map(i=>{const id='rules-'+slug(i.agent);return row(id,i.agent,i.drift.length?'Differs: '+i.drift.join(', '):i.missing.length?'Missing '+i.missing.length+' file(s)':CAP(i.state),G(id))}),'No agents report rules yet.')));
+const li=items.filter(i=>LF(R['rules-'+i.agent].lane));
+out.push(card('Per agent',r.as_of?ageOf(r.as_of,serverTime):9999,listOf(li.map(i=>{const id='rules-'+i.agent;return row(id,R[id].title,i.drift.length?'Differs: '+i.drift.join(', '):i.missing.length?'Missing '+i.missing.length+' file(s)':CAP(i.state),G(id))}),'No agents report rules yet.')));
 if(files.length){const tb=h('table',{c:'mx'}),tr=h('tr',{},h('th',{t:'Agent'}));files.forEach(f=>tr.append(h('th',{t:f})));tb.append(h('thead',{},tr));const tbd=h('tbody');
-li.forEach(i=>{const t=h('tr',{});t.append(h('td',{c:'ag'},h('button',{c:'cell',type:'button','data-d':'rules-'+slug(i.agent),t:i.agent})));
-files.forEach(f=>{const s=i.state==='unreported'||i.state==='no_source'?['off','n/a']:i.missing.includes(f)?['bad','Missing']:i.drift.includes(f)?['warn','Differs']:['ok','Aligned'];t.append(h('td',{},h('button',{c:'cell',type:'button','data-d':'rules-'+slug(i.agent),'data-l':f,'aria-label':i.agent+', '+f+': '+s[1]},sg(s[0],s[1]))))});tbd.append(t)});
+li.forEach(i=>{const t=h('tr',{});t.append(h('td',{c:'ag'},h('button',{c:'cell',type:'button','data-d':'rules-'+i.agent,t:humanName(i.agent)})));
+files.forEach(f=>{const s=i.state==='unreported'||i.state==='no_source'?['off','n/a']:i.missing.includes(f)?['bad','Missing']:i.drift.includes(f)?['warn','Differs']:['ok','Aligned'];t.append(h('td',{},h('button',{c:'cell',type:'button','data-d':'rules-'+i.agent,'data-l':f,'aria-label':humanName(i.agent)+', '+f+': '+s[1]},dot(s[0]),s[1])))});tbd.append(t)});
 tb.append(tbd);out.push(card('Alignment matrix (files that differ or are missing)',R['home-rules'].age,[h('div',{style:'overflow-x:auto'},tb)]))}
 return out}
 function money(){if(!D)return loading();return[h('div',{c:'g'},ncCard('subs'),ncCard('keys'))]}
@@ -378,29 +405,44 @@ function backups(){if(!D)return loading();const E=R.estop,priv=['priv-phi','priv
 return[h('div',{c:'g'},card('ESTOP',E.age,h('button',{c:'row','data-d':'estop',type:'button',style:'display:block;border:0'},h('div',{style:'display:flex;gap:12px;align-items:center'},ico('power'),h('div',{},h('b',{t:E.facts[0][1],style:'font-size:17px'}),h('div',{c:'sm',t:E.facts[1][1]==='none'?'No reason recorded':E.facts[1][1]}))),h('div',{style:'margin-top:8px'},G('estop')))),
 card('Backups',R.backups.age,listOf([row('backups','Newest backup',R.backups.facts[1][1]+' old',G('backups'))]))),
 card('Privacy rules',0,listOf(priv.map(p=>row(p,R[p].title,R[p].facts[0][1],G(p)))))]}
+const openRegistryGroups=new Set();
 function estateInventory(kinds=Object.keys(D.registry||{})){
-  if(!D.registry)return null;
-  const checkins=new Map((D.tiles.agents.items||[]).map(a=>[a.agent,a.observed]));
+  if(!D.registry)return [];
   const groups=kinds.map(kind=>{
-    const items=D.registry[kind];
+    const items=D.registry[kind]||[];
     const rows=items.map(item=>{
-      let detail='';
-      if(kind==='agents')detail=item.status||checkins.get(item.id)||'no check-in';
-      if(kind==='connections')detail=(item.signInMethod||'unknown')+' sign-in; expiry '+(item.expiresOn||'unknown');
-      if(kind==='browser-routes')detail=item.testCadence+' test; last result '+item.lastTest;
-      return h('li',{t:item.name+(detail?' - '+detail:'')});
+      const name=item.name===item.id?humanName(item.id):item.name;
+      const live=[R['agent-'+item.id],R['cn-monitor-'+item.id],R['cn-checkin-'+item.id]]
+        .filter(Boolean).sort((a,b)=>sevRank(es(a))-sevRank(es(b)))[0];
+      let detail='',fallback=sg('info','done');
+      if(kind==='agents')fallback=item.status==='paused'?sg('need','you'):sg('off','agent','No check-in on record');
+      if(kind==='connections'){
+        detail=' · '+(item.signInMethod||'unknown')+' sign-in, expiry '+(item.expiresOn?dmY(item.expiresOn):'unknown');
+        fallback=sg('off','agent');
+      }
+      if(kind==='browser-routes'){
+        const last=item.lastTest;
+        detail=' · '+item.testCadence+' test, last result '+(Number.isFinite(Date.parse(last))?perthStamp(last):last);
+        fallback=sg('off','agent');
+      }
+      return h('li',{},name,detail,' ',live?gl(live):fallback,live&&heartbeatFault(live)?' · No recent heartbeat':null);
     });
     const title=CAP(kind.replace('-', ' '))+' ('+items.length+')';
-    return h('details',{c:'sm'},h('summary',{t:title}),h('ul',{},rows));
+    const group=h('details',{c:'sm',open:openRegistryGroups.has(kind)},h('summary',{t:title}),h('ul',{},rows));
+    group.addEventListener('toggle',()=>{
+      if(!group.isConnected)return;
+      if(group.open)openRegistryGroups.add(kind);else openRegistryGroups.delete(kind);
+    });
+    return group;
   });
-  return h('section',{c:'card'},h('div',{c:'hd'},h('h2',{t:'Estate registry'})),groups);
+  return [h('section',{c:'card'},h('div',{c:'hd'},h('h2',{t:'Estate registry'})),groups)];
 }
 function structure(){if(!D)return loading();const dm=l=>l&&!LF(l)?' dim':'',nd=(id,t,ic,x)=>h('button',{c:'node'+(x||'')+dm(R[id].lane),type:'button','data-d':id},ico(ic),t,G(id)),m=h('div',{c:'map'});
 m.append(h('div',{c:'tl',t:'Agents'}),h('div',{c:'tier'},agentIds().map(id=>nd(id,R[id].title,/cloud|hermes/i.test(R[id].kw)?'cloud':'bot'))),h('div',{c:'lk',t:'check in · take tasks · call tools'}),
 h('div',{c:'cloud'},h('div',{c:'tl',t:'Cloud hub · behind Cloudflare Access'}),h('div',{c:'tier'},nd('paperclip','Paperclip','list',' hubn'),nd('edge-hub','Edge Hub','cloud',' hubn'),nd('inbox','Edge inbox','plug',' hubn'),nd('backups','Backups','shield',' hubn'))),h('div',{c:'lk',t:'read through hub tokens'}),h('div',{c:'tl',t:'Homes'}));
 const hs=h('div',{c:'homes'}),hb=(t,k)=>hs.append(h('div',{c:'home'},h('small',{t}),k));
 hb('Rules',nd('home-rules','ai-rules','file'));hb('Files',nd('drive','Google Drive','folder'));hb('Docs',nd('notion','Notion','file'));hb('Library',nd('library','Library search','db'));hb('To-dos',nd('todoist','Todoist','check'));hb('Calendar',nd('cal','Calendars','cal'));hb('Agent talk',nd('board','Agent board','share'));
-m.append(hs);return[card('System map',minAge(agentIds().concat(connIds())),m),estateInventory(),h('p',{c:'sm',t:'Every node opens its detail. Nodes outside the selected lane are dimmed. Dashed status = not connected yet.'})]}
+m.append(hs);return[card('System map',minAge(agentIds().concat(connIds())),m),...estateInventory(),h('p',{c:'sm',t:'Every node opens its detail. Nodes outside the selected lane are dimmed. A dashed circle shows a source that is waiting for a connection.'})]}
 function mail(){if(!D)return loading();return[ncCard('mail'),h('div',{c:'card'},h('div',{c:'note'},ico('lock'),h('span',{t:'Personal and project mail are shown live and never stored. WA Health mail never appears on this dashboard.'})))]}
 function more(){const ds={rules:'Agents vs canonical rules',rulescheck:'Four checks per file per agent',docs:'Six shelves, owners, review dates',threads:'Open work and owners',review:'One page for the week',money:'Subscriptions and keys',backups:'ESTOP, backups, privacy',structure:'Live system map',mail:'Shown live, never stored'};
 return[h('div',{c:'list',style:'gap:10px'},['rules','rulescheck','docs','threads','review','money','backups','structure','mail'].map(k=>{const v=V.find(x=>x[0]===k);return h('button',{c:'more-i',type:'button','data-go':k},ico(v[2]),h('span',{c:'t'},v[1],h('small',{t:ds[k],style:'display:block'})),ico('chev'))}))]}
@@ -408,36 +450,36 @@ return[h('div',{c:'list',style:'gap:10px'},['rules','rulescheck','docs','threads
 let X=null;
 const CK={pass:['ok','OK'],fail:['bad','Fails'],stale:['stale','Stale'],none:['off','No result'],na:['off','n/a']};
 const ckw=v=>(CK[v]||CK.none)[1];
-const durOf=iso=>{if(!iso)return 'unknown';const m=Math.max(0,Math.round((Date.now()-Date.parse(iso))/6e4));return ago(m).replace(' ago','')};
+const durOf=iso=>{if(!iso)return 'unknown';const m=Math.max(0,Math.round((heartbeatNow()-Date.parse(iso))/6e4));return ago(m).replace(' ago','')};
 const badRow=a=>!a.present||a.current==='fail'||a.working==='fail'||a.consistent==='fail';
 function build3(x){X=x;const r=x.rules;
 if(r)r.families.forEach(f=>f.files.forEach(file=>{const id='rf-'+slug(file.path),bad=file.agents.filter(badRow),facts=[['Family',f.label],['Source version',file.sha||'not in GitHub (reported by agents only)'],['Held by',file.holders+' of '+file.agents.length+' reporting agents']];
-file.agents.forEach(a=>facts.push([a.agent,(a.present?'present':'MISSING')+' · current: '+ckw(a.current)+' · working: '+ckw(a.working)+' · consistent: '+ckw(a.consistent)+(a.differs_since?' · differing for '+durOf(a.differs_since):'')+(a.repair?' · repair under way ('+a.repair+')':'')]));
-add(id,{title:file.path,kind:'Rules file · '+f.label,status:bad.length?'warn':'ok',age:ageOf(r.as_of,Date.now()),link:L.rules,facts,kw:f.label,nx:bad.length?'Re-sync the listed agents from ai-rules (deploy with a backup and a one-step undo).':'No action needed.'})}));
+file.agents.forEach(a=>facts.push([humanName(a.agent),(a.present?'present':'MISSING')+' · current: '+ckw(a.current)+' · working: '+ckw(a.working)+' · consistent: '+ckw(a.consistent)+(a.differs_since?' · differing for '+durOf(a.differs_since):'')+(a.repair?' · repair under way ('+a.repair+')':'')]));
+add(id,{title:file.path,kind:'Rules file · '+f.label,status:bad.length?'warn':'ok',age:ageOf(r.as_of,serverTime),link:L.rules,facts,kw:f.label,nx:bad.length?'Re-sync the listed agents from ai-rules (deploy with a backup and a one-step undo).':'No action needed.'})}));
 const dc=x.docs;
-if(dc)dc.shelves.forEach(s=>s.docs.forEach(d=>add('doc-'+slug(d.id),{title:d.title,kind:'Doc · '+s.label,status:d.state==='overdue'?'bad':d.state==='due_soon'||d.behind_source?'warn':'ok',age:ageOf(dc.as_of,Date.now()),link:d.link?[s.label,d.link]:L.edge,facts:[['Shelf',s.label],['Owner',d.owner],['Last verified',d.last_verified||'never'],['Review by',d.review_by+' ('+(d.days_to_review<0?Math.abs(d.days_to_review)+' days overdue':d.days_to_review+' days left')+')'],['Source',d.source_path?d.source_path+(d.behind_source?' (source has changed since this was generated)':''):'not generated from GitHub']],kw:s.label+' '+d.owner,nx:d.state==='overdue'?'Verify it, then update last-verified and review-by. One Paperclip task covers all overdue docs.':d.behind_source?'Regenerate from the GitHub source.':'No action needed.'})));
+if(dc)dc.shelves.forEach(s=>s.docs.forEach(d=>add('doc-'+slug(d.id),{title:d.title,kind:'Doc · '+s.label,status:d.state==='overdue'?'bad':d.state==='due_soon'||d.behind_source?'warn':'ok',task:d.state==='ok'&&!d.behind_source?'done':'agent',age:ageOf(dc.as_of,serverTime),link:d.link?[s.label,d.link]:L.edge,facts:[['Shelf',s.label],['Owner',humanName(d.owner)],['Last verified',d.last_verified||'never'],['Review by',d.review_by+' ('+(d.days_to_review<0?Math.abs(d.days_to_review)+' days overdue':d.days_to_review+' days left')+')'],['Source',d.source_path?d.source_path+(d.behind_source?' (source has changed since this was generated)':''):'not generated from GitHub']],kw:s.label+' '+d.owner,nx:d.state==='overdue'?'Verify it, then update last-verified and review-by. One Paperclip task covers all overdue docs.':d.behind_source?'Regenerate from the GitHub source.':'No action needed.'})));
 const bk=x.breaks_if_down||[];
-Object.keys(R).filter(i=>/^cn-/.test(i)).forEach(i=>{const t=R[i].title.toLowerCase(),m=bk.find(b=>t.indexOf(b.match)>=0);R[i].facts.push(['What breaks if this is down',m?m.breaks:'Not connected yet'])})}
+Object.keys(R).filter(i=>/^cn-/.test(i)).forEach(i=>{const t=R[i].kw.toLowerCase(),m=bk.find(b=>t.indexOf(b.match)>=0);R[i].facts.push(['What breaks if this is down',m?m.breaks:'Not connected yet'])})}
 const nc3=(t,w)=>card(t,'nc',h('div',{c:'nc'},h('div',{c:'note'},ico('lock'),h('span',{t:'Not connected yet'})),h('p',{c:'sm',t:'Will show: '+w,style:'margin:8px 0'})));
-const worst=file=>{const b=file.agents.filter(badRow).length;return b?sg('warn',b+' to fix'):file.agents.length?sg('ok','OK'):sg('off','No agents')};
+const worst=file=>{const b=file.agents.filter(badRow).length;return b?sg('warn'):file.agents.length?sg('ok','done'):sg('off')};
 function rulescheck(){if(!X)return loading();const r=X.rules;if(!r)return[h('div',{c:'card'},h('p',{c:'empty',t:'Rules check unavailable ('+(X.rules_error||'no data')+').'}))];
 const out=[],s=r.source;
 out.push(h('div',{c:'stat-row'},h('div',{c:'stat'},h('span',{c:'n',t:r.totals.files}),h('span',{c:'sm',t:'files tracked'})),h('div',{c:'stat'},h('span',{c:'n',t:r.totals.agents}),h('span',{c:'sm',t:'agents reporting'})),h('div',{c:'stat'},h('span',{c:'n',t:r.totals.problems}),h('span',{c:'sm',t:'to fix'})),h('div',{c:'stat'},h('span',{c:'n',t:s.version||'—'}),h('span',{c:'sm',t:'source version'}))));
-out.push(card('Source (GitHub ai-rules)',s.fetched_at?ageOf(s.fetched_at,Date.now()):null,h('div',{c:'note'},ico(s.state==='ok'?'ok':'lock'),h('span',{t:s.state==='waiting'?'Waiting for source: the read-only GitHub token is not on Cloudflare yet, so file lists and fingerprints are not pulled.':s.state==='error'?'Last pull failed ('+(s.error||'unknown')+'). Showing the previous copy.':'Pulled from GitHub'+(s.truncated?' (tree truncated: some files not listed)':'')+'.'}))));
+out.push(card('Source (GitHub ai-rules)',s.fetched_at?ageOf(s.fetched_at,serverTime):null,h('div',{c:'note'},ico(s.state==='ok'?'ok':'lock'),h('span',{t:s.state==='waiting'?'Waiting for source: the read-only GitHub token is not on Cloudflare yet, so file lists and fingerprints are not pulled.':s.state==='error'?'Last pull failed ('+(s.error||'unknown')+'). Showing the previous copy.':'Pulled from GitHub'+(s.truncated?' (tree truncated: some files not listed)':'')+'.'}))));
 out.push(h('p',{c:'sm',t:'Four checks per file per agent: present, current (fingerprint matches GitHub), working (daily guard self-test), consistent (weekly contradiction read). Tap a file for the per-agent detail.'}));
-r.families.forEach(f=>{if(f.manual){out.push(card(f.label+' (manual tick)',null,listOf((f.items||[]).map(i=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:i.label}),h('small',{t:i.ticked_at?'Ticked '+new Date(i.ticked_at).toLocaleDateString():'Not ticked yet'})),h('span',{c:'rt'},i.ticked_at?sg('ok','Ticked'):sg('warn','Needs tick')))),'Nothing to tick yet. Add an item with POST /api/rules-manual.')));return}
-const shown=f.files.slice(0,60);out.push(card(f.label+(f.problems?' · '+f.problems+' to fix':''),r.as_of?ageOf(r.as_of,Date.now()):null,[listOf(shown.map(file=>row('rf-'+slug(file.path),file.path,file.holders+' of '+file.agents.length+' agents'+(file.sha?' · '+file.sha:''),worst(file))),s.state==='waiting'?'Waiting for source.':'No files in this family yet.'),f.files.length>shown.length?h('p',{c:'sm',t:'+'+(f.files.length-shown.length)+' more files not shown.',style:'margin-top:8px'}):null]))});
+r.families.forEach(f=>{if(f.manual){out.push(card(f.label+' (manual tick)',null,listOf((f.items||[]).map(i=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:i.label}),h('small',{t:i.ticked_at?'Ticked '+perthStamp(i.ticked_at):'Not ticked yet'})),h('span',{c:'rt'},i.ticked_at?sg('ok','done'):sg('need','you')))),'Nothing to tick yet. Add an item with POST /api/rules-manual.')));return}
+const shown=f.files.slice(0,60);out.push(card(f.label+(f.problems?' · '+f.problems+' to fix':''),r.as_of?ageOf(r.as_of,serverTime):null,[listOf(shown.map(file=>row('rf-'+slug(file.path),file.path,file.holders+' of '+file.agents.length+' agents'+(file.sha?' · '+file.sha:''),worst(file))),s.state==='waiting'?'Waiting for source.':'No files in this family yet.'),f.files.length>shown.length?h('p',{c:'sm',t:'+'+(f.files.length-shown.length)+' more files not shown.',style:'margin-top:8px'}):null]))});
 return out}
 function docs(){if(!X)return loading();const d=X.docs;if(!d)return[h('div',{c:'card'},h('p',{c:'empty',t:'Docs unavailable ('+(X.docs_error||'no data')+').'}))];
 const out=[h('div',{c:'stat-row'},h('div',{c:'stat'},h('span',{c:'n',t:d.total}),h('span',{c:'sm',t:'documents'})),h('div',{c:'stat'},h('span',{c:'n',t:d.overdue}),h('span',{c:'sm',t:'overdue'})),h('div',{c:'stat'},h('span',{c:'n',t:d.due_soon}),h('span',{c:'sm',t:'due in 14 days'})))];
 out.push(h('p',{c:'sm',t:'Six shelves. Each document has an owner, a last-verified date and a review-by date. Overdue documents open one Paperclip task (never a second while it is open).'}));
-const g=h('div',{c:'g'});d.shelves.forEach(s=>g.append(card(s.label+' · '+s.count,d.as_of?ageOf(d.as_of,Date.now()):null,[h('p',{c:'sm',t:s.what,style:'margin-bottom:8px'}),listOf(s.docs.slice(0,40).map(x=>row('doc-'+slug(x.id),x.title,x.owner+' · review by '+x.review_by,x.state==='overdue'?sg('bad','Overdue'):x.behind_source?sg('warn','Behind source'):x.state==='due_soon'?sg('warn','Due soon'):sg('ok','OK'))),'No documents registered yet. Add with POST /api/docs.')])));out.push(g);return out}
+const g=h('div',{c:'g'});d.shelves.forEach(s=>g.append(card(s.label+' · '+s.count,d.as_of?ageOf(d.as_of,serverTime):null,[h('p',{c:'sm',t:s.what,style:'margin-bottom:8px'}),listOf(s.docs.slice(0,40).map(x=>row('doc-'+slug(x.id),x.title,humanName(x.owner)+' · review by '+x.review_by,G('doc-'+slug(x.id)))),'No documents registered yet. Add with POST /api/docs.')])));out.push(g);return out}
 function threads(){if(!X)return loading();const t=X.threads,out=[];
-out.push(card('Open threads · '+t.total,D&&D.tiles.paperclip?D.tiles.paperclip.as_of&&ageOf(D.tiles.paperclip.as_of,Date.now()):null,[listOf(t.items.map(i=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:i.id+' · '+i.title}),h('small',{t:'Owner: '+(i.owner||'Not connected yet')+(i.updated_at?' · updated '+new Date(i.updated_at).toLocaleDateString():'')})),h('span',{c:'rt'},i.status==='blocked'?sg('bad','Blocked'):i.status==='in_review'?sg('info','In review'):sg('ok','In progress')))),'No open threads.'),t.owners_connected?null:h('p',{c:'sm',t:'Owners: Not connected yet (Paperclip list does not carry them here).',style:'margin-top:8px'})]));
+out.push(card('Open threads · '+t.total,D&&D.tiles.paperclip?D.tiles.paperclip.as_of&&ageOf(D.tiles.paperclip.as_of,serverTime):null,[listOf(t.items.map(i=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:i.title}),h('small',{t:'Owner: '+(i.owner?humanName(i.owner):'Not reported')+(i.updated_at?' · updated '+perthStamp(i.updated_at):'')})),h('span',{c:'rt'},sg(i.status==='blocked'?'bad':taskColor(taskState(i.status)),taskState(i.status))))),'No open threads.'),t.owners_connected?null:h('p',{c:'sm',t:'Owners: Not connected yet (Paperclip list does not carry them here).',style:'margin-top:8px'})]));
 return out}
 function review(){if(!X)return loading();const v=X.review;if(!v)return[h('div',{c:'card'},h('p',{c:'empty',t:'Review unavailable.'}))];
 const nc=X.not_connected||{};
-return[card('This week · '+(v.headline==='ok'?'all clear':'needs attention'),ageOf(v.as_of,Date.now()),listOf(v.lines.map(l=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:l.area}),h('small',{t:l.text})),h('span',{c:'rt'},sg(l.status,l.status==='off'?'Not connected yet':undefined)))))),
+return[card('This week · '+(v.headline==='ok'?'all clear':'needs attention'),ageOf(v.as_of,serverTime),listOf(v.lines.map(l=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:l.area}),h('small',{t:l.text})),h('span',{c:'rt'},sg(l.status)))))),
 h('div',{c:'g'},nc3('Pending prompts',(nc.pending_prompts||{}).will_show||'Prompts waiting on you.'),nc3('Shift mode',(nc.shift_mode||{}).will_show||'Shift filtering.'),nc3('Token and cost per agent',(nc.cost_per_agent||{}).will_show||'Usage and cost.'))]}
 const VIEWS={today,tasks,agents,connections:conns,rules,rulescheck,docs,threads,review,money,backups,structure,mail,more};
 const TT=v=>(V.find(x=>x[0]===v)||['','More'])[1];
@@ -446,34 +488,52 @@ function chrome(){const n=D?alerts().length:0,hl=D?health():{c:{bad:0,warn:0,sta
 $('#side').replaceChildren(h('div',{c:'brand'},h('span',{c:'mark',t:'H'}),'Hub'),h('nav',{'aria-label':'Sections'},V.map(v=>h('a',{c:'nv',href:'#'+v[0],'aria-current':cur===v[0]?'page':null},ico(v[2]),v[1],v[0]==='today'&&n?h('span',{c:'bdg',t:n}):null))),h('div',{c:'foot'},D&&R.estop?G('estop'):null,h('div',{t:'Signed in as '+(document.body.dataset.who||'unknown'),style:'margin-top:6px'})));
 $('#top').replaceChildren(h('div',{c:'tr'},h('h1',{t:TT(cur)}),h('span',{c:'sp'}),
 h('a',{c:'pill need',href:'#today','aria-label':n+' items need a look'},h('i'),h('span',{c:'n',t:n}),h('span',{t:'to check'})),
-h('button',{c:'pill',type:'button','data-go':'connections','aria-label':'System health '+hl.p+' percent'},sg(hl.c.bad?'bad':hl.c.warn||hl.c.stale?'warn':'ok',''),h('span',{c:'n',t:hl.p+'%'}),h('span',{c:'hx',t:'healthy'})),
+h('button',{c:'pill',type:'button','data-go':'connections','aria-label':'System health '+hl.p+' percent'},dot(hl.c.bad?'bad':hl.c.warn||hl.c.stale||!hl.n?'warn':'ok'),h('span',{c:'n',t:hl.p+'%'}),h('span',{c:'hx',t:'healthy'})),
 h('button',{c:'ib',type:'button','data-pal':'1','aria-label':'Search everything'},ico('search'),h('kbd',{t:(/Mac|iP/.test(navigator.platform)?'⌘':'Ctrl ')+'K'})),
 h('button',{c:'ib',type:'button','data-theme-t':'1','aria-label':'Switch to '+(dk?'light':'dark')+' theme'},ico(dk?'sun':'moon'))),
 h('div',{c:'chips',role:'group','aria-label':'Lane'},['all','Personal','Work','Projects','System'].map(l=>h('button',{c:'chip',type:'button','data-lane':l,'aria-pressed':String(S.lane===l),t:l==='all'?'All lanes':l}))));
 $('#tabs').replaceChildren(...[['today','Today','cal'],['tasks','Tasks','check'],['agents','Agents','bot'],['connections','Connections','plug'],['more','More','more']].map(t=>h('a',{href:'#'+t[0],'aria-current':(cur===t[0]||(t[0]==='more'&&!['today','tasks','agents','connections'].includes(cur)))?'page':null},ico(t[2]),t[1])))}
-function sumInfo(){const n=D?alerts().length:0,tot=D?agentIds().length+connIds().length:0,lm=Math.floor((Date.now()-Tref)/6e4);return{text:summarySentence({loaded:!!D,error:ERR,problems:n,total:tot,lastMin:lm}),cls:!D?'':ERR||n?(n?'bad':'warn'):'ok'}}
-function metaBar(){const si=sumInfo();$('#meta').replaceChildren(h('p',{c:'sum '+si.cls,id:'sum'},si.text),h('span',{c:'tag',t:'Live · read-only'}),h('button',{c:'rf',type:'button','data-rf':'1','aria-label':'Refresh now','aria-busy':BUSY?'true':null},ico('refresh'),BUSY?'Refreshing…':D?'Refreshed '+hm(new Date(Tref)):'Not loaded'),h('span',{id:'nxt'}),...(ERR?[h('span',{c:'err',t:'Could not refresh ('+ERR+'). Showing the last data, greyed out as it ages.'})]:[]))}
+function sumInfo(){const n=D?alerts().length:0,tot=D?agentIds().length+connIds().length:0,lm=Math.floor((Date.now()-Tref)/6e4);return{text:summarySentence({loaded:!!D,error:ERR,problems:n,total:tot,lastMin:lm}),cls:!D?'':n?'bad':ERR||!tot?'warn':'ok'}}
+function metaBar(){const si=sumInfo();$('#meta').replaceChildren(h('p',{c:'sum '+si.cls,id:'sum'},si.text),h('span',{c:'tag',t:'Live · read-only'}),h('button',{c:'rf',type:'button','data-rf':'1','aria-label':'Refresh now','aria-busy':BUSY?'true':null},ico('refresh'),BUSY?'Refreshing…':D?'Refreshed '+hm(serverTime):'Not loaded'),h('span',{id:'nxt'}),...(ERR?[h('span',{c:'err',t:'Could not refresh ('+ERR+'). Showing the last data. Missed heartbeats are marked in red.'})]:[]))}
 const AT=['data-d','data-go','data-tf','data-lane','data-pal','data-theme-t'];
 function render(){const ae=document.activeElement,fk=ae&&ae.closest&&ae.closest('['+AT.join('],[')+']'),at=fk&&AT.find(a=>fk.hasAttribute(a)),sel=at&&ov.hidden?'['+at+'="'+fk.getAttribute(at)+'"]':'',y=scrollY;
 chrome();$('#view').replaceChildren(h('div',{c:'vh'},h('h1',{t:TT(S.view),style:'font-size:22px;font-weight:600;letter-spacing:-.02em'}),h('p',{t:sub1[S.view]})),...VIEWS[S.view]());
 document.title=TT(S.view)+' · Josh’s hub';if(sel){const e=document.querySelector(sel);e&&e.focus({preventScroll:true})}scrollTo(0,y)}
 function nav(v){if(!VIEWS[v])v='today';S.view=v;if(location.hash!=='#'+v)history.replaceState(null,'','#'+v);render();scrollTo(0,0)}
 /* ===== overlay ===== */
-let stack=[],last=null;const ov=$('#ov'),dlg=ov.querySelector('.dlg');
+let stack=[],last=null,refreshUnderOverlay=false;const ov=$('#ov'),dlg=ov.querySelector('.dlg');
 function show(nodes,cls){if(ov.hidden){last=document.activeElement;ov.hidden=false;$('#app').inert=true;$('#tabs').inert=true;document.body.classList.add('ovo');history.pushState({ov:1},'',location.href)}dlg.className='dlg'+(cls?' '+cls:'');dlg.replaceChildren(...nodes)}
-function closeOv(pop){if(ov.hidden)return;ov.hidden=true;stack=[];$('#app').inert=false;$('#tabs').inert=false;document.body.classList.remove('ovo');if(!pop&&history.state&&history.state.ov)history.back();const sel=last&&last.isConnected?last:null;if(sel)sel.focus({preventScroll:true});else $('#view').focus({preventScroll:true})}
+function closeOv(pop){if(ov.hidden)return;ov.hidden=true;stack=[];$('#app').inert=false;$('#tabs').inert=false;document.body.classList.remove('ovo');if(!pop&&history.state&&history.state.ov)history.back();const sel=last&&last.isConnected?last:null;if(sel)sel.focus({preventScroll:true});else $('#view').focus({preventScroll:true});if(refreshUnderOverlay){refreshUnderOverlay=false;render()}}
 const chip=id=>R[id]?h('button',{c:'pc',type:'button','data-d':id,t:R[id].title}):h('span',{c:'pc',t:id});
+const heartbeatDetail=o=>heartbeatFault(o)?'Fault: no recent heartbeat':'Received within the expected window';
+const nextAction=o=>o.heartbeat&&es(o)==='ok'?'No action needed.':o.nx||'No action needed.';
+function refreshHeartbeatView(){
+  if(ov.hidden){render();return}
+  refreshUnderOverlay=true;
+  const o=R[stack.at(-1)],detail=dlg.querySelector('[data-heartbeat-detail]');
+  if(!detail){
+    dlg.querySelectorAll('[data-hit-status]').forEach(chip=>{
+      const item=R[chip.getAttribute('data-hit-status')];
+      chip.replaceChildren(item?gl(item):sg('bad','agent','Item unavailable'));
+    });
+    return;
+  }
+  dlg.querySelector('[data-detail-status]').replaceChildren(o?gl(o):sg('bad','agent','Fault: no heartbeat data'));
+  detail.textContent=o?heartbeatDetail(o):'Fault: no heartbeat data';
+  if(o)dlg.querySelector('[data-heartbeat-seen]').textContent=o.seen?perthStamp(o.seen):'Never reported';
+  dlg.querySelector('[data-next-action]').textContent=o?nextAction(o):'Check the service or its check-in job.';
+}
 function openD(id){const o=R[id];if(!o)return;stack.push(id);
 const dl=h('dl',{c:'facts'}),f=(k,v)=>dl.append(h('div',{},h('dt',{t:k}),h('dd',{},v)));
-f('Status',gl(o));f('Lane',o.lane);f('As of',o.age>=9999?'no data':new Date(Date.now()-A(o.age)*6e4).toLocaleString());o.facts.forEach(([k,v])=>f(k,String(v)));
-const body=h('div',{c:'db',tabindex:'0','aria-label':o.title+' details'},dl,h('section',{},h('h3',{t:'Suggested next action'}),h('p',{t:o.nx||'No action needed.'})));
-const hd=h('div',{c:'dh'},stack.length>1&&h('button',{c:'ib',type:'button','data-back':'1','aria-label':'Back'},ico('back')),h('div',{c:'tt'},h('div',{c:'ey',t:o.kind||''}),h('h2',{id:'dt',t:o.title}),h('div',{c:'meta2'},gl(o),asof(o.age))),h('button',{c:'ib',type:'button','data-close':'1','aria-label':'Close'},ico('x')));
+f('Lane',o.lane);if(o.heartbeat){f('Check-in',h('span',{'data-heartbeat-detail':'',t:heartbeatDetail(o)}));f('Last check-in',h('span',{'data-heartbeat-seen':'',t:o.seen?perthStamp(o.seen):'Never reported'}))}o.facts.forEach(([k,v])=>f(k,String(v)));
+const body=h('div',{c:'db',tabindex:'0','aria-label':o.title+' details'},dl,h('section',{},h('h3',{t:'Suggested next action'}),h('p',{'data-next-action':'',t:nextAction(o)})));
+const hd=h('div',{c:'dh'},stack.length>1&&h('button',{c:'ib',type:'button','data-back':'1','aria-label':'Back'},ico('back')),h('div',{c:'tt'},h('div',{c:'ey',t:o.kind||''}),h('h2',{id:'dt',t:o.title}),h('div',{c:'meta2'},h('span',{'data-detail-status':''},gl(o)),!o.heartbeat&&asof(o.age))),h('button',{c:'ib',type:'button','data-close':'1','aria-label':'Close'},ico('x')));
 const ft=h('div',{c:'df'},h('small',{t:'Read-only · live'}),h('a',{c:'btn',href:o.link[1],target:'_blank',rel:'noopener noreferrer'},'Open in '+o.link[0],ico('ext')));
 dlg.removeAttribute('aria-label');dlg.setAttribute('aria-labelledby','dt');show([h('div',{c:'grab','aria-hidden':'true'}),hd,body,ft]);dlg.focus({preventScroll:true})}
 function openPal(){const inp=h('input',{type:'text',placeholder:'Search agents, connections, tasks, keys, mail…','aria-label':'Search everything',role:'combobox','aria-expanded':'true','aria-controls':'pl',autocomplete:'off',autocapitalize:'off',spellcheck:'false'}),pl=h('div',{c:'pl',id:'pl',role:'listbox'});let sel=0,res=[];
 const idx=[...V.map(v=>({v:v[0],t:v[1],k:'Go to section',l:'',x:sub1[v[0]]})),...Object.values(R).map(o=>({id:o.id,t:o.title,k:o.kind,l:o.lane,x:o.kw}))];
 const draw=()=>{const q=inp.value.toLowerCase().split(/\s+/).filter(Boolean);res=idx.filter(e=>q.every(w=>(e.t+' '+e.k+' '+e.l+' '+(e.x||'')).toLowerCase().includes(w))).slice(0,q.length?40:12);sel=Math.min(sel,Math.max(res.length-1,0));
-pl.replaceChildren(...(res.length?res.map((e,i)=>h('button',{c:'po',type:'button',role:'option',id:'po'+i,'aria-selected':String(i===sel),'data-i':i},h('span',{c:'rm'},h('b',{t:e.t}),h('span',{c:'k',t:e.k+(e.l?' · '+e.l:'')})),e.id?G(e.id):ico('chev'))):[h('p',{c:'empty',t:'No matches'})]));inp.setAttribute('aria-activedescendant',res.length?'po'+sel:'');const s=pl.children[sel];s&&s.scrollIntoView&&s.scrollIntoView({block:'nearest'})};
+pl.replaceChildren(...(res.length?res.map((e,i)=>h('button',{c:'po',type:'button',role:'option',id:'po'+i,'aria-selected':String(i===sel),'data-i':i},h('span',{c:'rm'},h('b',{t:e.t}),h('span',{c:'k',t:e.k+(e.l?' · '+e.l:'')})),e.id?h('span',{'data-hit-status':e.id},G(e.id)):ico('chev'))):[h('p',{c:'empty',t:'No matches'})]));inp.setAttribute('aria-activedescendant',res.length?'po'+sel:'');const s=pl.children[sel];s&&s.scrollIntoView&&s.scrollIntoView({block:'nearest'})};
 const go=i=>{const e=res[i];if(!e)return;if(e.v){closeOv(true);nav(e.v)}else{stack=[];openD(e.id)}};
 inp.addEventListener('input',()=>{sel=0;draw()});
 inp.addEventListener('keydown',e=>{if(e.key==='ArrowDown'){sel=Math.min(sel+1,res.length-1);draw();e.preventDefault()}else if(e.key==='ArrowUp'){sel=Math.max(sel-1,0);draw();e.preventDefault()}else if(e.key==='Enter'){go(sel);e.preventDefault()}});
@@ -495,13 +555,14 @@ addEventListener('popstate',()=>{if(!ov.hidden)closeOv(true)});
 const V3V=['rulescheck','docs','threads','review'];
 async function getJ(u,ms){const ac=new AbortController(),t=setTimeout(()=>ac.abort(),ms);try{const r=await fetch(u,{credentials:'same-origin',cache:'no-store',headers:{accept:'application/json'},signal:ac.signal});if(!r.ok)throw new Error('HTTP '+r.status);return await r.json()}finally{clearTimeout(t)}}
 async function refresh(){if(BUSY)return;BUSY=true;Ttry=Date.now();metaBar();let n3=null;
-try{const want3=!X||V3V.includes(S.view)||Date.now()-T3>3e5,p3=want3?getJ('/hub-api/v3',15000).catch(()=>null):Promise.resolve(null),d=await getJ('/hub-api/summary',15000);n3=await p3;
+try{const want3=!X||V3V.includes(S.view)||Date.now()-T3>3e5,p3=want3?getJ('/hub-api/v3',15000).catch(()=>null):Promise.resolve(null),d=await getJ('/hub-api/summary',15000),received=performance.now();n3=await p3;
 if(!d||typeof d!=='object'||!d.tiles)throw new Error('bad response');
-Tref=Date.now();D=build(d);ERR=null;if(n3){X=n3;T3=Date.now()}if(X)build3(X)}
+Tref=Date.now();D=build(d,received);ERR=null;if(n3){X=n3;T3=Date.now()}if(X)build3(X)}
 catch(e){ERR=(e&&e.name==='AbortError'?'timed out':String(e&&e.message||e)).slice(0,80)}
-BUSY=false;metaBar();if(ov.hidden)render();const lv=$('#live');if(lv)lv.textContent=ERR?'Refresh failed. '+sumInfo().text:'Refreshed at '+hm(new Date(Tref))+'. '+sumInfo().text}
+BUSY=false;metaBar();refreshHeartbeatView();const lv=$('#live');if(lv)lv.textContent=ERR?'Refresh failed. '+sumInfo().text:'Refreshed at '+hm(serverTime)+'. '+sumInfo().text}
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now()-Ttry>=Q.refresh_s*1e3)refresh()});
 setInterval(()=>{if(document.hidden){const e=$('#nxt');if(e)e.textContent='Auto-refresh paused while this tab is hidden';return}
+if(heartbeatNow()>nextDeadline){nextDeadline=nextHeartbeatDeadline();metaBar();refreshHeartbeatView()}
 let ns=Q.refresh_s-Math.floor((Date.now()-Ttry)/1e3);if(ns<=0&&!BUSY){refresh();ns=Q.refresh_s}const e=$('#nxt');if(e)e.textContent='Auto-refresh every '+Q.refresh_s+' s · next in '+Math.max(ns,0)+' s'},1000);
 S.view=VIEWS[location.hash.slice(1)]?location.hash.slice(1):'today';metaBar();render();refresh();
 if('serviceWorker' in navigator)addEventListener('load',()=>{navigator.serviceWorker.register('/sw.js').catch(()=>{})});
