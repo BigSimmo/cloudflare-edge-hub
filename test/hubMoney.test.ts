@@ -39,6 +39,12 @@ describe("spend meter parsing", () => {
     assert.equal(parseSpendDoc("x", D).connected, false);
     assert.equal(parseSpendDoc(null, D).connected, false);
   });
+  it("strips markdown bold markers from the summary line", () => {
+    const t = parseSpendDoc(doc(["# Spend meter", "", "**Month to date** AUD 24.10 / AUD 60.00 (**40%**)"]), D);
+    assert.ok(t.connected);
+    assert.equal(t.summary, "Month to date AUD 24.10 / AUD 60.00 (40%)");
+    assert.equal(t.cap_aud, 60);
+  });
   it("redacts secrets in the summary and truncates it", () => {
     const t = parseSpendDoc(doc(["#", "", "AUD 1 / AUD 60 " + "x".repeat(500) + " Bearer abcdefghijklmnopqrstuvwxyz012345"]), D);
     assert.ok(t.connected); assert.ok(t.summary.length <= 200);
