@@ -405,30 +405,35 @@ function backups(){if(!D)return loading();const E=R.estop,priv=['priv-phi','priv
 return[h('div',{c:'g'},card('ESTOP',E.age,h('button',{c:'row','data-d':'estop',type:'button',style:'display:block;border:0'},h('div',{style:'display:flex;gap:12px;align-items:center'},ico('power'),h('div',{},h('b',{t:E.facts[0][1],style:'font-size:17px'}),h('div',{c:'sm',t:E.facts[1][1]==='none'?'No reason recorded':E.facts[1][1]}))),h('div',{style:'margin-top:8px'},G('estop')))),
 card('Backups',R.backups.age,listOf([row('backups','Newest backup',R.backups.facts[1][1]+' old',G('backups'))]))),
 card('Privacy rules',0,listOf(priv.map(p=>row(p,R[p].title,R[p].facts[0][1],G(p)))))]}
+const openRegistryGroups=new Set();
 function estateInventory(kinds=Object.keys(D.registry||{})){
   if(!D.registry)return [];
   const groups=kinds.map(kind=>{
     const items=D.registry[kind]||[];
     const rows=items.map(item=>{
       const name=item.name===item.id?humanName(item.id):item.name;
-      const agent=R['agent-'+item.id];
-      const connection=[R['cn-monitor-'+item.id],R['cn-checkin-'+item.id]].filter(Boolean).sort((a,b)=>sevRank(es(a))-sevRank(es(b)))[0];
-      if(kind==='agents'){
-        if(item.status==='paused'&&!agent)return h('li',{},name,' ',sg('need','you'));
-        return h('li',{},name,' ',agent?gl(agent):sg('off','agent','No check-in on record'),agent&&heartbeatFault(agent)?' · No recent heartbeat':null);
-      }
+      const live=[R['agent-'+item.id],R['cn-monitor-'+item.id],R['cn-checkin-'+item.id]]
+        .filter(Boolean).sort((a,b)=>sevRank(es(a))-sevRank(es(b)))[0];
+      let detail='',fallback=sg('info','done');
+      if(kind==='agents')fallback=item.status==='paused'?sg('need','you'):sg('off','agent','No check-in on record');
       if(kind==='connections'){
-        const expiry=item.expiresOn?dmY(item.expiresOn):'unknown';
-        return h('li',{},name,' · '+(item.signInMethod||'unknown')+' sign-in, expiry '+expiry,' ',connection?gl(connection):sg('off','agent'),connection&&heartbeatFault(connection)?' · No recent heartbeat':null);
+        detail=' · '+(item.signInMethod||'unknown')+' sign-in, expiry '+(item.expiresOn?dmY(item.expiresOn):'unknown');
+        fallback=sg('off','agent');
       }
       if(kind==='browser-routes'){
         const last=item.lastTest;
-        return h('li',{},name,' · '+item.testCadence+' test, last result '+(Number.isFinite(Date.parse(last))?perthStamp(last):last),' ',sg('off','agent'));
+        detail=' · '+item.testCadence+' test, last result '+(Number.isFinite(Date.parse(last))?perthStamp(last):last);
+        fallback=sg('off','agent');
       }
-      return h('li',{},name,' ',sg('info','done'));
+      return h('li',{},name,detail,' ',live?gl(live):fallback,live&&heartbeatFault(live)?' · No recent heartbeat':null);
     });
     const title=CAP(kind.replace('-', ' '))+' ('+items.length+')';
-    return h('details',{c:'sm'},h('summary',{t:title}),h('ul',{},rows));
+    const group=h('details',{c:'sm',open:openRegistryGroups.has(kind)},h('summary',{t:title}),h('ul',{},rows));
+    group.addEventListener('toggle',()=>{
+      if(!group.isConnected)return;
+      if(group.open)openRegistryGroups.add(kind);else openRegistryGroups.delete(kind);
+    });
+    return group;
   });
   return [h('section',{c:'card'},h('div',{c:'hd'},h('h2',{t:'Estate registry'})),groups)];
 }

@@ -133,6 +133,7 @@ describe("JOSA-978 dashboard rendering", () => {
     }
     removeAttribute(key: string) { delete this.attrs[key]; }
     focus() {}
+    addEventListener() {}
     get style() { return {}; }
   }
   const overlay = new Element();
@@ -210,12 +211,13 @@ describe("JOSA-978 dashboard rendering", () => {
     ui.load({ generated_at: new Date(now).toISOString(), registry: {
       agents: [{ id: "openclaw-cloud", name: "openclaw-cloud" }],
       connections: [{ id: "paperclip-hub", name: "paperclip-hub" }],
+      servers: [{ id: "openclaw-cloud", name: "OpenClaw Cloud host" }],
     }, tiles: {
       agents: { items: [{ agent: "openclaw-cloud", observed: "stale" }] },
       connections: { items: [{ name: "paperclip-hub", source: "monitor", status: "stale" }] },
     } });
     const rows = ui.estateInventory().flatMap(elements).filter((e: Element) => e.className.startsWith("sg "));
-    assert.equal(rows.length, 2);
+    assert.equal(rows.length, 3);
     assert.ok(rows.every((e: Element) => e.className === "sg bad" && text(e) === "waiting on an agent"));
     assert.match(ui.estateInventory().map(contents).join(" "), /OpenClaw Cloud.*Paperclip task board/);
   });
