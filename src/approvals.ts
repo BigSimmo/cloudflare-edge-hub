@@ -178,10 +178,10 @@ async function refuse(db: D1Database, env: Env, request: Request, id: string, ke
   if (!text(agent) || !AGENTS.has(agent) || !text(reason) || !REASONS.has(reason)) {
     return jsonResponse({ error: "invalid_refusal" }, 400);
   }
-  const existingRefusal = () => db.prepare("SELECT reason FROM approval_refusals WHERE approval_id = ? AND agent = ?")
-    .bind(id, agent).first<string>("reason");
-  let storedReason = await existingRefusal();
-  if (!storedReason) {
+  const existingRefusal = () => db.prepare("SELECT reason, alerted FROM approval_refusals WHERE approval_id = ? AND agent = ?")
+    .bind(id, agent).first<{ reason: string; alerted: number }>();
+  let stored = await existingRefusal();
+  if (!stored) {
     const record = await db.prepare("SELECT record_json FROM approvals WHERE id = ? AND expires_at_us > ?")
       .bind(id, Date.now() * 1000).first<string>("record_json");
     if (!record || !await verify(JSON.parse(record), keys)) return jsonResponse({ error: "approval_not_found" }, 404);
@@ -191,16 +191,18 @@ async function refuse(db: D1Database, env: Env, request: Request, id: string, ke
       SELECT id, ?, ?, ? FROM approvals WHERE id = ? AND expires_at_us > ?
       ON CONFLICT(approval_id, agent) DO NOTHING
     `).bind(agent, reason, now, id, now).run();
-    storedReason = await existingRefusal();
-    if (!storedReason) return jsonResponse({ error: "approval_not_found" }, 404);
+    stored = await existingRefusal();
+    if (!stored) return jsonResponse({ error: "approval_not_found" }, 404);
   }
   // The first report wins. Retrying after a partial failure is safe even if the approval has since expired.
+  if (stored.alerted) return jsonResponse({ ok: true, id });
   const eventId = `approval-refusal:${id}:${agent}`;
   await getHubState(env).recordAlertEvent({
     eventId, sourceKey: eventId, op: "open", kind: "health", priority: "high",
     title: "Agent refused a valid approval",
-    detail: `Record ${id}, agent ${agent}, reason ${storedReason}`,
+    detail: `Record ${id}, agent ${agent}, reason ${stored.reason}`,
   });
+  await db.prepare("UPDATE approval_refusals SET alerted = 1 WHERE approval_id = ? AND agent = ?").bind(id, agent).run();
   return jsonResponse({ ok: true, id });
 }
 

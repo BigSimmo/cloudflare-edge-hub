@@ -171,3 +171,13 @@ After `python3 registry/build.py status --as-of <date>` in agent-estate, the PC 
 - `/hub-api/summary` gains `registry_status: {known, generated_at, age_days, counts, expiring[], state, note?}`. `state` is `red` if `counts.expired > 0`, `warn` if `counts.expiring14 > 0`, else `green`; `unknown` if nothing is stored. A view older than 8 days turns green into `warn` with note "registry view is old". (The existing `registry` key, the agent list, is unchanged.)
 - The existing `expiry` radar keeps its current sources and now also lists the view's expiring items (ids prefixed `registry:`); the Expiry radar card leads with a "Registry view" row showing the counts and state.
 - Proof: `node scripts/proof-registry-status.mjs`.
+
+## Signed approval records
+
+Apply `migrations/0002_approvals.sql` to the operations database before enabling intake. Configure
+`APPROVAL_PUBLIC_KEYS` as a JSON object mapping key IDs to base64-encoded raw 32-byte Ed25519 public
+keys. An absent or empty map rejects intake and returns no live records.
+
+- `POST /api/approvals` accepts the original signed JSON with the agent bearer token. A repeat of the same record succeeds. A different record with the same ID returns 409.
+- `GET /api/approvals?target=&step=` requires both exact scope values and the same bearer token. The response contains `records` with the full signed payload for agent verification. Treat it as private and keep it out of logs.
+- `POST /api/approvals/<id>/refusal` accepts `agent` and a reason code from the issuer verifier, or `guard-refused`. The first report per record and agent wins. Retry a 503 to complete alert recording. Existing alert delivery settings apply.

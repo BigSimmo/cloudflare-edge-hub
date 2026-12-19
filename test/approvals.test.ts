@@ -181,4 +181,7 @@ it("stores a refusal and raises one real alert across retries using only the all
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0].detail, `Record ${fixture.id}, agent ${report.agent}, reason ${report.reason}`);
   assert.ok(!JSON.stringify(alerts).includes(fixture.words));
+  db.exec("DELETE FROM alert_events");
+  assert.equal((await request(refusalRoute, { ...report, reason: "already-used" })).status, 200);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM alert_events").get()?.n, 0);
 });

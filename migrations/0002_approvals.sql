@@ -11,5 +11,6 @@ CREATE TABLE IF NOT EXISTS approval_refusals (
   agent TEXT NOT NULL,
   reason TEXT NOT NULL,
   refused_at_us INTEGER NOT NULL,
+  alerted INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (approval_id, agent)
 );
