@@ -52,6 +52,7 @@ import { checkHubSnapshotFreshness, checkPaperclipBackupFreshness } from "./pape
 import { refreshPaperclipIssueCacheIfDue } from "./paperclipIssueCache";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
 import { handleBackupGatePost } from "./backupGate";
+import { handleRegistryStatusPost } from "./registryStatus";
 import { checkEstopReminderAndExpiry, readEstopState, setGlobalEstop } from "./estop";
 import { pingOutsideWatch } from "./outsideWatch";
 
@@ -155,6 +156,7 @@ export default {
     }
 
     if (method === "POST" && path === "/api/backup-gate") return await handleBackupGatePost(request, env);
+    if (method === "POST" && path === "/api/registry-status") return await handleRegistryStatusPost(request, env);
     if (method === "POST" && path === "/api/rules-check") return await handleRuleResultsPost(request, env);
     if (method === "POST" && path === "/api/rules-manual") return await handleRuleManualPost(request, env);
     if (method === "POST" && path === "/api/docs") return await handleDocPost(request, env);

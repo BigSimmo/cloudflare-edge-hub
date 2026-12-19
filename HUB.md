@@ -146,3 +146,16 @@ The monthly PC backup gate posts its result to `POST /api/backup-gate` (Bearer `
 - `/hub-api/summary` gains `backups_open: {known, ok, state, checked_at, age_days, kinds[]}`. `state` is `green` (ok, no failed kind, checked within 35 days), `red` (ok false, any kind failed, or older than 35 days) or `unknown` (nothing stored yet: "No backup gate result yet").
 - The hub shows it as the first row of the Backups card (Today and Backups views); each kind's result is in the row hover and the popup. It is not fed into Needs you.
 - Proof: `node scripts/proof-backups-open.mjs`.
+
+## Registry status → Expiry radar (B11)
+After `python3 registry/build.py status --as-of <date>` in agent-estate, the PC posts the resulting `registry/views/status.json` unchanged to `POST /api/registry-status` (Bearer `EDGE_HUB_TOKEN`, edge host only, same auth as `/api/checkin`; not reachable on the hub host; ESTOP does not block it). Body max 256 KB (about 600 items is fine). Invalid input is a 400, patient-like free text is a 422, and nothing is stored in either case.
+
+```json
+{"generatedAt":"2026-12-19T00:00:00Z","counts":{"total":600,"expiring30":3,"expiring14":1,"expired":0,"retired":2,"stale":4},
+ "items":[{"id":"tokens:cf-api","kind":"token","owner":"josh","expectedVersion":"1","expiresOn":"2027-01-05","checkedOn":"2026-12-18","stale":false}]}
+```
+- `id` matches `^[a-z0-9][a-z0-9._:-]{0,99}$` (case-insensitive); dates are `YYYY-MM-DD` or `null`; counts are non-negative integers.
+- Only `generatedAt`, `counts` and the items expiring within 30 days of `generatedAt` or already expired (max 50, soonest first, fields `id`, `kind`, `owner`, `expiresOn`, strings capped at 80 characters, redacted) are kept in KV `registry-status:latest`, overwritten each time. The full item list is never stored.
+- `/hub-api/summary` gains `registry_status: {known, generated_at, age_days, counts, expiring[], state, note?}`. `state` is `red` if `counts.expired > 0`, `warn` if `counts.expiring14 > 0`, else `green`; `unknown` if nothing is stored. A view older than 8 days turns green into `warn` with note "registry view is old". (The existing `registry` key, the agent list, is unchanged.)
+- The existing `expiry` radar keeps its current sources and now also lists the view's expiring items (ids prefixed `registry:`); the Expiry radar card leads with a "Registry view" row showing the counts and state.
+- Proof: `node scripts/proof-registry-status.mjs`.
