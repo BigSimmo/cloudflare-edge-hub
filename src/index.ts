@@ -47,7 +47,7 @@ import { handleIncomingEmail, ingestStructuredEmail } from "./email";
 import { handleVoiceNote } from "./voice";
 import { checkWatchers, listWatchers } from "./watchers";
 import { pruneOpsDb } from "./opsDb";
-import { checkPaperclipBackupFreshness } from "./paperclipBackups";
+import { checkHubSnapshotFreshness, checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { refreshPaperclipIssueCacheIfDue } from "./paperclipIssueCache";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
 import { checkEstopReminderAndExpiry, readEstopState, setGlobalEstop } from "./estop";
@@ -759,6 +759,14 @@ export default {
           checkPaperclipBackupFreshness(env, { notify: true }).catch(async (err) => {
             await reportWorkerCrash(env, "josh-edge-hub", err, {
               path: "scheduled:paperclip_backup_check",
+              status: 500,
+              outcome: "exception",
+            });
+            throw err;
+          }),
+          checkHubSnapshotFreshness(env).catch(async (err) => {
+            await reportWorkerCrash(env, "josh-edge-hub", err, {
+              path: "scheduled:hub_snapshot_check",
               status: 500,
               outcome: "exception",
             });
