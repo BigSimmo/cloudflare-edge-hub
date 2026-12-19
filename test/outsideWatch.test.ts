@@ -222,7 +222,7 @@ describe("outside watch ping (Healthchecks.io)", () => {
               pings.push({ url, method: init?.method });
               return new Response("OK", { status: 200 });
             }
-            return new Response(JSON.stringify({ ok: true, status: "ok", com_ok: true }), {
+            return new Response(JSON.stringify({ ok: true, status: "ok", com_ok: true, result: { tools: [{ name: "stub" }] } }), {
               status: 200,
               headers: { "content-type": "application/json" },
             });

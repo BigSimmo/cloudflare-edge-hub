@@ -9,6 +9,7 @@ export const IMPACTS: Readonly<Record<string, string>> = Object.freeze({
   "paperclip-hub": "Agents can't pick up or report tasks",
   "openclaw-cloud": "OpenClaw cloud agent runs stop",
   "mail-mcp": "Agents can't read or draft mail",
+  "mail-mcp-tools": "Agents can't list or use mail tools",
   "clinical-rag": "Clinical library answers stop for cloud agents",
   "zotero-mcp": "Citation and PDF search stops",
   "psychiatry-tools": "Psychiatry calculators and helper tools are unreachable",

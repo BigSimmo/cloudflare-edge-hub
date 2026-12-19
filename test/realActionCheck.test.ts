@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it, afterEach } from "node:test";
-import { buildMonitorTargetsAsync, probeEndpoint } from "../src/monitor.ts";
+import { buildMonitorTargetsAsync, probeEndpoint, runMonitorCycle } from "../src/monitor.ts";
 import { runIncidentCycle, loadIncident, type IncidentDeps } from "../src/incidents.ts";
 import { EdgeHubState } from "../src/state.ts";
 import type { Env, ProbeTarget } from "../src/types.ts";
@@ -256,21 +256,65 @@ function createCycleFixture() {
   return { env, state, paperclipStats };
 }
 
-describe("real-action monitor targets: none wired yet", () => {
-  it("keeps mail-mcp on /health/deep (Outlook COM check) and clinical-rag/zotero-mcp on plain /health until the MCP path is confirmed live", async () => {
+describe("real-action monitor targets (JOSA-1068)", () => {
+  it("wires mail-mcp-tools on /mcp tools/list with the existing auth; keeps mail-mcp deep check; clinical-rag and zotero-mcp stay plain", async () => {
     const { env } = createCycleFixture();
     const targets = await buildMonitorTargetsAsync(env);
     const mail = targets.find((t) => t.name === "mail-mcp");
+    const tools = targets.find((t) => t.name === "mail-mcp-tools");
     const rag = targets.find((t) => t.name === "clinical-rag");
     const zotero = targets.find((t) => t.name === "zotero-mcp");
 
     assert.equal(mail?.url, "https://mail-mcp.joshsimpson.me/health/deep");
     assert.equal(mail?.expectDeepHealth, true);
     assert.equal(mail?.realAction, undefined);
+    assert.equal(tools?.url, "https://mail-mcp.joshsimpson.me/mcp");
+    assert.deepEqual(tools?.realAction, {
+      method: "POST",
+      body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      jsonPath: "result.tools",
+      expect: "non-empty-array",
+    });
+    assert.deepEqual(tools?.headers, mail?.headers);
     assert.equal(rag?.url, "https://clinical-rag.joshsimpson.me/health");
     assert.equal(rag?.realAction, undefined);
     assert.equal(zotero?.url, "https://zotero-mcp.joshsimpson.me/health");
     assert.equal(zotero?.realAction, undefined);
-    assert.equal(targets.filter((t) => t.realAction).length, 0);
+    assert.deepEqual(targets.filter((t) => t.realAction).map((t) => t.name), ["mail-mcp-tools"]);
+  });
+
+  it("runMonitorCycle: wired target answering 200 with empty tools -> down, one repair, exactly one alert; with tools it is up", async () => {
+    const { env, paperclipStats } = createCycleFixture();
+    const opts = { flushInboxIfHealthy: true, notifyOnTransition: true, repairThenAlert: true };
+    let telegram = 0;
+    let tools: unknown[] = [];
+    let mcpCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url === "https://mail-mcp.joshsimpson.me/mcp") {
+        mcpCalls++;
+        assert.equal(init?.method, "POST");
+        assert.match(String(init?.body), /tools\/list/);
+        return Response.json({ jsonrpc: "2.0", id: 1, result: { tools } });
+      }
+      if (url.includes("api.telegram.org")) { telegram++; return Response.json({ ok: true }); }
+      if (url.includes("mail-mcp.joshsimpson.me")) return Response.json({ ok: true, com_ok: true });
+      return Response.json({ ok: true, status: "ok", name: "OpenClaw" });
+    }) as typeof fetch;
+
+    const first = await runMonitorCycle(env, opts);
+    const bad = first.results.find((r) => r.target === "mail-mcp-tools");
+    assert.equal(bad?.ok, false);
+    assert.equal(bad?.code, 200);
+    for (let i = 0; i < 4; i++) await runMonitorCycle(env, opts);
+    assert.ok(mcpCalls >= 2, "cycle probes plus one repair re-probe");
+    const alertsFor = paperclipStats.creates;
+    assert.equal(alertsFor, 1, "exactly one alert task for the empty-tools target");
+    assert.equal(telegram, 1, "exactly one Telegram ping");
+
+    tools = [{ name: "outlook_stores" }];
+    const healed = await runMonitorCycle(env, opts);
+    assert.equal(healed.results.find((r) => r.target === "mail-mcp-tools")?.ok, true);
+    assert.equal(paperclipStats.creates, 1);
   });
 });

@@ -384,7 +384,7 @@ describe("monitor targets and probes", () => {
       assert.match(failRes.error || "", /com_ok=false/);
 
       globalThis.fetch = async () =>
-        new Response(JSON.stringify({ ok: true, com_ok: true }), {
+        new Response(JSON.stringify({ ok: true, com_ok: true, result: { tools: [{ name: "stub" }] } }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
@@ -1027,7 +1027,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
           tgCalls.push({ url: u, body: JSON.parse(String(init?.body || "{}")) as Record<string, unknown> });
           return new Response(JSON.stringify({ ok: true, result: { message_id: 42 } }), { status: 200 });
         }
-        return new Response(JSON.stringify({ ok: true, status: "ok", com_ok: true }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true, status: "ok", com_ok: true, result: { tools: [{ name: "stub" }] } }), { status: 200 });
       };
 
       const helpResp = await handleTelegramWebhook(
@@ -1883,7 +1883,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
           return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
         }
         if (u.includes("/health/deep")) {
-          return new Response(JSON.stringify({ ok: true, com_ok: true }), { status: 200 });
+          return new Response(JSON.stringify({ ok: true, com_ok: true, result: { tools: [{ name: "stub" }] } }), { status: 200 });
         }
         if (u.includes("/health")) {
           return new Response(JSON.stringify({ ok: true }), { status: 200 });
