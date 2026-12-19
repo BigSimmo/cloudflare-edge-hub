@@ -176,3 +176,6 @@ After `python3 registry/build.py status --as-of <date>` in agent-estate, the PC 
 - Every Needs-you item has a fixed `action` line chosen by kind (task waiting: "Reply in Paperclip on JOSA-n: approve, deny or answer the question"; prompt: "Open Paperclip approvals and tap Approve or Reject (<type>)"; unknown-state warnings: "Nothing to do; the hub will retry"; anything else: "Open the item to see what is needed"). Only the JOSA id and approval type appear; no task titles or user data.
 - The page shows it under each item ("Do this: ...") with the existing `h()`/`t:` text helper, never `innerHTML`. Items, ids and counts (parity) are unchanged.
 - Proof: `node scripts/proof-needs-you-actions.mjs`.
+
+## Inbox stuck (B8 I23, JOSA-1109)
+`/hub-api/summary` → `tiles.inbox.stuck` = `{count, oldest_age_min}`: paperclip / pc-mail-cmd inbox items and pending alert events waiting longer than 1 h (counts and ages only). The hub page shows a warn line when `count > 0`. The cron flush now picks queued items per target, fewest failed attempts first then oldest first, so poison items and newer items of other targets cannot starve older ones.
