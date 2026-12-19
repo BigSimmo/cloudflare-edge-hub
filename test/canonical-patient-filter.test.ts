@@ -34,6 +34,32 @@ const CASES: SafetyGateCase[] = (JSON.parse(readFileSync(FIXTURE_URL, "utf8")) a
   };
 });
 
+
+// Best-of-N wall time in ms. Taking the minimum discards scheduler/GC noise on busy CI hosts.
+function bestOf(runs: number, fn: () => unknown): number {
+  let best = Infinity;
+  for (let i = 0; i < runs; i++) {
+    const t0 = performance.now();
+    fn();
+    best = Math.min(best, performance.now() - t0);
+  }
+  return best;
+}
+
+// Input is 4x larger, so a linear filter takes ~4x as long. A ratio under 8 tolerates noise but still fails a
+// quadratic regression (~16x). The 5 ms floor stops a near-zero small-case timing from inflating the ratio, and the
+// 20 s absolute cap is only a backstop against a hang, not a performance claim.
+function assertScalesLinearly(label: string, small: () => unknown, large: () => unknown): void {
+  small(); // warm up regex compilation / JIT
+  const tSmall = Math.max(bestOf(3, small), 5);
+  const tLarge = bestOf(3, large);
+  assert.ok(tLarge < 20_000, `${label}: 4x input took ${tLarge.toFixed(0)} ms (backstop 20 s)`);
+  assert.ok(
+    tLarge / tSmall < 8,
+    `${label}: time(4n)/time(n) = ${(tLarge / tSmall).toFixed(1)} (small ${tSmall.toFixed(1)} ms, large ${tLarge.toFixed(1)} ms), expected < 8`,
+  );
+}
+
 describe("B3 shared case parity: hub core check and stricter store_send egress", () => {
   it("gives exact shared B3 verdicts from checkCorePatientData on every fixture case", () => {
     assert.ok(CASES.length >= 7, "vendored B3 case fixture is unexpectedly short");
@@ -124,32 +150,36 @@ describe("B3 shared case parity: hub core check and stricter store_send egress",
     assert.equal(splitGlued.blocked, true);
     assert.ok(splitGlued.reasons.includes("read_umrn_and_name"));
 
-    // Large (1 MB) adversarial object leaf stays fast in both core and store_send object checks.
-    const largeFar = `${"CITIZEN, Jane ".repeat(37_000)}${"x".repeat(300)}${"A1234567 ".repeat(50_000)}`;
-    const tCore = performance.now();
-    const coreObj = checkCorePatientData({ a: largeFar });
-    const coreMs = performance.now() - tCore;
-    assert.equal(coreObj.blocked, false);
-    assert.ok(coreMs < 1000, `checkCorePatientData(1MB object leaf) took ${coreMs.toFixed(0)} ms`);
-
-    const tStore = performance.now();
-    const storeObj = checkObjectStoreSendPatientData({ a: largeFar });
-    const storeMs = performance.now() - tStore;
-    assert.equal(storeObj.blocked, false);
-    assert.ok(storeMs < 1000, `checkObjectStoreSendPatientData(1MB object leaf) took ${storeMs.toFixed(0)} ms`);
+    // Large adversarial object leaf: cost must scale roughly linearly (no quadratic blow-up), checked as a
+    // ratio between a 1x and a 4x input rather than an absolute millisecond bound, so slow CI hosts do not flake.
+    const makeFar = (n: number) =>
+      `${"CITIZEN, Jane ".repeat(n)}${"x".repeat(300)}${"A1234567 ".repeat(Math.round(n * 1.35))}`;
+    for (const [label, check] of [
+      ["checkCorePatientData", (v: unknown) => checkCorePatientData(v)],
+      ["checkObjectStoreSendPatientData", (v: unknown) => checkObjectStoreSendPatientData(v)],
+    ] as const) {
+      const small = makeFar(9_000);
+      const large = makeFar(36_000);
+      assert.equal(check({ a: small }).blocked, false, `${label}: small adversarial leaf`);
+      assert.equal(check({ a: large }).blocked, false, `${label}: large adversarial leaf`);
+      assertScalesLinearly(label, () => check({ a: small }), () => check({ a: large }));
+    }
   });
 
-  it("store_send stays fast on slow-regex adversarial 100 KB inputs (ai-rules #666)", () => {
-    const inputs: Array<[string, string]> = [
-      ["whitespace after UMRN:", `UMRN:${" ".repeat(100_000)}`],
-      ["repeated a-b-", "a-b-".repeat(25_000)],
+  it("store_send scales linearly on slow-regex adversarial inputs (ai-rules #666)", () => {
+    const inputs: Array<[string, (n: number) => string]> = [
+      ["whitespace after UMRN:", (n) => `UMRN:${" ".repeat(n)}`],
+      ["repeated a-b-", (n) => "a-b-".repeat(n / 4)],
     ];
-    for (const [label, text] of inputs) {
-      const t0 = performance.now();
-      const res = checkStoreSendPatientData(text);
-      const ms = performance.now() - t0;
-      assert.equal(typeof res.blocked, "boolean", label);
-      assert.ok(ms < 500, `checkStoreSendPatientData(${label}) took ${ms.toFixed(0)} ms`);
+    for (const [label, make] of inputs) {
+      const small = make(25_000);
+      const large = make(100_000);
+      assert.equal(typeof checkStoreSendPatientData(large).blocked, "boolean", label);
+      assertScalesLinearly(
+        `checkStoreSendPatientData(${label})`,
+        () => checkStoreSendPatientData(small),
+        () => checkStoreSendPatientData(large),
+      );
     }
   });
 
