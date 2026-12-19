@@ -278,11 +278,12 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[]): IncidentDeps
       const detail = kind === "flapping"
         ? `${inc.key} has failed repeatedly in 24 hours (alert cap reached). Latest failure at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried: ${inc.repair_result ?? "unknown"}.`
         : `${inc.key} failed at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried (${inc.repair_result ?? "unknown"}) and it was still failing afterwards.`;
-      if (!viaPaperclip) {
-        // Paperclip alert path is off here: keep exactly one alert per incident via Telegram instead.
-        await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(detail, 300)}`);
-        return;
-      }
+      const page = async () => {
+        // The Telegram pager route is kept (josh 18:05): one ping per alert, after the idempotent task, best effort,
+        // so a failed send is never retried into a second ping.
+        try { await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(detail, 300)}`); } catch { /* task already holds the alert */ }
+      };
+      if (!viaPaperclip) { await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(detail, 300)}`); return; }
       const ev: AlertEventInput = {
         eventId: `${eventBase(inc)}:${kind}`,
         sourceKey: kind === "flapping" ? `incident-flap:${inc.key}`.toLowerCase() : sourceKey(inc.key),
@@ -290,6 +291,7 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[]): IncidentDeps
         title: cleanText(title, 140), detail: cleanText(detail, 400),
       };
       await getHubState(env).recordAlertEvent(ev, { suppressRepeatOpen: true });
+      await page();
     },
     async recovered(inc) {
       if (!viaPaperclip) {
@@ -303,6 +305,7 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[]): IncidentDeps
         title: cleanText(`Connection recovered: ${inc.key}`, 140),
         detail: cleanText(`${inc.key} is reachable again.`, 200),
       });
+      try { await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`); } catch { /* best effort */ }
     },
   };
 }

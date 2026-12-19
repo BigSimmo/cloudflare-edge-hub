@@ -272,9 +272,20 @@ describe("incident engine", () => {
 
 describe("repair then alert in the cron cycle", () => {
   it("gate: a broken connection raises exactly one alert after one automatic repair attempt", async () => {
-    const { h, cycle } = setup();
+    const { f, h, cycle } = setup();
+    // The Telegram pager route is kept: exactly one RED ping per alert, one OK ping on recovery.
+    (f.env as any).TELEGRAM_BOT_TOKEN = "test-token";
+    (f.env as any).TELEGRAM_CHAT_ID = "1";
+    const pings: string[] = [];
+    const base = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("api.telegram.org")) { pings.push(String(JSON.parse(String(init?.body ?? "{}")).text ?? "")); return Response.json({ ok: true, result: { message_id: 1 } }); }
+      return base(input, init);
+    }) as typeof fetch;
     h.healthy = false;
     for (let i = 0; i < 6; i++) await cycle();
+    assert.equal(pings.filter((p) => p.startsWith("RED:")).length, 1);
     // 6 cycles x 1 probe, plus exactly one repair re-probe
     assert.equal(h.probes, 6 + 1);
     assert.equal(h.creates, 1);
@@ -286,6 +297,9 @@ describe("repair then alert in the cron cycle", () => {
     assert.equal(h.creates, 1);
     assert.equal(h.patches.length, 1);
     assert.match(String(h.patches[0].comment), /Recovered/);
+    assert.equal(pings.filter((p) => p.startsWith("RED:")).length, 1);
+    assert.equal(pings.filter((p) => p.startsWith("OK:")).length, 1);
+    assert.equal(pings.length, 2);
   });
 
   it("repair fixes it -> zero alerts and zero tasks", async () => {
