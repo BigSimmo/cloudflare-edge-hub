@@ -478,7 +478,13 @@ function refreshHeartbeatView(){
   if(ov.hidden){render();return}
   refreshUnderOverlay=true;
   const o=R[stack.at(-1)],detail=dlg.querySelector('[data-heartbeat-detail]');
-  if(!detail)return;
+  if(!detail){
+    dlg.querySelectorAll('[data-hit-status]').forEach(chip=>{
+      const item=R[chip.getAttribute('data-hit-status')];
+      chip.replaceChildren(item?gl(item):sg('bad','agent','Item unavailable'));
+    });
+    return;
+  }
   dlg.querySelector('[data-detail-status]').replaceChildren(o?gl(o):sg('bad','agent','Fault: no heartbeat data'));
   detail.textContent=o?heartbeatDetail(o):'Fault: no heartbeat data';
   if(o)dlg.querySelector('[data-heartbeat-seen]').textContent=o.seen?perthStamp(o.seen):'Never reported';
@@ -494,7 +500,7 @@ dlg.removeAttribute('aria-label');dlg.setAttribute('aria-labelledby','dt');show(
 function openPal(){const inp=h('input',{type:'text',placeholder:'Search agents, connections, tasks, keys, mail…','aria-label':'Search everything',role:'combobox','aria-expanded':'true','aria-controls':'pl',autocomplete:'off',autocapitalize:'off',spellcheck:'false'}),pl=h('div',{c:'pl',id:'pl',role:'listbox'});let sel=0,res=[];
 const idx=[...V.map(v=>({v:v[0],t:v[1],k:'Go to section',l:'',x:sub1[v[0]]})),...Object.values(R).map(o=>({id:o.id,t:o.title,k:o.kind,l:o.lane,x:o.kw}))];
 const draw=()=>{const q=inp.value.toLowerCase().split(/\s+/).filter(Boolean);res=idx.filter(e=>q.every(w=>(e.t+' '+e.k+' '+e.l+' '+(e.x||'')).toLowerCase().includes(w))).slice(0,q.length?40:12);sel=Math.min(sel,Math.max(res.length-1,0));
-pl.replaceChildren(...(res.length?res.map((e,i)=>h('button',{c:'po',type:'button',role:'option',id:'po'+i,'aria-selected':String(i===sel),'data-i':i},h('span',{c:'rm'},h('b',{t:e.t}),h('span',{c:'k',t:e.k+(e.l?' · '+e.l:'')})),e.id?G(e.id):ico('chev'))):[h('p',{c:'empty',t:'No matches'})]));inp.setAttribute('aria-activedescendant',res.length?'po'+sel:'');const s=pl.children[sel];s&&s.scrollIntoView&&s.scrollIntoView({block:'nearest'})};
+pl.replaceChildren(...(res.length?res.map((e,i)=>h('button',{c:'po',type:'button',role:'option',id:'po'+i,'aria-selected':String(i===sel),'data-i':i},h('span',{c:'rm'},h('b',{t:e.t}),h('span',{c:'k',t:e.k+(e.l?' · '+e.l:'')})),e.id?h('span',{'data-hit-status':e.id},G(e.id)):ico('chev'))):[h('p',{c:'empty',t:'No matches'})]));inp.setAttribute('aria-activedescendant',res.length?'po'+sel:'');const s=pl.children[sel];s&&s.scrollIntoView&&s.scrollIntoView({block:'nearest'})};
 const go=i=>{const e=res[i];if(!e)return;if(e.v){closeOv(true);nav(e.v)}else{stack=[];openD(e.id)}};
 inp.addEventListener('input',()=>{sel=0;draw()});
 inp.addEventListener('keydown',e=>{if(e.key==='ArrowDown'){sel=Math.min(sel+1,res.length-1);draw();e.preventDefault()}else if(e.key==='ArrowUp'){sel=Math.max(sel-1,0);draw();e.preventDefault()}else if(e.key==='Enter'){go(sel);e.preventDefault()}});
