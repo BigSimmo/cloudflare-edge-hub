@@ -129,6 +129,12 @@ Setup step: each repo's edge hub webhook must send the `pull_request`, `deployme
 - Left alone: dead-man alarm and ESTOP alerts; manual `/status` recheck and workflow monitor runs still use the old transition path (same `monitor:<target>` source key, so no second task).
 - Proof: `node scripts/proof-repair-then-alert.mjs`.
 
+## B8 gate live proof (JOSA-1141)
+- Deploy day, after the deploy, the hub thread runs: `EDGE_HUB_TOKEN=<token> node scripts/proof-b8-gate-live.mjs` (`--dry-run` lists the calls and makes none; `--base-url` defaults to `https://edge.joshsimpson.me`; `--timeout-min` defaults to 20). It takes about 15 to 20 minutes.
+- It posts one check-in for `b8-gate-test` (connection, 5-min interval) to `POST /api/checkin`, then polls `GET /hub-api/summary` on the edge host with the same Bearer token (the hub host is owner-only). PASS needs the id to show stale/fail after 10 minutes and exactly one open incident `checkin:b8-gate-test` in state `alerted`. The last line is `[PROOF] b8-gate-live: PASS|FAIL <details>`; the token and response bodies are never printed.
+- This is a live test: the alert is real (one Paperclip task and one Telegram RED ping). No cleanup route exists, so it leaves the row and the open incident. Close the Paperclip task by hand; the row goes stale and stays out of the way (owner can delete it from the ops DB). Do not run it twice in 24 h.
+- Unit tests (mocked fetch, no network): `test/b8GateLive.test.ts`.
+
 ## Outside watch
 - At the end of each 5-minute cron cycle, the hub pings an external dead-man check (`src/outsideWatch.ts`) via `ctx.waitUntil`: `GET` to `HEALTHCHECKS_HUB_PING_URL` when the cycle succeeds, or `<url>/fail` when it errors. Timeout is 10 s; failures are logged and never throw. Only `https://hc-ping.com/...` URLs are accepted; unset secret = do nothing.
 - Deploy-day setup (hub thread):
