@@ -147,6 +147,9 @@ describe("hub host and page safety", () => {
   });
   it("renders the emergency card from static text with no secrets", () => {
     assert.match(HUB_JS, /function openEmerg/);
-    assert.doesNotMatch(HUB_JS, /fetch\([^)]*method/);
+    // The emergency card itself must make no request; the search palette (JOSA-951) legitimately POSTs to /hub-api/search.
+    const emerg = HUB_JS.slice(HUB_JS.indexOf("function openEmerg"), HUB_JS.indexOf("function openPal"));
+    assert.ok(emerg.length > 0);
+    assert.doesNotMatch(emerg, /fetch\(/);
   });
 });

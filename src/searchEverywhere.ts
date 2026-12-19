@@ -441,13 +441,16 @@ export async function writeSearchAudit(env: Env, line: SearchAuditLine): Promise
 // Adapters: only upstreams the gateway already reaches, with the credentials it already holds.
 
 /** Pulls a list of result-like objects out of a plain JSON response. */
-export function extractRecords(value: unknown): Array<Record<string, unknown>> {
-  const isObj = (x: unknown): x is Record<string, unknown> => Boolean(x) && typeof x === "object" && !Array.isArray(x);
-  if (Array.isArray(value)) return value.filter(isObj);
-  if (isObj(value)) {
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function extractRecords(value: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(value)) return value.filter(isRecord);
+  if (isRecord(value)) {
     for (const key of ["results", "items", "messages", "hits", "issues", "data", "matches", "documents", "chunks"]) {
       const v = value[key];
-      if (Array.isArray(v)) return v.filter(isObj);
+      if (Array.isArray(v)) return v.filter(isRecord);
     }
   }
   return [];
@@ -507,7 +510,7 @@ export function isAllowedGithubResult(o: Record<string, unknown>): boolean {
   return !SEARCH_EXCLUSIONS.github_excluded_repos.some((r) => r.toLowerCase() === repo);
 }
 
-export function buildCloudSearchAdapters(env: Env): {
+export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean } = {}): {
   adapters: Partial<Record<SearchSourceName, SearchAdapter>>;
   unavailable: Partial<Record<SearchSourceName, string>>;
 } {
@@ -562,8 +565,18 @@ export function buildCloudSearchAdapters(env: Env): {
   };
   if (env.MAIL_MCP_URL) {
     adapters.mail_personal = Object.assign(
-      async (args: SearchAdapterArgs) =>
-        (await searchMail(args)).filter((o) => !WA_HEALTH_MAILBOX_RE.test(mailboxOf(o))).map(genericRecord),
+      async (args: SearchAdapterArgs) => {
+        if (!options.hubOwner) {
+          return (await searchMail(args)).filter((o) => !WA_HEALTH_MAILBOX_RE.test(mailboxOf(o))).map(genericRecord);
+        }
+        const reply = await bridgePost("/api/mail/search/hub", { query: args.query, limit: Math.min(args.limit, 25) });
+        if (!isRecord(reply) || !Array.isArray(reply.results)) throw new Error("Personal mail search unavailable");
+        return reply.results.flatMap((row): RawSearchItem[] => {
+          if (!isRecord(row) || Object.keys(row).length !== 2 || typeof row.subject !== "string" ||
+              typeof row.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(row.date)) return [];
+          return [{ title: row.subject, date: row.date }];
+        });
+      },
       { timeoutMs: PC_BRIDGE_TIMEOUT_MS },
     );
     adapters.mail_wa_health = Object.assign(
@@ -578,7 +591,7 @@ export function buildCloudSearchAdapters(env: Env): {
     // Only the PC-door sources this call runs are asked (14 Dec 2026: asking all twelve for one source took 11 s
     // instead of 0.05 s), and the PC gets room for `limit` results from each of them: its limit caps the whole
     // answer, so with one shared limit a busy source pushed another's hits out (OneDrive answered 0 on the cloud).
-    let pcCall: Promise<Array<Record<string, unknown>>> | null = null;
+    let pcCall: Promise<unknown> | null = null;
     const searchPc = (args: SearchAdapterArgs) => {
       if (!pcCall) {
         const pcDoor = PC_DOOR_SOURCES as readonly string[];
@@ -590,18 +603,25 @@ export function buildCloudSearchAdapters(env: Env): {
           since: args.since ?? undefined,
           until: args.until ?? undefined,
           sources,
-        }).then(extractRecords);
+        });
       }
       return pcCall;
     };
     for (const source of PC_DOOR_SOURCES) {
       adapters[source] = Object.assign(
-        async (args: SearchAdapterArgs) =>
-          (await searchPc(args))
+        async (args: SearchAdapterArgs) => {
+          const reply = await searchPc(args);
+          if (options.hubOwner) {
+            const statuses = isRecord(reply) && isRecord(reply.sources) ? reply.sources : {};
+            const status = statuses[source];
+            if (!isRecord(status) || status.status !== "ok") throw new Error("PC source unavailable");
+          }
+          return extractRecords(reply)
             .filter((o) => o.source === source)
             // Second wall behind the PC's own filter: no GitHub result from an excluded repo (PsychSift).
             .filter((o) => source !== "github" || isAllowedGithubResult(o))
-            .map(genericRecord),
+            .map(genericRecord);
+        },
         { timeoutMs: PC_BRIDGE_TIMEOUT_MS },
       );
       delete unavailable[source];

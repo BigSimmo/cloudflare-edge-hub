@@ -29,6 +29,7 @@ Record the new revision here and include the generated change in the same PR.
 - Personal and project mail and calendar detail may be shown live on the dashboard but are NEVER stored.
 - Work calendar titles and shift times may be shown.
 - WA Health mail NEVER appears on the dashboard.
+- Hub search (`POST /hub-api/search`) is owner-only: it exists only on the hub hostname, needs `HUB_ACCESS_AUD` plus an Access assertion with an email (no service tokens, no Bearer) and fails closed (401) when `HUB_ACCESS_AUD` is unset. WA Health mail filtering relies on the PC endpoint `/api/mail/search/hub`, which returns only personal mail; the worker does not filter WA Health mail itself.
 - No secrets, no patient details, read-only (no action buttons).
 
 ## Install on iPhone (PWA)
