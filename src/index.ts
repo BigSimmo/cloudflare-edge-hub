@@ -1,4 +1,5 @@
 import { HUB_HOST, handleCheckinPost, handleHubRoute, hubHostRouteAllowed } from "./hub";
+import { HUB_PUBLIC_ASSET_PATHS, servePwaAsset } from "./hubPwa";
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
 import { bridgeInboxAlerts } from "./alertBridge";
 import { collectHealth } from "./health";
@@ -86,6 +87,8 @@ export default {
     if (url.hostname === HUB_HOST) {
       // The hub hostname serves only the read-only hub. Nothing else on this Worker is reachable through it.
       if (!hubHostRouteAllowed(method, path)) return jsonResponse({ error: "not_found" }, 404);
+      // Manifest and icons hold no data and are fetched by iOS without cookies, so they skip auth.
+      if (HUB_PUBLIC_ASSET_PATHS.has(path)) return servePwaAsset(path, url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
       if (path !== "/health") {
         const auth = await verifyDashboardAuth(request, env);
         if (auth instanceof Response) return auth;
@@ -116,7 +119,11 @@ export default {
       return Response.redirect(new URL("/dashboard", url).toString(), 302);
     }
 
-    if (path === "/hub" || path === "/hub-api/summary") {
+    if ((method === "GET" || method === "HEAD") && HUB_PUBLIC_ASSET_PATHS.has(path)) {
+      return servePwaAsset(path, url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
+    }
+
+    if (path === "/hub" || path === "/hub-api/summary" || path === "/sw.js") {
       const auth = await verifyDashboardAuth(request, env);
       if (auth instanceof Response) return auth;
       return await handleHubRoute(request, env, url, auth);
