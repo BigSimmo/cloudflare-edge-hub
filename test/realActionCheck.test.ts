@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it, afterEach } from "node:test";
-import { probeEndpoint } from "../src/monitor.ts";
+import { buildMonitorTargetsAsync, probeEndpoint, runMonitorCycle } from "../src/monitor.ts";
 import { runIncidentCycle, loadIncident, type IncidentDeps } from "../src/incidents.ts";
+import { EdgeHubState } from "../src/state.ts";
 import type { Env, ProbeTarget } from "../src/types.ts";
 
 const realFetch = globalThis.fetch;
@@ -161,5 +163,194 @@ describe("real-action failure flows into the incident engine", () => {
     assert.equal(c.recovered, 1);
     assert.equal(c.alerts, 1);
     assert.equal((await loadIncident(env, key))?.phase, "closed");
+  });
+});
+
+function createCycleFixture() {
+  const db = new DatabaseSync(":memory:");
+  const oauthKv = kv();
+  let state!: EdgeHubState;
+  const issues: Array<{ id: string; status: string }> = [];
+  const paperclipStats = { creates: 0, patches: [] as Array<{ status?: string; comment?: string }> };
+
+  const env = {
+    HUB_STATE: {
+      idFromName: () => "primary" as unknown as DurableObjectId,
+      get: () => state as unknown as DurableObjectStub,
+    },
+    OAUTH_KV: oauthKv,
+    BACKUPS_KV: kv(),
+    EDGE_HUB_TOKEN: "test-edge-hub-token",
+    WEBHOOK_SECRET: "test-webhook-secret",
+    TELEGRAM_BOT_TOKEN: "123456:TEST_BOT_TOKEN",
+    TELEGRAM_CHAT_ID: "-1003978991425",
+    PAPERCLIP_API_KEY: "pcp_test_key",
+    PAPERCLIP_COMPANY_ID: "comp-1",
+    PAPERCLIP_PUBLIC_URL: "https://paperclip-mcp.joshsimpson.me",
+    OPENCLAW_PUBLIC_URL: "https://joshsimpson.me",
+    MAIL_MCP_URL: "https://mail-mcp.joshsimpson.me",
+    CLINICAL_RAG_URL: "https://clinical-rag.joshsimpson.me",
+    ZOTERO_MCP_URL: "https://zotero-mcp.joshsimpson.me",
+    CF_ACCESS_CLIENT_ID: "access-client-id",
+    CF_ACCESS_CLIENT_SECRET: "access-client-secret",
+    MAIL_MCP_TOKEN: "mail-mcp-bearer-token",
+    ALERTS_TO_PAPERCLIP: "true",
+    ACCESS_TEAM_DOMAIN: "young-star-3948.cloudflareaccess.com",
+    AI_GATEWAY_ID: "josh-ai-gateway",
+    CF_ACCOUNT_ID: "3595a7fd319d3f70688957006273406a",
+    PAPERCLIP_SERVICE: {
+      async fetch(url: string, init: RequestInit = {}) {
+        const path = new URL(url).pathname;
+        const method = init.method || "GET";
+        if (path === "/api/health") return Response.json({ status: "ok" });
+        if (method === "GET" && path.endsWith("/agents")) return Response.json([]);
+        if (method === "POST" && path.endsWith("/issues")) {
+          paperclipStats.creates++;
+          const id = `iss-${issues.length + 1}`;
+          issues.push({ id, status: "todo" });
+          return Response.json({ id, identifier: `JOSA-${id}` }, { status: 201 });
+        }
+        if (method === "GET" && path.endsWith("/issues")) return Response.json(issues.map((i) => ({ ...i, description: "" })));
+        const one = /\/api\/issues\/([^/]+)$/.exec(path);
+        if (one && method === "GET") return Response.json(issues.find((i) => i.id === one[1]) ?? {});
+        if (one && method === "PATCH") {
+          const body = JSON.parse(String(init.body));
+          paperclipStats.patches.push(body);
+          const item = issues.find((x) => x.id === one[1]);
+          if (item) item.status = body.status;
+          return Response.json({ ok: true });
+        }
+        return Response.json({ ok: true });
+      },
+    } as unknown as Fetcher,
+  } as unknown as Env;
+
+  const ctx = {
+    blockConcurrencyWhile(fn: () => Promise<void>) { return fn(); },
+    storage: {
+      sql: {
+        exec(query: string, ...args: (string | number | null)[]) {
+          if (!args.length && /CREATE TABLE/.test(query)) {
+            db.exec(query);
+            return;
+          }
+          const rows = db.prepare(query).all(...args);
+          return { toArray: () => rows, one: () => rows[0] };
+        },
+      },
+      transactionSync(fn: () => unknown) {
+        db.exec("BEGIN");
+        try {
+          const val = fn();
+          db.exec("COMMIT");
+          return val;
+        } catch (err) {
+          db.exec("ROLLBACK");
+          throw err;
+        }
+      },
+    },
+  } as unknown as DurableObjectState;
+
+  state = new EdgeHubState(ctx, env);
+  return { env, state, paperclipStats };
+}
+
+describe("wired real-action monitor targets in runMonitorCycle", () => {
+  it("wires mail-mcp to POST /mcp tools/list reusing existing auth, and keeps clinical-rag and zotero-mcp plain", async () => {
+    const { env } = createCycleFixture();
+    const targets = await buildMonitorTargetsAsync(env);
+    const mail = targets.find((t) => t.name === "mail-mcp");
+    const rag = targets.find((t) => t.name === "clinical-rag");
+    const zotero = targets.find((t) => t.name === "zotero-mcp");
+
+    assert.equal(mail?.url, "https://mail-mcp.joshsimpson.me/mcp");
+    assert.deepEqual(mail?.realAction, {
+      method: "POST",
+      body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      jsonPath: "result.tools",
+      expect: "non-empty-array",
+    });
+    assert.equal(mail?.headers?.["CF-Access-Client-Id"], "access-client-id");
+    assert.equal(mail?.headers?.["CF-Access-Client-Secret"], "access-client-secret");
+    assert.equal(mail?.headers?.["Authorization"], "Bearer mail-mcp-bearer-token");
+
+    assert.equal(rag?.url, "https://clinical-rag.joshsimpson.me/health");
+    assert.equal(rag?.expectJsonOk, true);
+    assert.equal(rag?.realAction, undefined);
+    assert.equal(rag?.headers?.["Authorization"], undefined);
+
+    assert.equal(zotero?.url, "https://zotero-mcp.joshsimpson.me/health");
+    assert.equal(zotero?.expectJsonOk, true);
+    assert.equal(zotero?.realAction, undefined);
+    assert.equal(zotero?.headers?.["Authorization"], undefined);
+  });
+
+  it("runMonitorCycle: wired mail-mcp returning 200 with empty tools -> down, one repair then one alert; with tools -> up", async () => {
+    const { env, paperclipStats } = createCycleFixture();
+    let mailTools: Array<{ name: string }> = [];
+    const mailRequests: Array<{ url: string; method?: string; body?: string; auth?: string | null; accessId?: string | null }> = [];
+    const telegramPings: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("api.telegram.org")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { text?: string };
+        telegramPings.push(String(body.text ?? ""));
+        return Response.json({ ok: true, result: { message_id: telegramPings.length } });
+      }
+      if (url.startsWith("https://mail-mcp.joshsimpson.me")) {
+        const hdrs = new Headers(init?.headers);
+        mailRequests.push({
+          url,
+          method: init?.method,
+          body: init?.body ? String(init.body) : undefined,
+          auth: hdrs.get("authorization"),
+          accessId: hdrs.get("cf-access-client-id"),
+        });
+        return Response.json({ jsonrpc: "2.0", id: 1, result: { tools: mailTools } });
+      }
+      return new Response(JSON.stringify({ status: "ok", ok: true, name: "OpenClaw" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    // 3 failing cycles while mail-mcp answers HTTP 200 with empty tools[]
+    for (let i = 0; i < 3; i++) {
+      const cycle = await runMonitorCycle(env, { flushInboxIfHealthy: true, notifyOnTransition: true, repairThenAlert: true });
+      const mailRes = cycle.results.find((r) => r.target === "mail-mcp");
+      assert.equal(mailRes?.ok, false);
+      assert.equal(mailRes?.status, "down");
+      assert.equal(mailRes?.code, 200);
+      assert.match(String(mailRes?.error), /result\.tools is empty/);
+    }
+
+    // 3 cycle probes + exactly 1 automatic repair re-probe
+    assert.equal(mailRequests.length, 4);
+    for (const req of mailRequests) {
+      assert.equal(req.url, "https://mail-mcp.joshsimpson.me/mcp");
+      assert.equal(req.method, "POST");
+      assert.deepEqual(JSON.parse(String(req.body)), { jsonrpc: "2.0", id: 1, method: "tools/list" });
+      assert.equal(req.auth, "Bearer mail-mcp-bearer-token");
+      assert.equal(req.accessId, "access-client-id");
+    }
+    assert.equal(paperclipStats.creates, 1);
+    assert.equal(paperclipStats.patches.length, 0);
+    assert.equal(telegramPings.filter((p) => p.startsWith("RED:") && p.includes("monitor:mail-mcp")).length, 1);
+    assert.equal((await loadIncident(env, "monitor:mail-mcp"))?.phase, "alerted");
+
+    // Recovery: mail-mcp returns non-empty tools[] -> up, closes existing incident/task with one OK ping
+    mailTools = [{ name: "outlook_brief" }];
+    const recovered = await runMonitorCycle(env, { flushInboxIfHealthy: true, notifyOnTransition: true, repairThenAlert: true });
+    const okRes = recovered.results.find((r) => r.target === "mail-mcp");
+    assert.equal(okRes?.ok, true);
+    assert.equal(okRes?.status, "up");
+    assert.equal(okRes?.code, 200);
+    assert.equal(okRes?.error, null);
+    assert.equal((await loadIncident(env, "monitor:mail-mcp"))?.phase, "closed");
+    assert.equal(paperclipStats.creates, 1);
+    assert.equal(paperclipStats.patches.length, 1);
+    assert.equal(telegramPings.filter((p) => p.startsWith("OK:") && p.includes("monitor:mail-mcp")).length, 1);
   });
 });
