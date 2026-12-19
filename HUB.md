@@ -134,3 +134,15 @@ Setup step: each repo's edge hub webhook must send the `pull_request`, `deployme
 - Safety: the request must be read-only; auth reuses the target's existing `headers` (Access client and `MAIL_MCP_TOKEN` bindings), nothing new is hard-coded; timeout bounded to 100 ms to 12 s (default 8 s); body capped at 512 KB; the stored reason is a short fixed string and never contains response text.
 - Wired today: none. Deploy-day: add targets in `buildMonitorTargets` that reuse existing auth, e.g. `mail-mcp` / `clinical-rag` / `zotero-mcp` MCP endpoints with body `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` and `jsonPath: "result.tools"`, after confirming the endpoint path and that it needs no new secret. For OpenClaw, use a read-only API call once its endpoint and token binding are chosen (needs josh).
 - Proof: `node scripts/proof-real-action-checks.mjs`.
+
+## Backups open tile (B5/B11 F9)
+The monthly PC backup gate posts its result to `POST /api/backup-gate` (Bearer `EDGE_HUB_TOKEN`, edge host only, same auth as `/api/checkin`; not reachable on the hub host). Like check-ins it only records an observation, so ESTOP does not block it. Body max 16 KB; anything invalid is a 400 and nothing is stored. Only the validated fields of the latest result are kept in KV `backup-gate:latest` (overwritten, no growth).
+
+```json
+{"checkedAt":"2026-12-19T00:00:00Z","ok":true,"passed":3,"failed":0,"skipped":1,"reason":"short note",
+ "kinds":[{"kind":"mail-archive","ok":true,"files":12,"msElapsed":340,"skipped":false,"reason":"optional"}]}
+```
+- `kind` matches `^[a-z0-9][a-z0-9-]{0,39}$`, max 20 kinds. `passed`/`failed`/`skipped`/`files`/`msElapsed` are non-negative integers. `reason` fields are secret-redacted, trimmed and capped at 160 characters.
+- `/hub-api/summary` gains `backups_open: {known, ok, state, checked_at, age_days, kinds[]}`. `state` is `green` (ok, no failed kind, checked within 35 days), `red` (ok false, any kind failed, or older than 35 days) or `unknown` (nothing stored yet: "No backup gate result yet").
+- The hub shows it as the first row of the Backups card (Today and Backups views); each kind's result is in the row hover and the popup. It is not fed into Needs you.
+- Proof: `node scripts/proof-backups-open.mjs`.
