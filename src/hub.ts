@@ -35,6 +35,7 @@ import { impactFor } from "./impacts";
 import { BREAKS_IF_DOWN, NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
 import { listChanges } from "./hubChanges";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
+import { readBackupsOpen } from "./backupGate";
 import { backupKinds, buildNeedsYou, expiryRadar, pendingPrompts, rulesNeeds } from "./hubPanels";
 import { isRulesFingerprint, listRulesFingerprints, readCanaryReceipt, RULES_SOURCE_ID, storeRulesFingerprint, validateRulesFingerprint } from "./rulesCheckin";
 
@@ -273,7 +274,7 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. Counts and states only. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [checkins, summary, estop, backups, cache, changes, incidentList] = await Promise.all([
+  const [checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen] = await Promise.all([
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
     safe(() => readEstopState(env, nowMs)),
@@ -281,6 +282,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     safe(() => readPaperclipIssueCache(env)),
     safe(() => listChanges(env, nowMs)),
     safe(() => listOpenIncidents(env)),
+    readBackupsOpen(env, nowMs),
   ]);
 
   const allCheckins = checkins.value ?? [];
@@ -386,6 +388,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     generated_at: nowIso,
     problems,
     tiles,
+    backups_open: backupsOpen,
     registry,
     needs_you,
     prompts,

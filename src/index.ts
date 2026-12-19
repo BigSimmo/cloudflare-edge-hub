@@ -51,6 +51,7 @@ import { pruneOpsDb } from "./opsDb";
 import { checkHubSnapshotFreshness, checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { refreshPaperclipIssueCacheIfDue } from "./paperclipIssueCache";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
+import { handleBackupGatePost } from "./backupGate";
 import { checkEstopReminderAndExpiry, readEstopState, setGlobalEstop } from "./estop";
 import { pingOutsideWatch } from "./outsideWatch";
 
@@ -153,6 +154,7 @@ export default {
       return await handleCheckinGet(url, env);
     }
 
+    if (method === "POST" && path === "/api/backup-gate") return await handleBackupGatePost(request, env);
     if (method === "POST" && path === "/api/rules-check") return await handleRuleResultsPost(request, env);
     if (method === "POST" && path === "/api/rules-manual") return await handleRuleManualPost(request, env);
     if (method === "POST" && path === "/api/docs") return await handleDocPost(request, env);
