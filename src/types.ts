@@ -397,6 +397,7 @@ export interface Env {
   TELEGRAM_BOT_TOKEN: string;
   PAPERCLIP_API_KEY: string;
   PAPERCLIP_COMPANY_ID: string;
+  PAPERCLIP_FEED_READ_KEY?: string;
   CF_ACCESS_CLIENT_ID?: string;
   CF_ACCESS_CLIENT_SECRET?: string;
   MAIL_MCP_TOKEN?: string;
