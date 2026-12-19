@@ -70,8 +70,9 @@ An unset input leaves the check idle. Expiry reminders use stable 30- and
 stable key per registered identity. Missing expected versions and stale
 check-ins do not generate a drift task.
 
-The Paperclip and public clinical library probes make read-only calls with
-the existing bindings. Other connection IDs show as unconfigured until
+The Paperclip, public clinical library and Outlook probes make read-only calls with
+the existing bindings. The Outlook probe runs the store-list tool and retains only
+the probe status. Other connection IDs show as unconfigured until
 they have a supported read-only probe. Task creation requires the dedicated
 Paperclip alerts credential and service binding. The summary shows the
 Perth check date and unconfirmed task writes. The daily job observes ESTOP.

@@ -1,5 +1,6 @@
 import type { CheckinView } from "./hub";
 import { readEstopState } from "./estop";
+import { resolveAccessAndBridgeAuth } from "./monitor";
 import { buildCloudSearchAdapters } from "./searchEverywhere";
 import { redactSecrets, resolveSecret } from "./security";
 import type { Env } from "./types";
@@ -72,6 +73,46 @@ async function paperclip(env: Env) {
   });
 }
 
+async function outlookProbe(env: Env) {
+  const base = env.MAIL_MCP_URL?.trim().replace(/\/+$/, "");
+  if (!base) return undefined;
+  const { mailMcpToken, accessClientId, accessClientSecret } = await resolveAccessAndBridgeAuth(env);
+  if (!mailMcpToken || !accessClientId || !accessClientSecret) return undefined;
+  return async () => {
+    const response = await fetch(`${base}/mcp`, {
+      method: "POST",
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+      headers: {
+        accept: "application/json, text/event-stream",
+        "content-type": "application/json",
+        authorization: `Bearer ${mailMcpToken}`,
+        "CF-Access-Client-Id": accessClientId,
+        "CF-Access-Client-Secret": accessClientSecret,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "outlook_stores", arguments: {} },
+      }),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error("outlook_read_failed");
+    }
+    const { id, error, result } = await response.json() as {
+      id?: unknown;
+      error?: unknown;
+      result?: { isError?: boolean; content?: { type?: string; text?: string }[] };
+    };
+    const stores = result?.content;
+    if (id !== 1 || error || result?.isError || !Array.isArray(stores) ||
+        !stores.length || !stores.every((store) =>
+          store?.type === "text" && typeof store.text === "string" && store.text.trim())) {
+      throw new Error("outlook_read_unverified");
+    }
+  };
+}
+
 export async function readHubDailyReport(env: Env) {
   return env.HUB_REGISTRY_CHECKS ? env.OAUTH_KV?.get(REPORT_KEY, "json") ?? null : null;
 }
@@ -87,8 +128,10 @@ export async function runHubDailyChecks(env: Env, loadCheckins: () => Promise<Ch
   if (existing?.day === day && existing.taskErrors === 0) return;
 
   const pc = await paperclip(env);
+  const outlook = registry.connections.includes("outlook-local") ? await outlookProbe(env) : undefined;
   const { adapters } = buildCloudSearchAdapters(env);
   const probes: Partial<Record<string, () => Promise<void>>> = {
+    "outlook-local": outlook,
     ...(pc ? { paperclip: async () => {
       const response = await pc("/agents");
       if (!response.ok) {

@@ -26,6 +26,34 @@ describe("Hub daily checks", () => {
     assert.equal(versionReport(registry, [checkin(now - 31 * 60_000)])[0].state, "unreported");
   });
 
+  it("checks Outlook with a store-list tool call and treats an MCP error as a failed read", async (t) => {
+    const config = {
+      HUB_REGISTRY_CHECKS: JSON.stringify({ agents: [], connections: ["outlook-local"], expiries: [] }),
+      OAUTH_KV: { get: () => null, put: t.mock.fn() },
+      MAIL_MCP_URL: "https://mail.example.test",
+      MAIL_MCP_TOKEN: "fixture",
+      CF_ACCESS_CLIENT_ID: "fixture",
+      CF_ACCESS_CLIENT_SECRET: "fixture",
+    };
+    const remote = t.mock.method(globalThis, "fetch", async (input, init) => {
+      assert.equal(input, "https://mail.example.test/mcp");
+      assert.equal(init?.redirect, "manual");
+      assert.deepEqual(JSON.parse(String(init?.body)).params, { name: "outlook_stores", arguments: {} });
+      return Response.json({ id: 1, result: { content: [{ type: "text", text: "private fixture" }] } });
+    });
+
+    const env = config as unknown as Env;
+    await runHubDailyChecks(env, async () => [], now);
+    const report = () => JSON.parse(config.OAUTH_KV.put.mock.calls.at(-1)!.arguments[1]);
+    assert.deepEqual(report().connections, [{ id: "outlook-local", state: "ok" }]);
+    assert.equal(JSON.stringify(report()).includes("private fixture"), false);
+
+    remote.mock.mockImplementation(async () => Response.json({ id: 1, result: { isError: true } }));
+    await runHubDailyChecks(env, async () => [], now + 86_400_000);
+    assert.deepEqual(report().connections, [{ id: "outlook-local", state: "failed" }]);
+    assert.equal(report().taskErrors, 1);
+  });
+
   it("performs real read-only probe calls through the bound clients and reuses task keys", async () => {
     const stored = new Map<string, string>();
     const requests: { route: string; method: string; key?: string }[] = [];
