@@ -14,6 +14,10 @@ import type {
 } from "./types";
 import { matchesClinicalPolicy, redactSecrets, validatePcMailCommand } from "./security";
 import { buildLegacyGithubAlertEvent, buildMonitorAlertEvent, buildStalledInboxAlert, INBOX_STALLED_MINUTES, type AlertEventInput } from "./alertEvents";
+import { fetchExpectedRulesManifest } from "./rulesCheckin";
+
+const RULES_MANIFEST_CACHE = "rules-manifest";
+const RULES_MANIFEST_TTL_MS = 10 * 60_000;
 
 /** Titles the webhook producer gives queued GitHub failure and security notices (`[github] <event>.<detail> on <repo>`). */
 const LEGACY_GITHUB_ALERT_TITLE_SQL = [
@@ -50,6 +54,29 @@ function toSourceRow(r: Record<string, SqlStorageValue>): AlertSourceRow {
 }
 
 export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc {
+  private rulesManifestRead?: Promise<string | null>;
+
+  async getExpectedRulesManifest(): Promise<string | null> {
+    if (this.rulesManifestRead) return this.rulesManifestRead;
+    this.rulesManifestRead = this.refreshExpectedRulesManifest();
+    try {
+      return await this.rulesManifestRead;
+    } finally {
+      this.rulesManifestRead = undefined;
+    }
+  }
+
+  private async refreshExpectedRulesManifest(): Promise<string | null> {
+    const cached = await this.ctx.storage.get<{ attemptedAt: number; manifest: string | null }>(RULES_MANIFEST_CACHE);
+    const attemptedAt = Date.now();
+    if (cached && attemptedAt - cached.attemptedAt < RULES_MANIFEST_TTL_MS) return cached.manifest;
+    // Persist the attempt before fetching so restarts and upstream failures still respect the quota.
+    await this.ctx.storage.put(RULES_MANIFEST_CACHE, { attemptedAt, manifest: null });
+    const manifest = await fetchExpectedRulesManifest().catch(() => null);
+    if (manifest) await this.ctx.storage.put(RULES_MANIFEST_CACHE, { attemptedAt, manifest });
+    return manifest;
+  }
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ctx.blockConcurrencyWhile(async () => {

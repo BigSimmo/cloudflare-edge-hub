@@ -161,8 +161,8 @@ describe("rules source check-ins", () => {
   it("rejects invalid, incomplete and extra fields and keeps reads behind edge auth", async () => {
     const { e } = fixture();
     for (const bad of [
-      { agent: "other" }, { kind: "agent" }, { host: "a/b" }, { host: " worker" },
-      { source: "disk" }, { manifest_sha256: "a".repeat(63) }, { commit: "z".repeat(40) },
+      { agent: "other" }, { kind: "agent" }, { host: "a/b" }, { host: " worker" }, { host: "worker\n" },
+      { source: "disk" }, { manifest_sha256: "a".repeat(63) }, { commit: "z".repeat(40) }, { commit: "b".repeat(40) + "\n" },
       { reported_utc: "2026-02-30T09:00:00Z" }, { reported_utc: "2026-12-19T09:00:00+00:00" },
       { status: "ok" }, { hold: "false" }, { hold: undefined }, { note: "extra" },
     ]) {
