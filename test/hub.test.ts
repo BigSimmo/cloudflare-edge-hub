@@ -567,10 +567,8 @@ describe("admin audit check-ins", () => {
     worker.fetch(new Request("https://" + host + "/hub-api/admin-audit" + query, { headers }), e, {} as ExecutionContext);
 
   it("stores only audit metadata and lists newest first with the requested limit", async (t) => {
-    const { readFileSync } = await import("node:fs");
     const { generateKeyPairSync, sign } = await import("node:crypto");
     const e = setup();
-    await e.OPS_DB!.exec(readFileSync(new URL("../migrations/0001_admin_audit.sql", import.meta.url), "utf8"));
     const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
     t.mock.method(globalThis, "fetch", async (url: string) => {
       assert.equal(url, "https://audit-fixture.cloudflareaccess.com/cdn-cgi/access/certs");

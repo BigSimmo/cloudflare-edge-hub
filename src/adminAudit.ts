@@ -1,5 +1,6 @@
 import { jsonResponse } from "./security";
 import type { Env } from "./types";
+import { ensureOpsSchema } from "./opsDb";
 
 const FIELDS = new Set(["kind", "ts", "host", "agent", "command", "tier", "requester", "approver", "outcome", "args_sha256"]);
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$/;
@@ -29,7 +30,7 @@ export async function handleAdminAuditCheckin(body: Record<string, unknown>, env
   if (!Number.isFinite(timestamp.getTime()) || timestamp.toISOString() !== canonicalTs) return invalid();
 
   try {
-    const result = await env.OPS_DB?.prepare(
+    const result = await (await ensureOpsSchema(env))?.prepare(
       `INSERT INTO admin_audit (ts, host, agent, command, tier, requester, approver, outcome, args_sha256)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(canonicalTs, host, agent, command, tier, requester, approver, outcome, args_sha256.toLowerCase()).run();
@@ -48,7 +49,7 @@ export async function handleAdminAuditGet(url: URL, env: Env): Promise<Response>
   }
 
   try {
-    const result = await env.OPS_DB?.prepare(
+    const result = await (await ensureOpsSchema(env))?.prepare(
       `SELECT ts, host, agent, command, tier, requester, approver, outcome, args_sha256
        FROM admin_audit ORDER BY ts DESC, rowid DESC LIMIT ?`,
     ).bind(Math.min(limit, 100)).all();

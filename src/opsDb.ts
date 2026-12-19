@@ -20,6 +20,18 @@ export const PUBLIC_WATCHER_SEEDS: ReadonlyArray<{ id: string; name: string; url
 ];
 
 const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS admin_audit (
+    ts TEXT NOT NULL,
+    host TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    command TEXT NOT NULL,
+    tier TEXT NOT NULL CHECK (tier IN ('routine', 'risky')),
+    requester TEXT NOT NULL,
+    approver TEXT,
+    outcome TEXT NOT NULL,
+    args_sha256 TEXT NOT NULL
+  )`,
+  "CREATE INDEX IF NOT EXISTS idx_admin_audit_ts ON admin_audit (ts DESC)",
   `CREATE TABLE IF NOT EXISTS monitor_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     checked_at TEXT NOT NULL,
