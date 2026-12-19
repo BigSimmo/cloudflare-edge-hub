@@ -1,6 +1,8 @@
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import worker from "../src/index.ts";
+import { EdgeHubState } from "../src/state.ts";
 import {
   RULES_SOURCE_ID,
   buildHubSummary,
@@ -108,6 +110,134 @@ describe("hub check-ins", () => {
     const t = Date.parse("2026-12-19T00:00:00Z");
     assert.equal(observeCheckin(row, t + 19 * 60000).observed, "ok");
     assert.equal(observeCheckin(row, t + 21 * 60000).observed, "stale");
+  });
+});
+
+describe("rules source check-ins", () => {
+  const token = "synthetic-edge-token";
+  const request = (e: Env, view: string, body?: object, auth = true) =>
+    worker.fetch(new Request(
+      "https://edge.example/api/checkin" + (view ? "?id=ai-rules&view=" + view : ""),
+      {
+        method: body === undefined ? "GET" : "POST",
+        headers: auth ? { authorization: "Bearer " + token, "content-type": "application/json" } : {},
+        body: body === undefined ? undefined : JSON.stringify(body),
+      },
+    ), e, {} as ExecutionContext);
+
+  const fixture = () => {
+    const values = new Map();
+    const storage = {
+      sql: { exec: () => ({ toArray: () => [], one: () => ({ c: 0 }) }) },
+      transactionSync: (fn: () => unknown) => fn(),
+      get: async (key: string) => values.get(key),
+      put: async (key: string, value: unknown) => { values.set(key, value); },
+    };
+    const e = { ...env(), EDGE_HUB_TOKEN: token, CLOUD_RULES_CANARY_HOST: "fixture-" + crypto.randomUUID() };
+    const restart = () => {
+      const state = new EdgeHubState({ storage, blockConcurrencyWhile: (fn: Function) => fn() }, e);
+      e.HUB_STATE = { idFromName: () => "primary", get: () => state } as unknown as Env["HUB_STATE"];
+    };
+    restart();
+    return { e, restart };
+  };
+  const session = {
+    host: "worker-fixture", source: "session", manifest_sha256: "a".repeat(64),
+    commit: "b".repeat(40), reported_utc: "2026-12-19T09:00:00Z", status: "installed", hold: false,
+  };
+  const envelope = { agent: "ai-rules", kind: "source" };
+
+  it("stores the session report in agent_checkins and preserves the canonical source check-in", async () => {
+    const { e } = fixture();
+    assert.equal((await request(e, "", { ...envelope, rules: { "core.md": "abcdef0" } })).status, 200);
+    assert.equal((await request(e, "", { ...envelope, ...session })).status, 200);
+    assert.deepEqual(await (await request(e, "reports")).json(), [session]);
+    assert.equal((await listCheckins(e))?.[0].rules_json, '{"core.md":"abcdef0"}');
+    assert.equal((await listCheckins(e))?.length, 1);
+    const count = await e.OPS_DB!.prepare("SELECT COUNT(*) AS n FROM agent_checkins").first<{ n: number }>();
+    assert.equal(count?.n, 2);
+  });
+
+  it("rejects invalid, incomplete and extra fields and keeps reads behind edge auth", async () => {
+    const { e } = fixture();
+    for (const bad of [
+      { agent: "other" }, { kind: "agent" }, { host: "a/b" }, { host: " worker" },
+      { source: "disk" }, { manifest_sha256: "a".repeat(63) }, { commit: "z".repeat(40) },
+      { reported_utc: "2026-02-30T09:00:00Z" }, { reported_utc: "2026-12-19T09:00:00+00:00" },
+      { status: "ok" }, { hold: "false" }, { hold: undefined }, { note: "extra" },
+    ]) {
+      assert.equal((await request(e, "", { ...envelope, ...session, ...bad })).status, 400, JSON.stringify(bad));
+    }
+    const { source: _, ...missingSource } = session;
+    assert.equal((await request(e, "", { ...envelope, ...missingSource })).status, 400);
+    for (const view of ["reports", "canary", "manifest"]) {
+      assert.equal((await request(e, view, undefined, false)).status, 401);
+    }
+    assert.deepEqual(await (await request(e, "reports")).json(), []);
+  });
+
+  it("lists the latest report per host even when the latest report is file-sourced", async () => {
+    const { e } = fixture();
+    const file = { ...session, source: "file", reported_utc: "2026-12-19T09:00:00.001Z" };
+    const other = { ...session, host: "another-fixture" };
+    for (const report of [session, file, other, session]) {
+      assert.equal((await request(e, "", { ...envelope, ...report })).status, 200);
+    }
+    assert.deepEqual(await (await request(e, "reports")).json(), [other, file]);
+  });
+
+  it("serves the configured canary only and preserves the soak start across unchanged reports", async () => {
+    const { e } = fixture();
+    await request(e, "", { ...envelope, ...session });
+    assert.equal((await request(e, "canary")).status, 404);
+    const canary = { ...session, host: e.CLOUD_RULES_CANARY_HOST };
+    await request(e, "", { ...envelope, ...canary });
+    await request(e, "", { ...envelope, ...canary, status: "unchanged", reported_utc: "2026-12-19T09:12:00Z" });
+    await request(e, "", { ...envelope, ...session, reported_utc: "2026-12-19T09:15:00Z", hold: true });
+    assert.deepEqual(await (await request(e, "canary")).json(), {
+      status: "unchanged", manifest_sha256: canary.manifest_sha256, installed_utc: canary.reported_utc, hold: false,
+    });
+    await request(e, "", { ...envelope, ...canary, status: "rolled-back", reported_utc: "2026-12-19T09:20:00Z", hold: true });
+    assert.deepEqual(await (await request(e, "canary")).json(), {
+      status: "rolled-back", manifest_sha256: canary.manifest_sha256, installed_utc: "2026-12-19T09:20:00Z", hold: true,
+    });
+  });
+
+  it("coalesces concurrent manifest reads and persists the ten-minute cache across restarts", async (t) => {
+    const { e, restart } = fixture();
+    t.mock.timers.enable({ apis: ["Date"], now: Date.parse(session.reported_utc) });
+    const upstream = mock.method(globalThis, "fetch", async (url: string) => {
+      assert.equal(url, "https://api.github.com/repos/BigSimmo/ai-rules/commits/main/status");
+      return Response.json({ statuses: [
+        { context: "unrelated", state: "success", description: "manifest " + "c".repeat(64) },
+        { context: "cloud-rules/manifest", state: "success", creator: { login: "github-actions[bot]" },
+          description: "manifest " + session.manifest_sha256 },
+      ] });
+    });
+    t.after(() => upstream.mock.restore());
+    for (const result of await Promise.all([request(e, "manifest"), request(e, "manifest")])) {
+      assert.deepEqual(await result.json(), { manifest_sha256: session.manifest_sha256 });
+    }
+    restart();
+    t.mock.timers.tick(599_999);
+    assert.equal((await request(e, "manifest")).status, 200);
+    assert.equal(upstream.mock.callCount(), 1);
+    t.mock.timers.tick(1);
+    assert.equal((await request(e, "manifest")).status, 200);
+    assert.equal(upstream.mock.callCount(), 2);
+  });
+
+  it("keeps an unsuccessful lookup closed and throttles retries", async (t) => {
+    const { e, restart } = fixture();
+    const upstream = mock.method(globalThis, "fetch", async () => Response.json({ statuses: [
+      { context: "cloud-rules/manifest", state: "success", creator: { login: "someone-else" },
+        description: "manifest " + session.manifest_sha256 },
+    ] }));
+    t.after(() => upstream.mock.restore());
+    assert.equal((await request(e, "manifest")).status, 503);
+    restart();
+    assert.equal((await request(e, "manifest")).status, 503);
+    assert.equal(upstream.mock.callCount(), 1);
   });
 });
 
