@@ -1,0 +1,219 @@
+import { jsonResponse, parseBoundedJsonObject, PayloadTooLargeError, readBoundedBytes } from "./security";
+import { getHubState } from "./state";
+import type { Env } from "./types";
+
+const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const DAY_US = 86_400_000_000;
+const SKEW_US = 300_000_000;
+const OWNER_ONLY = /\be[\s._-]?stop\b|emergency[\s._-]*stop|kill[\s._-]*switch|stop[\s._-]*all[\s._-]*agents|agent[\s._-]*pause|\bun[\s._-]?pause\b|\bresume\b.{0,30}\bagent|\bagent\b.{0,30}\bresume\b/i;
+const AGENTS = new Set([
+  "hermes-local", "hermes-cloud", "openclaw-local", "openclaw-cloud", "codex",
+  "claude-cli", "dot", "grok-bot", "antigravity",
+]);
+const AGENT_SWITCH = new RegExp(`\\b(?:pause|resume)[\\s._-]+(?:the[\\s._-]+)?(?:${[...AGENTS].join("|")})\\b`, "i");
+const REASONS = new Set([
+  "guard-refused", "unknown-agent", "bad-version", "missing-field", "bad-scope",
+  "bad-card", "bad-kind", "bad-risk", "unknown-key", "bad-signature", "bad-time",
+  "expired", "ttl-too-long", "estop-josh-only", "unknown-hard-line",
+  "hard-line-needs-typed-words", "scope-mismatch", "card-question-mismatch", "already-used",
+]);
+
+function object(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function text(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function scopeList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.every(text);
+}
+
+function compareUnicode(a: string, b: string): number {
+  const left = Array.from(a);
+  const right = Array.from(b);
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    const delta = left[i].codePointAt(0)! - right[i].codePointAt(0)!;
+    if (delta) return delta;
+  }
+  return left.length - right.length;
+}
+
+// Python's sort_keys orders Unicode code points. Serialize keys directly so JS cannot reorder integer-like keys.
+// The issuer uses strings for metadata and integers for the version. Reject numbers outside the safe integer subset.
+function canonicalJson(value: unknown, depth = 0): string {
+  if (depth > 16) throw new Error("invalid_record");
+  if (typeof value === "string" && !/\p{Surrogate}/u.test(value)) return JSON.stringify(value);
+  if (value === null || typeof value === "boolean" || (Number.isSafeInteger(value) && !Object.is(value, -0))) {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) return "[" + value.map((item) => canonicalJson(item, depth + 1)).join(",") + "]";
+  const fields = object(value);
+  if (!fields) throw new Error("invalid_record");
+  return "{" + Object.keys(fields).sort(compareUnicode).map((key) =>
+    canonicalJson(key, depth + 1) + ":" + canonicalJson(fields[key], depth + 1),
+  ).join(",") + "}";
+}
+
+function timestampUs(value: unknown): number {
+  if (typeof value !== "string") return NaN;
+  const parts = /^(\d{4}-\d\d-\d\d)T(\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
+  if (!parts) return NaN;
+  const wall = Date.parse(parts[1] + "T" + parts[2] + "Z");
+  if (!Number.isFinite(wall) || new Date(wall).toISOString().slice(0, 19) !== parts[1] + "T" + parts[2]) return NaN;
+  const us = Date.parse(parts[1] + "T" + parts[2] + parts[4]) * 1000 + Number((parts[3] || "").padEnd(6, "0"));
+  return Number.isSafeInteger(us) ? us : NaN;
+}
+
+function decodeBase64(value: unknown, size: number): Uint8Array<ArrayBuffer> {
+  if (typeof value !== "string" || value.length !== 4 * Math.ceil(size / 3)) throw new Error("invalid_record");
+  const decoded = atob(value);
+  if (decoded.length !== size || btoa(decoded) !== value) throw new Error("invalid_record");
+  return Uint8Array.from(decoded, (char) => char.charCodeAt(0));
+}
+
+function publicKeys(env: Env): Record<string, unknown> {
+  try {
+    return object(JSON.parse(env.APPROVAL_PUBLIC_KEYS || "{}")) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+async function parseRecord(request: Request): Promise<Record<string, unknown> | null> {
+  const bytes = await readBoundedBytes(request, 32 * 1024);
+  try {
+    const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
+    return object(JSON.parse(json, (_name, value, context?: { source?: string }) => {
+      // Python preserves the distinction between integer and float literals, even when JS rounds to an integer.
+      if (typeof value === "number" &&
+          (!Number.isSafeInteger(value) || !/^(?:0|-?[1-9]\d*)$/.test(context?.source ?? ""))) {
+        throw new Error("invalid_record");
+      }
+      return value;
+    }));
+  } catch {
+    return null;
+  }
+}
+
+async function verify(record: Record<string, unknown>, keys: Record<string, unknown>) {
+  const { sig, ...unsigned } = record;
+  const { v, id, kind, words, risk, key_id, scope, msg_ref, claude_msg_id } = unsigned;
+  const limits = object(scope);
+  const card = object(unsigned.card);
+  if (v !== 1 || !text(id) || !ID.test(id) || !text(key_id) || !Object.hasOwn(keys, key_id) ||
+      !(text(msg_ref) || text(claude_msg_id)) || !limits || !scopeList(limits.targets) || !scopeList(limits.steps) ||
+      (risk !== "low" && risk !== "hard_line")) return null;
+  if (kind === "typed" ? !text(words) || unsigned.card !== undefined :
+      kind !== "card" || words !== undefined || risk !== "low" ||
+      !card || !text(card.id) || !ID.test(card.id) || !text(card.question) || !text(card.option)) return null;
+
+  const said = timestampUs(unsigned.said_at);
+  const issued = timestampUs(unsigned.issued_at);
+  const expires = timestampUs(unsigned.expires_at);
+  if (![said, issued, expires].every(Number.isFinite) || expires <= Math.max(said, issued) ||
+      expires - Math.min(said, issued) > DAY_US) return null;
+
+  const action = [words, card?.question, card?.option, unsigned.question, ...limits.targets, ...limits.steps]
+    .filter(text).join(" ").normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/\p{Pd}/gu, "-").replace(/\s+/g, " ");
+  const agentScope = limits.targets.some((target) => AGENTS.has(target.trim().toLowerCase()));
+  if (OWNER_ONLY.test(action) || AGENT_SWITCH.test(action) ||
+      (agentScope && limits.steps.some((step) => /\b(?:pause|resume)\b/i.test(step)))) return null;
+
+  try {
+    const key = await crypto.subtle.importKey("raw", decodeBase64(keys[key_id], 32), "Ed25519", false, ["verify"]);
+    const valid = await crypto.subtle.verify("Ed25519", key, decodeBase64(sig, 64),
+      new TextEncoder().encode(canonicalJson(unsigned)));
+    const now = Date.now() * 1000;
+    if (valid && expires > now && Math.max(said, issued) <= now + SKEW_US) return { id, expires };
+  } catch {
+    // Verification failures contain only a fixed response code.
+  }
+  return null;
+}
+
+async function submit(db: D1Database, request: Request, keys: Record<string, unknown>): Promise<Response> {
+  const body = await parseRecord(request);
+  if (!body) return jsonResponse({ error: "invalid_record" }, 400);
+  const verified = await verify(body, keys);
+  if (!verified) return jsonResponse({ error: "approval_refused" }, 403);
+
+  const { id, expires } = verified;
+  const record = canonicalJson(body);
+  const result = await db.prepare(`
+    INSERT INTO approvals (id, expires_at_us, record_json)
+    SELECT ?, ?, ? WHERE ? > ? ON CONFLICT(id) DO NOTHING
+  `).bind(id, expires, record, expires, Date.now() * 1000).run();
+  if (result.meta.changes) return jsonResponse({ ok: true, id }, 201);
+  const existing = await db.prepare("SELECT record_json FROM approvals WHERE id = ?").bind(id).first<string>("record_json");
+  if (!existing) return jsonResponse({ error: "approval_refused" }, 403);
+  return existing === record ? jsonResponse({ ok: true, id }) : jsonResponse({ error: "approval_id_conflict" }, 409);
+}
+
+async function lookup(db: D1Database, url: URL, keys: Record<string, unknown>): Promise<Response> {
+  const target = url.searchParams.get("target");
+  const step = url.searchParams.get("step");
+  if (!text(target) || !text(step)) return jsonResponse({ error: "target_and_step_required" }, 400);
+  const { results } = await db.prepare(`
+    SELECT record_json FROM approvals
+    WHERE expires_at_us > ?
+      AND EXISTS (SELECT 1 FROM json_each(record_json, '$.scope.targets') WHERE value = ?)
+      AND EXISTS (SELECT 1 FROM json_each(record_json, '$.scope.steps') WHERE value = ?)
+    ORDER BY expires_at_us, id
+  `).bind(Date.now() * 1000, target, step).all<{ record_json: string }>();
+  const records = [];
+  for (const { record_json } of results) {
+    const record = JSON.parse(record_json);
+    if (await verify(record, keys)) records.push(record);
+  }
+  return jsonResponse({ records }, 200, { "cache-control": "no-store" });
+}
+
+async function refuse(db: D1Database, env: Env, request: Request, id: string, keys: Record<string, unknown>): Promise<Response> {
+  const body = await parseBoundedJsonObject(request, 1024);
+  const agent = body?.agent;
+  const reason = body?.reason;
+  if (!text(agent) || !AGENTS.has(agent) || !text(reason) || !REASONS.has(reason)) {
+    return jsonResponse({ error: "invalid_refusal" }, 400);
+  }
+  const existingRefusal = () => db.prepare("SELECT reason FROM approval_refusals WHERE approval_id = ? AND agent = ?")
+    .bind(id, agent).first<string>("reason");
+  let storedReason = await existingRefusal();
+  if (!storedReason) {
+    const record = await db.prepare("SELECT record_json FROM approvals WHERE id = ? AND expires_at_us > ?")
+      .bind(id, Date.now() * 1000).first<string>("record_json");
+    if (!record || !await verify(JSON.parse(record), keys)) return jsonResponse({ error: "approval_not_found" }, 404);
+    const now = Date.now() * 1000;
+    await db.prepare(`
+      INSERT INTO approval_refusals (approval_id, agent, reason, refused_at_us)
+      SELECT id, ?, ?, ? FROM approvals WHERE id = ? AND expires_at_us > ?
+      ON CONFLICT(approval_id, agent) DO NOTHING
+    `).bind(agent, reason, now, id, now).run();
+    storedReason = await existingRefusal();
+    if (!storedReason) return jsonResponse({ error: "approval_not_found" }, 404);
+  }
+  // The first report wins. Retrying after a partial failure is safe even if the approval has since expired.
+  const eventId = `approval-refusal:${id}:${agent}`;
+  await getHubState(env).recordAlertEvent({
+    eventId, sourceKey: eventId, op: "open", kind: "health", priority: "high",
+    title: "Agent refused a valid approval",
+    detail: `Record ${id}, agent ${agent}, reason ${storedReason}`,
+  });
+  return jsonResponse({ ok: true, id });
+}
+
+export async function handleApprovals(request: Request, env: Env, url: URL, refusalId?: string): Promise<Response> {
+  if (!env.OPS_DB) return jsonResponse({ error: "approval_store_unavailable" }, 503);
+  try {
+    const keys = publicKeys(env);
+    if (refusalId) return await refuse(env.OPS_DB, env, request, refusalId, keys);
+    if (request.method === "GET") return await lookup(env.OPS_DB, url, keys);
+    return await submit(env.OPS_DB, request, keys);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) return jsonResponse({ error: "payload_too_large" }, 413);
+    // Bound SQL/RPC errors to a fixed code because upstream diagnostics can contain record data.
+    return jsonResponse({ error: "approval_service_unavailable" }, 503);
+  }
+}

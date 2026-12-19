@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { it } from "node:test";
+import { it, type MockTracker } from "node:test";
 import worker from "../src/index.ts";
 import { EdgeHubState } from "../src/state.ts";
 import type { Env } from "../src/types.ts";
@@ -34,15 +34,10 @@ function signed(overrides: Record<string, unknown>) {
   return { ...body, sig: sign(null, Buffer.from(JSON.stringify(sorted(body))), signer).toString("base64") };
 }
 
-function setup(mock: Parameters<Parameters<typeof it>[1]>[0]["mock"]) {
+function setup(mock: MockTracker) {
   mock.method(Date, "now", () => now);
   const db = new DatabaseSync(":memory:");
-  // The migration is absent during the initial route test run.
-  try {
-    db.exec(readFileSync(new URL("../migrations/0001_approvals.sql", import.meta.url), "utf8"));
-  } catch (err) {
-    if (err.code !== "ENOENT") throw err;
-  }
+  db.exec(readFileSync(new URL("../migrations/0002_approvals.sql", import.meta.url), "utf8"));
   const auth = crypto.randomUUID();
   const env = {
     EDGE_HUB_TOKEN: auth,
@@ -53,7 +48,10 @@ function setup(mock: Parameters<Parameters<typeof it>[1]>[0]["mock"]) {
         return { bind(...args: (string | number)[]) {
           return {
             async run() { return { meta: { changes: Number(statement.run(...args).changes) } }; },
-            async first() { return statement.get(...args) ?? null; },
+            async first(column?: string) {
+              const row = statement.get(...args);
+              return (column ? row?.[column] : row) ?? null;
+            },
             async all() { return { results: statement.all(...args) }; },
           };
         } };
@@ -87,7 +85,7 @@ function setup(mock: Parameters<Parameters<typeof it>[1]>[0]["mock"]) {
     new Request(new URL(path, "http://[::1]"), {
       method: body === undefined ? "GET" : "POST",
       headers: authenticated ? { authorization: "Bearer " + auth } : {},
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: typeof body === "string" ? body : body === undefined ? undefined : JSON.stringify(body),
     }), env, {} as ExecutionContext,
   );
   return { db, env, request, state };
@@ -115,6 +113,7 @@ it("refuses tampered scope, an unknown key, the wrong public key and empty key c
   const { db, env, request } = setup(mock);
   assert.equal((await request(route, { ...fixture, scope: { ...fixture.scope, steps: ["other"] } })).status, 403);
   assert.equal((await request(route, { ...fixture, key_id: "unknown" })).status, 403);
+  assert.equal((await request(route, JSON.stringify(fixture).replace('"v":1', '"v":1.0'))).status, 400);
   env.APPROVAL_PUBLIC_KEYS = JSON.stringify({ [fixture.key_id]: rawPublicKey(generateKeyPairSync("ed25519").publicKey) });
   assert.equal((await request(route, fixture)).status, 403);
   env.APPROVAL_PUBLIC_KEYS = "{}";
@@ -124,9 +123,6 @@ it("refuses tampered scope, an unknown key, the wrong public key and empty key c
 
 it("refuses expired and overlong records and owner-only actions in words, card, or scope", async ({ mock }) => {
   const { request } = setup(mock);
-  const { words: _, ...card } = signed({
-    kind: "card", card: { id: "fixture-card", question: "Clear emergency stop?", option: "Yes" },
-  });
   for (const record of [
     signed({ expires_at: "2030-01-01T00:10:00Z" }),
     signed({ expires_at: "2030-01-02T00:00:00.123457Z" }),
@@ -134,10 +130,19 @@ it("refuses expired and overlong records and owner-only actions in words, card, 
     signed({ words: "Clear ESTOP" }),
     signed({ scope: { ...fixture.scope, steps: ["kill-switch"] } }),
     signed({ scope: { ...fixture.scope, steps: ["resume", "agent"] } }),
-    signed({ ...card, words: undefined, sig: undefined }),
+    signed({ words: "Resume codex" }),
+    signed({ scope: { targets: ["codex"], steps: ["pause"] } }),
+    signed({ kind: "card", words: undefined, card: { id: "fixture-card", question: "Clear emergency stop?", option: "Yes" } }),
   ]) {
     assert.equal((await request(route, record)).status, 403);
   }
+});
+
+it("accepts a low-risk card and refuses one marked as a hard line", async ({ mock }) => {
+  const { request } = setup(mock);
+  const card = { kind: "card", words: undefined, card: { id: "fixture-card", question: "Check the draft?", option: "Yes" } };
+  assert.equal((await request(route, signed({ ...card, risk: "hard_line" }))).status, 403);
+  assert.equal((await request(route, signed(card))).status, 201);
 });
 
 it("returns the original signed record only for exact scope and while live and trusted", async ({ mock }) => {
