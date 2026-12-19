@@ -74,3 +74,10 @@ Pages (read-only): `Rules check`, `Docs`, `Open threads`, `Weekly review`. JSON:
 Open threads (owners shown only if Paperclip returns them), weekly one-page review, "what breaks if this is down" in connection popups (unknown = "Not connected yet"). Pending prompts, shift mode and token+cost per agent have no data source yet and show "Not connected yet".
 
 Deploy: as v1 (backup, `wrangler rollback` undo, verify `/hub-api/v3` returns 401 without Access/bearer). D1 tables are created on first use (`CREATE TABLE IF NOT EXISTS`); undo needs no schema change.
+
+## Hub upgrade (dashboard v4, read-only)
+- New panels on Today (and Plan / Agents / Backups views): Needs you, Plan progress (phases 1-7, `src/hubPlan.ts`), Agents (last seen in Perth time, lane, version, Parked for Grok Bot and Antigravity), Backups by kind, Expiry radar, offline emergency card, and a page filter box. Pending prompts and Agent talk show "Not connected yet".
+- `/hub-api/summary` gains `needs_you`, `plan`, `parked_agents`, `expiry` and `backups.kinds`; `/hub-api/v3` gains `needs_rules`. No new routes.
+- A phase gate passes only when a fresh check-in of kind `source` with id `phase-N` reports `ok`. Until then the page shows "gate: not yet passed".
+- No external fonts; the CSP allows no outside hosts. The service worker stores only the static icon and manifest (never the page, which contains the signed-in address); offline navigations get a static emergency page.
+- The theme toggle also updates the `theme-color` meta tags.
