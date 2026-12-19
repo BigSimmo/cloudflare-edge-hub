@@ -3,14 +3,14 @@
  * Read-only; titles and counts only. Issue titles come from the Paperclip cache, which already withholds
  * patient-like text; they are trimmed and secret-redacted again here. No emails, no mail content.
  */
-import type { CachedIssue } from "./paperclipIssueCache";
+import type { CachedIssue, PendingApprovals } from "./paperclipIssueCache";
 import type { CheckinView } from "./hub";
 import type { RulesReport } from "./hubRules";
 import type { BackupSnapshotMeta } from "./types";
 import { isPhaseCheckin } from "./hubPlan";
 import { redactSecrets } from "./security";
 
-export type NeedKind = "estop" | "fault" | "stale" | "waiting_you" | "rules" | "backup";
+export type NeedKind = "estop" | "fault" | "stale" | "waiting_you" | "prompt" | "rules" | "backup";
 export type NeedSev = "bad" | "need" | "warn";
 export interface NeedItem {
   /** Matches the page's popup registry ids where one exists (agent-<id>, cn-checkin-<id>, rf-<slug>). */
@@ -35,6 +35,7 @@ const MAX_RULES = 6;
 
 export const slug = (s: string): string => String(s).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 const clean = (s: string, n = 100): string => redactSecrets(String(s)).replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, n);
+const sentence = (t: string): string => { const w = String(t).replace(/[._-]+/g, " ").trim().toLowerCase(); return w ? w[0].toUpperCase() + w.slice(1) : "Approval"; };
 const human = (id: string): string => String(id).replace(/[._-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 
 /** Failing rules checks (guard self-test or weekly consistency read), one item per file. Pure. */
@@ -65,6 +66,27 @@ export interface NeedsInput {
   estopStopped: boolean | null;
   /** false when there is no Paperclip cache: the waiting list is unknown, not empty. Default true. */
   issuesKnown?: boolean;
+  /** Pending Paperclip approvals; omitted = not shown. */
+  prompts?: PendingPrompts;
+}
+
+export interface PromptItem { id: string; agent: string; kind: string; since: string | null; age_hours: number | null }
+export interface PendingPrompts { known: boolean; count: number; items: PromptItem[]; as_of: string | null }
+
+/** Pure: pending approvals as prompts waiting on josh, oldest first. Generic text only (type and agent name). */
+export function pendingPrompts(a: PendingApprovals | null | undefined, nowMs: number): PendingPrompts {
+  if (!a) return { known: false, count: 0, items: [], as_of: null };
+  const as_of = new Date(a.fetched_at).toISOString();
+  if (!a.known) return { known: false, count: 0, items: [], as_of };
+  const t = (x: string | null) => (x && Number.isFinite(Date.parse(x)) ? Date.parse(x) : Number.POSITIVE_INFINITY);
+  const items = [...a.items].sort((x, y) => t(x.created_at) - t(y.created_at)).map((p) => ({
+    id: p.id,
+    agent: p.agent ? clean(p.agent, 40) : "An agent",
+    kind: sentence(p.type.replace(/^request_/, "")),
+    since: p.created_at,
+    age_hours: p.created_at && Number.isFinite(Date.parse(p.created_at)) ? Math.max(0, Math.round((nowMs - Date.parse(p.created_at)) / 3600000)) : null,
+  }));
+  return { known: true, count: items.length, items, as_of };
 }
 
 /** Pure: the one list at the top of the page. Worst first; "waiting on you" before plain stale items. */
@@ -91,6 +113,10 @@ export function buildNeedsYou(input: NeedsInput): NeedsYou {
     items.push({ id: `task-${slug(ref)}`, kind: "waiting_you", sev: "need", title: `Paperclip task ${ref} is waiting on you`, detail: `Status: ${clean(String(i.status ?? "unknown"), 20).replace(/_/g, " ")}.`, since: i.updatedAt ?? null });
   }
   if (!known) items.push({ id: "waiting-unknown", kind: "waiting_you", sev: "warn", title: "Tasks waiting on you: unknown", detail: "The hub cannot read Paperclip's assignments yet. Check Paperclip directly.", since: null });
+  if (input.prompts) {
+    if (!input.prompts.known) items.push({ id: "prompts-unknown", kind: "prompt", sev: "warn", title: "Pending prompts: unknown", detail: "The hub cannot read Paperclip approvals yet. Check Paperclip directly.", since: null });
+    for (const p of input.prompts.items) items.push({ id: `prompt-${slug(p.id)}`, kind: "prompt", sev: "need", title: `${p.agent} is waiting for your approval`, detail: `${p.kind}${p.age_hours === null ? "" : `, ${p.age_hours} h old`}.`, since: p.since });
+  }
   items.push(...rulesNeeds(input.rules));
   if (input.backupAgeHours === null || input.backupAgeHours > BACKUP_MAX_AGE_H) {
     items.push({ id: "backups", kind: "backup", sev: input.backupAgeHours === null ? "bad" : "warn", title: input.backupAgeHours === null ? "No backup on record" : "Newest backup is old", detail: input.backupAgeHours === null ? "No backup record found." : `Newest backup is ${input.backupAgeHours} h old (limit ${BACKUP_MAX_AGE_H} h).`, since: null });

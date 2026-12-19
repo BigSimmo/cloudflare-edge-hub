@@ -98,3 +98,9 @@ Setup step: each repo's edge hub webhook must send the `pull_request`, `deployme
 - Titles are generic ("Paperclip task JOSA-n is waiting on you"); task text never reaches the page or the agent brief. The user id is reduced to a yes/no flag in the cache.
 - `/hub-api/summary` `needs_you.waiting` = `{known, count, ids}` with the full id list (the visible list is capped at 24). An old cache or no cache shows "Tasks waiting on you: unknown", never "nothing needs you".
 - Gate check: `node scripts/proof-needs-you-parity.mjs` (env in the file header) prints `[PROOF] needs-you-parity <date>: MATCH n tasks`. The gate passes after 3 days in a row.
+
+## Pending prompts (B11 F3, JOSA-1020)
+- Source: Paperclip approvals with status `pending`, read with the issue cache (every 10 min). Stored: id, type, requesting agent's name and time only; never the payload, never emails.
+- `/hub-api/summary` `prompts = {known, count, items, as_of}`, oldest first. Each prompt is also a Needs-you item ("<agent> is waiting for your approval"); task parity ids are unchanged.
+- If approvals cannot be read, the tile and Needs-you say "unknown", never "nothing waiting".
+- Proof: `node scripts/proof-pending-prompts.mjs`.

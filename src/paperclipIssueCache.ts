@@ -38,9 +38,15 @@ export interface PaperclipIssueCache {
   issues: CachedIssue[];
   /** Owner-assigned issues withheld by the patient check: identifier and status only, so Needs-you stays exact. */
   owner_withheld?: Array<Pick<CachedIssue, "id" | "identifier" | "status" | "updatedAt" | "owner_waiting">>;
+  /** Pending Paperclip approvals (B11 F3). Ids, type, agent name and time only; never the payload. */
+  approvals?: PendingApprovals;
   /** True when paging stopped at MAX_PAGES before the list ended: the copy may be incomplete. */
   truncated?: boolean;
 }
+
+export interface PendingApproval { id: string; type: string; agent: string | null; created_at: string | null }
+export interface PendingApprovals { known: boolean; fetched_at: number; items: PendingApproval[] }
+const MAX_APPROVALS = 100;
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v : undefined);
 
@@ -126,7 +132,46 @@ export async function buildPaperclipIssueCache(env: Env, now = Date.now()): Prom
   }
   // An empty list is far more likely a changed response shape than a company with no issues: keep the old copy.
   if (seen.size === 0) throw new Error("paperclip returned no issues; cache not replaced");
-  return { built_at: now, count: issues.length, withheld, issues, owner_withheld: ownerWithheld, truncated: !ended };
+  const approvals = await readPendingApprovals(env, base.replace(/\/issues$/, ""), apiKey, now);
+  return { built_at: now, count: issues.length, withheld, issues, owner_withheld: ownerWithheld, truncated: !ended, approvals };
+}
+
+/** Best effort: a failure gives known=false (shown as "unknown"), never an exception that would lose the issue cache. */
+async function readPendingApprovals(env: Env, companyBase: string, apiKey: string, now: number): Promise<PendingApprovals> {
+  const get = async (path: string): Promise<unknown> => {
+    const resp = await fetchTarget("paperclip-hub", `${companyBase}${path}`, {
+      method: "GET", redirect: "manual",
+      headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
+      signal: AbortSignal.timeout(20_000),
+    }, env);
+    if (!resp.ok) throw new Error(`paperclip HTTP ${resp.status}`);
+    return resp.json();
+  };
+  try {
+    const raw = await get("/approvals?status=pending");
+    const list = issuesFrom(raw).filter((a) => str(a.status) === undefined || str(a.status) === "pending");
+    if (!Array.isArray(raw) && list.length === 0 && !(raw && typeof raw === "object" && ["approvals", "items", "data"].some((k) => Array.isArray((raw as Record<string, unknown>)[k])))) {
+      throw new Error("unexpected approvals shape");
+    }
+    const names = new Map<string, string>();
+    if (list.some((a) => str(a.requestedByAgentId))) {
+      try {
+        for (const ag of issuesFrom(await get("/agents"))) {
+          const id = str(ag.id), name = str(ag.name);
+          if (id && name && !name.includes("@")) names.set(id, name.slice(0, 40));
+        }
+      } catch { /* names are optional */ }
+    }
+    const items = list.slice(0, MAX_APPROVALS).flatMap((a) => {
+      const id = str(a.id);
+      if (!id) return [];
+      const agentId = str(a.requestedByAgentId);
+      return [{ id: id.slice(0, 64), type: (str(a.type) ?? "approval").replace(/[^a-z0-9_]/gi, "").slice(0, 40) || "approval", agent: agentId ? names.get(agentId) ?? null : null, created_at: str(a.createdAt) ?? str(a.created_at) ?? null }];
+    });
+    return { known: true, fetched_at: now, items };
+  } catch {
+    return { known: false, fetched_at: now, items: [] };
+  }
 }
 
 export async function readPaperclipIssueCache(env: Env): Promise<PaperclipIssueCache | null> {
