@@ -197,3 +197,10 @@ keys. An absent or empty map rejects intake and returns no live records.
 
 ## Inbox stuck (B8 I23, JOSA-1109)
 `/hub-api/summary` → `tiles.inbox.stuck` = `{count, oldest_age_min}`: paperclip / pc-mail-cmd inbox items and pending alert events waiting longer than 1 h (counts and ages only). The hub page shows a warn line when `count > 0`. The cron flush now picks queued items per target, fewest failed attempts first then oldest first, so poison items and newer items of other targets cannot starve older ones.
+
+## Repair playbooks (B8 F78, JOSA-1115 narrowed)
+- `src/repairs.ts`: a frozen map of incident key to one repair, used by the default incident deps. `monitor:<name>` keeps the plain re-probe. Engine rules are unchanged (one repair, then exactly one alert).
+- Mapped today: `checkin:paperclip` only (the one Paperclip connection check-in id; `monitor:paperclip-hub` stays a re-probe). The repair rebuilds the Paperclip issue cache once (`refreshPaperclipIssueCacheIfDue`), then reports ok only if the cache reads back fresh (under 1 h old). Unconfigured Paperclip = not repaired.
+- Any other key: no calls, not repaired. One attempt, 8 s cap (`Promise.race`); a throw or timeout = not repaired. The cycle never crashes. Read/refresh only: no deletes, no other writes, no secrets in results.
+- **ai-rules is deliberately not mapped.** The rules refresh (`refreshRulesSource`) does `DELETE FROM rule_source`, and `source` check-ins are not collected as incidents (only `connection`/`service`). ai-rules repair waits for a non-deleting refresh path plus source check-ins feeding incidents.
+- Proof: `node scripts/proof-repair-playbooks.mjs`.

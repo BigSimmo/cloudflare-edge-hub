@@ -1,4 +1,5 @@
 import type { Env, ProbeResult } from "./types";
+import { runRepairPlaybook } from "./repairs";
 import { buildMonitorTargetsAsync, probeEndpoint, sendTelegramAlert } from "./monitor";
 import { cleanText, isAlertsToPaperclipEnabled, isHealthOnly, type AlertEventInput } from "./alertEvents";
 import { listCheckins } from "./hub";
@@ -333,7 +334,7 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[]): IncidentDeps
   const eventBase = (inc: IncidentState) => `incident:${inc.key}:${inc.opened_at}`;
   return {
     async repair(key) {
-      if (!key.startsWith("monitor:")) return { result: "no in-worker repair for check-ins" };
+      if (!key.startsWith("monitor:")) return runRepairPlaybook(env, key);
       const name = key.slice("monitor:".length);
       const target = (await buildMonitorTargetsAsync(env)).find((t) => t.name === name);
       if (!target) return { result: "no in-worker repair: target not configured" };
