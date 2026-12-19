@@ -202,23 +202,29 @@ keys. An absent or empty map rejects intake and returns no live records.
 
 `src/notaryWorker.ts` is a separate Worker, `josh-approval-notary` (`notary/wrangler.jsonc`), and the only holder of
 the owner-approval signing key (`NOTARY_SIGNING_KEY`, base64 raw 32-byte Ed25519 seed, set once by piping into
-`wrangler secret put`; never written to disk). Agents keep their own Telegram bots and simply set the Bot API base URL
-to `https://tg-notary.joshsimpson.me/bot` (Hermes: `platforms.telegram.extra.base_url`). Every call passes through to
-`api.telegram.org` unchanged. The notary reads the responses:
+`wrangler secret put`; never written to disk). Agents keep their own Telegram bots and set the Bot API base URL to
+`https://tg-notary.joshsimpson.me/bot` (Hermes: `platforms.telegram.extra.base_url`). Every call passes through to
+the fixed upstream `api.telegram.org` unchanged. The notary reads the responses:
 
-- An ask is a bot message to the owner's private chat with one line `Approval ref: target=<target> step=<step>`
-  (optional ` hard=<hard-line class>`). The question is the message minus that line, exactly as he saw it. An edit
-  re-dates the ask; an edit that drops the line voids it. Owner-only switches (ESTOP, pause, resume) are never asks.
-- An update fetched with `getUpdates` from an allowlisted owner id (`NOTARY_OWNER_TELEGRAM_IDS`), in his private
-  chat, not forwarded, edited or from a bot, that replies to the ask (or is his first message after it while it is
-  the bot's latest message, with only one ask open) is checked with the `channel_approval` rules (affirmative, no
-  negation, hard lines need typed words naming the action) and signed into one record in the `approvals` table.
+- An ask is a bot text message to the owner's private chat with one line `Approval ref: target=<target> step=<step>`
+  (optional ` hard=<hard-line class>`), sent with `reply_markup: {"force_reply": true}` so his answer is a reply.
+  The question is the message minus that line. Formatting that can hide text (spoiler, blockquote, text link, custom
+  emoji) stops it being an ask. An edit through the notary re-reads and re-dates it; an edit that drops the line voids
+  it. Owner-only switches (ESTOP, pause, resume) are never asks.
+- An update fetched with `getUpdates` counts only if it is from an allowlisted owner id
+  (`NOTARY_OWNER_TELEGRAM_IDS`), in his private chat, not forwarded, edited or from a bot, sent after the ask and no
+  more than 10 minutes before the notary sees it, and is a reply to the ask whose attached copy (sender, text, edit
+  date) matches what the notary recorded. It is then checked with the `channel_approval` rules (affirmative, no
+  negation, hard lines need typed words naming the action) and signed into one record in the `approvals` table,
+  valid from when he said it (1 hour, hard line 30 minutes). A plain yes that replies to nothing is never signed.
 - Agents read records with `GET /api/approvals?target=&step=`. Add the notary's public key to `APPROVAL_PUBLIC_KEYS`
   and to each verifier's `OWNER_APPROVAL_PUBKEYS_PATH` file. Bots are listed in `NOTARY_BOTS` (`{bot id: agent}`);
   unlisted bots pass through untouched. Decline codes (no message text) go to `notary_events`.
-- Limits: typed replies only (button taps are not signed yet); polling only (a bot in webhook mode bypasses it); a
-  bot that calls `api.telegram.org` directly is not seen, which only means no record. Anyone who can deploy this
-  Worker can change what it signs, so deploys stay owner-approved.
+- Limits: typed replies only (button taps are not signed yet); polling bots only (webhook mode bypasses it); a bot
+  that talks to `api.telegram.org` directly is not seen, which only means no record.
+- **Switch-on precondition.** Anyone who can edit, deploy or tail this Worker can change what it signs or read bot
+  tokens from request paths (`wrangler tail` ignores the logging setting). Before trusting its key, no agent may hold
+  Cloudflare credentials that can edit or tail `josh-approval-notary`; deploys stay owner-approved.
 
 ## Needs-you action lines (B11 F1, JOSA-1104)
 - Every Needs-you item has a fixed `action` line chosen by kind (task waiting: "Reply in Paperclip on JOSA-n: approve, deny or answer the question"; prompt: "Open Paperclip approvals and tap Approve or Reject (<type>)"; unknown-state warnings: "Nothing to do; the hub will retry"; anything else: "Open the item to see what is needed"). Only the JOSA id and approval type appear; no task titles or user data.

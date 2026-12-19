@@ -3,7 +3,7 @@ import { createHash, createPrivateKey, createPublicKey } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { it } from "node:test";
 import { verify } from "../src/approvals.ts";
-import { affirmative, norm, parseAsk } from "../src/notaryRules.ts";
+import { affirmative, norm, ownerOnly, parseAsk } from "../src/notaryRules.ts";
 import worker, { type NotaryEnv } from "../src/notaryWorker.ts";
 
 // Synthetic ids and keys only.
@@ -26,52 +26,69 @@ function d1(db: DatabaseSync) {
       });
       return { ...bound([]), bind(...args: (string | number | null)[]) { return bound(args); } };
     },
-    async batch(statements: { run(): Promise<unknown> }[]) { for (const s of statements) await s.run(); return []; },
+    async batch(statements: { run(): Promise<unknown> }[]) {
+      db.exec("BEGIN");
+      try {
+        const out = [];
+        for (const s of statements) out.push(await s.run());
+        db.exec("COMMIT");
+        return out;
+      } catch (err) { db.exec("ROLLBACK"); throw err; }
+    },
   } as unknown as D1Database;
 }
+
+type Msg = Record<string, unknown>;
 
 function setup(bots: Record<string, string> = { [BOT]: "hermes-cloud" }) {
   const db = new DatabaseSync(":memory:");
   const env: NotaryEnv = {
     OPS_DB: d1(db), NOTARY_SIGNING_KEY: seed.toString("base64"), NOTARY_KEY_ID: "notary-test",
-    NOTARY_BOTS: JSON.stringify(bots), NOTARY_OWNER_TELEGRAM_IDS: String(OWNER), TELEGRAM_API: "https://tg.example",
+    NOTARY_BOTS: JSON.stringify(bots), NOTARY_OWNER_TELEGRAM_IDS: String(OWNER),
   };
   let nextReply: unknown = { ok: true, result: [] };
   const calls: string[] = [];
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     calls.push(String(input));
-    return new Response(JSON.stringify(nextReply), { status: 200, headers: { "content-type": "application/json" } });
+    return new Response(JSON.stringify(nextReply), { status: 200, headers: { "content-type": "application/json", "content-length": "1" } });
   }) as typeof fetch;
   const pending: Promise<unknown>[] = [];
   const ctx = { waitUntil(p: Promise<unknown>) { pending.push(p); }, passThroughOnException() {} } as unknown as ExecutionContext;
   let msgId = 100;
   let clock = T0;
-  const call = async (method: string, reply: unknown, token = TOKEN) => {
+  const sent = new Map<number, Msg>();   // the bot's messages as Telegram holds them now
+  const call = async (method: string, reply: unknown) => {
     nextReply = reply;
-    const res = await worker.fetch(new Request(`https://notary.example/bot${token}/${method}`, { method: "POST", body: "{}" }), env, ctx);
+    const res = await worker.fetch(new Request(`https://notary.example/bot${TOKEN}/${method}`, { method: "POST", body: "{}" }), env, ctx);
     const body = await res.text();
     await Promise.all(pending.splice(0));
-    return body;
+    return { body, res };
   };
   const sec = () => Math.floor(clock / 1000);
   const api = {
-    db, env, calls, call,
+    db, env, calls, call, sent,
     restore() { globalThis.fetch = realFetch; },
     tick(ms: number) { clock += ms; },
-    async ask(text: string) {
+    async ask(text: string, extra: Msg = {}) {
       const message_id = ++msgId;
-      await call("sendMessage", { ok: true, result: { message_id, date: sec(), chat: { id: OWNER, type: "private" }, from: { id: Number(BOT), is_bot: true }, text } });
+      const msg = { message_id, date: sec(), chat: { id: OWNER, type: "private" }, from: { id: Number(BOT), is_bot: true }, text, ...extra };
+      sent.set(message_id, msg);
+      await call("sendMessage", { ok: true, result: msg });
       return message_id;
     },
-    async botSays(text: string) { return api.ask(text); },
-    async edit(message_id: number, text: string) {
-      await call("editMessageText", { ok: true, result: { message_id, date: sec() - 5, edit_date: sec(), chat: { id: OWNER, type: "private" }, text } });
+    async edit(message_id: number, text: string, { viaNotary = true } = {}) {
+      const msg = { ...sent.get(message_id)!, text, edit_date: sec() };
+      sent.set(message_id, msg);
+      if (viaNotary) await call("editMessageText", { ok: true, result: msg });
     },
-    async owner(text: string, extra: Record<string, unknown> = {}, from = OWNER) {
+    update(text: string, extra: Msg = {}, from = OWNER) {
       const message_id = ++msgId;
-      await call("getUpdates", { ok: true, result: [{ update_id: message_id, message: { message_id, date: sec(), chat: { id: from, type: "private" }, from: { id: from, is_bot: false }, text, ...extra } }] });
-      return message_id;
+      return { update_id: message_id, message: { message_id, date: sec(), chat: { id: from, type: "private" }, from: { id: from, is_bot: false }, text, ...extra } };
+    },
+    replyTo(id: number) { return { reply_to_message: sent.get(id) }; },
+    async owner(text: string, extra: Msg = {}, from = OWNER) {
+      await call("getUpdates", { ok: true, result: [api.update(text, extra, from)] });
     },
     records() { return (db.prepare("SELECT record_json FROM approvals").all() as { record_json: string }[]).map((r) => JSON.parse(r.record_json)); },
     events() { return (db.prepare("SELECT code FROM notary_events").all() as { code: string }[]).map((r) => r.code); },
@@ -81,13 +98,13 @@ function setup(bots: Record<string, string> = { [BOT]: "hermes-cloud" }) {
 
 const ASK = "Restart the docling worker on the VM?\nApproval ref: target=docling-worker step=restart";
 
-it("signs one record for the owner's yes to an open ask, and the hub verifies it", async (t) => {
+it("signs one record for the owner's reply to an open ask, and the hub verifies it", async (t) => {
   t.mock.method(Date, "now", () => T0 + 10_000);
   const n = setup();
   try {
-    await n.ask(ASK);
+    const id = await n.ask(ASK);
     n.tick(5000);
-    await n.owner("yes go ahead");
+    await n.owner("yes go ahead", n.replyTo(id));
     const [rec, ...rest] = n.records();
     assert.equal(rest.length, 0);
     assert.equal(rec.v, 1);
@@ -96,34 +113,47 @@ it("signs one record for the owner's yes to an open ask, and the hub verifies it
     assert.equal(rec.risk, "low");
     assert.equal(rec.taken_by, "hermes-cloud");
     assert.equal(rec.question, "Restart the docling worker on the VM?");
+    assert.equal(Date.parse(rec.expires_at) - Date.parse(rec.said_at), 60 * 60_000);
     assert.ok(await verify(rec, { "notary-test": rawPublic }), "hub verify accepts the notary record");
     assert.equal(await verify({ ...rec, words: "yes and also delete prod" }, { "notary-test": rawPublic }), null);
   } finally { n.restore(); }
 });
 
-it("passes Telegram responses through byte for byte; an unknown bot leaves no trace", async () => {
+it("calls only api.telegram.org, passes bodies through unchanged, and an unknown bot leaves no trace", async () => {
   const n = setup({});
   try {
     await n.ask(ASK);
-    assert.ok(n.calls[0].startsWith(`https://tg.example/bot${TOKEN}/sendMessage`));
-    const tables = n.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
-    assert.deepEqual(tables, []);
+    assert.ok(n.calls[0].startsWith(`https://api.telegram.org/bot${TOKEN}/sendMessage`));
+    assert.deepEqual(n.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all(), []);
   } finally { n.restore(); }
   const known = setup();
   try {
     const reply = { ok: true, result: { message_id: 9, date: 1, chat: { id: OWNER, type: "private" }, text: "hi \u00e9" } };
-    assert.equal(await known.call("sendMessage", reply), JSON.stringify(reply));
+    const { body, res } = await known.call("sendMessage", reply);
+    assert.equal(body, JSON.stringify(reply));
+    assert.equal(res.headers.get("content-length"), null);
     const bad = await worker.fetch(new Request("https://notary.example/other"), known.env, {} as ExecutionContext);
     assert.equal(bad.status, 404);
   } finally { known.restore(); }
 });
 
-it("refuses a stranger, a forward, a bot, an edit, a negation and a group", async (t) => {
+it("a plain yes that replies to nothing is never signed (it could belong to anything)", async (t) => {
   t.mock.method(Date, "now", () => T0 + 10_000);
-  const cases: [string, Record<string, unknown>, number?][] = [
+  const n = setup();
+  try {
+    await n.ask(ASK);
+    await n.owner("yes");
+    assert.equal(n.records().length, 0);
+  } finally { n.restore(); }
+});
+
+it("refuses a stranger, a forward, a bot, a business bot, an edit, a negation and a group", async (t) => {
+  t.mock.method(Date, "now", () => T0 + 10_000);
+  const cases: [string, Msg, number?][] = [
     ["yes", {}, STRANGER],
     ["yes", { forward_origin: { type: "user" } }],
     ["yes", { via_bot: { id: 9 } }],
+    ["yes", { sender_business_bot: { id: 9 } }],
     ["yes", { edit_date: 123 }],
     ["yes don\u2019t do it", {}],
     ["no", {}],
@@ -132,98 +162,141 @@ it("refuses a stranger, a forward, a bot, an edit, a negation and a group", asyn
   for (const [text, extra, from] of cases) {
     const n = setup();
     try {
-      await n.ask(ASK);
-      await n.owner(text, extra, from);
+      const id = await n.ask(ASK);
+      await n.owner(text, { ...n.replyTo(id), ...extra }, from);
       assert.equal(n.records().length, 0, `${text} ${JSON.stringify(extra)}`);
     } finally { n.restore(); }
   }
 });
 
-it("never registers an owner-only ask (resume, unpause, ESTOP)", async () => {
+it("refuses a reply to a message whose text or edit differs from the recorded ask (edited behind the notary)", async (t) => {
+  t.mock.method(Date, "now", () => T0 + 10_000);
+  const n = setup();
+  try {
+    const id = await n.ask("Deploy prod config?\nApproval ref: target=prod-config step=deploy");
+    await n.edit(id, "Tidy the log folder?\nApproval ref: target=logs step=tidy", { viaNotary: false });
+    await n.owner("yes", n.replyTo(id));
+    assert.equal(n.records().length, 0);
+    assert.ok(n.events().includes("reply-to-text-differs"));
+  } finally { n.restore(); }
+});
+
+it("refuses a reply whose replied-to message claims another sender", async (t) => {
+  t.mock.method(Date, "now", () => T0 + 10_000);
+  const n = setup();
+  try {
+    const id = await n.ask(ASK);
+    await n.owner("yes", { reply_to_message: { ...n.sent.get(id), from: { id: OWNER } } });
+    assert.equal(n.records().length, 0);
+    assert.ok(n.events().includes("reply-to-not-this-bot"));
+  } finally { n.restore(); }
+});
+
+it("refuses an old yes the agent held back, and a yes sent before the ask", async (t) => {
+  let now = T0 + 10_000;
+  t.mock.method(Date, "now", () => now);
+  const n = setup();
+  try {
+    const id = await n.ask(ASK);
+    const held = n.update("yes", n.replyTo(id));
+    now = T0 + 20 * 3600_000;
+    await n.call("getUpdates", { ok: true, result: [held] });
+    assert.equal(n.records().length, 0);
+    assert.ok(n.events().includes("stale-answer"));
+  } finally { n.restore(); }
+  now = T0 + 10_000;
+  const m = setup();
+  try {
+    const early = m.update("yes");
+    m.tick(1000);
+    const id = await m.ask(ASK);
+    await m.call("getUpdates", { ok: true, result: [{ ...early, message: { ...early.message, ...m.replyTo(id) } }] });
+    assert.equal(m.records().length, 0);
+    assert.ok(m.events().includes("before-request"));
+  } finally { m.restore(); }
+});
+
+it("never registers an ask that hides text with spoilers, collapsed quotes or text links", async (t) => {
+  t.mock.method(Date, "now", () => T0 + 10_000);
+  for (const type of ["spoiler", "expandable_blockquote", "blockquote", "text_link"]) {
+    const n = setup();
+    try {
+      const id = await n.ask(ASK, { entities: [{ type, offset: 0, length: 5 }] });
+      await n.owner("yes", n.replyTo(id));
+      assert.equal(n.records().length, 0, type);
+    } finally { n.restore(); }
+  }
+  const ok = setup();
+  try {
+    const id = await ok.ask(ASK, { entities: [{ type: "bold", offset: 0, length: 7 }] });
+    await ok.owner("yes", ok.replyTo(id));
+    assert.equal(ok.records().length, 1);
+  } finally { ok.restore(); }
+});
+
+it("never registers an owner-only ask (resume, unpause, ESTOP), including casefold tricks", () => {
   assert.equal(parseAsk("Resume hermes-local?\nApproval ref: target=hermes-local step=resume"), null);
   assert.equal(parseAsk("Lift the pause?\nApproval ref: target=agents step=unpause"), null);
   assert.equal(parseAsk("Clear it?\nApproval ref: target=estop step=release"), null);
   assert.equal(parseAsk("Two refs\nApproval ref: target=a step=b\nApproval ref: target=c step=d"), null);
+  assert.equal(ownerOnly(["Unpau\u00dfe the agents"]), true);
   assert.deepEqual(parseAsk(ASK), { target: "docling-worker", step: "restart", hardLine: null, question: "Restart the docling worker on the VM?" });
+  const echo = "Note: Approval ref: target=x step=y appears here.\nApproval ref: target=x step=y";
+  assert.equal(parseAsk(echo)?.question, "Note: Approval ref: target=x step=y appears here.");
 });
 
-it("a hard line needs typed words naming the action", async (t) => {
+it("a hard line needs typed words naming the action and lasts 30 minutes", async (t) => {
   t.mock.method(Date, "now", () => T0 + 10_000);
   const hard = "Rotate the paperclip api key?\nApproval ref: target=paperclip-api-key step=rotate";
   let n = setup();
   try {
-    await n.ask(hard);
-    await n.owner("yes");
+    const id = await n.ask(hard);
+    await n.owner("yes", n.replyTo(id));
     assert.equal(n.records().length, 0);
     assert.ok(n.events().includes("hard-line-needs-explicit-words"));
   } finally { n.restore(); }
   n = setup();
   try {
-    await n.ask(hard);
-    await n.owner("yes rotate the paperclip api key");
+    const id = await n.ask(hard);
+    await n.owner("yes rotate the paperclip api key", n.replyTo(id));
     const [rec] = n.records();
     assert.equal(rec.risk, "hard_line");
-    assert.equal(Date.parse(rec.expires_at) - Date.parse(rec.issued_at), 30 * 60_000);
+    assert.equal(Date.parse(rec.expires_at) - Date.parse(rec.said_at), 30 * 60_000);
   } finally { n.restore(); }
 });
 
-it("a plain yes binds only to the bot's latest message with no owner message since; a reply binds directly", async (t) => {
-  t.mock.method(Date, "now", () => T0 + 60_000);
-  let n = setup();
-  try {
-    const askId = await n.ask(ASK);
-    await n.botSays("Also, shall I tidy your inbox?");
-    await n.owner("yes");
-    assert.equal(n.records().length, 0);
-    assert.ok(n.events().includes("ask-not-latest-message"));
-    await n.owner("yes", { reply_to_message: { message_id: askId } });
-    assert.equal(n.records().length, 1);
-  } finally { n.restore(); }
-  n = setup();
-  try {
-    await n.ask(ASK);
-    await n.owner("what does that do?");
-    await n.owner("yes");
-    assert.equal(n.records().length, 0);
-    assert.ok(n.events().includes("owner-spoke-since-ask"));
-  } finally { n.restore(); }
-  n = setup();
-  try {
-    await n.ask(ASK);
-    await n.ask("Restart Paperclip?\nApproval ref: target=paperclip step=restart");
-    await n.owner("yes");
-    assert.equal(n.records().length, 0);
-    assert.ok(n.events().includes("ambiguous-ask"));
-  } finally { n.restore(); }
-});
-
-it("an edited ask dates from the edit; an edit without the ref line voids it", async (t) => {
+it("an ask edited through the notary dates from the edit; an edit without the ref line voids it", async (t) => {
   t.mock.method(Date, "now", () => T0 + 60_000);
   let n = setup();
   try {
     const id = await n.ask("Thinking...");
     n.tick(3000);
     await n.edit(id, ASK);
-    await n.owner("yes");
+    await n.owner("yes", n.replyTo(id));
     assert.equal(n.records().length, 1);
   } finally { n.restore(); }
   n = setup();
   try {
     const id = await n.ask(ASK);
     await n.edit(id, "Never mind, done already.");
-    await n.owner("yes");
+    await n.owner("yes", n.replyTo(id));
     assert.equal(n.records().length, 0);
   } finally { n.restore(); }
 });
 
-it("the same update fetched twice gives one record; an answered ask takes no second approval", async (t) => {
+it("the same update twice gives one record; an answered ask takes no second approval; a bad item does not stop the batch", async (t) => {
   t.mock.method(Date, "now", () => T0 + 10_000);
   const n = setup();
   try {
-    const askId = await n.ask(ASK);
-    await n.owner("yes", { reply_to_message: { message_id: askId } });
-    await n.owner("yes again", { reply_to_message: { message_id: askId } });
+    const id = await n.ask(ASK);
+    const first = n.update("yes", n.replyTo(id));
+    await n.call("getUpdates", { ok: true, result: [first, first] });
+    await n.owner("yes again", n.replyTo(id));
     assert.equal(n.records().length, 1);
+    const id2 = await n.ask("Restart Paperclip?\nApproval ref: target=paperclip step=restart");
+    const id3 = await n.ask("Restart docling?\nApproval ref: target=docling step=restart");
+    await n.call("getUpdates", { ok: true, result: [n.update("yes \ud800", n.replyTo(id2)), n.update("yes", n.replyTo(id3))] });
+    assert.equal(n.records().length, 2);
   } finally { n.restore(); }
 });
 
@@ -232,15 +305,16 @@ it("refuses to sign without a valid key", async (t) => {
   const n = setup();
   try {
     n.env.NOTARY_SIGNING_KEY = "bm90LWEta2V5";
-    await n.ask(ASK);
-    await n.owner("yes");
+    const id = await n.ask(ASK);
+    await n.owner("yes", n.replyTo(id));
     assert.equal(n.records().length, 0);
     assert.ok(n.events().includes("signing-key-unavailable"));
   } finally { n.restore(); }
 });
 
-it("normalises like ai-rules: curly apostrophes and punctuation cannot hide a negation", () => {
+it("normalises like ai-rules: casefold, curly apostrophes and punctuation cannot hide a negation", () => {
   assert.equal(norm("Don\u2019t\u200b do it!"), "don t do it");
+  assert.equal(norm("Yes \u00dftop"), "yes sstop");
   assert.equal(affirmative("yes, don\u2019t wait"), false);
   assert.equal(affirmative("Yes please"), true);
   assert.equal(affirmative("okay go ahead"), true);

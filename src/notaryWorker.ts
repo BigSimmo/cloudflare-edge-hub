@@ -2,11 +2,13 @@
 //
 // Agents point their Telegram bot at this Worker as the Bot API base URL (Hermes: telegram extra.base_url).
 // Every Bot API call passes through unchanged to api.telegram.org. On the way back the notary reads:
-//   - the bot's own sent messages (sendMessage results): an ask carries one "Approval ref: target=... step=..." line;
-//   - updates fetched with getUpdates: a reply from the owner's allowlisted account, in his private chat, that
-//     answers an open ask, is checked with the channel_approval rules and signed into ONE record.
-// Records go to the shared OPS_DB approvals table, where every agent reads them through the hub's /api/approvals.
-// The notary only signs what it fetched from Telegram itself, so an agent can carry an approval but never forge one.
+//   - the bot's own sent or edited messages: an ask carries one "Approval ref: target=... step=..." line;
+//   - updates fetched with getUpdates: a reply from the owner's allowlisted account, in his private chat, to the ask
+//     exactly as the notary recorded it, is checked with the channel_approval rules and signed into ONE record.
+// The owner must reply to the ask (agents send asks with force_reply, so he just types). The reply carries the
+// message he answered, so the notary checks that it is the same bot message, text and edit it recorded: an agent
+// cannot pin his yes on something he did not see. Records go to the shared OPS_DB approvals table, where agents
+// read them through the hub's /api/approvals. The notary only signs what it fetched from Telegram itself.
 // It never changes or delays the agent's Telegram traffic: notarising runs after the response is returned.
 // Invocation logs are off for this Worker because Bot API paths carry the bot token.
 
@@ -25,26 +27,28 @@ export interface NotaryEnv {
   NOTARY_BOTS?: string;
   /** Comma-separated numeric Telegram user ids of the owner. */
   NOTARY_OWNER_TELEGRAM_IDS?: string;
-  /** Test hook only. */
-  TELEGRAM_API?: string;
 }
 
+// Fixed upstream: no variable or secret can point the notary at another server.
+const TELEGRAM_API = "https://api.telegram.org";
 const ASK_TTL_MS = 24 * 3600_000;
+const PURGE_AFTER_MS = 30 * 24 * 3600_000;
 const MAX_PARSE_BYTES = 4 * 1024 * 1024;
-// getUpdates (owner replies), every send* / copy / forward (the chat's latest bot message) and text edits (asks).
-const WATCHED = /^(getupdates|send[a-z]*|copymessages?|forwardmessages?|editmessagetext)$/;
 const BOT_PATH = /^\/(file\/)?bot(\d{3,20}):([A-Za-z0-9_-]{20,80})(\/[A-Za-z0-9_./-]*)?$/;
+// getUpdates (owner replies) and the bot's own text sends and edits (asks).
+const WATCHED = /^(getupdates|sendmessage|editmessagetext)$/;
+// Formatting that cannot hide text. Spoilers, (expandable) blockquotes, text links and custom emoji can, so an ask
+// using them is not registered.
+const VISIBLE_ENTITIES = new Set(["bold", "italic", "underline", "code", "pre", "url", "mention", "hashtag", "cashtag",
+  "bot_command", "email", "phone_number"]);
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY NOT NULL, expires_at_us INTEGER NOT NULL, record_json TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS notary_asks (
     bot_id TEXT NOT NULL, chat_id TEXT NOT NULL, message_id TEXT NOT NULL, asked_by TEXT NOT NULL,
-    target TEXT NOT NULL, step TEXT NOT NULL, question TEXT NOT NULL, hard_line TEXT,
-    asked_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'open',
-    record_id TEXT, PRIMARY KEY (bot_id, chat_id, message_id))`,
-  `CREATE TABLE IF NOT EXISTS notary_chats (
-    bot_id TEXT NOT NULL, chat_id TEXT NOT NULL, last_out_message_id INTEGER NOT NULL DEFAULT 0,
-    last_owner_message_id INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (bot_id, chat_id))`,
+    target TEXT NOT NULL, step TEXT NOT NULL, question TEXT NOT NULL, hard_line TEXT, ask_text TEXT NOT NULL,
+    edit_date INTEGER NOT NULL DEFAULT 0, asked_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open', record_id TEXT, PRIMARY KEY (bot_id, chat_id, message_id))`,
   `CREATE TABLE IF NOT EXISTS notary_events (at_ms INTEGER NOT NULL, bot_id TEXT NOT NULL, code TEXT NOT NULL)`,
 ];
 const schemaReady = new WeakMap<D1Database, Promise<void>>();
@@ -85,8 +89,7 @@ async function signingKey(env: NotaryEnv): Promise<CryptoKey | null> {
     const seed = Uint8Array.from(atob((env.NOTARY_SIGNING_KEY || "").trim()), (c) => c.charCodeAt(0));
     if (seed.length !== 32) return null;
     const prefix = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
-    const pkcs8 = new Uint8Array([...prefix, ...seed]);
-    return await crypto.subtle.importKey("pkcs8", pkcs8, "Ed25519", false, ["sign"]);
+    return await crypto.subtle.importKey("pkcs8", new Uint8Array([...prefix, ...seed]), "Ed25519", false, ["sign"]);
   } catch {
     return null;
   }
@@ -103,64 +106,61 @@ async function logEvent(db: D1Database, botId: string, code: string, nowMs: numb
 
 type TgMessage = Record<string, any>;
 
-/** A message the bot itself sent or edited: it becomes the chat's latest outbound message, and an ask if it has a ref line.
- * An edit re-reads the ask (streamed replies arrive as edits): the ask then dates from the edit, so only an answer sent
- * after the owner could see the final wording counts. An edit that drops the ref line voids the ask. */
+function hidesText(msg: TgMessage): boolean {
+  const entities = msg?.entities;
+  if (entities === undefined) return false;
+  return !Array.isArray(entities) || entities.some((e) => !VISIBLE_ENTITIES.has(String(e?.type)));
+}
+
+/** A message the bot sent or edited. An ask is registered or re-read (streamed replies arrive as edits) with its exact
+ * text and edit date; an edit that drops the ref line, or hides text, voids it. A used ask never reopens. */
 async function noteOutbound(db: D1Database, botId: string, agent: string, msg: TgMessage, owners: Set<string>,
-                            nowMs: number, edited: boolean, canAsk: boolean): Promise<void> {
+                            nowMs: number, edited: boolean): Promise<void> {
   const chatId = String(msg?.chat?.id ?? "");
   const messageId = Number(msg?.message_id);
   if (!owners.has(chatId) || msg?.chat?.type !== "private" || !Number.isSafeInteger(messageId)) return;
-  if (!edited) {
-    await db.prepare(`INSERT INTO notary_chats (bot_id, chat_id, last_out_message_id) VALUES (?, ?, ?)
-      ON CONFLICT(bot_id, chat_id) DO UPDATE SET last_out_message_id = MAX(last_out_message_id, excluded.last_out_message_id)`)
-      .bind(botId, chatId, messageId).run();
-  }
-  if (!canAsk) return;
-  const ask = parseAsk(typeof msg.text === "string" ? msg.text : "");
+  if (String(msg?.from?.id ?? "") !== botId) return;
+  const text = typeof msg.text === "string" ? msg.text : "";
+  const hidden = hidesText(msg);
+  const ask = hidden ? null : parseAsk(text);
   if (!ask) {
     if (edited) {
       await db.prepare("UPDATE notary_asks SET status = 'void' WHERE bot_id = ? AND chat_id = ? AND message_id = ? AND status = 'open'")
         .bind(botId, chatId, String(messageId)).run();
     }
+    if (hidden && parseAsk(text)) await logEvent(db, botId, "ask-hides-text", nowMs);
     return;
   }
-  const askedAtMs = Number(edited ? msg.edit_date : msg.date) * 1000;
-  if (!Number.isFinite(askedAtMs)) return;
+  const editDate = edited ? Number(msg.edit_date) : 0;
+  const askedAtMs = (edited ? editDate : Number(msg.date)) * 1000;
+  if (!Number.isFinite(askedAtMs) || !Number.isSafeInteger(editDate)) return;
   await db.prepare(`INSERT INTO notary_asks (bot_id, chat_id, message_id, asked_by, target, step, question, hard_line,
-      asked_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ask_text, edit_date, asked_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(bot_id, chat_id, message_id) DO UPDATE SET target = excluded.target, step = excluded.step,
-      question = excluded.question, hard_line = excluded.hard_line, asked_at_ms = excluded.asked_at_ms,
-      expires_at_ms = excluded.expires_at_ms WHERE notary_asks.status = 'open'`)
+      question = excluded.question, hard_line = excluded.hard_line, ask_text = excluded.ask_text,
+      edit_date = excluded.edit_date, asked_at_ms = excluded.asked_at_ms, expires_at_ms = excluded.expires_at_ms,
+      status = 'open' WHERE notary_asks.status IN ('open', 'void')`)
     .bind(botId, chatId, String(messageId), agent, ask.target, ask.step, ask.question, ask.hardLine,
-      askedAtMs, nowMs + ASK_TTL_MS).run();
+      text, editDate, askedAtMs, nowMs + ASK_TTL_MS).run();
   await logEvent(db, botId, edited ? "ask-updated" : "ask-registered", nowMs);
 }
 
 interface AskRow {
   message_id: string; asked_by: string; target: string; step: string; question: string; hard_line: string | null;
-  asked_at_ms: number;
+  ask_text: string; edit_date: number; asked_at_ms: number;
 }
 
-/** Find the one open ask this owner message answers, or explain why there is none. */
+/** The open ask this owner message replies to, checked against the replied-to message Telegram itself attached. */
 async function bindAsk(db: D1Database, botId: string, chatId: string, msg: TgMessage, nowMs: number): Promise<AskRow | string> {
-  const replyTo = msg?.reply_to_message?.message_id;
-  if (replyTo !== undefined) {
-    const row = await db.prepare(`SELECT * FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
-      AND status = 'open' AND expires_at_ms > ?`).bind(botId, chatId, String(replyTo), nowMs).first<AskRow>();
-    return row ?? "reply-to-not-an-open-ask";
-  }
-  // No reply: only when the ask is the bot's latest message AND this is the owner's first message since it.
-  const chat = await db.prepare("SELECT last_out_message_id, last_owner_message_id FROM notary_chats WHERE bot_id = ? AND chat_id = ?")
-    .bind(botId, chatId).first<{ last_out_message_id: number; last_owner_message_id: number }>();
-  if (!chat) return "no-open-ask";
-  const { results } = await db.prepare(`SELECT * FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND status = 'open'
-    AND expires_at_ms > ?`).bind(botId, chatId, nowMs).all<AskRow>();
-  if (results.length === 0) return "no-open-ask";
-  if (results.length > 1) return "ambiguous-ask";
-  const row = results[0];
-  if (Number(row.message_id) !== Number(chat.last_out_message_id)) return "ask-not-latest-message";
-  if (Number(chat.last_owner_message_id) > Number(row.message_id)) return "owner-spoke-since-ask";
+  const replied = msg?.reply_to_message;
+  if (!replied || typeof replied !== "object") return "not-a-reply";
+  const row = await db.prepare(`SELECT * FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
+    AND status = 'open' AND expires_at_ms > ?`).bind(botId, chatId, String(replied.message_id), nowMs).first<AskRow>();
+  if (!row) return "reply-to-not-an-open-ask";
+  if (String(replied?.from?.id ?? "") !== botId) return "reply-to-not-this-bot";
+  if (replied.text !== row.ask_text) return "reply-to-text-differs";
+  if (Number(replied.edit_date ?? 0) !== Number(row.edit_date)) return "reply-to-edit-differs";
+  if (hidesText(replied)) return "ask-hides-text";
   return row;
 }
 
@@ -179,12 +179,8 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
   const messageId = Number(msg?.message_id);
   if (!Number.isSafeInteger(messageId)) return;
   const bound = await bindAsk(db, botId, chatId, msg, nowMs);
-  // Every owner message counts as "spoken since" for later non-reply answers, whether or not it binds.
-  await db.prepare(`INSERT INTO notary_chats (bot_id, chat_id, last_owner_message_id) VALUES (?, ?, ?)
-    ON CONFLICT(bot_id, chat_id) DO UPDATE SET last_owner_message_id = MAX(last_owner_message_id, excluded.last_owner_message_id)`)
-    .bind(botId, chatId, messageId).run();
   if (typeof bound === "string") {
-    if (bound !== "no-open-ask") await logEvent(db, botId, bound, nowMs);
+    if (bound !== "not-a-reply") await logEvent(db, botId, bound, nowMs);
     return;
   }
   const ask: Ask = {
@@ -195,7 +191,8 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     chatId, chatType: String(msg?.chat?.type ?? ""), senderId: String(msg?.from?.id ?? ""), messageId: String(messageId),
     text: typeof msg.text === "string" ? msg.text : "", sentAtMs: Number(msg.date) * 1000,
     forwarded: Boolean(msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_date || msg.forward_sender_name),
-    viaBot: Boolean(msg.via_bot || msg?.from?.is_bot), edited: Boolean(edited || msg.edit_date),
+    viaBot: Boolean(msg.via_bot || msg?.from?.is_bot || msg.sender_business_bot || msg.business_connection_id),
+    edited: Boolean(edited || msg.edit_date),
   };
   let risk: "low" | "hard_line";
   try {
@@ -209,54 +206,58 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     await logEvent(db, botId, "signing-key-unavailable", nowMs);
     return;
   }
-  const ttl = risk === "hard_line" ? HARD_TTL_MS : LOW_TTL_MS;
+  // The record runs from when he said it, not from when the agent let the notary see it.
+  const expiresMs = Math.min(nowMs, ev.sentAtMs) + (risk === "hard_line" ? HARD_TTL_MS : LOW_TTL_MS);
   const recId = "ch-" + (await sha256Hex(`telegram|${botId}:${chatId}|${messageId}`)).slice(0, 20);
   const unsigned = {
     v: 1, id: recId, kind: "typed", claude_msg_id: "", said_at: isoUtc(ev.sentAtMs), issued_at: isoUtc(nowMs),
-    expires_at: isoUtc(nowMs + ttl), scope: { targets: [ask.target], steps: [ask.step] }, risk,
+    expires_at: isoUtc(expiresMs), scope: { targets: [ask.target], steps: [ask.step] }, risk,
     key_id: env.NOTARY_KEY_ID || "notary-1", words: ev.text,
     channel: "telegram", chat: "telegram:private", msg_ref: `telegram:${botId}:${messageId}`,
     request_id: ask.requestId, taken_by: agent, asked_by: ask.askedBy, said_at_awst: awst(ev.sentAtMs),
-    expires_at_awst: awst(nowMs + ttl), question: ask.question,
+    expires_at_awst: awst(expiresMs), question: ask.question,
   };
   const record = await signRecord(key, unsigned);
-  const claimed = await db.prepare(`UPDATE notary_asks SET status = 'used', record_id = ?
-    WHERE bot_id = ? AND chat_id = ? AND message_id = ? AND status = 'open'`).bind(recId, botId, chatId, bound.message_id).run();
-  if (!claimed.meta?.changes) {
-    await logEvent(db, botId, "ask-already-used", nowMs);
-    return;
-  }
-  await db.prepare("INSERT INTO approvals (id, expires_at_us, record_json) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING")
-    .bind(recId, (nowMs + ttl) * 1000, canonicalJson(record)).run();
-  await logEvent(db, botId, risk === "hard_line" ? "signed-hard-line" : "signed", nowMs);
+  // Claim the ask and store the record together: either both happen or neither does.
+  const [claimed] = await db.batch([
+    db.prepare(`UPDATE notary_asks SET status = 'used', record_id = ?
+      WHERE bot_id = ? AND chat_id = ? AND message_id = ? AND status = 'open'`).bind(recId, botId, chatId, bound.message_id),
+    db.prepare(`INSERT INTO approvals (id, expires_at_us, record_json)
+      SELECT ?, ?, ? WHERE changes() > 0 ON CONFLICT(id) DO NOTHING`).bind(recId, expiresMs * 1000, canonicalJson(record)),
+  ]) as { meta?: { changes?: number } }[];
+  await logEvent(db, botId, claimed?.meta?.changes ? (risk === "hard_line" ? "signed-hard-line" : "signed") : "ask-already-used", nowMs);
 }
 
-/** Read a Bot API JSON response and notarise what it shows. Never throws. */
+async function purgeOld(db: D1Database, nowMs: number): Promise<void> {
+  await db.prepare("DELETE FROM notary_events WHERE at_ms < ?").bind(nowMs - PURGE_AFTER_MS).run();
+  await db.prepare("DELETE FROM notary_asks WHERE expires_at_ms < ?").bind(nowMs - PURGE_AFTER_MS).run();
+}
+
+/** Read a Bot API JSON response and notarise what it shows. Never throws; one bad item never stops the rest. */
 export async function notarise(env: NotaryEnv, botId: string, method: string, body: string, nowMs = Date.now()): Promise<void> {
   const agent = botAgents(env).get(botId);
   const owners = ownerIds(env);
-  if (!agent || owners.size === 0 || !env.OPS_DB || body.length > MAX_PARSE_BYTES) return;
   const m = method.toLowerCase();
-  if (!WATCHED.test(m)) return;
+  if (!agent || owners.size === 0 || !env.OPS_DB || body.length > MAX_PARSE_BYTES || !WATCHED.test(m)) return;
+  let parsed: any;
   try {
-    const parsed = JSON.parse(body);
+    parsed = JSON.parse(body);
     if (parsed?.ok !== true) return;
     await ensureSchema(env.OPS_DB);
-    if (m === "getupdates") {
-      if (!Array.isArray(parsed.result)) return;
-      for (const update of parsed.result) await noteInbound(env.OPS_DB, env, botId, agent, update, owners, nowMs);
-    } else {
-      const sent = Array.isArray(parsed.result) ? parsed.result : [parsed.result];
-      for (const msg of sent) {
-        if (msg && typeof msg === "object") {
-          await noteOutbound(env.OPS_DB, botId, agent, msg, owners, nowMs, m === "editmessagetext",
-            m === "sendmessage" || m === "editmessagetext");
-        }
-      }
-    }
   } catch {
-    // Notarising is best-effort; the agent's traffic has already been answered.
+    return;
   }
+  const items = m === "getupdates" ? (Array.isArray(parsed.result) ? parsed.result : []) : [parsed.result];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    try {
+      if (m === "getupdates") await noteInbound(env.OPS_DB, env, botId, agent, item, owners, nowMs);
+      else await noteOutbound(env.OPS_DB, botId, agent, item, owners, nowMs, m === "editmessagetext");
+    } catch {
+      await logEvent(env.OPS_DB, botId, "item-error", nowMs).catch(() => undefined);
+    }
+  }
+  if (m === "getupdates" && Math.random() < 0.01) await purgeOld(env.OPS_DB, nowMs).catch(() => undefined);
 }
 
 export default {
@@ -270,7 +271,7 @@ export default {
       status: 404, headers: { "content-type": "application/json" },
     });
     const [, isFile, botId, , rest = ""] = match;
-    const upstream = new URL(url.pathname + url.search, env.TELEGRAM_API || "https://api.telegram.org");
+    const upstream = new URL(url.pathname + url.search, TELEGRAM_API);
     const headers = new Headers(request.headers);
     for (const name of [...headers.keys()]) if (name === "host" || name.startsWith("cf-") || name.startsWith("x-forwarded")) headers.delete(name);
     const init: RequestInit = { method: request.method, headers, redirect: "manual" };
@@ -278,11 +279,13 @@ export default {
     const response = await fetch(upstream.toString(), init);
     const method = rest.replace(/^\//, "").split("/")[0];
     const type = response.headers.get("content-type") || "";
-    if (isFile || !type.includes("application/json") || !WATCHED.test(method.toLowerCase())) {
-      return response;
-    }
+    if (isFile || !type.includes("application/json") || !WATCHED.test(method.toLowerCase())) return response;
     const body = await response.text();
     ctx.waitUntil(notarise(env, botId, method, body));
-    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+    // The body was decoded once; drop length and encoding headers so the client does not decode it again.
+    const out = new Headers(response.headers);
+    out.delete("content-length");
+    out.delete("content-encoding");
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: out });
   },
 };

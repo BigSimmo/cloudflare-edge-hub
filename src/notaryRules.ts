@@ -5,6 +5,8 @@
 export const LOW_TTL_MS = 60 * 60_000;
 export const HARD_TTL_MS = 30 * 60_000;
 export const SKEW_MS = 5 * 60_000;
+// The notary sees an update only when the agent fetches it, so an old yes must not become a fresh record.
+export const MAX_ANSWER_AGE_MS = 10 * 60_000;
 
 export const AGENTS = new Set([
   "hermes-local", "hermes-cloud", "openclaw-local", "openclaw-cloud", "codex",
@@ -15,12 +17,18 @@ export const HARD_LINES = new Set([
 ]);
 
 /** approval_record._norm: NFKC, NFKD, casefold, drop Cf/Mn/Me, collapse every non [0-9a-z] run to one space. */
+// Python str.casefold() beyond toLowerCase() for characters that fold to ASCII letters (as owner-record.mjs).
+const CASEFOLD_EXTRA: Record<string, string> = { "\u00df": "ss", "\u1e9e": "ss", "\u01f0": "j\u030c", "\u1e96": "h\u0331",
+  "\u1e97": "t\u0308", "\u1e98": "w\u030a", "\u1e99": "y\u030a", "\u1e9a": "a\u02be" };
+
 export function norm(text: unknown): string {
-  const t = String(text ?? "").normalize("NFKC").normalize("NFKD").toLowerCase().replace(/[\p{Cf}\p{Mn}\p{Me}]/gu, "");
+  const t = String(text ?? "").normalize("NFKC").normalize("NFKD").toLowerCase()
+    .replace(/[\u00df\u1e9e\u01f0\u1e96-\u1e9a]/g, (c) => CASEFOLD_EXTRA[c]).replace(/[\p{Cf}\p{Mn}\p{Me}]/gu, "");
   return t.replace(/[^0-9a-z]+/g, " ").trim();
 }
 
-const ESTOP_RE = /\b(release|clear|lift)\b.{0,20}\bestop\b|\bestop\b.{0,20}\b(release|clear|lift)\b/i;
+// Python re.I is Unicode-aware and its "." matches U+2028/2029: use /iu and [^\n].
+const ESTOP_RE = /\b(release|clear|lift)\b[^\n]{0,20}\bestop\b|\bestop\b[^\n]{0,20}\b(release|clear|lift)\b/iu;
 const OWNER_ONLY_RE = new RegExp(
   String.raw`\be ?stops?\b|\bemergency ?stops?\b|\bkill ?switch|\bstop all agents\b|\bagents? ?paus|\bun ?paus` +
   String.raw`|\bresum(e|es|ed|ing)\b|\bre ?enabl|\bunfreez|\breactivat|\bturn \w+(?: \w+)? back on\b` +
@@ -44,12 +52,12 @@ export function affirmative(text: string): boolean {
 }
 
 const HARD_HINTS: [string, RegExp][] = [
-  ["clinical-signoff", /sign.?off|clinical (note|letter|report)/i],
-  ["wa-health-send", /wa.?health.*(send|reply|forward)|(send|reply|forward).*wa.?health/i],
-  ["patient-data", /patient|umrn|\bmrn\b/i],
-  ["secrets", /secret|api.?key|password|token(?!s? count)/i],
-  ["new-spend", /spend|billing|top.?up|purchase|subscribe/i],
-  ["unrecoverable-delete", /\bdrop\b|truncate|purge|delete (the )?(service|volume|database|bucket|project|repo|backup)/i],
+  ["clinical-signoff", /sign[^\n]?off|clinical (note|letter|report)/iu],
+  ["wa-health-send", /wa[^\n]?health[^\n]*(send|reply|forward)|(send|reply|forward)[^\n]*wa[^\n]?health/iu],
+  ["patient-data", /patient|umrn|\bmrn\b/iu],
+  ["secrets", /secret|api[^\n]?key|password|token(?!s? count)/iu],
+  ["new-spend", /spend|billing|top[^\n]?up|purchase|subscribe/iu],
+  ["unrecoverable-delete", /\bdrop\b|truncate|purge|delete (the )?(service|volume|database|bucket|project|repo|backup)/iu],
 ];
 
 const FILLER = new Set(`please confirm confirmed this that these those want wants should would could with from your have
@@ -120,6 +128,7 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
   // Telegram dates are whole seconds; the ask time is the ask message's own Telegram date, so compare like for like.
   if (ev.sentAtMs < ask.askedAtMs) throw new Declined("before-request");
   if (ev.sentAtMs > nowMs + SKEW_MS) throw new Declined("bad-time");
+  if (nowMs - ev.sentAtMs > MAX_ANSWER_AGE_MS) throw new Declined("stale-answer");
   if (ESTOP_RE.test(ev.text) || ask.step === "estop-release" ||
       ownerOnly([ev.text, ask.question], [ask.target, ask.step])) throw new Declined("estop-josh-only");
   const hard = hardLineOf(ask);
@@ -137,7 +146,8 @@ export function parseAsk(text: string): { target: string; step: string; hardLine
   const refs = [...text.matchAll(REF_RE)];
   if (refs.length !== 1) return null;
   const [line, target, step, hard] = refs[0];
-  const question = text.replace(line, "").trim();
+  const at = refs[0].index ?? 0;
+  const question = (text.slice(0, at) + text.slice(at + line.length)).trim();
   if (!question || question.length > 2000) return null;
   if (hard && !HARD_LINES.has(hard)) return null;
   if (ESTOP_RE.test(text) || step === "estop-release" || ownerOnly([question], [target, step])) return null;
