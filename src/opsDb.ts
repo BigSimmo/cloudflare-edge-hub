@@ -101,7 +101,25 @@ const SCHEMA_STATEMENTS = [
     alerted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (approval_id, agent)
   )`,
+  // Rules source snapshot (JOSA-1146). Refresh upserts and flags rows missing from the newest snapshot as stale; it never deletes.
+  `CREATE TABLE IF NOT EXISTS rule_source (path TEXT PRIMARY KEY, sha TEXT NOT NULL, family TEXT NOT NULL, stale INTEGER NOT NULL DEFAULT 0, snap TEXT)`,
 ];
+
+/** Columns added after a table first shipped. D1 has no ADD COLUMN IF NOT EXISTS, so each is added once and "duplicate column" is tolerated. */
+const COLUMN_ADDITIONS: ReadonlyArray<{ table: string; column: string; ddl: string }> = [
+  { table: "rule_source", column: "stale", ddl: "ALTER TABLE rule_source ADD COLUMN stale INTEGER NOT NULL DEFAULT 0" },
+  { table: "rule_source", column: "snap", ddl: "ALTER TABLE rule_source ADD COLUMN snap TEXT" },
+];
+
+async function addMissingColumns(db: D1Database): Promise<void> {
+  for (const c of COLUMN_ADDITIONS) {
+    try {
+      await db.prepare(c.ddl).run();
+    } catch (err) {
+      if (!/duplicate column/i.test(err instanceof Error ? err.message : String(err))) throw err;
+    }
+  }
+}
 
 let schemaReadyDb: D1Database | null = null;
 
@@ -122,6 +140,7 @@ export async function ensureOpsSchema(env: Env): Promise<D1Database | null> {
     ),
   ];
   await db.batch(stmts);
+  await addMissingColumns(db);
   schemaReadyDb = db;
   return db;
 }
