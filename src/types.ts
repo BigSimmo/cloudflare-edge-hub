@@ -408,6 +408,7 @@ export interface Env {
   SS_GITHUB_RULES_READ_TOKEN?: SecretsStoreSecret;
   OPENCLAW_PUBLIC_URL: string;
   MAIL_MCP_URL?: string;
+  HUB_REGISTRY_CHECKS?: string;
   CLINICAL_RAG_URL?: string;
   ZOTERO_MCP_URL?: string;
   WARD_FLOW_URL?: string;

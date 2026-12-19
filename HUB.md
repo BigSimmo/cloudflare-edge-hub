@@ -59,3 +59,19 @@ Pages (read-only): `Rules check`, `Docs`, `Open threads`, `Weekly review`. JSON:
 Open threads (owners shown only if Paperclip returns them), weekly one-page review, "what breaks if this is down" in connection popups (unknown = "Not connected yet"). Pending prompts, shift mode and token+cost per agent have no data source yet and show "Not connected yet".
 
 Deploy: as v1 (backup, `wrangler rollback` undo, verify `/hub-api/v3` returns 401 without Access/bearer). D1 tables are created on first use (`CREATE TABLE IF NOT EXISTS`); undo needs no schema change.
+
+## Daily registry checks (JOSA-951)
+
+Generate the private input with `python -B registry/build.py hub-checks` from
+the reviewed estate registry and supply it as `HUB_REGISTRY_CHECKS` at
+deployment. The existing 09:00 Perth daily cron runs without any new trigger.
+An unset input leaves the check idle. Expiry reminders use stable 30- and
+14-day keys for each expiry date. A reconnect or version task has one
+stable key per registered identity. Missing expected versions and stale
+check-ins do not generate a drift task.
+
+The Paperclip and public clinical library probes make read-only calls with
+the existing bindings. Other connection IDs show as unconfigured until
+they have a supported read-only probe. Task creation requires the dedicated
+Paperclip alerts credential and service binding. The summary shows the
+Perth check date and unconfirmed task writes. The daily job observes ESTOP.

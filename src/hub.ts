@@ -24,6 +24,7 @@ import { readEstopState } from "./estop";
 import { listBackups } from "./backups";
 import { readPaperclipIssueCache } from "./paperclipIssueCache";
 import type { DashboardAuthResult } from "./dashboard";
+import { readHubDailyReport } from "./hubDaily";
 import { HUB_CSS, HUB_JS } from "./hubPage";
 import { servePwaAsset } from "./hubPwa";
 import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
@@ -225,12 +226,13 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. Counts and states only. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [checkins, summary, estop, backups, cache] = await Promise.all([
+  const [checkins, summary, estop, backups, cache, daily] = await Promise.all([
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
     safe(() => readEstopState(env, nowMs)),
     safe(() => listBackups(env, 1)),
     safe(() => readPaperclipIssueCache(env)),
+    safe(() => readHubDailyReport(env)),
   ]);
 
   const allCheckins = checkins.value ?? [];
@@ -310,7 +312,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const problems = Object.entries(tiles)
     .filter(([, t]) => !t.ok)
     .map(([k]) => k);
-  return { ok: problems.length === 0, generated_at: nowIso, problems, tiles };
+  return { ok: problems.length === 0, generated_at: nowIso, problems, tiles, daily_checks: daily.value };
 }
 
 /**
