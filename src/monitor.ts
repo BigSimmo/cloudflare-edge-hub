@@ -72,19 +72,13 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
     },
     {
       name: "mail-mcp",
-      url: `${mailMcpBase}/mcp`,
+      url: `${mailMcpBase}/health/deep`,
       expectedStatuses: [200],
+      expectDeepHealth: true,
       tunneled: true,
       headers: mailHeaders,
-      realAction: {
-        method: "POST",
-        body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
-        jsonPath: "result.tools",
-        expect: "non-empty-array",
-      },
     },
     {
-      // Kept on plain /health: POST /mcp requires CLINICAL_RAG_BEARER_TOKEN, which is not bound on josh-edge-hub.
       name: "clinical-rag",
       url: `${clinicalRagBase}/health`,
       expectedStatuses: [200],
@@ -93,7 +87,6 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
       headers: accessHeaders,
     },
     {
-      // Kept on plain /health: POST /mcp requires ZOTERO_MCP_BEARER_TOKEN, which is not bound on josh-edge-hub.
       name: "zotero-mcp",
       url: `${zoteroMcpBase}/health`,
       expectedStatuses: [200],

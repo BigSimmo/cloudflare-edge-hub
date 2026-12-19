@@ -352,37 +352,24 @@ describe("monitor targets and probes", () => {
     const rag = targets.find((t) => t.name === "clinical-rag");
     const zotero = targets.find((t) => t.name === "zotero-mcp");
 
-    assert.equal(mail?.url, "https://mail-mcp.joshsimpson.me/mcp");
-    assert.deepEqual(mail?.realAction, {
-      method: "POST",
-      body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
-      jsonPath: "result.tools",
-      expect: "non-empty-array",
-    });
+    assert.equal(mail?.url, "https://mail-mcp.joshsimpson.me/health/deep");
+    assert.equal(mail?.expectDeepHealth, true);
     assert.equal(mail?.headers?.["CF-Access-Client-Id"], "ss-client-id");
     assert.equal(mail?.headers?.["CF-Access-Client-Secret"], "ss-client-secret");
     assert.equal(mail?.headers?.["Authorization"], "Bearer ss-mail-token");
 
     assert.equal(rag?.url, "https://clinical-rag.joshsimpson.me/health");
     assert.equal(rag?.expectJsonOk, true);
-    assert.equal(rag?.realAction, undefined);
     assert.equal(rag?.headers?.["CF-Access-Client-Id"], "ss-client-id");
 
     assert.equal(zotero?.url, "https://zotero-mcp.joshsimpson.me/health");
     assert.equal(zotero?.expectJsonOk, true);
-    assert.equal(zotero?.realAction, undefined);
     assert.equal(zotero?.headers?.["CF-Access-Client-Id"], "ss-client-id");
   });
 
-  it("probeEndpoint verifies expectDeepHealth ok && com_ok", async () => {
+  it("probeEndpoint verifies mail-mcp ok && com_ok", async () => {
     const { env } = createFakeEnv();
-    const deepTarget = {
-      name: "deep-health-sample",
-      url: "https://mail-mcp.joshsimpson.me/health/deep",
-      expectedStatuses: [200],
-      expectDeepHealth: true,
-      tunneled: true,
-    };
+    const mailTarget = buildMonitorTargets(env).find((t) => t.name === "mail-mcp")!;
     const origFetch = globalThis.fetch;
 
     try {
@@ -391,7 +378,7 @@ describe("monitor targets and probes", () => {
           status: 200,
           headers: { "content-type": "application/json" },
         });
-      const failRes = await probeEndpoint(deepTarget, env);
+      const failRes = await probeEndpoint(mailTarget, env);
       assert.equal(failRes.ok, false);
       assert.match(failRes.error || "", /com_ok=false/);
 
@@ -400,7 +387,7 @@ describe("monitor targets and probes", () => {
           status: 200,
           headers: { "content-type": "application/json" },
         });
-      const okRes = await probeEndpoint(deepTarget, env);
+      const okRes = await probeEndpoint(mailTarget, env);
       assert.equal(okRes.ok, true);
       assert.equal(okRes.error, null);
     } finally {
@@ -1875,9 +1862,6 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
         }
         if (u.includes("/api/health")) {
           return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
-        }
-        if (u.includes("/mcp")) {
-          return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [{ name: "outlook_brief" }] } }), { status: 200 });
         }
         if (u.includes("/health/deep")) {
           return new Response(JSON.stringify({ ok: true, com_ok: true }), { status: 200 });
