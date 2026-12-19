@@ -16,20 +16,33 @@
  *  - No secrets and no patient details, ever.
  */
 import type { Env } from "./types";
+import { handleAdminAuditCheckin } from "./adminAudit";
 import { checkStoreSendPatientData, jsonResponse, parseBoundedJsonObject, redactSecrets } from "./security";
 import { ensureOpsSchema } from "./opsDb";
 import { getHubState } from "./state";
-import { observedMonitorStatus } from "./monitorStatus";
+import { listOpenIncidents } from "./incidents";
+import { MONITOR_MAX_AGE_MS, observedMonitorStatus } from "./monitorStatus";
+import { buildMonitorTargets } from "./monitor";
 import { readEstopState } from "./estop";
 import { listBackups } from "./backups";
 import { readPaperclipIssueCache } from "./paperclipIssueCache";
 import type { DashboardAuthResult } from "./dashboard";
 import { readHubDailyReport } from "./hubDaily";
 import { HUB_CSS, HUB_JS } from "./hubPage";
+import registry from "./estate-registry.generated.json" with { type: "json" };
 import { servePwaAsset } from "./hubPwa";
 import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
 import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubDocs";
-import { BREAKS_IF_DOWN, NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
+import { IMPACTS, impactFor } from "./impacts";
+import { NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
+import { listChanges } from "./hubChanges";
+import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
+import { readBackupsOpen } from "./backupGate";
+import { readRegistryStatus } from "./registryStatus";
+import { backupKinds, buildNeedsYou, buildOpenWork, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds } from "./hubPanels";
+import { isRulesFingerprint, listRulesFingerprints, readCanaryReceipt, RULES_SOURCE_ID, storeRulesFingerprint, validateRulesFingerprint } from "./rulesCheckin";
+
+export { RULES_SOURCE_ID } from "./rulesCheckin";
 
 export const HUB_HOST = "hub.joshsimpson.me";
 export const CHECKIN_MAX_AGENTS = 200;
@@ -40,8 +53,6 @@ const CHECKIN_LANES = new Set(["system", "personal", "work", "projects"]);
 export const RULES_MAX_FILES = 160;
 const RULE_KEY_RE = /^[A-Za-z0-9._/-]{1,96}$/;
 const RULE_HASH_RE = /^[a-f0-9]{7,64}$/i;
-/** The canonical rules source posts kind "source" under this id (e.g. a GitHub Action on ai-rules main). */
-export const RULES_SOURCE_ID = "ai-rules";
 const ID_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const SHORT_RE = /^[A-Za-z0-9][A-Za-z0-9 ._:+@/-]{0,63}$/;
 
@@ -82,6 +93,7 @@ export interface CheckinRow extends CheckinInput {
 export interface CheckinView extends CheckinRow {
   observed: "ok" | "warn" | "fail" | "stale";
   age_min: number | null;
+  heartbeat_expires_at: number | null;
 }
 
 function optShort(body: Record<string, unknown>, key: string): string | null {
@@ -155,7 +167,7 @@ export async function recordCheckin(env: Env, input: CheckinInput, nowMs = Date.
   if (!db) throw new Error("ops_db_unavailable");
   const existing = await db.prepare("SELECT first_seen_at FROM agent_checkins WHERE agent = ?").bind(input.agent).first<{ first_seen_at: string }>();
   if (!existing) {
-    const count = await db.prepare("SELECT COUNT(*) AS n FROM agent_checkins").first<{ n: number }>();
+    const count = await db.prepare("SELECT COUNT(*) AS n FROM agent_checkins WHERE instr(agent, '/') = 0").first<{ n: number }>();
     if (Number(count?.n ?? 0) >= CHECKIN_MAX_AGENTS) throw new Error("too_many_agents");
   }
   const now = new Date(nowMs).toISOString();
@@ -179,14 +191,16 @@ export function observeCheckin(row: CheckinRow, nowMs: number): CheckinView {
   const seen = Date.parse(row.last_seen_at);
   const ageMs = Number.isFinite(seen) ? nowMs - seen : NaN;
   const age_min = Number.isFinite(ageMs) ? Math.max(0, Math.round(ageMs / 60000)) : null;
-  const stale = !Number.isFinite(ageMs) || ageMs > row.interval_min * 2 * 60000;
-  return { ...row, observed: stale ? "stale" : row.status, age_min };
+  const expiresAt = seen + row.interval_min * 2 * 60_000;
+  const valid = Number.isFinite(expiresAt) && ageMs >= 0;
+  const stale = !valid || nowMs > expiresAt;
+  return { ...row, observed: stale ? "stale" : row.status, age_min, heartbeat_expires_at: valid ? expiresAt : null };
 }
 
 export async function listCheckins(env: Env, nowMs = Date.now()): Promise<CheckinView[] | null> {
   const db = await checkinDb(env);
   if (!db) return null;
-  const res = await db.prepare("SELECT * FROM agent_checkins ORDER BY agent LIMIT ?").bind(CHECKIN_MAX_AGENTS).all<CheckinRow>();
+  const res = await db.prepare("SELECT * FROM agent_checkins WHERE instr(agent, '/') = 0 ORDER BY agent LIMIT ?").bind(CHECKIN_MAX_AGENTS).all<CheckinRow>();
   return (res.results || []).map((r) => observeCheckin(r, nowMs));
 }
 
@@ -196,6 +210,21 @@ export async function handleCheckinPost(request: Request, env: Env): Promise<Res
     body = (await parseBoundedJsonObject(request, 16384)) as Record<string, unknown>;
   } catch {
     return jsonResponse({ error: "invalid_json" }, 400);
+  }
+  if (body?.kind === "admin-audit") return handleAdminAuditCheckin(body, env);
+  if (isRulesFingerprint(body)) {
+    const fingerprint = validateRulesFingerprint(body);
+    if (!fingerprint) return jsonResponse({ error: "invalid_rules_fingerprint" }, 400);
+    try {
+      const db = await checkinDb(env);
+      if (!db) return jsonResponse({ error: "ops_db_unavailable" }, 503);
+      if (!await storeRulesFingerprint(db, fingerprint.report)) {
+        return jsonResponse({ error: "too_many_rules_hosts" }, 429);
+      }
+      return jsonResponse({ ok: true, agent: RULES_SOURCE_ID });
+    } catch {
+      return jsonResponse({ error: "ops_db_unavailable" }, 503);
+    }
   }
   let input: CheckinInput;
   try {
@@ -213,6 +242,29 @@ export async function handleCheckinPost(request: Request, env: Env): Promise<Res
   }
 }
 
+export async function handleCheckinGet(url: URL, env: Env): Promise<Response> {
+  const view = url.searchParams.get("view");
+  if (url.searchParams.get("id") !== RULES_SOURCE_ID || (view !== "reports" && view !== "canary" && view !== "manifest")) {
+    return jsonResponse({ error: "not_found" }, 404);
+  }
+  if (view === "manifest") {
+    const manifest = await getHubState(env).getExpectedRulesManifest().catch(() => null);
+    return manifest
+      ? jsonResponse({ manifest_sha256: manifest })
+      : jsonResponse({ error: "rules_manifest_unavailable" }, 503);
+  }
+  try {
+    const db = await checkinDb(env);
+    if (!db) return jsonResponse({ error: "ops_db_unavailable" }, 503);
+    if (view === "reports") return jsonResponse(await listRulesFingerprints(db));
+    if (!env.CLOUD_RULES_CANARY_HOST) return jsonResponse({ error: "canary_host_unconfigured" }, 503);
+    const receipt = await readCanaryReceipt(db, env.CLOUD_RULES_CANARY_HOST.toLowerCase());
+    return receipt ? jsonResponse(receipt) : jsonResponse({ error: "canary_report_not_found" }, 404);
+  } catch {
+    return jsonResponse({ error: "ops_db_unavailable" }, 503);
+  }
+}
+
 type Tile = { ok: boolean; as_of: string | null; error?: string };
 
 async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?: string }> {
@@ -223,22 +275,34 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
   }
 }
 
-/** Read-only summary for the hub page. Counts and states only. */
+/** Read-only summary for the hub page. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [checkins, summary, estop, backups, cache, daily] = await Promise.all([
+  const [stuckRes, checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, registryStatus, daily] = await Promise.all([
+    safe(() => getHubState(env).getInboxStuck(nowMs)),
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
     safe(() => readEstopState(env, nowMs)),
-    safe(() => listBackups(env, 1)),
+    safe(() => listBackups(env, 30)),
     safe(() => readPaperclipIssueCache(env)),
+    safe(() => listChanges(env, nowMs)),
+    safe(() => listOpenIncidents(env)),
+    readBackupsOpen(env, nowMs),
+    readRegistryStatus(env, nowMs),
     safe(() => readHubDailyReport(env)),
   ]);
 
   const allCheckins = checkins.value ?? [];
-  const agentItems = allCheckins.filter((a) => a.kind === "agent" || a.kind === "host" || a.kind === "timer");
+  const agentItems = allCheckins.filter((a) => a.kind !== "connection" && a.kind !== "service" && !isPhaseCheckin(a));
+  if (!agentItems.some((a) => a.agent === RULES_SOURCE_ID && a.kind === "source")) {
+    agentItems.push(observeCheckin({
+      ...validateCheckin({ agent: RULES_SOURCE_ID, kind: "source" }),
+      first_seen_at: "",
+      last_seen_at: "",
+    }, nowMs));
+  }
   const agents: Tile & { items: CheckinView[]; stale: number; failing: number } = {
-    ok: checkins.value !== null && agentItems.every((a) => a.observed === "ok"),
+    ok: agentItems.length > 0 && agentItems.every((a) => a.observed === "ok"),
     as_of: nowIso,
     items: agentItems,
     stale: agentItems.filter((a) => a.observed === "stale").length,
@@ -248,10 +312,14 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const rules = compareRules(allCheckins, nowIso);
   const connectionCheckins = allCheckins.filter((a) => a.kind === "connection" || a.kind === "service");
 
-  const monitorRows = summary.value?.monitors ?? [];
-  const monitorItems = monitorRows
-    .map((m) => ({ target: m.target, status: observedMonitorStatus(m, nowMs), last_checked_at: m.last_checked_at }))
-    .filter((m) => m.status !== "retired");
+  const monitorRows = new Map((summary.value?.monitors ?? []).map((m) => [m.target, m]));
+  const configuredTargets = env.PAPERCLIP_PUBLIC_URL ? buildMonitorTargets(env) : [];
+  const targets = new Set([...configuredTargets.map((t) => t.name), ...monitorRows.keys()]);
+  const monitorItems = [...targets].flatMap((target) => {
+    const row = monitorRows.get(target);
+    const status = row ? observedMonitorStatus(row, nowMs) : "unknown";
+    return status === "retired" ? [] : [{ target, status, last_checked_at: row?.last_checked_at ?? null, impact: impactFor(target) }];
+  });
   const newestCheck = monitorItems.map((m) => m.last_checked_at).filter(Boolean).sort().pop() ?? null;
   const monitors: Tile & { items: typeof monitorItems; up: number } = {
     ok: summary.value !== null && monitorItems.every((m) => m.status === "up"),
@@ -262,8 +330,8 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   };
 
   const connItems = [
-    ...monitorItems.map((m) => ({ name: m.target, via: "edge monitor", lane: "system", status: m.status === "up" ? "ok" : m.status === "stale" || m.status === "unknown" ? "stale" : m.status === "degraded" ? "warn" : "fail", as_of: m.last_checked_at })),
-    ...connectionCheckins.map((c) => ({ name: c.agent, via: c.host ?? "check-in", lane: c.lane, status: c.observed, as_of: c.last_seen_at })),
+    ...monitorItems.map((m) => ({ name: m.target, source: "monitor", impact: m.impact, via: "edge monitor", lane: "system", status: m.status === "up" ? "ok" : m.status === "stale" || m.status === "unknown" ? "stale" : m.status === "degraded" ? "warn" : "fail", as_of: m.last_checked_at, heartbeat_expires_at: m.last_checked_at ? Date.parse(m.last_checked_at) + MONITOR_MAX_AGE_MS : null })),
+    ...connectionCheckins.map((c) => ({ name: c.agent, source: "checkin", impact: impactFor(c.agent), via: c.host ?? "check-in", lane: c.lane, status: c.observed, as_of: c.last_seen_at, heartbeat_expires_at: c.heartbeat_expires_at })),
   ];
   const connections: Tile & { items: typeof connItems; ok_count: number } = {
     ok: summary.value !== null && checkins.value !== null && connItems.every((c) => c.status === "ok"),
@@ -272,10 +340,12 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     ok_count: connItems.filter((c) => c.status === "ok").length,
   };
 
-  const inbox: Tile & { queued: number | null } = {
-    ok: summary.value !== null && (summary.value.inboxQueued ?? 0) <= 50,
+  const stuckV = stuckRes.value;
+  const inbox: Tile & { queued: number | null; stuck: { count: number; oldest_age_min: number | null } } = {
+    ok: summary.value !== null && (summary.value.inboxQueued ?? 0) <= 50 && !(stuckV && stuckV.count > 0),
     as_of: nowIso,
     queued: summary.value?.inboxQueued ?? null,
+    stuck: { count: stuckV?.count ?? 0, oldest_age_min: stuckV?.oldestAgeMs == null ? null : Math.round(stuckV.oldestAgeMs / 60000) },
   };
 
   const estopTile: Tile & { stopped: boolean; reason: string | null } = {
@@ -287,9 +357,10 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
 
   const newest = backups.value?.[0] ?? null;
   const backupAgeH = newest ? (nowMs - Date.parse(newest.created_at)) / 3600000 : null;
-  const backupTile: Tile & { newest_at: string | null; age_hours: number | null } = {
+  const backupTile: Tile & { newest_at: string | null; age_hours: number | null; kinds: ReturnType<typeof backupKinds> } = {
     ok: backupAgeH !== null && backupAgeH <= 36,
     as_of: nowIso,
+    kinds: backupKinds(backups.value ?? [], nowMs),
     newest_at: newest?.created_at ?? null,
     age_hours: backupAgeH === null ? null : Math.round(backupAgeH * 10) / 10,
     ...(backups.error ? { error: backups.error } : {}),
@@ -312,7 +383,35 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const problems = Object.entries(tiles)
     .filter(([, t]) => !t.ok)
     .map(([k]) => k);
-  return { ok: problems.length === 0, generated_at: nowIso, problems, tiles, daily_checks: daily.value };
+  const prompts = pendingPrompts(cache.value?.approvals, nowMs);
+  const needs_you = buildNeedsYou({
+    checkins: allCheckins,
+    issues: [...(cache.value?.issues ?? []), ...(cache.value?.owner_withheld ?? []).map((w) => ({ ...w, title: "", snippet: "", text: "" }))],
+    issuesKnown: cache.value !== null && cache.value.truncated !== true,
+    prompts,
+    backupAgeHours: backupAgeH === null ? null : Math.round(backupAgeH * 10) / 10,
+    estopStopped: estop.value ? Boolean(estop.value.stopped || estop.value.corrupt) : null,
+  });
+  return {
+    ok: problems.length === 0,
+    generated_at: nowIso,
+    problems,
+    tiles,
+    backups_open: backupsOpen,
+    registry_status: registryStatus,
+    registry,
+    needs_you,
+    open_work: buildOpenWork(cache.value, nowMs),
+    prompts,
+    incidents: incidentList.value ?? { open: [], ...(incidentList.error ? { error: incidentList.error } : {}) },
+    plan: phaseStatus(allCheckins),
+    parked_agents: PARKED_AGENTS,
+    expiry: mergeRegistryExpiry(expiryRadar(registry as unknown as Record<string, unknown>, nowMs), registryStatus),
+    changes: changes.value
+      ? { ...changes.value, ...(changes.error ? { error: changes.error } : {}) }
+      : { as_of: nowIso, items: [], error: changes.error ?? "unavailable" },
+    daily_checks: daily.value,
+  };
 }
 
 /**
@@ -325,29 +424,59 @@ export function compareRules(rows: CheckinView[], nowIso: string) {
     if (!j) return null;
     try {
       const v = JSON.parse(j);
-      return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, string>) : null;
+      if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+      if (!Object.entries(v).every(([path, hash]) => RULE_KEY_RE.test(path) && typeof hash === "string" && RULE_HASH_RE.test(hash))) return null;
+      return v as Record<string, string>;
     } catch {
       return null;
     }
   };
   const source = rows.find((r) => r.agent === RULES_SOURCE_ID && r.kind === "source") ?? null;
   const canonical = source ? parse(source.rules_json) : null;
-  const items = rows
-    .filter((r) => r.kind !== "source" && r.kind !== "connection" && r.kind !== "service")
-    .map((r) => {
-      const mine = parse(r.rules_json);
-      if (!mine) return { agent: r.agent, state: "unreported" as const, drift: [] as string[], missing: [] as string[], rules_version: r.rules_version };
-      if (!canonical) return { agent: r.agent, state: "no_source" as const, drift: [], missing: [], rules_version: r.rules_version };
-      const drift = Object.keys(mine).filter((k) => k in canonical && !sameFingerprint(canonical[k], mine[k]));
-      const missing = Object.keys(canonical).filter((k) => !(k in mine));
-      return { agent: r.agent, state: drift.length ? ("drift" as const) : ("aligned" as const), drift, missing, rules_version: r.rules_version };
+  const reports = rows.filter((r) => r.kind !== "source" && r.kind !== "connection" && r.kind !== "service");
+  const items = reports.map((r) => {
+    const mine = parse(r.rules_json);
+    if (!mine) return { agent: r.agent, state: "unreported" as const, drift: [] as string[], missing: [] as string[], rules_version: r.rules_version };
+    if (!canonical) return { agent: r.agent, state: "no_source" as const, drift: [], missing: [], rules_version: r.rules_version };
+    const drift = Object.keys(mine).filter((k) => Object.hasOwn(canonical, k) && !sameFingerprint(canonical[k], mine[k]));
+    const missing = Object.keys(canonical).filter((k) => !Object.hasOwn(mine, k));
+    return { agent: r.agent, state: drift.length ? ("drift" as const) : ("aligned" as const), drift, missing, rules_version: r.rules_version };
+  });
+  const byFamily = new Map<string, { path: string; hash: string }[]>();
+  for (const [path, hash] of Object.entries(canonical ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+    const slash = path.indexOf("/");
+    const family = slash > 0 ? path.slice(0, slash + 1) : "";
+    const file = { path, hash: hash.slice(0, 12) };
+    const files = byFamily.get(family);
+    if (files) files.push(file);
+    else byFamily.set(family, [file]);
+  }
+  const families = [...byFamily].sort(([a], [b]) => a.localeCompare(b))
+    .map(([family, files]) => ({ family: family || "Root files", files }));
+  const byAgent = new Map(items.map((item, i) => [item.agent, { item, as_of: reports[i].last_seen_at }]));
+  const agentIds = new Set([...registry.agents.map((a) => a.id), ...byAgent.keys()]);
+  const family_agents = [...agentIds].sort().map((agent) => {
+    const report = byAgent.get(agent);
+    const drift = new Set(report?.item.drift);
+    const missing = new Set(report?.item.missing);
+    const states = families.map(({ files }) => {
+      if (!report || report.item.state === "unreported" || report.item.state === "no_source") return "unknown";
+      const differs = files.some(({ path }) => drift.has(path));
+      const absent = files.some(({ path }) => missing.has(path));
+      if (differs && absent) return "differ_and_missing";
+      if (differs) return "differ";
+      return absent ? "missing" : "match";
     });
+    return { agent, as_of: report?.as_of ?? null, states };
+  });
   return {
     ok: canonical !== null && items.length > 0 && items.every((i) => i.state === "aligned"),
     as_of: source ? source.last_seen_at : nowIso,
     source_version: source?.rules_version ?? null,
     source_files: canonical ? Object.keys(canonical).length : 0,
     items,
+    families,
+    family_agents,
     ...(canonical ? {} : { error: "no canonical ai-rules check-in yet" }),
   };
 }
@@ -392,7 +521,8 @@ export async function buildHubV3(env: Env, nowMs = Date.now()) {
     docs_error: docs.error ?? null,
     threads,
     review,
-    breaks_if_down: BREAKS_IF_DOWN,
+    needs_rules: rulesNeeds(rules.value),
+    breaks_if_down: Object.keys(IMPACTS).map((id) => ({ match: id, breaks: impactFor(id) })),
     not_connected: NOT_CONNECTED,
   };
 }
@@ -501,8 +631,7 @@ export function renderHubHtml(nonce: string, auth: DashboardAuthResult): Respons
   const csp = [
     "default-src 'none'",
     `script-src 'nonce-${nonce}'`,
-    `style-src 'nonce-${nonce}' https://fonts.googleapis.com`,
-    "font-src https://fonts.gstatic.com",
+    `style-src 'nonce-${nonce}'`,
     "connect-src 'self'",
     "img-src 'self' data:",
     "manifest-src 'self'",
@@ -522,12 +651,11 @@ export function renderHubHtml(nonce: string, auth: DashboardAuthResult): Respons
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="Hub">
 <meta name="robots" content="noindex, nofollow"><title>Josh's hub</title>
 <link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&display=swap">
 <style nonce="${nonce}">${HUB_CSS}</style></head>
 <body data-who="${who}">
-<noscript><p>This page needs JavaScript.</p></noscript>
-<div class="app" id="app"><aside class="side" id="side"></aside><div class="main"><header class="top" id="top"></header><div class="meta" id="meta"></div><main id="view" tabindex="-1"></main></div></div>
+<a class="skip" href="#view">Skip to content</a><div id="live" class="sr" role="status" aria-live="polite"></div>
+<noscript><p>This page needs JavaScript. Status is unavailable without it.</p></noscript>
+<div class="app" id="app"><aside class="side" id="side"></aside><div class="main"><header class="top" id="top"><div class="tr" id="topbar"></div><p class="sum" id="sum">Loading status…</p><div class="qs"><label class="sr" for="qf">Filter tiles and rows on this page</label><input id="qf" type="search" placeholder="Filter this page…" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search"><span id="qn" class="sm" role="status" aria-live="polite"></span></div></header><div class="meta" id="meta"></div><main id="view" tabindex="-1"></main></div></div>
 <nav class="tabs" id="tabs" aria-label="Primary"></nav>
 <div id="ov" hidden><div class="bd"></div><div class="dlg" role="dialog" aria-modal="true" tabindex="-1"></div></div>
 <script nonce="${nonce}">${HUB_JS}</script>

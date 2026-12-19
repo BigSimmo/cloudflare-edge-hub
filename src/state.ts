@@ -14,6 +14,11 @@ import type {
 } from "./types";
 import { matchesClinicalPolicy, redactSecrets, validatePcMailCommand } from "./security";
 import { buildLegacyGithubAlertEvent, buildMonitorAlertEvent, buildStalledInboxAlert, INBOX_STALLED_MINUTES, type AlertEventInput } from "./alertEvents";
+import { fetchExpectedRulesManifest } from "./rulesCheckin";
+
+const RULES_MANIFEST_CACHE = "rules-manifest";
+const RULES_MANIFEST_TTL_MS = 10 * 60_000;
+const RULES_MANIFEST_STALE_MS = 60 * 60_000;
 
 /** Titles the webhook producer gives queued GitHub failure and security notices (`[github] <event>.<detail> on <repo>`). */
 const LEGACY_GITHUB_ALERT_TITLE_SQL = [
@@ -50,6 +55,35 @@ function toSourceRow(r: Record<string, SqlStorageValue>): AlertSourceRow {
 }
 
 export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc {
+  private rulesManifestRead?: Promise<string | null>;
+
+  async getExpectedRulesManifest(): Promise<string | null> {
+    if (this.rulesManifestRead) return this.rulesManifestRead;
+    this.rulesManifestRead = this.refreshExpectedRulesManifest();
+    try {
+      return await this.rulesManifestRead;
+    } finally {
+      this.rulesManifestRead = undefined;
+    }
+  }
+
+  private async refreshExpectedRulesManifest(): Promise<string | null> {
+    const cached = await this.ctx.storage.get<{ attemptedAt: number; goodAt?: number; manifest: string | null }>(RULES_MANIFEST_CACHE);
+    const now = Date.now();
+    const lastGood = (c: typeof cached) => (c?.manifest && c.goodAt !== undefined && now - c.goodAt < RULES_MANIFEST_STALE_MS ? c.manifest : null);
+    if (cached && now - cached.attemptedAt < RULES_MANIFEST_TTL_MS) return lastGood(cached);
+    // Persist the attempt before fetching so restarts and upstream failures still respect the quota.
+    await this.ctx.storage.put(RULES_MANIFEST_CACHE, { ...cached, attemptedAt: now, manifest: cached?.manifest ?? null });
+    try {
+      const manifest = await fetchExpectedRulesManifest();
+      // A definitive non-success clears the last good value; only transient errors fall back to it.
+      await this.ctx.storage.put(RULES_MANIFEST_CACHE, { attemptedAt: now, goodAt: now, manifest });
+      return manifest;
+    } catch {
+      return lastGood(cached);
+    }
+  }
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ctx.blockConcurrencyWhile(async () => {
@@ -241,6 +275,44 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     return this.ctx.storage.sql
       .exec<Record<string, SqlStorageValue>>("SELECT * FROM inbox_items ORDER BY created_at DESC LIMIT ?", capped)
       .toArray() as unknown as InboxItem[];
+  }
+
+  /**
+   * Queued items for one delivery target, for the cron flush. Fewest failed attempts first, then oldest first, so
+   * neither newer items of other targets nor repeatedly failing (poison) items can crowd an older item out of the batch.
+   */
+  async listQueuedForDelivery(target: string, limit = 25): Promise<InboxItem[]> {
+    const capped = Math.max(1, Math.min(100, limit));
+    return this.ctx.storage.sql
+      .exec<Record<string, SqlStorageValue>>(
+        "SELECT * FROM inbox_items WHERE status = 'queued' AND target = ? ORDER BY attempts ASC, created_at ASC LIMIT ?",
+        target,
+        capped,
+      )
+      .toArray() as unknown as InboxItem[];
+  }
+
+  /** Counts and age only (no contents): deliverable items and alert events still pending after `thresholdMs`. */
+  async getInboxStuck(nowMs = Date.now(), thresholdMs = 3600_000): Promise<{ count: number; oldestAgeMs: number | null }> {
+    const cutoff = new Date(nowMs - thresholdMs).toISOString();
+    const sql = this.ctx.storage.sql;
+    const a = sql
+      .exec<{ c: number; t: string | null }>(
+        "SELECT COUNT(*) AS c, MIN(created_at) AS t FROM inbox_items WHERE status = 'queued' AND target IN ('paperclip','pc-mail-cmd') AND created_at < ?",
+        cutoff,
+      )
+      .one();
+    const b = sql
+      .exec<{ c: number; t: string | null }>(
+        "SELECT COUNT(*) AS c, MIN(created_at) AS t FROM alert_events WHERE status = 'pending' AND created_at < ?",
+        cutoff,
+      )
+      .one();
+    const times = [a?.t, b?.t].filter((t): t is string => !!t).map((t) => Date.parse(t)).filter((n) => Number.isFinite(n));
+    return {
+      count: Number(a?.c ?? 0) + Number(b?.c ?? 0),
+      oldestAgeMs: times.length ? Math.max(0, nowMs - Math.min(...times)) : null,
+    };
   }
 
   async markDelivered(id: string, remoteId: string | null = null): Promise<boolean> {
@@ -634,7 +706,7 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     return r ? toSourceRow(r) : null;
   }
 
-  async updateMonitorResult(res: ProbeResult): Promise<{
+  async updateMonitorResult(res: ProbeResult, opts: { quiet?: boolean } = {}): Promise<{
     row: MonitorRow;
     transition: "down_alert" | "recovered_alert" | "none";
   }> {
@@ -667,11 +739,11 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       last_error: res.error ? redactSecrets(res.error).slice(0, 240) : null,
     };
 
-    return this.ctx.storage.transactionSync(() => this.persistMonitorRow(res, row, transition));
+    return this.ctx.storage.transactionSync(() => this.persistMonitorRow(res, row, transition, opts.quiet === true));
   }
 
   private persistMonitorRow(
-    res: ProbeResult, row: MonitorRow, transition: "down_alert" | "recovered_alert" | "none",
+    res: ProbeResult, row: MonitorRow, transition: "down_alert" | "recovered_alert" | "none", quiet = false,
   ): { row: MonitorRow; transition: "down_alert" | "recovered_alert" | "none" } {
     this.ctx.storage.sql.exec(
       `INSERT INTO monitor_state (target, url, last_ok, last_code, last_latency_ms, consecutive_failures, alerted_down, last_checked_at, last_error)
@@ -695,9 +767,11 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       row.last_checked_at,
       row.last_error,
     );
+    // quiet (repair-then-alert owns the down alert) suppresses only the down event; the recovered event still resolves
+    // any open task for this target, including one opened by the /status recheck or the workflow run.
     // The transition and its durable alert event commit together: a failed event write rolls the state back, so the
     // next probe re-detects the transition instead of losing it.
-    if (transition !== "none") {
+    if (transition !== "none" && !(quiet && transition === "down_alert")) {
       const ev = buildMonitorAlertEvent(res.target, transition, row.consecutive_failures, String(Date.now()));
       if (ev) {
         this.ctx.storage.sql.exec(

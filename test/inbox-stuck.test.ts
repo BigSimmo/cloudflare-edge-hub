@@ -1,0 +1,182 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { describe, it } from "node:test";
+import { flushPaperclipInbox } from "../src/monitor.ts";
+import { buildHubSummary } from "../src/hub.ts";
+import { EdgeHubState } from "../src/state.ts";
+import type { Env } from "../src/types.ts";
+
+function createMemoryKV(): KVNamespace {
+  const store = new Map<string, string>();
+  return {
+    async get(key: string) {
+      return store.get(key) ?? null;
+    },
+    async put(key: string, value: string) {
+      store.set(key, String(value));
+    },
+    async delete(key: string) {
+      store.delete(key);
+    },
+    async list(opts?: { prefix?: string; limit?: number }) {
+      const prefix = opts?.prefix || "";
+      const keys = Array.from(store.keys())
+        .filter((k) => k.startsWith(prefix))
+        .slice(0, opts?.limit ?? 1000)
+        .map((name) => ({ name }));
+      return { keys, list_complete: true, cursor: "" };
+    },
+  } as unknown as KVNamespace;
+}
+
+function createRealStateFixture() {
+  const db = new DatabaseSync(":memory:");
+  const oauthKv = createMemoryKV();
+  let state!: EdgeHubState;
+
+  const env = {
+    HUB_STATE: {
+      idFromName: () => "primary" as unknown as DurableObjectId,
+      get: () => state as unknown as DurableObjectStub,
+    },
+    OAUTH_KV: oauthKv,
+    BACKUPS_KV: createMemoryKV(),
+    EDGE_HUB_TOKEN: "test-edge-hub-token",
+    WEBHOOK_SECRET: "test-webhook-secret",
+    TELEGRAM_BOT_TOKEN: "123456:TEST_BOT_TOKEN",
+    TELEGRAM_CHAT_ID: "-1003978991425",
+    PAPERCLIP_API_KEY: "pcp_test_key",
+    PAPERCLIP_COMPANY_ID: "comp-1",
+    PAPERCLIP_PUBLIC_URL: "https://paperclip-mcp.joshsimpson.me",
+    OPENCLAW_PUBLIC_URL: "https://joshsimpson.me",
+    MAIL_MCP_URL: "https://mail-mcp.joshsimpson.me",
+    CLINICAL_RAG_URL: "https://clinical-rag.joshsimpson.me",
+    ZOTERO_MCP_URL: "https://zotero-mcp.joshsimpson.workers.dev",
+    ACCESS_TEAM_DOMAIN: "young-star-3948.cloudflareaccess.com",
+    AI_GATEWAY_ID: "josh-ai-gateway",
+    CF_ACCOUNT_ID: "3595a7fd319d3f70688957006273406a",
+  } as unknown as Env;
+
+  const ctx = {
+    blockConcurrencyWhile(fn: () => Promise<void>) {
+      return fn();
+    },
+    storage: {
+      sql: {
+        exec(query: string, ...args: (string | number | null)[]) {
+          if (!args.length && /CREATE TABLE/.test(query)) {
+            db.exec(query);
+            return;
+          }
+          const rows = db.prepare(query).all(...args);
+          return {
+            toArray: () => rows,
+            one: () => rows[0],
+          };
+        },
+      },
+      transactionSync(fn: () => unknown) {
+        db.exec("BEGIN");
+        try {
+          const val = fn();
+          db.exec("COMMIT");
+          return val;
+        } catch (err) {
+          db.exec("ROLLBACK");
+          throw err;
+        }
+      },
+    },
+  } as unknown as DurableObjectState;
+
+  state = new EdgeHubState(ctx, env);
+
+  function setCreatedAt(id: string, iso: string) {
+    db.prepare("UPDATE inbox_items SET created_at = ? WHERE id = ?").run(iso, id);
+  }
+
+  function getRow(id: string) {
+    return db.prepare("SELECT * FROM inbox_items WHERE id = ?").get(id) as
+      | { id: string; target: string; status: string; created_at: string; last_error: string | null }
+      | undefined;
+  }
+
+  return { db, env, oauthKv, state, setCreatedAt, getRow };
+}
+
+const HOUR = 3600_000;
+
+async function seed(f: ReturnType<typeof createRealStateFixture>, id: string, target: string, ageMs: number, attempts = 0) {
+  await f.state.enqueueItem({ id, source: "github", title: `t ${id}`, body: target === "pc-mail-cmd" ? JSON.stringify({ cmd: "run_catchup" }) : "b", target });
+  f.setCreatedAt(id, new Date(Date.now() - ageMs).toISOString());
+  for (let i = 0; i < attempts; i++) await f.state.markAttemptFailed(id, "http_500");
+}
+
+function stubPaperclip(failIds: Set<string>, created: string[]) {
+  const orig = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    const u = String(input);
+    if (u.includes("/issues")) {
+      const b = JSON.parse(String(init?.body ?? "{}")) as { description?: string };
+      const id = /id=([^)]+)\)/.exec(b.description ?? "")?.[1] ?? "?";
+      if (failIds.has(id)) return new Response("boom", { status: 500 });
+      created.push(id);
+      return new Response(JSON.stringify({ id: `r-${id}`, identifier: `JOSA-${created.length}` }), { status: 201 });
+    }
+    return new Response("ok", { status: 200 });
+  }) as typeof fetch;
+  return () => { globalThis.fetch = orig; };
+}
+
+describe("inbox stuck (JOSA-1109 / I23)", () => {
+  it("older paperclip items are delivered once even when 25+ newer queued items of other targets exist", async () => {
+    const f = createRealStateFixture();
+    const created: string[] = [];
+    const restore = stubPaperclip(new Set(), created);
+    try {
+      await seed(f, "old-pcp", "paperclip", 5 * HOUR);
+      for (let i = 0; i < 30; i++) await seed(f, `new-inbox-${i}`, "inbox", 1000 + i);
+      const r1 = await flushPaperclipInbox(f.env);
+      assert.equal(r1.delivered, 1);
+      await flushPaperclipInbox(f.env);
+      assert.deepEqual(created, ["old-pcp"]);
+      assert.equal(f.getRow("old-pcp")?.status, "delivered");
+    } finally { restore(); f.db.close(); }
+  });
+
+  it("poison items (repeated failures) do not block the others and nothing is delivered twice", async () => {
+    const f = createRealStateFixture();
+    const created: string[] = [];
+    const poison = new Set<string>();
+    for (let i = 0; i < 25; i++) poison.add(`poison-${i}`);
+    const restore = stubPaperclip(poison, created);
+    try {
+      for (const id of poison) await seed(f, id, "paperclip", 3 * HOUR, 5);
+      await seed(f, "good-old", "paperclip", 10 * HOUR);
+      await seed(f, "good-new", "paperclip", 60_000);
+      await flushPaperclipInbox(f.env);
+      await flushPaperclipInbox(f.env);
+      assert.deepEqual(created.sort(), ["good-new", "good-old"]);
+      assert.equal(f.getRow("poison-0")?.status, "queued");
+    } finally { restore(); f.db.close(); }
+  });
+
+  it("getInboxStuck and /hub-api summary report count and oldest age only", async () => {
+    const f = createRealStateFixture();
+    try {
+      const now = Date.now();
+      await seed(f, "s1", "paperclip", 3 * HOUR);
+      await seed(f, "s2", "pc-mail-cmd", 2 * HOUR);
+      await seed(f, "fresh", "paperclip", 10 * 60_000);
+      await seed(f, "plain-inbox", "inbox", 9 * HOUR);
+      const stuck = await f.state.getInboxStuck(now);
+      assert.equal(stuck.count, 2);
+      assert.ok(Math.abs((stuck.oldestAgeMs ?? 0) - 3 * HOUR) < 5000);
+      const summary = await buildHubSummary(f.env, now);
+      assert.equal(summary.tiles.inbox.stuck.count, 2);
+      assert.equal(summary.tiles.inbox.stuck.oldest_age_min, 180);
+      assert.equal(summary.tiles.inbox.ok, false);
+      assert.ok(!JSON.stringify(summary.tiles.inbox).includes("t s1"));
+    } finally { f.db.close(); }
+  });
+});

@@ -10,26 +10,6 @@ import { redactSecrets } from "./security";
 export interface Connectable { connected: false; will_show: string }
 const nc = (will_show: string): Connectable => ({ connected: false, will_show });
 
-/** "What breaks if this is down", keyed by a lower-case fragment of the connection / monitor name. */
-export const BREAKS_IF_DOWN: Array<{ match: string; breaks: string }> = [
-  { match: "paperclip", breaks: "Task board, agent hand-offs and the overdue-docs task go quiet; agents cannot claim or finish tasks." },
-  { match: "openclaw", breaks: "OpenClaw agent runs and its phone/PC node stop; cloud chats that rely on it cannot act." },
-  { match: "mail-mcp", breaks: "Agents cannot read or draft mail; the inbox view and mail-driven reminders stop. Nothing is sent either way." },
-  { match: "clinical-rag", breaks: "Clinical library answers stop for cloud agents; PC agents still use the local copy." },
-  { match: "zotero", breaks: "Citation and PDF search through Zotero stops; reading lists are unaffected." },
-  { match: "psychiatry-tools", breaks: "Calculators and clinical helper tools stop; nothing is stored there." },
-  { match: "bedchart", breaks: "The bed chart site is unreachable for ward users." },
-  { match: "ward-flow", breaks: "Ward Flow (synthetic only) is unreachable; no clinical data is held there." },
-  { match: "communication", breaks: "The Communication project site is unreachable." },
-  { match: "hermes", breaks: "Hermes cloud coordination and phone messaging stop; local agents keep working." },
-  { match: "edge", breaks: "This hub, check-ins, ESTOP and the inbox queue stop being visible or recorded." },
-];
-
-export function breaksIfDown(name: string): string | null {
-  const n = name.toLowerCase();
-  return BREAKS_IF_DOWN.find((b) => n.includes(b.match))?.breaks ?? null;
-}
-
 export interface ThreadItem { id: string; title: string; status: string; owner: string | null; updated_at: string | null }
 
 /** Open threads = issues that are in progress, blocked or in review. Owner only when the cache carries it. */

@@ -18,7 +18,7 @@ const SECURITY_EVENTS = new Set(["dependabot_alert", "code_scanning_alert", "sec
 const SECURITY_OPEN = new Set(["created", "reopened", "reintroduced", "auto_reopened", "appeared_in_branch", "reopened_by_user", "publicly_leaked", "validated"]);
 const SECURITY_RESOLVE = new Set(["fixed", "resolved", "dismissed", "auto_dismissed", "closed_by_user", "revoked", "resolved_by_push"]);
 
-export type AlertKind = "ci_failure" | "security" | "monitor_down" | "health";
+export type AlertKind = "ci_failure" | "security" | "monitor_down" | "health" | "digest";
 
 export interface AlertEventInput {
   eventId: string;

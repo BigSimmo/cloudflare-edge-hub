@@ -11,6 +11,8 @@ export const HEALTH_AGENT_ERROR_MINUTES = 30;
 export const HEALTH_BACKUP_MAX_AGE_HOURS = 36;
 export const HEALTH_BACKLOG_MAX = 50;
 const PC_HEARTBEAT_MAX_AGE_MS = 15 * 60_000;
+/** An active agent whose last Paperclip heartbeat is older than this is not healthy (Phase 1a item 8). */
+export const HEALTH_AGENT_HEARTBEAT_MAX_HOURS = 24;
 const ERROR_SINCE_KEY_PREFIX = "health:agent_error_since:";
 
 export interface AgentHealth {
@@ -20,6 +22,8 @@ export interface AgentHealth {
   /** True only for a recognised healthy status. Unknown/unrecognised never clears a timer or resolves an incident. */
   confirmedHealthy: boolean;
   lastHeartbeatAt: string | null;
+  /** True when an active (not paused or retired) agent has no heartbeat within HEALTH_AGENT_HEARTBEAT_MAX_HOURS. */
+  heartbeatStale: boolean;
   errorForMinutes: number | null;
   /** Raw (unrounded) time in error, used for the strict threshold comparison. */
   errorForMs: number | null;
@@ -44,6 +48,8 @@ function toIso(v: unknown): string | null {
 
 const AGENT_STATUSES = new Set(["idle", "running", "active", "paused", "error", "terminated", "pending_approval", "unknown"]);
 const HEALTHY_STATUSES = new Set(["idle", "running", "active", "paused", "terminated", "pending_approval"]);
+/** Parked on purpose: not expected to heartbeat, so an old heartbeat is not a fault. */
+const PARKED_STATUSES = new Set(["paused", "terminated"]);
 
 function safeAgentName(raw: unknown, index: number): string {
   const s = typeof raw === "string" ? raw.trim() : "";
@@ -108,7 +114,17 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       const rawStatus = typeof a.status === "string" ? a.status.trim().toLowerCase() : "unknown";
       const status = AGENT_STATUSES.has(rawStatus) ? rawStatus : "unknown";
       const error = status === "error";
-      const confirmedHealthy = HEALTHY_STATUSES.has(status);
+      const lastHeartbeatAt = toIso(a.lastHeartbeatAt);
+      const heartbeatAgeMs = lastHeartbeatAt ? nowMs - Date.parse(lastHeartbeatAt) : Number.POSITIVE_INFINITY;
+      const heartbeatStale = !error && HEALTHY_STATUSES.has(status) && !PARKED_STATUSES.has(status)
+        && heartbeatAgeMs > HEALTH_AGENT_HEARTBEAT_MAX_HOURS * 3_600_000;
+      // A healthy-looking status with an old or missing heartbeat is not confirmed healthy.
+      const confirmedHealthy = HEALTHY_STATUSES.has(status) && !heartbeatStale;
+      if (heartbeatStale) {
+        problems.push(lastHeartbeatAt
+          ? `agent ${name} no heartbeat for ${Math.floor(heartbeatAgeMs / 3_600_000)}h`
+          : `agent ${name} no heartbeat on record`);
+      }
       let errorForMs: number | null = null;
       try {
         errorForMs = await trackErrorSince(env, name, error, confirmedHealthy, nowMs, persist);
@@ -116,7 +132,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
         problems.push(`agent timer unavailable (health_timer_unavailable)`);
       }
       items.push({
-        name, status, error, confirmedHealthy, lastHeartbeatAt: toIso(a.lastHeartbeatAt),
+        name, status, error, confirmedHealthy, lastHeartbeatAt, heartbeatStale,
         errorForMinutes: errorForMs === null ? null : Math.floor(errorForMs / 60000), errorForMs,
       });
     }
@@ -295,7 +311,7 @@ function esc(s: string): string {
 /** Small server-rendered, script-free read-only page. */
 export function renderHealthHtml(r: HealthReport): Response {
   const row = (k: string, v: string, bad = false) => `<tr class="${bad ? "bad" : ""}"><th>${esc(k)}</th><td>${esc(v)}</td></tr>`;
-  const agents = r.agents.items.map((a) => row(`Agent ${a.name}`, `${a.status}${a.errorForMinutes ? ` (${a.errorForMinutes}m)` : ""}`, a.error)).join("");
+  const agents = r.agents.items.map((a) => row(`Agent ${a.name}`, `${a.status}${a.errorForMinutes ? ` (${a.errorForMinutes}m)` : ""}${a.heartbeatStale ? " (no recent heartbeat)" : ""}`, a.error || a.heartbeatStale)).join("");
   const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Edge health</title>
 <style>body{font:15px system-ui;margin:1.5rem;max-width:42rem}h1{font-size:1.2rem}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.35rem .5rem;border-bottom:1px solid #8884}.bad td,.bad th{color:#b00020;font-weight:600}</style>
 <h1>${r.ok ? "All clear" : "Needs attention"} <small>${esc(r.generatedAt)}</small></h1>
