@@ -277,7 +277,8 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, registryStatus] = await Promise.all([
+  const [stuckRes, checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, registryStatus] = await Promise.all([
+    safe(() => getHubState(env).getInboxStuck(nowMs)),
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
     safe(() => readEstopState(env, nowMs)),
@@ -337,10 +338,12 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     ok_count: connItems.filter((c) => c.status === "ok").length,
   };
 
-  const inbox: Tile & { queued: number | null } = {
-    ok: summary.value !== null && (summary.value.inboxQueued ?? 0) <= 50,
+  const stuckV = stuckRes.value;
+  const inbox: Tile & { queued: number | null; stuck: { count: number; oldest_age_min: number | null } } = {
+    ok: summary.value !== null && (summary.value.inboxQueued ?? 0) <= 50 && !(stuckV && stuckV.count > 0),
     as_of: nowIso,
     queued: summary.value?.inboxQueued ?? null,
+    stuck: { count: stuckV?.count ?? 0, oldest_age_min: stuckV?.oldestAgeMs == null ? null : Math.round(stuckV.oldestAgeMs / 60000) },
   };
 
   const estopTile: Tile & { stopped: boolean; reason: string | null } = {
