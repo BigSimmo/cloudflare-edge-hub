@@ -1,6 +1,8 @@
 // search_everywhere cloud door tests. All data below is made up; no real mail, clinical or patient data.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { handleHubSearch } from "../src/hubSearch.ts";
+import { HUB_JS } from "../src/hubPage.ts";
 import { handleMcp } from "../src/mcp.ts";
 import { setGlobalEstop } from "../src/estop.ts";
 import { isToolAllowedForClient, CLIENT_TOOL_ALLOWLISTS } from "../src/clientPolicy.ts";
@@ -625,6 +627,47 @@ describe("search_everywhere: cached Paperclip issue search (Josh, 14 Dec 2026, r
       assert.equal(out[0]!.title, "Live result");
     } finally {
       globalThis.fetch = orig;
+    }
+  });
+});
+
+describe("Hub search", () => {
+  it("requires owner Access, screens result data, and calls only selected PC sources", async () => {
+    const { env } = createEnv();
+    const request = (query: string) => new Request("https://hub.example.test/hub-api/search", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query, sources: ["mail_wa_health"] }),
+    });
+    const auth = { ok: true, via: "access", user: "owner@example.test" } as const;
+    assert.doesNotThrow(() => new Function(HUB_JS));
+    assert.equal((await handleHubSearch(request("roster"), env, { ...auth, via: "bearer" })).status, 403);
+    assert.equal((await handleHubSearch(request("Jane Citizen UMRN A1234567"), env, auth)).status, 422);
+
+    const originalFetch = globalThis.fetch;
+    const asked: unknown[] = [];
+    globalThis.fetch = (async (input, init) => {
+      assert.ok(String(input).endsWith("/api/search-everywhere"));
+      asked.push(JSON.parse(String(init?.body)).sources);
+      return Response.json({
+        sources: { drive: { status: "ok" }, notion: { status: "unavailable" } },
+        results: [
+          { source: "drive", title: "Synthetic roster", link: "javascript:alert(1)" },
+          { source: "drive", title: "Protected roster", snippet: "Jane Citizen UMRN A1234567" },
+          { source: "mail_wa_health", title: "Unexpected work mail" },
+        ],
+      });
+    }) as typeof fetch;
+    try {
+      const response = await handleHubSearch(request("roster"), env, auth);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      const { sources } = await response.json() as any;
+      assert.deepEqual(asked, [["drive", "notion"]]);
+      assert.deepEqual(sources.drive.items, [{ title: "Synthetic roster" }]);
+      assert.deepEqual(sources.notion, { status: "error", items: [] });
+      assert.deepEqual(sources.mail_personal, { status: "unavailable", items: [] });
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 });

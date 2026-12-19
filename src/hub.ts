@@ -24,6 +24,7 @@ import { readEstopState } from "./estop";
 import { listBackups } from "./backups";
 import { readPaperclipIssueCache } from "./paperclipIssueCache";
 import type { DashboardAuthResult } from "./dashboard";
+import { handleHubSearch } from "./hubSearch";
 import { HUB_CSS, HUB_JS } from "./hubPage";
 import { servePwaAsset } from "./hubPwa";
 import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
@@ -466,6 +467,7 @@ export async function handleRulesRefreshPost(env: Env): Promise<Response> {
 
 /** On the hub hostname only the hub page, its one JSON route, the PWA assets and /health are served. */
 export function hubHostRouteAllowed(method: string, path: string): boolean {
+  if (path === "/hub-api/search") return method === "POST";
   if (method !== "GET" && method !== "HEAD") return false;
   return (
     path === "/" ||
@@ -481,6 +483,7 @@ export function hubHostRouteAllowed(method: string, path: string): boolean {
 }
 
 export async function handleHubRoute(request: Request, env: Env, url: URL, auth: DashboardAuthResult): Promise<Response> {
+  if (url.pathname === "/hub-api/search") return handleHubSearch(request, env, auth);
   const method = request.method;
   if (method !== "GET" && method !== "HEAD") return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "GET, HEAD" });
   if (url.pathname === "/hub-api/summary") return jsonResponse(await buildHubSummary(env));
