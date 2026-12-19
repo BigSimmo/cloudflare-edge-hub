@@ -47,7 +47,7 @@ function applyThemeMeta(theme,metas){const c=themeColor(theme);for(const m of me
 const freshness=(age,elapsedMin,status)=>age>=9999?'unknown':isStaleAge(age,elapsedMin,status)?'stale':'fresh';
 const matchesQuery=(text,q)=>{const w=String(q||'').toLowerCase().split(/\s+/).filter(Boolean),t=String(text||'').toLowerCase();return w.every(x=>t.includes(x))};
 const NEED_RANK={bad:0,need:1,warn:2};
-function mergeNeeds(server,live){const m=new Map();(server||[]).forEach(i=>{if(i&&i.id)m.set(i.id,i)});(live||[]).forEach(i=>{if(i&&i.id)m.set(i.id,i)});return[...m.values()].sort((a,b)=>(a.sev in NEED_RANK?NEED_RANK[a.sev]:3)-(b.sev in NEED_RANK?NEED_RANK[b.sev]:3))}
+function mergeNeeds(server,live){const m=new Map();(server||[]).forEach(i=>{if(i&&i.id)m.set(i.id,i)});(live||[]).forEach(i=>{if(i&&i.id){const p=m.get(i.id);m.set(i.id,p&&p.action?Object.assign({},i,{action:p.action}):i)}});return[...m.values()].sort((a,b)=>(a.sev in NEED_RANK?NEED_RANK[a.sev]:3)-(b.sev in NEED_RANK?NEED_RANK[b.sev]:3))}
 const subLabel=(...parts)=>parts.filter((x,i,a)=>x&&x!=='not reported'&&a.findIndex(y=>String(y).toLowerCase()===String(x).toLowerCase())===i).join(' · ');
 `;
 
@@ -467,7 +467,7 @@ const tasks=R['pc-agent'];
 if(tasks&&tasks.status==='bad')o.push(['pc-agent',tasks.facts[1][1]+' blocked Paperclip task'+(tasks.facts[1][1]===1?'':'s'),tasks.lane]);
 ['backups','inbox'].forEach(id=>{const x=R[id];if(x&&x.status!=='ok')o.push([id,x.title+' needs a look',x.lane])});
 o.sort((a,b)=>sevRank(es(R[a[0]]))-sevRank(es(R[b[0]])));return o}
-function needsList(){const live=alerts().map(a=>({id:a[0],title:a[1],detail:R[a[0]]?R[a[0]].kind:'',lane:a[2],sev:es(R[a[0]])==='bad'?'bad':'warn'}));
+function needsList(){const live=alerts().map(a=>({id:a[0],title:a[1],detail:R[a[0]]?R[a[0]].kind:'',lane:a[2],sev:es(R[a[0]])==='bad'?'bad':'warn',action:'Open the item to see what is needed'}));
 const srv=((D&&D.needs_you&&Array.isArray(D.needs_you.items))?D.needs_you.items:[]).concat(X&&Array.isArray(X.needs_rules)?X.needs_rules:[]).filter(i=>R[i.id]).map(i=>Object.assign({lane:R[i.id].lane||'System'},i));
 return mergeNeeds(srv,live)}
 /* ===== helpers ===== */
@@ -495,7 +495,7 @@ const planCard=compact=>{const pl=D.plan||[];if(!pl.length)return card('Plan pro
 const done=pl.filter(p=>p.status==='done').length;
 return card('Plan progress',0,[h('div',{c:'prog'},h('div',{c:'meter',role:'img','aria-label':done+' of '+pl.length+' phase gates passed'},h('i',{style:'width:'+Math.round(done/pl.length*100)+'%'})),h('span',{c:'sm',t:done+' of '+pl.length+' gates passed'})),listOf(planRows()),compact?goRow('plan','Open the full plan','Goals, builds and gate tests',ico('route')):null])};
 const agentRowsCompact=()=>agentIds().filter(i=>LF(R[i].lane)).slice(0,7).map(i=>{const o=R[i];return row(i,o.title,subLabel(o.lane,(o.facts.find(x=>x[0]==='Version')||[0,''])[1]),G(i))});
-const needRow=i=>{const o=R[i.id],chipEl=i.kind==='waiting_you'?sg('need','you'):G(i.id);return h('button',{c:'row'+(isStale(o)&&i.kind!=='waiting_you'&&i.kind!=='estop'?' stale':''),type:'button','data-d':i.id},h('span',{c:'rm'},h('b',{t:i.title}),h('small',{t:subLabel(i.detail,i.since&&R[i.id].heartbeat?'last seen '+hm(i.since):'')})),h('span',{c:'rt'},chipEl),ico('chev'))};
+const needRow=i=>{const o=R[i.id],chipEl=i.kind==='waiting_you'?sg('need','you'):G(i.id);return h('button',{c:'row'+(isStale(o)&&i.kind!=='waiting_you'&&i.kind!=='estop'?' stale':''),type:'button','data-d':i.id},h('span',{c:'rm'},h('b',{t:i.title}),h('small',{t:subLabel(i.detail,i.since&&R[i.id].heartbeat?'last seen '+hm(i.since):'')}),i.action?h('small',{c:'need-act',t:'Do this: '+i.action}):null),h('span',{c:'rt'},chipEl),ico('chev'))};
 const needsCard=()=>{const n=needsList().filter(x=>LF(x.lane)),hid=D.needs_you&&D.needs_you.hidden||0;
 return card(h('span',{},'Needs you ',n.length?h('span',{c:'need-n',t:n.length}):null),0,[n.length?listOf(n.slice(0,12).map(needRow)):h('div',{c:'note'},ico('ok'),h('span',{t:'Nothing needs you right now.'})),n.length>12||hid?h('p',{c:'sm',t:'+'+(Math.max(0,n.length-12)+hid)+' more not shown. Open the sections for the full lists.',style:'margin-top:8px'}):null],'need-strip')};
 const backupRows=()=>{const ks=(D.tiles.backups.kinds||[]);if(ks.length)return ks.map(b=>{const id='bk-'+slug(b.kind);return row(id,b.kind,'as of '+perthStamp(b.newest_at)+' · '+b.age_hours+' h old',G(id))});
