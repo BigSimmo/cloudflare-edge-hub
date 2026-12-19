@@ -9,6 +9,21 @@ Agreed by josh on 19 Dec 2026 ("Yes to all recommendations" on the central hub d
 - Views not wired yet (calendar, mail, Todoist, subscriptions, keys, Drive, Notion, library, agent talk) show "Not connected yet" with what they will show.
 - On `hub.joshsimpson.me` nothing else on this Worker is reachable (`/`, `/hub`, `/hub-api/summary`, `/health`, `/manifest.webmanifest`, `/sw.js`, `/icon.svg`, `/apple-touch-icon.png` only; all other paths 404).
 
+## Estate inventory
+
+Structure shows the generated estate inventory inside the existing authenticated summary.
+Agent records join check-ins by ID; entries without a check-in show that explicitly.
+
+The snapshot in `src/estate-registry.generated.json` was built from agent-estate
+revision `0ebe9e2ad40ca0d654defce6e0f5d7d148bb58ea`. To refresh it, use a clean
+checkout of the reviewed registry revision and run:
+
+```sh
+python /path/to/agent-estate/registry/build.py dashboard --output src/estate-registry.generated.json
+```
+
+Record the new revision here and include the generated change in the same PR.
+
 ## Privacy rules (josh, 19 Dec 2026 14:57 AWST)
 - Personal and project mail and calendar detail may be shown live on the dashboard but are NEVER stored.
 - Work calendar titles and shift times may be shown.

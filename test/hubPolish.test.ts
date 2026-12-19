@@ -146,7 +146,7 @@ describe("JOSA-978 dashboard rendering", () => {
   class Clock extends Date { static now() { return now + 60 * 60_000; } }
   let elapsed = 0;
   const ui = new Function("document", "Date", "performance", "drawer", "return " + HUB_JS.split("/* ===== events ===== */")[0].replace("dlg=ov.querySelector('.dlg')", "dlg=drawer") +
-    "return {load:data=>{D=build(data)},agents,conns,tasks,hm,perthStamp,sg,openD,refreshHeartbeatView};})();")(document, Clock, { now: () => elapsed }, drawer);
+    "return {load:data=>{D=build(data)},agents,conns,tasks,estateInventory,hm,perthStamp,sg,openD,refreshHeartbeatView};})();")(document, Clock, { now: () => elapsed }, drawer);
   const elements = (node: Element | string): Element[] =>
     typeof node === "string" ? [] : [node, ...node.children.flatMap(elements)];
   const contents = (node: Element | string): string =>
@@ -204,6 +204,20 @@ describe("JOSA-978 dashboard rendering", () => {
     load([monitor]);
     ui.refreshHeartbeatView();
     assert.match(contents(drawer), /Fault: no heartbeat data/);
+  });
+
+  it("uses the live heartbeat badge and readable names in the estate registry", () => {
+    ui.load({ generated_at: new Date(now).toISOString(), registry: {
+      agents: [{ id: "openclaw-cloud", name: "openclaw-cloud" }],
+      connections: [{ id: "paperclip-hub", name: "paperclip-hub" }],
+    }, tiles: {
+      agents: { items: [{ agent: "openclaw-cloud", observed: "stale" }] },
+      connections: { items: [{ name: "paperclip-hub", source: "monitor", status: "stale" }] },
+    } });
+    const rows = ui.estateInventory().flatMap(elements).filter((e: Element) => e.className.startsWith("sg "));
+    assert.equal(rows.length, 2);
+    assert.ok(rows.every((e: Element) => e.className === "sg bad" && text(e) === "waiting on an agent"));
+    assert.match(ui.estateInventory().map(contents).join(" "), /OpenClaw Cloud.*Paperclip task board/);
   });
 
   it("renders only the five allowed task words, including unknown and legacy source states", () => {

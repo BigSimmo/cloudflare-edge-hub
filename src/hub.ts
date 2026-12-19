@@ -26,6 +26,7 @@ import { listBackups } from "./backups";
 import { readPaperclipIssueCache } from "./paperclipIssueCache";
 import type { DashboardAuthResult } from "./dashboard";
 import { HUB_CSS, HUB_JS } from "./hubPage";
+import registry from "./estate-registry.generated.json" with { type: "json" };
 import { servePwaAsset } from "./hubPwa";
 import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
 import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubDocs";
@@ -258,7 +259,8 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const connectionCheckins = allCheckins.filter((a) => a.kind === "connection" || a.kind === "service");
 
   const monitorRows = new Map((summary.value?.monitors ?? []).map((m) => [m.target, m]));
-  const targets = new Set([...buildMonitorTargets(env).map((t) => t.name), ...monitorRows.keys()]);
+  const configuredTargets = env.PAPERCLIP_PUBLIC_URL ? buildMonitorTargets(env) : [];
+  const targets = new Set([...configuredTargets.map((t) => t.name), ...monitorRows.keys()]);
   const monitorItems = [...targets].flatMap((target) => {
     const row = monitorRows.get(target);
     const status = row ? observedMonitorStatus(row, nowMs) : "unknown";
@@ -324,7 +326,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const problems = Object.entries(tiles)
     .filter(([, t]) => !t.ok)
     .map(([k]) => k);
-  return { ok: problems.length === 0, generated_at: nowIso, problems, tiles };
+  return { ok: problems.length === 0, generated_at: nowIso, problems, tiles, registry };
 }
 
 /**
