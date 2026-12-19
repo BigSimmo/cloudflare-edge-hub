@@ -206,6 +206,7 @@ describe("outside watch ping (Healthchecks.io)", () => {
             drainHealthOnlyGithubInbox: async () => 0,
             drainExpiredInboxItems: async () => ({ checked: 0, drained: 0, protected: 0, dryRun: false, cutoffIso: "" }),
             listItems: async () => [],
+            listQueuedForDelivery: async () => [],
           }),
         },
       }) as any;

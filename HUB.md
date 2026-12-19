@@ -171,3 +171,6 @@ After `python3 registry/build.py status --as-of <date>` in agent-estate, the PC 
 - `/hub-api/summary` gains `registry_status: {known, generated_at, age_days, counts, expiring[], state, note?}`. `state` is `red` if `counts.expired > 0`, `warn` if `counts.expiring14 > 0`, else `green`; `unknown` if nothing is stored. A view older than 8 days turns green into `warn` with note "registry view is old". (The existing `registry` key, the agent list, is unchanged.)
 - The existing `expiry` radar keeps its current sources and now also lists the view's expiring items (ids prefixed `registry:`); the Expiry radar card leads with a "Registry view" row showing the counts and state.
 - Proof: `node scripts/proof-registry-status.mjs`.
+
+## Inbox stuck (B8 I23, JOSA-1109)
+`/hub-api/summary` → `tiles.inbox.stuck` = `{count, oldest_age_min}`: paperclip / pc-mail-cmd inbox items and pending alert events waiting longer than 1 h (counts and ages only). The hub page shows a warn line when `count > 0`. The cron flush now picks queued items per target, fewest failed attempts first then oldest first, so poison items and newer items of other targets cannot starve older ones.
