@@ -31,6 +31,7 @@ import { servePwaAsset } from "./hubPwa";
 import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
 import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubDocs";
 import { BREAKS_IF_DOWN, NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
+import { listChanges } from "./hubChanges";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
 import { backupKinds, buildNeedsYou, expiryRadar, rulesNeeds } from "./hubPanels";
 
@@ -232,12 +233,13 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. Counts and states only. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [checkins, summary, estop, backups, cache] = await Promise.all([
+  const [checkins, summary, estop, backups, cache, changes] = await Promise.all([
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
     safe(() => readEstopState(env, nowMs)),
     safe(() => listBackups(env, 30)),
     safe(() => readPaperclipIssueCache(env)),
+    safe(() => listChanges(env, nowMs)),
   ]);
 
   const allCheckins = checkins.value ?? [];
@@ -345,6 +347,9 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     plan: phaseStatus(allCheckins),
     parked_agents: PARKED_AGENTS,
     expiry: expiryRadar(registry as unknown as Record<string, unknown>, nowMs),
+    changes: changes.value
+      ? { ...changes.value, ...(changes.error ? { error: changes.error } : {}) }
+      : { as_of: nowIso, items: [], error: changes.error ?? "unavailable" },
   };
 }
 

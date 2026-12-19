@@ -15,6 +15,7 @@ import { notifyGithubWorkflow, sendTelegramAlert } from "./monitor";
 import { logWebhookAudit } from "./opsDb";
 import { summarizeNonClinicalTriage } from "./triage";
 import { handleBotCallbackQuery, handleBotMessage } from "./botCommands";
+import { recordGithubChange } from "./hubChanges";
 
 type WebhookSource = "github" | "sentry" | "railway" | "generic";
 
@@ -484,6 +485,10 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   const dryRun =
     (request.headers.get("x-dry-run") || "").trim().toLowerCase() === "true" || body.dry_run === true;
   const classified = classifyWebhook(typedSource, request, body);
+  // Change feed (F55): record merges and successful deploys. Swallows its own errors; never alters the response.
+  if (typedSource === "github" && !dryRun) {
+    await recordGithubChange(env, request.headers.get("x-github-event") || "", body);
+  }
   // GitHub notices (PR opened, issue opened, ...) are logged only unless GITHUB_NOTICES_TO_INBOX=true.
   // Failures and security alerts (classified priority "high") keep the queue + Telegram path.
   const githubLogOnly = typedSource === "github" && classified.accepted && !dryRun &&
