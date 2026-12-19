@@ -64,12 +64,6 @@ export interface PcMailCommand {
   when?: PcMailSnoozeWhen;
 }
 
-export type ApprovalGatedAction =
-  | { kind: "pc-cmd"; command: PcMailCommand }
-  | { kind: "health-audit"; notify?: boolean }
-  | { kind: "inbox-flush" }
-  | { kind: "noop"; note?: string };
-
 export interface InboxItem {
   id: string;
   created_at: string;
@@ -211,13 +205,7 @@ export type JobPayload =
   | { kind: "health-audit"; notify?: boolean }
   | { kind: "url-research"; urls: string[]; title?: string; notify?: boolean }
   | { kind: "inbox-deliver"; maxAttempts?: number }
-  | { kind: "pc-cmd-deliver"; maxAttempts?: number }
-  | {
-      kind: "approval-gated-job";
-      title: string;
-      action: ApprovalGatedAction;
-      notify?: boolean;
-    };
+  | { kind: "pc-cmd-deliver"; maxAttempts?: number };
 
 export type GithubWorkflowEffect = "queue" | "telegram" | "paperclip";
 export type GithubWorkflowEffectStatus = "pending" | "sending" | "sent" | "uncertain" | "not_required";

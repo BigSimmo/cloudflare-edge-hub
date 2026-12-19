@@ -1,6 +1,5 @@
 import { readWideNameSpans, WIDE_NAME_PROXIMITY_CHARS } from "./patientNames";
 import type {
-  ApprovalGatedAction,
   Env,
   JobPayload,
   PcMailCommand,
@@ -785,30 +784,6 @@ export function validatePcMailCommand(input: unknown): PcMailCommand {
   return { cmd };
 }
 
-export function validateApprovalGatedAction(rawAction: unknown): ApprovalGatedAction {
-  if (!rawAction || typeof rawAction !== "object" || Array.isArray(rawAction)) {
-    throw new Error("approval-gated-job requires an action object");
-  }
-  const obj = rawAction as Record<string, unknown>;
-  switch (obj.kind) {
-    case "pc-cmd":
-      return { kind: "pc-cmd", command: validatePcMailCommand(obj.command) };
-    case "health-audit":
-      return { kind: "health-audit", notify: obj.notify === true };
-    case "inbox-flush":
-      return { kind: "inbox-flush" };
-    case "noop": {
-      const note = typeof obj.note === "string" ? redactSecrets(obj.note.trim()).slice(0, 200) : undefined;
-      if (note && matchesClinicalPolicy(note)) {
-        throw new Error("Blocked by WA Health / clinical privacy policy");
-      }
-      return note ? { kind: "noop", note } : { kind: "noop" };
-    }
-    default:
-      throw new Error("action.kind must be one of: pc-cmd, health-audit, inbox-flush, noop");
-  }
-}
-
 export function validateWorkflowPayload(body: Record<string, unknown>): JobPayload {
   const kind = body.kind;
   if (kind === "health-audit") {
@@ -840,27 +815,8 @@ export function validateWorkflowPayload(body: Record<string, unknown>): JobPaylo
     }
     return payload;
   }
-  if (kind === "approval-gated-job") {
-    const rawTitle = typeof body.title === "string" ? body.title.trim() : "";
-    if (!rawTitle) {
-      throw new Error("approval-gated-job requires a non-empty title");
-    }
-    if (matchesClinicalPolicy(rawTitle)) {
-      throw new Error("Blocked by WA Health / clinical privacy policy");
-    }
-    const action = validateApprovalGatedAction(body.action);
-    const payload: JobPayload = {
-      kind: "approval-gated-job",
-      title: redactSecrets(rawTitle).slice(0, 200),
-      action,
-    };
-    if (typeof body.notify === "boolean") {
-      payload.notify = body.notify;
-    }
-    return payload;
-  }
   throw new Error(
-    "kind must be one of: health-audit, url-research, inbox-deliver, pc-cmd-deliver, approval-gated-job",
+    "kind must be one of: health-audit, url-research, inbox-deliver, pc-cmd-deliver",
   );
 }
 

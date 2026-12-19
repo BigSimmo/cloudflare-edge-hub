@@ -2,10 +2,7 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloud
 import type { Env, JobPayload, ProbeResult } from "./types";
 import {
   assertSafePublicUrl,
-  matchesClinicalPolicy,
   redactSecrets,
-  validateApprovalGatedAction,
-  validatePcMailCommand,
 } from "./security";
 import { getHubState } from "./state";
 import { renderMarkdownText } from "./browser";
@@ -14,21 +11,11 @@ import {
   flushPaperclipInbox,
   flushPcMailCommandQueue,
   probeEndpoint,
-  runMonitorCycle,
-  sendApprovalTelegramMessage,
   sendTelegramAlert,
 } from "./monitor";
 
-export interface TelegramApprovalEvent {
-  decision: "approve" | "reject";
-  by?: string;
-  callbackQueryId?: string;
-  chatId?: string;
-  receivedAt?: string;
-}
-
 /**
- * Durable multi-step edge workflow entrypoint for health audits, URL research, inbox/pc-cmd delivery, and Telegram approval jobs.
+ * Durable multi-step edge workflow entrypoint for health audits, URL research, and inbox/pc-cmd delivery.
  */
 export class EdgeJobWorkflow extends WorkflowEntrypoint<Env, JobPayload> {
   async run(event: WorkflowEvent<JobPayload>, step: WorkflowStep) {
@@ -43,8 +30,6 @@ export class EdgeJobWorkflow extends WorkflowEntrypoint<Env, JobPayload> {
         return this.runInboxDeliver(payload, step);
       case "pc-cmd-deliver":
         return this.runPcCmdDeliver(payload, step);
-      case "approval-gated-job":
-        return this.runApprovalGatedJob(event.instanceId, payload, step);
     }
   }
 
@@ -219,124 +204,5 @@ export class EdgeJobWorkflow extends WorkflowEntrypoint<Env, JobPayload> {
     }
 
     return { kind: "pc-cmd-deliver" as const, attempts: maxAttempts, ...lastOutcome };
-  }
-
-  private async runApprovalGatedJob(
-    instanceId: string,
-    payload: Extract<JobPayload, { kind: "approval-gated-job" }>,
-    step: WorkflowStep,
-  ) {
-    const rawTitle = typeof payload.title === "string" ? payload.title.trim() : "";
-    if (!rawTitle) {
-      throw new Error("approval-gated-job requires a non-empty title");
-    }
-    if (matchesClinicalPolicy(rawTitle)) {
-      throw new Error("Blocked by WA Health / clinical privacy policy");
-    }
-    const safeTitle = redactSecrets(rawTitle).slice(0, 200);
-    const action = validateApprovalGatedAction(payload.action);
-
-    await step.do("send-approval-request", async () => {
-      const actionSummary =
-        action.kind === "pc-cmd"
-          ? `pc-cmd: ${action.command.cmd}${action.command.ref ? ` ${action.command.ref}` : ""}`
-          : action.kind;
-      const msg = `Approval requested: ${safeTitle}\nAction: ${actionSummary}\nJob: ${instanceId}`;
-      const cloudUrl = `https://edge.joshsimpson.me/dashboard?wf=${encodeURIComponent(instanceId)}`;
-      const sent = await sendApprovalTelegramMessage(this.env, msg, {
-        replyMarkup: {
-          inline_keyboard: [
-            [
-              { text: "Approve", callback_data: `wf:approve:${instanceId}` },
-              { text: "Reject", callback_data: `wf:reject:${instanceId}` },
-            ],
-            [{ text: "☁️ Approve / Reject on Cloud (PC off)", url: cloudUrl }],
-          ],
-        },
-      });
-      if (!sent.ok) {
-        throw new Error(sent.error || "Failed to send Telegram approval prompt");
-      }
-      return { messageId: sent.messageId ?? null };
-    });
-
-    let approval: TelegramApprovalEvent | null = null;
-    try {
-      const ev = await step.waitForEvent<TelegramApprovalEvent>("telegram-approval", {
-        type: "telegram-approval",
-        timeout: "24 hours",
-      });
-      approval = ev.payload;
-    } catch {
-      if (payload.notify !== false) {
-        await step.do("notify-timeout", async () => {
-          await sendApprovalTelegramMessage(this.env, `Timed out (24h): ${safeTitle} (${instanceId})`);
-        });
-      }
-      return { kind: "approval-gated-job" as const, status: "timed_out" as const, title: safeTitle };
-    }
-
-    if (!approval || approval.decision !== "approve") {
-      if (payload.notify !== false) {
-        await step.do("notify-rejected", async () => {
-          await sendApprovalTelegramMessage(this.env, `Cancelled by ${approval?.by || "reviewer"}: ${safeTitle}`);
-        });
-      }
-      return {
-        kind: "approval-gated-job" as const,
-        status: "rejected" as const,
-        by: approval?.by || null,
-        title: safeTitle,
-      };
-    }
-
-    const result = await step.do("execute-approved-action", async () => {
-      switch (action.kind) {
-        case "health-audit": {
-          const cycle = await runMonitorCycle(this.env, {
-            flushInboxIfHealthy: false,
-            notifyOnTransition: action.notify === true,
-          });
-          return { executed: "health-audit", healthy: cycle.results.filter((r) => r.ok).length, total: cycle.results.length };
-        }
-        case "inbox-flush": {
-          const paperclip = await flushPaperclipInbox(this.env);
-          const pcCmd = await flushPcMailCommandQueue(this.env);
-          return { executed: "inbox-flush", paperclip, pcCmd };
-        }
-        case "pc-cmd": {
-          const validCmd = validatePcMailCommand(action.command);
-          const item = await getHubState(this.env).enqueueItem({
-            id: `wf-cmd-${instanceId}`,
-            source: "approval-workflow",
-            title: `pc-cmd: ${validCmd.cmd}`,
-            body: JSON.stringify(validCmd),
-            priority: "high",
-            target: "pc-mail-cmd",
-          });
-          const flush = await flushPcMailCommandQueue(this.env);
-          return { executed: "pc-cmd", itemId: item.id, flush };
-        }
-        case "noop":
-          return { executed: "noop", note: action.note || "approved" };
-      }
-    });
-
-    if (payload.notify !== false) {
-      await step.do("notify-approved", async () => {
-        await sendApprovalTelegramMessage(
-          this.env,
-          `Approved and executed (${approval?.by || "reviewer"}): ${safeTitle}`,
-        );
-      });
-    }
-
-    return {
-      kind: "approval-gated-job" as const,
-      status: "approved" as const,
-      by: approval.by || null,
-      title: safeTitle,
-      result,
-    };
   }
 }

@@ -37,7 +37,6 @@ const GENERAL_CLOUD_TOOLS = [
   "edge_browser_markdown",
   "edge_inbox_enqueue",
   "edge_workflow_start",
-  "edge_approval_workflow_start",
   "edge_watcher_check",
   "edge_share_create",
   "edge_share_revoke",

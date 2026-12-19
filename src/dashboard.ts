@@ -16,7 +16,6 @@ import { flushPaperclipInbox, runMonitorCycle } from "./monitor";
 import { renderMarkdownText } from "./browser";
 import { listBackups } from "./backups";
 import { ingestStructuredEmail } from "./email";
-import { logWebhookAudit } from "./opsDb";
 
 const CERT_CACHE_TTL_MS = 10 * 60 * 1000;
 const CERT_REFRESH_COOLDOWN_MS = 30 * 1000;
@@ -601,11 +600,6 @@ function renderDashboardHtml(nonce: string, auth: DashboardAuthResult): Response
         <input id="wf-id-input" type="text" placeholder="Workflow instance ID">
         <button type="button" class="sm" id="btn-wf-poll">Check Status</button>
       </div>
-      <div class="row">
-        <button type="button" class="primary sm" id="btn-wf-approve">Approve Workflow</button>
-        <button type="button" class="sm" id="btn-wf-reject">Reject Workflow</button>
-        <span class="meta" id="wf-decision-status"></span>
-      </div>
       <pre class="output" id="wf-output">No workflow selected yet.</pre>
     </section>
 
@@ -1032,37 +1026,6 @@ function renderDashboardHtml(nonce: string, auth: DashboardAuthResult): Response
         if (id) startWorkflowPolling(id);
       });
 
-      async function submitWorkflowDecision(decision) {
-        const id = el("wf-id-input").value.trim();
-        if (!id || !/^[A-Za-z0-9_-]{4,100}$/.test(id)) {
-          el("wf-decision-status").textContent = "Enter a valid workflow instance ID first.";
-          return;
-        }
-        const approveBtn = el("btn-wf-approve");
-        const rejectBtn = el("btn-wf-reject");
-        approveBtn.disabled = true;
-        rejectBtn.disabled = true;
-        el("wf-decision-status").textContent = "Submitting " + decision + "...";
-        try {
-          const res = await apiFetch("/dashboard-api/workflow/" + encodeURIComponent(id) + "/decision", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ decision })
-          });
-          el("wf-decision-status").textContent = "Submitted: " + res.decision;
-          el("wf-output").textContent = JSON.stringify(res, null, 2);
-          startWorkflowPolling(id);
-          await loadOverview();
-        } catch (err) {
-          el("wf-decision-status").textContent = "Decision failed: " + err.message;
-        } finally {
-          approveBtn.disabled = false;
-          rejectBtn.disabled = false;
-        }
-      }
-
-      el("btn-wf-approve").addEventListener("click", () => submitWorkflowDecision("approve"));
-      el("btn-wf-reject").addEventListener("click", () => submitWorkflowDecision("reject"));
 
       el("btn-fill-alert").addEventListener("click", () => {
         el("em-from").value = "alerts@github.com";
@@ -1114,7 +1077,7 @@ function renderDashboardHtml(nonce: string, auth: DashboardAuthResult): Response
       if (wfParam && /^[A-Za-z0-9_-]{4,100}$/.test(wfParam.trim())) {
         const cleanWfId = wfParam.trim();
         startWorkflowPolling(cleanWfId);
-        el("btn-wf-approve").scrollIntoView({ behavior: "smooth", block: "center" });
+        el("wf-output").scrollIntoView({ behavior: "smooth", block: "center" });
       }
     })();
   </script>
@@ -1304,61 +1267,6 @@ export async function handleDashboardRoute(request: Request, env: Env, url: URL)
       const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 240);
       return jsonResponse({ error: "workflow_not_found", id, detail }, 404);
     }
-  }
-
-  const wfDecisionMatch = /^\/dashboard-api\/workflow\/([^/]+)\/decision$/.exec(path);
-  if (wfDecisionMatch && method === "POST") {
-    const id = safeDecodeUriSegment(wfDecisionMatch[1]);
-    if (!id || !/^[A-Za-z0-9_-]{4,100}$/.test(id)) {
-      return jsonResponse({ error: "invalid_id", detail: "Invalid workflow instance ID" }, 400);
-    }
-    const body = await parseJsonObject(request);
-    const decision = typeof body?.decision === "string" ? body.decision.trim().toLowerCase() : "";
-    if (decision !== "approve" && decision !== "reject") {
-      return jsonResponse(
-        { error: "invalid_decision", detail: "decision must be 'approve' or 'reject'" },
-        400,
-      );
-    }
-    const receivedAt = new Date().toISOString();
-    const by = auth.user || "dashboard";
-    let statusObj: unknown;
-    try {
-      const inst = await env.EDGE_WORKFLOW.get(id);
-      await inst.sendEvent({
-        type: "telegram-approval",
-        payload: {
-          decision,
-          by,
-          receivedAt,
-        },
-      });
-      statusObj = await inst.status();
-    } catch (err) {
-      const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 240);
-      return jsonResponse({ error: "workflow_not_found", id, detail }, 404);
-    }
-    const eventId = `dash_wf_${crypto.randomUUID()}`;
-    await getHubState(env).recordWebhook({
-      id: eventId,
-      received_at: receivedAt,
-      source: "dashboard",
-      event_type: `workflow.${decision}`,
-      accepted: 1,
-      reason: "workflow_event_sent",
-      summary: `instance=${id} decision=${decision} by=${by}`.slice(0, 300),
-    });
-    await logWebhookAudit(env, {
-      id: eventId,
-      received_at: receivedAt,
-      source: "dashboard",
-      event_type: `workflow.${decision}`,
-      accepted: 1,
-      reason: "workflow_event_sent",
-      triage_urgency: "normal",
-      triage_summary: `Cloud dashboard workflow ${decision} (${id})`.slice(0, 200),
-    });
-    return jsonResponse({ ok: true, id, decision, eventSent: true, by, status: statusObj });
   }
 
   if (method === "POST" && path === "/dashboard-api/email/test") {
