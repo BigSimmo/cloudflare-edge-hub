@@ -1,3 +1,4 @@
+import { getAgentBrief } from "./agentBrief";
 import { HUB_HOST, handleCheckinPost, handleDocPost, handleHubRoute, handleRuleManualPost, handleRuleResultsPost, handleRulesRefreshPost, hubHostRouteAllowed, hubV3Cycle } from "./hub";
 import { HUB_PUBLIC_ASSET_PATHS, servePwaAsset } from "./hubPwa";
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
@@ -155,6 +156,10 @@ export default {
 
     if (method === "GET" && path === "/api/status") {
       return jsonResponse({ ok: true, ...(await getHubState(env).getSummary()) });
+    }
+
+    if (method === "GET" && path === "/api/brief") {
+      return jsonResponse(await getAgentBrief(env));
     }
 
     if (method === "GET" && path === "/api/estop") {

@@ -81,3 +81,9 @@ Deploy: as v1 (backup, `wrangler rollback` undo, verify `/hub-api/v3` returns 40
 - A phase gate passes only when a fresh check-in of kind `source` with id `phase-N` reports `ok`. Until then the page shows "gate: not yet passed".
 - No external fonts; the CSP allows no outside hosts. The service worker stores only the static icon and manifest (never the page, which contains the signed-in address); offline navigations get a static emergency page.
 - The theme toggle also updates the `theme-color` meta tags.
+
+## Agent brief (`edge_brief`, `GET /api/brief`)
+
+One small JSON (under 6 KB) for agents instead of paging the full summary. Read-only, edge host only (404 on the hub host), same bearer auth as `GET /api/status`; also the MCP tool `edge_brief` (same allow-lists as `edge_status`).
+
+Fields: `generated_at`, `ok`, `problems` (from the health report), `agents` (counts ok/warn/stale/fail, plus only stale/failing ones as `{id, observed, age_min, lane}`), `needs_you` (title, kind, sev, since; no detail text; waiting tasks show a generic title, never a Paperclip issue title), `paperclip` (task counts only), `backups` (newest age per kind), `estop`, `rules` (aligned/drift counts). Every list is cut to 10 items with a `more` count. Built from `buildHubSummary` and `collectHealth` (no persistence); see `src/agentBrief.ts`.
