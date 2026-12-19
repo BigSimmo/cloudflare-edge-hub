@@ -7,7 +7,7 @@ export default defineConfig({
     name: "josh-edge-hub",
     compatibilityDate: "2026-11-28",
     entrypoint,
-    domains: ["edge.joshsimpson.me"],
+    domains: ["edge.joshsimpson.me", "hub.joshsimpson.me"],
     workersDev: false,
     observability: { enabled: true, redactQueryString: true, logs: { enabled: true } },
     env: {
