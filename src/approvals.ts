@@ -1,3 +1,4 @@
+import { ensureOpsSchema } from "./opsDb";
 import { jsonResponse, parseBoundedJsonObject, PayloadTooLargeError, readBoundedBytes } from "./security";
 import { getHubState } from "./state";
 import type { Env } from "./types";
@@ -209,13 +210,32 @@ async function refuse(db: D1Database, env: Env, request: Request, id: string, ke
 export async function handleApprovals(request: Request, env: Env, url: URL, refusalId?: string): Promise<Response> {
   if (!env.OPS_DB) return jsonResponse({ error: "approval_store_unavailable" }, 503);
   try {
+    const db = await ensureOpsSchema(env);
+    if (!db) return jsonResponse({ error: "approval_store_unavailable" }, 503);
     const keys = publicKeys(env);
-    if (refusalId) return await refuse(env.OPS_DB, env, request, refusalId, keys);
-    if (request.method === "GET") return await lookup(env.OPS_DB, url, keys);
-    return await submit(env.OPS_DB, request, keys);
+    if (refusalId) return await refuse(db, env, request, refusalId, keys);
+    if (request.method === "GET") return await lookup(db, url, keys);
+    return await submit(db, request, keys);
   } catch (err) {
     if (err instanceof PayloadTooLargeError) return jsonResponse({ error: "payload_too_large" }, 413);
     // Bound SQL/RPC errors to a fixed code because upstream diagnostics can contain record data.
     return jsonResponse({ error: "approval_service_unavailable" }, 503);
+  }
+}
+
+const PURGE_AFTER_DAYS = 30;
+
+/** Deletes refusals, then approvals, that expired more than 30 days ago. Errors are swallowed. */
+export async function purgeExpiredApprovals(env: Env, nowMs = Date.now()): Promise<void> {
+  try {
+    const db = await ensureOpsSchema(env);
+    if (!db) return;
+    const cutoff = (nowMs - PURGE_AFTER_DAYS * DAY_US / 1000) * 1000;
+    await db.prepare(
+      "DELETE FROM approval_refusals WHERE approval_id IN (SELECT id FROM approvals WHERE expires_at_us < ?)",
+    ).bind(cutoff).run();
+    await db.prepare("DELETE FROM approvals WHERE expires_at_us < ?").bind(cutoff).run();
+  } catch {
+    // Best-effort cleanup; the next daily run retries.
   }
 }

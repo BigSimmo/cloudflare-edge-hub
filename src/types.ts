@@ -244,6 +244,8 @@ export interface EdgeHubStateRpc {
   confirmGithubWorkflowQueued(id: string): Promise<void>;
   enqueueItem(input: Partial<InboxItem> & { id: string; source: string; title: string; body: string }): Promise<InboxItem>;
   listItems(status?: string, limit?: number): Promise<InboxItem[]>;
+  listQueuedForDelivery(target: string, limit?: number): Promise<InboxItem[]>;
+  getInboxStuck(nowMs?: number, thresholdMs?: number): Promise<{ count: number; oldestAgeMs: number | null }>;
   markDelivered(id: string, remoteId?: string | null): Promise<boolean>;
   markAttemptFailed(id: string, errorText: string): Promise<boolean>;
   ackItem(id: string): Promise<boolean>;

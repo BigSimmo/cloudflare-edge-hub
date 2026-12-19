@@ -1,6 +1,6 @@
 import { getAgentBrief } from "./agentBrief";
 import { handleAdminAuditGet } from "./adminAudit";
-import { handleApprovals } from "./approvals";
+import { handleApprovals, purgeExpiredApprovals } from "./approvals";
 import { HUB_HOST, handleCheckinGet, handleCheckinPost, handleDocPost, handleHubRoute, handleRuleManualPost, handleRuleResultsPost, handleRulesRefreshPost, hubHostRouteAllowed, hubV3Cycle } from "./hub";
 import { HUB_PUBLIC_ASSET_PATHS, servePwaAsset } from "./hubPwa";
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
@@ -787,6 +787,7 @@ export default {
             });
             throw err;
           }),
+          purgeExpiredApprovals(env),
           checkPaperclipBackupFreshness(env, { notify: true }).catch(async (err) => {
             await reportWorkerCrash(env, "josh-edge-hub", err, {
               path: "scheduled:paperclip_backup_check",

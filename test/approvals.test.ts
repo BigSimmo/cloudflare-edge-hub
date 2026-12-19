@@ -3,6 +3,7 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sig
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { it, type MockTracker } from "node:test";
+import { purgeExpiredApprovals } from "../src/approvals.ts";
 import worker from "../src/index.ts";
 import { EdgeHubState } from "../src/state.ts";
 import type { Env } from "../src/types.ts";
@@ -37,24 +38,28 @@ function signed(overrides: Record<string, unknown>) {
 function setup(mock: MockTracker) {
   mock.method(Date, "now", () => now);
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(new URL("../migrations/0002_approvals.sql", import.meta.url), "utf8"));
   const auth = crypto.randomUUID();
   const env = {
     EDGE_HUB_TOKEN: auth,
     APPROVAL_PUBLIC_KEYS: JSON.stringify({ [fixture.key_id]: rawPublicKey() }),
     OPS_DB: {
       prepare(sql: string) {
-        const statement = db.prepare(sql);
-        return { bind(...args: (string | number)[]) {
-          return {
-            async run() { return { meta: { changes: Number(statement.run(...args).changes) } }; },
-            async first(column?: string) {
-              const row = statement.get(...args);
-              return (column ? row?.[column] : row) ?? null;
-            },
-            async all() { return { results: statement.all(...args) }; },
-          };
-        } };
+        // Prepare lazily like D1, so batched DDL can create tables that later statements use.
+        const statement = { run: (...a: (string | number)[]) => db.prepare(sql).run(...a), get: (...a: (string | number)[]) => db.prepare(sql).get(...a), all: (...a: (string | number)[]) => db.prepare(sql).all(...a) };
+        const bound = (args: (string | number)[]) => ({
+          async run() { return { meta: { changes: Number(statement.run(...args).changes) } }; },
+          async first(column?: string) {
+            const row = statement.get(...args);
+            return (column ? row?.[column] : row) ?? null;
+          },
+          async all() { return { results: statement.all(...args) }; },
+        });
+        return { ...bound([]), bind(...args: (string | number)[]) { return bound(args); } };
+      },
+      async batch(statements: { run(): Promise<unknown> }[]) {
+        const out = [];
+        for (const statement of statements) out.push(await statement.run());
+        return out;
       },
     },
     HUB_STATE: { idFromName: () => ({}), get: () => state },
@@ -184,4 +189,28 @@ it("stores a refusal and raises one real alert across retries using only the all
   db.exec("DELETE FROM alert_events");
   assert.equal((await request(refusalRoute, { ...report, reason: "already-used" })).status, 200);
   assert.equal(db.prepare("SELECT count(*) AS n FROM alert_events").get()?.n, 0);
+});
+
+it("creates the approval schema at runtime on an empty database", async ({ mock }) => {
+  const { db, request } = setup(mock);
+  const tables = () => db.prepare("SELECT name FROM sqlite_master WHERE name IN ('approvals','approval_refusals','approvals_expiry')").all();
+  assert.equal(tables().length, 0);
+  assert.equal((await request(route, fixture)).status, 201);
+  assert.equal(tables().length, 3);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM approvals").get()?.n, 1);
+});
+
+it("purges approvals and refusals expired more than 30 days ago and keeps newer ones", async ({ mock }) => {
+  const { db, env, request } = setup(mock);
+  assert.equal((await request(route, fixture)).status, 201);
+  db.prepare("INSERT INTO approval_refusals (approval_id, agent, reason, refused_at_us) VALUES (?, 'codex', 'guard-refused', 1)").run(fixture.id);
+  const expiry = Date.parse(fixture.expires_at);
+  await purgeExpiredApprovals(env, expiry + 29 * 86_400_000);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM approvals").get()?.n, 1);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM approval_refusals").get()?.n, 1);
+  await purgeExpiredApprovals(env, expiry + 31 * 86_400_000);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM approvals").get()?.n, 0);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM approval_refusals").get()?.n, 0);
+  db.exec("DROP TABLE approvals");
+  await purgeExpiredApprovals(env, expiry);
 });

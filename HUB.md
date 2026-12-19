@@ -174,10 +174,19 @@ After `python3 registry/build.py status --as-of <date>` in agent-estate, the PC 
 
 ## Signed approval records
 
-Apply `migrations/0002_approvals.sql` to the operations database before enabling intake. Configure
+The approval tables are created at runtime on first use. Configure
 `APPROVAL_PUBLIC_KEYS` as a JSON object mapping key IDs to base64-encoded raw 32-byte Ed25519 public
 keys. An absent or empty map rejects intake and returns no live records.
 
 - `POST /api/approvals` accepts the original signed JSON with the agent bearer token. A repeat of the same record succeeds. A different record with the same ID returns 409.
 - `GET /api/approvals?target=&step=` requires both exact scope values and the same bearer token. The response contains `records` with the full signed payload for agent verification. Treat it as private and keep it out of logs.
 - `POST /api/approvals/<id>/refusal` accepts `agent` and a reason code from the issuer verifier, or `guard-refused`. The first report per record and agent wins. Retry a 503 to complete alert recording. Existing alert delivery settings apply.
+- Single-use and replay checks belong to the agent verifier; the store is idempotent per id. Approval records and refusals expired for more than 30 days are purged by the scheduled cron.
+
+## Needs-you action lines (B11 F1, JOSA-1104)
+- Every Needs-you item has a fixed `action` line chosen by kind (task waiting: "Reply in Paperclip on JOSA-n: approve, deny or answer the question"; prompt: "Open Paperclip approvals and tap Approve or Reject (<type>)"; unknown-state warnings: "Nothing to do; the hub will retry"; anything else: "Open the item to see what is needed"). Only the JOSA id and approval type appear; no task titles or user data.
+- The page shows it under each item ("Do this: ...") with the existing `h()`/`t:` text helper, never `innerHTML`. Items, ids and counts (parity) are unchanged.
+- Proof: `node scripts/proof-needs-you-actions.mjs`.
+
+## Inbox stuck (B8 I23, JOSA-1109)
+`/hub-api/summary` → `tiles.inbox.stuck` = `{count, oldest_age_min}`: paperclip / pc-mail-cmd inbox items and pending alert events waiting longer than 1 h (counts and ages only). The hub page shows a warn line when `count > 0`. The cron flush now picks queued items per target, fewest failed attempts first then oldest first, so poison items and newer items of other targets cannot starve older ones.
