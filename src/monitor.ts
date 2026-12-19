@@ -5,11 +5,13 @@ import { logMonitorHistory } from "./opsDb";
 import { readEstopState } from "./estop";
 import { bridgeInboxAlerts, type BridgeRunResult } from "./alertBridge";
 import { collectHealth, evaluateHealthAlerts, type HealthAlertRun } from "./health";
+import { isHealthOnly } from "./alertEvents";
 
 const PROBE_TIMEOUT_MS = 12000;
 export const DEADMAN_KV_KEY = "monitor:deadman:v1";
 export const DEADMAN_DEFAULT_MAX_STALE_MS = 15 * 60 * 1000;
 export const INBOX_TTL_HOURS = 48;
+export const INBOX_DRAIN_PULSE_KEY = "monitor:inbox-drain:last-completed";
 
 /** Q79 / L8-13 hard deferral: prescribing.tools must NEVER be probed or monitored until explicitly lifted. */
 const BLOCKED_MONITOR_HOSTS = new Set(["prescribing.tools", "www.prescribing.tools"]);
@@ -644,6 +646,7 @@ export async function runMonitorCycle(
   inboxDrain: { checked: number; drained: number; protected: number; dryRun: boolean; cutoffIso: string } | null;
   alertBridge: BridgeRunResult | null;
   healthAlerts: HealthAlertRun | null;
+  githubArchived: number | null;
 }> {
   const targets = await buildMonitorTargetsAsync(env);
   const results = await Promise.all(targets.map((t) => probeEndpoint(t, env)));
@@ -671,6 +674,7 @@ export async function runMonitorCycle(
   let inboxDrain: { checked: number; drained: number; protected: number; dryRun: boolean; cutoffIso: string } | null = null;
   let alertBridge: BridgeRunResult | null = null;
   let healthAlerts: HealthAlertRun | null = null;
+  let githubArchived: number | null = null;
   const paperclipOk = results.find((r) => r.target === "paperclip-hub")?.ok === true;
   const mailMcpOk = results.find((r) => r.target === "mail-mcp")?.ok === true;
   if (options.flushInboxIfHealthy !== false) {
@@ -680,7 +684,8 @@ export async function runMonitorCycle(
         `[estop] Skipping monitor inbox/pc-cmd flush (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
       );
     } else {
-      // Health transitions become events first, then the bridge drains events (oldest first), then the TTL drain.
+      if (isHealthOnly(env)) githubArchived = await state.drainHealthOnlyGithubInbox();
+      // Record health transitions before the bridge processes pending events.
       healthAlerts = await collectHealth(env, { persist: true })
         .then((report) => evaluateHealthAlerts(env, report))
         .catch((err) => {
@@ -701,5 +706,5 @@ export async function runMonitorCycle(
     }
   }
 
-  return { results, alertsSent, inboxFlush, pcCmdFlush, inboxDrain, alertBridge, healthAlerts };
+  return { results, alertsSent, inboxFlush, pcCmdFlush, inboxDrain, alertBridge, healthAlerts, githubArchived };
 }

@@ -13,12 +13,21 @@ import type {
   WebhookEventRecord,
 } from "./types";
 import { matchesClinicalPolicy, redactSecrets, validatePcMailCommand } from "./security";
-import { buildLegacyGithubAlertEvent, buildMonitorAlertEvent, type AlertEventInput } from "./alertEvents";
+import { buildLegacyGithubAlertEvent, buildMonitorAlertEvent, buildStalledInboxAlert, INBOX_STALLED_MINUTES, type AlertEventInput } from "./alertEvents";
 
 /** Titles the webhook producer gives queued GitHub failure and security notices (`[github] <event>.<detail> on <repo>`). */
 const LEGACY_GITHUB_ALERT_TITLE_SQL = [
   "workflow_run.", "check_run.", "check_suite.", "dependabot_alert", "code_scanning_alert", "secret_scanning_alert",
 ].map((p) => `substr(i.title, 1, ${"[github] ".length + p.length}) = '[github] ${p}'`).join(" OR ");
+const UNCONFIRMED_GITHUB_NOTIFICATION_SQL = `EXISTS (
+  SELECT 1 FROM github_workflow_effects e WHERE e.id = inbox_items.id
+    AND e.effect = 'telegram' AND e.status IN ('pending', 'sending', 'uncertain')
+)`;
+const ACCEPTED_GITHUB_WEBHOOK_SQL = `EXISTS (
+  SELECT 1 FROM webhook_events w WHERE w.id = inbox_items.id AND w.source = 'github' AND w.accepted = 1
+    AND w.reason IN ('queued', 'workflow_completion')
+)`;
+const UNATTEMPTED_GITHUB_INBOX_SQL = "status = 'queued' AND target = 'inbox' AND source = 'github' AND attempts = 0";
 
 export interface AlertSourceRow {
   sourceKey: string;
@@ -292,6 +301,7 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
            WHERE status = 'queued' AND target = 'inbox' AND created_at < ?
              AND NOT EXISTS (SELECT 1 FROM alert_events e WHERE e.inbox_item_id = inbox_items.id AND e.status = 'pending')
              AND NOT EXISTS (SELECT 1 FROM legacy_unreconciled u WHERE u.inbox_item_id = inbox_items.id)
+             AND NOT ${UNCONFIRMED_GITHUB_NOTIFICATION_SQL}
            ORDER BY created_at ASC
            LIMIT ?`,
           cutoffIso,
@@ -304,7 +314,8 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
             `SELECT COUNT(*) AS c FROM inbox_items
              WHERE status = 'queued' AND target = 'inbox' AND created_at < ?
                AND (EXISTS (SELECT 1 FROM alert_events e WHERE e.inbox_item_id = inbox_items.id AND e.status = 'pending')
-                 OR EXISTS (SELECT 1 FROM legacy_unreconciled u WHERE u.inbox_item_id = inbox_items.id))`,
+                 OR EXISTS (SELECT 1 FROM legacy_unreconciled u WHERE u.inbox_item_id = inbox_items.id)
+                 OR ${UNCONFIRMED_GITHUB_NOTIFICATION_SQL})`,
             cutoffIso,
           )
           .one().c,
@@ -322,6 +333,58 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       }
 
       return { checked: candidates.length, drained: expiredIds.length, protected: protectedCount, dryRun, cutoffIso };
+    });
+  }
+
+  private countStalledInboxSync(cutoffIso: string): number {
+    return Number(this.ctx.storage.sql.exec<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM inbox_items WHERE status = 'queued' AND attempts = 0 AND created_at < ?",
+      cutoffIso,
+    ).one().c);
+  }
+
+  async countStalledInbox(cutoffIso: string): Promise<number> {
+    return this.countStalledInboxSync(cutoffIso);
+  }
+
+  /** Retain inbox and alert records. Watch the queue atomically so a concurrent drain cannot hide a stall. */
+  async drainHealthOnlyGithubInbox(): Promise<number | null> {
+    let auditedIds: string[] = [];
+    let auditAvailable = true;
+    if (this.env.OPS_DB) {
+      const olderIds = this.ctx.storage.sql.exec<{ id: string }>(
+        `SELECT id FROM inbox_items WHERE ${UNATTEMPTED_GITHUB_INBOX_SQL}
+         AND NOT ${ACCEPTED_GITHUB_WEBHOOK_SQL} AND NOT ${UNCONFIRMED_GITHUB_NOTIFICATION_SQL}
+         ORDER BY created_at ASC LIMIT 1000`,
+      ).toArray().map((row) => row.id);
+      if (olderIds.length) {
+        // The DO keeps 100 webhook records. Check the longer-lived audit log for older inbox rows.
+        try {
+          const audit = await this.env.OPS_DB.prepare(
+            `SELECT id FROM webhook_audit WHERE source = 'github' AND accepted = 1
+             AND reason IN ('queued', 'workflow_completion')
+             AND id IN (SELECT value FROM json_each(?))`,
+          ).bind(JSON.stringify(olderIds)).all<{ id: string }>();
+          auditAvailable = audit.success;
+          if (auditAvailable) auditedIds = audit.results.map((row) => row.id);
+        } catch {
+          auditAvailable = false;
+        }
+      }
+    }
+    return this.ctx.storage.transactionSync(() => {
+      const nowMs = Date.now();
+      const cutoffIso = new Date(nowMs - INBOX_STALLED_MINUTES * 60_000).toISOString();
+      this.insertAlertEventSync(buildStalledInboxAlert(this.countStalledInboxSync(cutoffIso), nowMs, true),
+        { suppressRepeatOpen: true });
+      this.ctx.storage.sql.exec(
+        `UPDATE inbox_items SET status = 'archived'
+         WHERE ${UNATTEMPTED_GITHUB_INBOX_SQL}
+           AND (${ACCEPTED_GITHUB_WEBHOOK_SQL} OR id IN (SELECT value FROM json_each(?)))
+           AND NOT ${UNCONFIRMED_GITHUB_NOTIFICATION_SQL}`,
+        JSON.stringify(auditedIds),
+      );
+      return auditAvailable ? Number(this.ctx.storage.sql.exec<{ c: number }>("SELECT changes() AS c").one().c) : null;
     });
   }
 
