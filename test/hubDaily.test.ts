@@ -116,4 +116,47 @@ describe("Hub daily checks", () => {
     await runHubDailyChecks(env, rows, now + 86_400_000);
     assert.equal(requests.length, count);
   });
+
+  it("puts an overdue registry item on the radar, assigns its owner once, and flags deployed drift", async () => {
+    const owner = "a53bcbbb-cc3a-4adf-90ff-c0f055fb53e1";
+    const stored = new Map<string, string>();
+    const tasks: Record<string, string>[] = [];
+    const env = {
+      HUB_REGISTRY_CHECKS: JSON.stringify({
+        agents: [{ id: "example", expectedVersion: "2.0" }],
+        connections: [],
+        expiries: [{ id: "renewals:fixture", expiresOn: "2026-12-18", ownerAgentId: owner }],
+      }),
+      OAUTH_KV: {
+        get(key: string, type?: string) {
+          const value = stored.get(key);
+          return value && type === "json" ? JSON.parse(value) : value ?? null;
+        },
+        put(key: string, value: string) { stored.set(key, value); },
+      },
+      PAPERCLIP_API_KEY: "shared-fixture",
+      PAPERCLIP_ALERTS_API_KEY: "dedicated-fixture",
+      PAPERCLIP_PUBLIC_URL: "https://paperclip.example.test",
+      PAPERCLIP_COMPANY_ID: "test",
+      PAPERCLIP_SERVICE: { fetch(_url: string, init: RequestInit) {
+        assert.equal(init.method, "POST");
+        tasks.push(JSON.parse(String(init.body)));
+        return Response.json({ id: String(tasks.length) });
+      } },
+    } as unknown as Env;
+    await runHubDailyChecks(env, async () => [checkin(now)], now);
+    await runHubDailyChecks(env, async () => [checkin(now + 86_400_000)], now + 86_400_000);
+    const report = await readHubDailyReport(env) as {
+      expiryRadar: { id: string; days: number; state: string }[];
+      versions: { id: string; state: string }[];
+      taskErrors: number;
+    };
+    assert.equal(report.taskErrors, 0);
+    assert.deepEqual(report.expiryRadar, [{ id: "renewals:fixture", days: -2, state: "expired" }]);
+    assert.equal(report.versions.find((row) => row.id === "example")?.state, "drift");
+    const notices = tasks.filter((task) => task.idempotencyKey.includes(":expiry:"));
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].assigneeAgentId, owner);
+    assert.match(notices[0].title, /expired/i);
+  });
 });
