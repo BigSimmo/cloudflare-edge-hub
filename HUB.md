@@ -122,6 +122,12 @@ Setup step: each repo's edge hub webhook must send the `pull_request`, `deployme
   2. Set the Worker secret with `wrangler secret put HEALTHCHECKS_HUB_PING_URL`.
 - Proof: `node scripts/proof-outside-watch.mjs`.
 
+## What breaks if this is down (B8 F12)
+- Every monitor and connection tile (and its popup) shows one plain line: "If this is down: <impact>". `/hub-api/summary` carries it as `impact` on each `tiles.monitors.items` and `tiles.connections.items` entry.
+- Text comes from the static map in `src/impacts.ts`, keyed by monitor target name or connection check-in id. Unknown ids show "Impact not recorded yet". Add a line there when a new monitor target or connection id appears. Lines are short, plain English, no user data.
+- The same line is appended to the incident alert text (Paperclip task and Telegram ping) from `src/incidents.ts`.
+- Proof: `node scripts/proof-what-breaks.mjs`.
+
 ## Real-action checks (B8 F21/F79, plan I56)
 - A monitor target can carry `realAction` (`src/types.ts`): `method` GET/POST, optional JSON `body`, a `jsonPath` into the response and `expect` (`non-empty-array` or `present`). The probe passes only on HTTP 2xx AND the expected shape, so a service that answers 200 but cannot do work (empty tool list, JSON-RPC error, non-JSON) is down. Event-stream (MCP streamable HTTP) replies are read too.
 - Failures go through the normal incident engine (`monitor:<name>`): one repair re-probe, then exactly one alert (Paperclip task + one Telegram ping). That task is the reconnect task.

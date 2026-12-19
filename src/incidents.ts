@@ -2,6 +2,7 @@ import type { Env, ProbeResult } from "./types";
 import { buildMonitorTargetsAsync, probeEndpoint, sendTelegramAlert } from "./monitor";
 import { cleanText, isAlertsToPaperclipEnabled, isHealthOnly, type AlertEventInput } from "./alertEvents";
 import { listCheckins } from "./hub";
+import { incidentKeyImpact } from "./impacts";
 import { getHubState } from "./state";
 import { readEstopState } from "./estop";
 
@@ -283,9 +284,10 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[]): IncidentDeps
       const title = kind === "flapping"
         ? `Connection flapping: ${inc.key}`
         : `Connection down after one repair attempt: ${inc.key}`;
-      const detail = kind === "flapping"
+      const impact = ` If this is down: ${incidentKeyImpact(inc.key)}.`;
+      const detail = (kind === "flapping"
         ? `${inc.key} has failed repeatedly in 24 hours (alert cap reached). Latest failure at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried: ${inc.repair_result ?? "unknown"}.`
-        : `${inc.key} failed at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried (${inc.repair_result ?? "unknown"}) and it was still failing afterwards.`;
+        : `${inc.key} failed at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried (${inc.repair_result ?? "unknown"}) and it was still failing afterwards.`) + impact;
       const page = async () => {
         // The Telegram pager route is kept (josh 18:05): one ping per alert, after the idempotent task, best effort,
         // so a failed send is never retried into a second ping.
