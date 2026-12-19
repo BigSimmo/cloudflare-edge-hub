@@ -54,3 +54,23 @@ Record the new revision here and include the generated change in the same PR.
 2. Add `hub.joshsimpson.me` as a second public hostname on the existing Access application for `edge.joshsimpson.me` (keeps the same `ACCESS_AUD`), josh's email only. Do this BEFORE deploy so the hostname is never open.
 3. `npm run deploy` from the merged `phaseA-estop`.
 4. Verify: `curl -sI https://hub.joshsimpson.me/` redirects to Access sign-in; `curl -s https://hub.joshsimpson.me/mcp` is 404/Access; one test check-in via bearer shows on the page.
+
+## Hub v3 (JOSA-942): Rules check, Docs, extras
+Pages (read-only): `Rules check`, `Docs`, `Open threads`, `Weekly review`. JSON: `GET /hub-api/v3` (counts, paths, statuses only).
+
+### Rules check
+- Families: Core rules; Decisions & permissions; Guards; Agent files; Skills; Tool settings; Registry; Project rules; Josh's Claude preferences (manual tick). The file list is generated from the GitHub tree of `BigSimmo/ai-rules` (path matchers in `src/hubRules.ts`), plus any extra keys an agent reports (e.g. `instr-<agent>` for per-agent Paperclip instructions). Registry (JOSA-930) files appear under "Registry"; nothing is duplicated.
+- Four checks per file per agent: present, current (agent hash is a prefix match of the GitHub blob sha), working (daily guard self-test, guards + tool settings only), consistent (weekly contradiction read).
+- Agents post: `POST /api/checkin` with `rules: {"<path>": "<short git blob sha>"}` (now up to 160 files, keys may contain `/`); `POST /api/rules-check {agent, check: "working"|"consistent", results: {"<path>": "pass"|"fail"}, detail?}`; `POST /api/rules-manual {key, label, ticked}`. All Bearer. Results go stale after 36 h (working) / 8 days (consistent).
+- Popup per file: source version, who holds it, how long it has differed (`rule_drift`, kept by the 5-minute cron), and "repair under way" when an open Paperclip task is titled `[rules-drift:<agent>]`.
+- **Source pull needs josh's yes.** The cron pulls the tree with a read-only GitHub token held on Cloudflare (`GITHUB_RULES_READ_TOKEN` Worker secret, or Secrets Store binding `SS_GITHUB_RULES_READ_TOKEN`). It is NOT a GitHub secret and nothing in this repo creates it. No token = "Waiting for source" and no GitHub call is made. `POST /api/rules-refresh` forces a pull.
+
+### Docs
+- Six shelves: GitHub, Notion (manual generated from GitHub), Claude Docs, Paperclip, memory, Drive. `POST /api/docs {id, shelf, title, owner, last_verified?, review_by, link?, source_path?, source_sha?}` (Bearer). Titles are patient-checked; no content is stored.
+- Notion docs with `source_path`/`source_sha` show "Behind source" when the GitHub blob has changed.
+- Overdue docs open ONE Paperclip task "Docs review overdue: N documents" (hourly check; deduped against an open task with that title and a 24 h KV marker written before the create).
+
+### Extras
+Open threads (owners shown only if Paperclip returns them), weekly one-page review, "what breaks if this is down" in connection popups (unknown = "Not connected yet"). Pending prompts, shift mode and token+cost per agent have no data source yet and show "Not connected yet".
+
+Deploy: as v1 (backup, `wrangler rollback` undo, verify `/hub-api/v3` returns 401 without Access/bearer). D1 tables are created on first use (`CREATE TABLE IF NOT EXISTS`); undo needs no schema change.
