@@ -121,3 +121,9 @@ Setup step: each repo's edge hub webhook must send the `pull_request`, `deployme
   1. Create a Healthchecks.io check named `edge-hub` with period **5 min**, grace **15 min**, alerting to josh's existing Telegram integration.
   2. Set the Worker secret with `wrangler secret put HEALTHCHECKS_HUB_PING_URL`.
 - Proof: `node scripts/proof-outside-watch.mjs`.
+
+## What breaks if this is down (B8 F12)
+- Every monitor and connection tile (and its popup) shows one plain line: "If this is down: <impact>". `/hub-api/summary` carries it as `impact` on each `tiles.monitors.items` and `tiles.connections.items` entry.
+- Text comes from the static map in `src/impacts.ts`, keyed by monitor target name or connection check-in id. Unknown ids show "Impact not recorded yet". Add a line there when a new monitor target or connection id appears. Lines are short, plain English, no user data.
+- The same line is appended to the incident alert text (Paperclip task and Telegram ping) from `src/incidents.ts`.
+- Proof: `node scripts/proof-what-breaks.mjs`.

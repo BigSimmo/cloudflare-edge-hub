@@ -31,6 +31,7 @@ import registry from "./estate-registry.generated.json" with { type: "json" };
 import { servePwaAsset } from "./hubPwa";
 import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
 import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubDocs";
+import { impactFor } from "./impacts";
 import { BREAKS_IF_DOWN, NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
 import { listChanges } from "./hubChanges";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
@@ -270,7 +271,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const monitorItems = [...targets].flatMap((target) => {
     const row = monitorRows.get(target);
     const status = row ? observedMonitorStatus(row, nowMs) : "unknown";
-    return status === "retired" ? [] : [{ target, status, last_checked_at: row?.last_checked_at ?? null }];
+    return status === "retired" ? [] : [{ target, status, last_checked_at: row?.last_checked_at ?? null, impact: impactFor(target) }];
   });
   const newestCheck = monitorItems.map((m) => m.last_checked_at).filter(Boolean).sort().pop() ?? null;
   const monitors: Tile & { items: typeof monitorItems; up: number } = {
@@ -282,8 +283,8 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   };
 
   const connItems = [
-    ...monitorItems.map((m) => ({ name: m.target, source: "monitor", via: "edge monitor", lane: "system", status: m.status === "up" ? "ok" : m.status === "stale" || m.status === "unknown" ? "stale" : m.status === "degraded" ? "warn" : "fail", as_of: m.last_checked_at, heartbeat_expires_at: m.last_checked_at ? Date.parse(m.last_checked_at) + MONITOR_MAX_AGE_MS : null })),
-    ...connectionCheckins.map((c) => ({ name: c.agent, source: "checkin", via: c.host ?? "check-in", lane: c.lane, status: c.observed, as_of: c.last_seen_at, heartbeat_expires_at: c.heartbeat_expires_at })),
+    ...monitorItems.map((m) => ({ name: m.target, source: "monitor", impact: m.impact, via: "edge monitor", lane: "system", status: m.status === "up" ? "ok" : m.status === "stale" || m.status === "unknown" ? "stale" : m.status === "degraded" ? "warn" : "fail", as_of: m.last_checked_at, heartbeat_expires_at: m.last_checked_at ? Date.parse(m.last_checked_at) + MONITOR_MAX_AGE_MS : null })),
+    ...connectionCheckins.map((c) => ({ name: c.agent, source: "checkin", impact: impactFor(c.agent), via: c.host ?? "check-in", lane: c.lane, status: c.observed, as_of: c.last_seen_at, heartbeat_expires_at: c.heartbeat_expires_at })),
   ];
   const connections: Tile & { items: typeof connItems; ok_count: number } = {
     ok: summary.value !== null && checkins.value !== null && connItems.every((c) => c.status === "ok"),
