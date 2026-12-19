@@ -1,4 +1,4 @@
-import type { Env, InboxItem, PcMailCommand, ProbeResult, ProbeStatus, ProbeTarget } from "./types";
+import type { Env, InboxItem, PcMailCommand, ProbeResult, ProbeStatus, ProbeTarget, RealActionCheck } from "./types";
 import { matchesClinicalPolicy, redactSecrets, resolveSecret, validatePcMailCommand } from "./security";
 import { getHubState } from "./state";
 import { logMonitorHistory } from "./opsDb";
@@ -151,6 +151,120 @@ export function fetchTarget(targetName: string, url: string, init: RequestInit, 
   return fetcher ? fetcher.fetch(url, init) : fetch(url, init);
 }
 
+const REAL_ACTION_MAX_BODY_BYTES = 512 * 1024;
+const REAL_ACTION_DEFAULT_TIMEOUT_MS = 8000;
+
+/** Read at most `max` bytes of a response body as text; returns null when it is larger. */
+async function readCappedText(resp: Response, max: number): Promise<string | null> {
+  if (!resp.body) return await resp.text();
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    all.set(c, off);
+    off += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
+/** JSON body, or the last `data:` JSON event when the server answers as text/event-stream (MCP streamable HTTP). */
+function parseActionBody(text: string, contentType: string): unknown {
+  if (!/text\/event-stream/i.test(contentType)) return JSON.parse(text);
+  const data = text.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).filter(Boolean);
+  return JSON.parse(data[data.length - 1] ?? "");
+}
+
+/** Exported for tests. Returns a short fixed reason on failure, never any part of the response body. */
+export function checkRealActionShape(json: unknown, check: Pick<RealActionCheck, "jsonPath" | "expect">): string | null {
+  let cur: unknown = json;
+  for (const seg of check.jsonPath.split(".").filter(Boolean)) {
+    if (cur === null || typeof cur !== "object") return `Real action: '${seg}' missing in response`;
+    cur = (cur as Record<string, unknown>)[seg];
+  }
+  if (cur === undefined || cur === null) return `Real action: ${check.jsonPath} missing`;
+  if (check.expect === "non-empty-array") {
+    if (!Array.isArray(cur)) return `Real action: ${check.jsonPath} is not an array`;
+    if (cur.length === 0) return `Real action: ${check.jsonPath} is empty`;
+  }
+  return null;
+}
+
+/** Real read-only action: 2xx AND the expected JSON shape. A service that answers 200 but cannot do work fails. */
+async function probeRealAction(target: ProbeTarget, check: RealActionCheck, env?: Env): Promise<ProbeResult> {
+  const started = Date.now();
+  const timeoutMs = Math.min(12000, Math.max(100, check.timeoutMs ?? REAL_ACTION_DEFAULT_TIMEOUT_MS));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const result = (ok: boolean, code: number, error: string | null): ProbeResult => {
+    const unknownCode = target.tunneled && TUNNEL_UPSTREAM_UNKNOWN_CODES.has(code);
+    const status: ProbeStatus = ok ? "up" : unknownCode ? "unknown" : "down";
+    return { target: target.name, url: target.url, ok, status, code, latencyMs: Date.now() - started, error };
+  };
+  try {
+    const post = check.method === "POST";
+    const resp = await fetchTarget(
+      target.name,
+      target.url,
+      {
+        method: check.method,
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "user-agent": "josh-edge-hub-monitor/1.0",
+          "cache-control": "no-cache, no-store",
+          pragma: "no-cache",
+          accept: "application/json, text/event-stream",
+          ...(post ? { "content-type": "application/json" } : {}),
+          ...(target.headers || {}),
+        },
+        ...(post && check.body !== undefined ? { body: JSON.stringify(check.body) } : {}),
+      },
+      env,
+    );
+    if (resp.status < 200 || resp.status > 299) {
+      await resp.body?.cancel?.().catch(() => {});
+      return result(false, resp.status, `Real action: unexpected HTTP ${resp.status}`);
+    }
+    let text: string | null;
+    try {
+      text = await readCappedText(resp, REAL_ACTION_MAX_BODY_BYTES);
+    } catch {
+      return result(false, resp.status, "Real action: failed to read response body");
+    }
+    if (text === null) return result(false, resp.status, "Real action: response too large");
+    let json: unknown;
+    try {
+      json = parseActionBody(text, resp.headers.get("content-type") || "");
+    } catch {
+      return result(false, resp.status, "Real action: response is not valid JSON");
+    }
+    // A JSON-RPC error object means the call was refused even if HTTP says 200.
+    if (json && typeof json === "object" && "error" in (json as object) && (json as { error?: unknown }).error) {
+      return result(false, resp.status, "Real action: JSON-RPC error returned");
+    }
+    const reason = checkRealActionShape(json, check);
+    return result(reason === null, resp.status, reason);
+  } catch (err) {
+    // Fixed reasons only: an error message could echo request or response text.
+    const aborted = controller.signal.aborted || (err instanceof Error && err.name === "AbortError");
+    return result(false, 0, aborted ? `Real action: timed out after ${timeoutMs}ms` : "Real action: request failed");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function probeEndpoint(target: ProbeTarget, env?: Env): Promise<ProbeResult> {
   if (isBlockedMonitorUrl(target.url)) {
     return {
@@ -163,6 +277,7 @@ export async function probeEndpoint(target: ProbeTarget, env?: Env): Promise<Pro
       error: "Blocked deferred monitor host (Q79)",
     };
   }
+  if (target.realAction) return probeRealAction(target, target.realAction, env);
   const started = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
