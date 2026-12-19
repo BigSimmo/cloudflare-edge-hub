@@ -1,7 +1,8 @@
 import { getAgentBrief } from "./agentBrief";
 import { handleAdminAuditGet } from "./adminAudit";
 import { handleApprovals, purgeExpiredApprovals } from "./approvals";
-import { HUB_HOST, handleCheckinGet, handleCheckinPost, handleDocPost, handleHubRoute, handleRuleManualPost, handleRuleResultsPost, handleRulesRefreshPost, hubHostRouteAllowed, hubV3Cycle } from "./hub";
+import { HUB_HOST, handleCheckinGet, handleCheckinPost, handleDocPost, handleHubRoute, handleRuleManualPost, handleRuleResultsPost, handleRulesRefreshPost, hubHostRouteAllowed, hubV3Cycle, listCheckins } from "./hub";
+import { runHubDailyChecks } from "./hubDaily";
 import { HUB_PUBLIC_ASSET_PATHS, servePwaAsset } from "./hubPwa";
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
 import { bridgeInboxAlerts } from "./alertBridge";
@@ -522,6 +523,16 @@ export default {
       return jsonResponse({ ok: true, ttlHours, ...result });
     }
 
+    if (method === "POST" && path === "/api/inbox/retire") {
+      const estopBlocked = await checkEstopHttpGate(env);
+      if (estopBlocked) return estopBlocked;
+      const body = (await parseJsonObject(request)) || {};
+      const requested = typeof body.ttlHours === "number" && Number.isFinite(body.ttlHours) ? body.ttlHours : INBOX_TTL_HOURS;
+      const ttlHours = Math.min(24 * 365, Math.max(48, requested));
+      const result = await getHubState(env).retireStuckInboxItems({ ttlHours, dryRun: body.dryRun === true });
+      return jsonResponse({ ok: true, ttlHours, ...result });
+    }
+
     if (method === "POST" && path === "/api/inbox/bridge") {
       const estopBlocked = await checkEstopHttpGate(env);
       if (estopBlocked) return estopBlocked;
@@ -772,6 +783,9 @@ export default {
     if (controller.cron === "0 1 * * *") {
       ctx.waitUntil(
         Promise.allSettled([
+          runHubDailyChecks(env, () => listCheckins(env, controller.scheduledTime), controller.scheduledTime).catch(async (err) => {
+            await reportWorkerCrash(env, "josh-edge-hub", err, { path: "scheduled:hub_daily", status: 500, outcome: "exception" });
+          }),
           checkWatchers(env, { notify: true }).catch(async (err) => {
             await reportWorkerCrash(env, "josh-edge-hub", err, {
               path: "scheduled:watchers",

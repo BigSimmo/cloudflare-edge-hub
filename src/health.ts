@@ -10,18 +10,34 @@ import { buildStalledInboxAlert, INBOX_STALLED_MINUTES, isHealthOnly, isAlertsTo
 export const HEALTH_AGENT_ERROR_MINUTES = 30;
 export const HEALTH_BACKUP_MAX_AGE_HOURS = 36;
 export const HEALTH_BACKLOG_MAX = 50;
+/** Default expected heartbeat interval; an agent quiet for longer is "silent" (JOSA-873). */
+export const HEALTH_HEARTBEAT_HOURS = 6;
+/** An agent must stay healthy this long before its alert issue is closed. */
+export const HEALTH_RECOVERY_MINUTES = 30;
+/** Interactive seats are driven by a person, so quiet is normal: flagged "idle-interactive", never unhealthy. */
+const INTERACTIVE_AGENTS = new Set(["claude-desktop", "dot"]);
 const PC_HEARTBEAT_MAX_AGE_MS = 15 * 60_000;
 /** An active agent whose last Paperclip heartbeat is older than this is not healthy (Phase 1a item 8). */
 export const HEALTH_AGENT_HEARTBEAT_MAX_HOURS = 24;
 const ERROR_SINCE_KEY_PREFIX = "health:agent_error_since:";
+const HEALTHY_SINCE_KEY_PREFIX = "health:agent_healthy_since:";
 
 export interface AgentHealth {
   name: string;
   status: string;
   error: boolean;
-  /** True only for a recognised healthy status. Unknown/unrecognised never clears a timer or resolves an incident. */
+  /** True only for a recognised healthy status AND a recent heartbeat (interactive seats exempt). */
   confirmedHealthy: boolean;
+  /** Status alone is recognised healthy (heartbeat ignored). Used for the error timer. */
+  statusHealthy: boolean;
   lastHeartbeatAt: string | null;
+  heartbeatAgeHours: number | null;
+  /** Active agent with no heartbeat inside its expected interval (or none ever recorded). */
+  silent: boolean;
+  /** Interactive seat that is quiet: informational, not unhealthy. */
+  idleInteractive: boolean;
+  /** Raw time continuously confirmedHealthy (persisted runs only). */
+  healthyForMs: number | null;
   /** True when an active (not paused or retired) agent has no heartbeat within HEALTH_AGENT_HEARTBEAT_MAX_HOURS. */
   heartbeatStale: boolean;
   errorForMinutes: number | null;
@@ -32,8 +48,8 @@ export interface AgentHealth {
 export interface HealthReport {
   ok: boolean;
   generatedAt: string;
-  agents: { ok: boolean; error?: string; items: AgentHealth[]; inError: number };
-  pc: { status: "unknown" | "ok" | "stale" | "down"; lastSeenAt: string | null; cpuPercent: number | null; reason?: string };
+  agents: { ok: boolean; error?: string; items: AgentHealth[]; inError: number; silent: string[]; idleInteractive: string[] };
+  pc: { status: "unknown" | "ok" | "stale" | "down"; lastSeenAt: string | null; cpuPercent: number | null; reason?: string; source?: string };
   backup: { ageHours: number | null; newestUploadedAt: string | null; problem: string | null; ok: boolean; stale: boolean };
   inbox: { queued: number; overLimit: boolean; known: boolean; stalledWithoutAttempts: number | null };
   monitors: Array<{ target: string; status: string }>;
@@ -68,6 +84,21 @@ async function trackErrorSince(env: Env, name: string, inError: boolean, healthy
   if (!inError) {
     // Only a confirmed healthy status clears the timer; an unknown/missing status leaves it untouched.
     if (healthy && raw && persist) await env.OAUTH_KV.delete(key);
+    return null;
+  }
+  if (Number.isFinite(since)) return Math.max(0, nowMs - since);
+  if (persist) await env.OAUTH_KV.put(key, String(nowMs));
+  return 0;
+}
+
+/** When the agent first became continuously confirmed-healthy. Cleared the moment it is not. */
+async function trackHealthySince(env: Env, name: string, healthy: boolean, nowMs: number, persist: boolean): Promise<number | null> {
+  if (!env.OAUTH_KV) return null;
+  const key = `${HEALTHY_SINCE_KEY_PREFIX}${name.toLowerCase().replace(/[^a-z0-9_-]/g, "_").slice(0, 60)}`;
+  const raw = await env.OAUTH_KV.get(key);
+  const since = raw ? Number(raw) : NaN;
+  if (!healthy) {
+    if (raw && persist) await env.OAUTH_KV.delete(key);
     return null;
   }
   if (Number.isFinite(since)) return Math.max(0, nowMs - since);
@@ -114,25 +145,40 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       const rawStatus = typeof a.status === "string" ? a.status.trim().toLowerCase() : "unknown";
       const status = AGENT_STATUSES.has(rawStatus) ? rawStatus : "unknown";
       const error = status === "error";
+      const statusHealthy = HEALTHY_STATUSES.has(status);
       const lastHeartbeatAt = toIso(a.lastHeartbeatAt);
-      const heartbeatAgeMs = lastHeartbeatAt ? nowMs - Date.parse(lastHeartbeatAt) : Number.POSITIVE_INFINITY;
-      const heartbeatStale = !error && HEALTHY_STATUSES.has(status) && !PARKED_STATUSES.has(status)
-        && heartbeatAgeMs > HEALTH_AGENT_HEARTBEAT_MAX_HOURS * 3_600_000;
+      const hbMs = lastHeartbeatAt ? Date.parse(lastHeartbeatAt) : NaN;
+      const heartbeatAgeMs = Number.isFinite(hbMs) ? Math.max(0, nowMs - hbMs) : null;
+      const heartbeatAgeHours = heartbeatAgeMs === null ? null : Math.round((heartbeatAgeMs / 3_600_000) * 10) / 10;
+      const interactive = INTERACTIVE_AGENTS.has(name.toLowerCase());
+      // Only agents that should be working can be silent; paused/terminated/pending ones are quiet by design.
+      const expectedToBeat = status === "idle" || status === "running" || status === "active";
+      const quiet = expectedToBeat && (heartbeatAgeMs === null || heartbeatAgeMs > HEALTH_HEARTBEAT_HOURS * 3_600_000);
+      // Interactive seats are driven by a person, so a quiet heartbeat is not a fault for them, but only when they
+      // have a heartbeat on record; a missing heartbeat is a fault for every agent.
+      const interactiveExempt = interactive && lastHeartbeatAt !== null;
+      const silent = quiet && !interactiveExempt;
+      const idleInteractive = quiet && interactiveExempt;
+      const heartbeatStale = !error && !interactiveExempt && statusHealthy && !PARKED_STATUSES.has(status)
+        && (heartbeatAgeMs === null || heartbeatAgeMs > HEALTH_AGENT_HEARTBEAT_MAX_HOURS * 3_600_000);
       // A healthy-looking status with an old or missing heartbeat is not confirmed healthy.
-      const confirmedHealthy = HEALTHY_STATUSES.has(status) && !heartbeatStale;
+      const confirmedHealthy = statusHealthy && !silent && !heartbeatStale;
       if (heartbeatStale) {
-        problems.push(lastHeartbeatAt
+        problems.push(heartbeatAgeMs !== null
           ? `agent ${name} no heartbeat for ${Math.floor(heartbeatAgeMs / 3_600_000)}h`
           : `agent ${name} no heartbeat on record`);
       }
       let errorForMs: number | null = null;
+      let healthyForMs: number | null = null;
       try {
-        errorForMs = await trackErrorSince(env, name, error, confirmedHealthy, nowMs, persist);
+        errorForMs = await trackErrorSince(env, name, error, statusHealthy, nowMs, persist);
+        healthyForMs = await trackHealthySince(env, name, confirmedHealthy, nowMs, persist);
       } catch {
         problems.push(`agent timer unavailable (health_timer_unavailable)`);
       }
       items.push({
-        name, status, error, confirmedHealthy, lastHeartbeatAt, heartbeatStale,
+        name, status, error, confirmedHealthy, statusHealthy, lastHeartbeatAt, heartbeatAgeHours, silent, idleInteractive,
+        healthyForMs, heartbeatStale,
         errorForMinutes: errorForMs === null ? null : Math.floor(errorForMs / 60000), errorForMs,
       });
     }
@@ -141,6 +187,9 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   }
   const inError = items.filter((a) => a.error).length;
   for (const a of items) if (a.error) problems.push(`agent ${a.name} in error${a.errorForMinutes ? ` for ${a.errorForMinutes}m` : ""}`);
+  const silentNames = items.filter((a) => a.silent).map((a) => a.name);
+  // One line per agent: a missing/stale heartbeat is already reported above.
+  for (const a of items) if (a.silent && !a.heartbeatStale) problems.push(`agent ${a.name} silent${a.heartbeatAgeHours === null ? " (no heartbeat recorded)" : ` for ${a.heartbeatAgeHours}h`}`);
 
   const pcRow = summary.monitors.find((m) => /^pc[-_]/i.test(m.target));
   const pcObservation = pcRow ? observedMonitorStatus(pcRow, nowMs) : null;
@@ -191,7 +240,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   return {
     ok: problems.length === 0,
     generatedAt: new Date(nowMs).toISOString(),
-    agents: { ok: agentRes.ok, ...(agentRes.ok ? {} : { error: agentRes.error }), items, inError },
+    agents: { ok: agentRes.ok, ...(agentRes.ok ? {} : { error: agentRes.error }), items, inError, silent: silentNames, idleInteractive: items.filter((a) => a.idleInteractive).map((a) => a.name) },
     pc,
     backup: {
       ageHours: backupAge,
@@ -223,19 +272,33 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs
   if (!out.enabled) return out;
 
   const checks: Array<{ key: string; bad: boolean; title: string; detail: string; recovered: string }> = [];
+  const recoveryMs = HEALTH_RECOVERY_MINUTES * 60000;
   for (const a of report.agents.items) {
-    if (!a.error && !a.confirmedHealthy) continue; // unknown status: no new alert, no false recovery
+    const errKey = `health:agent:${a.name}`.toLowerCase();
+    const silentKey = `health:silent:${a.name}`.toLowerCase();
+    // Proof line written into the closing comment. Closing needs a confirmed healthy status AND recent heartbeat held
+    // for the recovery window; unknown status, a missing timer or a quiet agent never closes anything.
+    const healthyLongEnough = a.confirmedHealthy && a.healthyForMs !== null && a.healthyForMs >= recoveryMs;
+    const proof = `${a.name} status=${a.status}, last heartbeat ${a.lastHeartbeatAt ?? "n/a"}, healthy for ${a.healthyForMs === null ? "?" : Math.floor(a.healthyForMs / 60000)}m (needs ${HEALTH_RECOVERY_MINUTES}m).`;
     // Only a confirmed healthy status may resolve. An agent still reporting error either opens (timer confirmed past
     // the threshold) or yields no decision at all: an unreadable, malformed or reset timer can never close its issue.
     const overThreshold = a.error && a.errorForMs !== null && a.errorForMs > HEALTH_AGENT_ERROR_MINUTES * 60000;
-    if (a.error && !overThreshold) continue;
-    checks.push({
-      key: `health:agent:${a.name}`.toLowerCase(),
-      bad: overThreshold,
-      title: `Agent in error: ${a.name}`,
-      detail: `Paperclip agent ${a.name} has reported status=error for ${a.errorForMinutes ?? "?"} minutes (threshold ${HEALTH_AGENT_ERROR_MINUTES}).`,
-      recovered: `Agent ${a.name} is no longer in error.`,
-    });
+    if (a.error ? overThreshold : healthyLongEnough) {
+      checks.push({
+        key: errKey, bad: overThreshold,
+        title: `Agent in error: ${a.name}`,
+        detail: `alert=${errKey}\nPaperclip agent ${a.name} has reported status=error for ${a.errorForMinutes ?? "?"} minutes (threshold ${HEALTH_AGENT_ERROR_MINUTES}).`,
+        recovered: `Agent ${a.name} is no longer in error. Proof: ${proof}`,
+      });
+    }
+    if (a.silent || healthyLongEnough) {
+      checks.push({
+        key: silentKey, bad: a.silent,
+        title: `Agent silent: ${a.name}`,
+        detail: `alert=${silentKey}\nPaperclip agent ${a.name} (status=${a.status}) has not sent a heartbeat ${a.heartbeatAgeHours === null ? "ever" : `for ${a.heartbeatAgeHours}h`} (expected within ${HEALTH_HEARTBEAT_HOURS}h). Last heartbeat: ${a.lastHeartbeatAt ?? "none"}.`,
+        recovered: `Agent ${a.name} is reporting again. Proof: ${proof}`,
+      });
+    }
   }
   if (isHealthOnly(env) && report.backup.ageHours === null) {
     checks.push({ key: "health:backup", bad: true, title: "Paperclip backup freshness unknown",
@@ -311,7 +374,7 @@ function esc(s: string): string {
 /** Small server-rendered, script-free read-only page. */
 export function renderHealthHtml(r: HealthReport): Response {
   const row = (k: string, v: string, bad = false) => `<tr class="${bad ? "bad" : ""}"><th>${esc(k)}</th><td>${esc(v)}</td></tr>`;
-  const agents = r.agents.items.map((a) => row(`Agent ${a.name}`, `${a.status}${a.errorForMinutes ? ` (${a.errorForMinutes}m)` : ""}${a.heartbeatStale ? " (no recent heartbeat)" : ""}`, a.error || a.heartbeatStale)).join("");
+  const agents = r.agents.items.map((a) => row(`Agent ${a.name}`, `${a.status}${a.errorForMinutes ? ` (${a.errorForMinutes}m)` : ""}${a.silent ? ` · silent ${a.heartbeatAgeHours ?? "?"}h` : a.idleInteractive ? " · idle-interactive" : a.heartbeatStale ? " (no recent heartbeat)" : ""}`, a.error || a.silent || a.heartbeatStale)).join("");
   const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Edge health</title>
 <style>body{font:15px system-ui;margin:1.5rem;max-width:42rem}h1{font-size:1.2rem}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.35rem .5rem;border-bottom:1px solid #8884}.bad td,.bad th{color:#b00020;font-weight:600}</style>
 <h1>${r.ok ? "All clear" : "Needs attention"} <small>${esc(r.generatedAt)}</small></h1>

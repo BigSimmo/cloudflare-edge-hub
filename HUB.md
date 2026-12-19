@@ -199,3 +199,20 @@ keys. An absent or empty map rejects intake and returns no live records.
 
 ## Inbox stuck (B8 I23, JOSA-1109)
 `/hub-api/summary` → `tiles.inbox.stuck` = `{count, oldest_age_min}`: paperclip / pc-mail-cmd inbox items and pending alert events waiting longer than 1 h (counts and ages only). The hub page shows a warn line when `count > 0`. The cron flush now picks queued items per target, fewest failed attempts first then oldest first, so poison items and newer items of other targets cannot starve older ones.
+
+## Daily registry checks (JOSA-951)
+
+Generate the private input with `python -B registry/build.py hub-checks` from
+the reviewed estate registry and supply it as `HUB_REGISTRY_CHECKS` at
+deployment. The existing 09:00 Perth daily cron runs without any new trigger.
+An unset input leaves the check idle. Expiry reminders use stable 30- and
+14-day keys for each expiry date. A reconnect or version task has one
+stable key per registered identity. Missing expected versions and stale
+check-ins do not generate a drift task.
+
+The Paperclip, public clinical library and Outlook probes make read-only calls with
+the existing bindings. The Outlook probe runs the store-list tool and retains only
+the probe status. Other connection IDs show as unconfigured until
+they have a supported read-only probe. Task creation requires the dedicated
+Paperclip alerts credential and service binding. The summary shows the
+Perth check date and unconfirmed task writes. The daily job observes ESTOP.

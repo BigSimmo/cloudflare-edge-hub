@@ -249,6 +249,7 @@ export interface EdgeHubStateRpc {
   markDelivered(id: string, remoteId?: string | null): Promise<boolean>;
   markAttemptFailed(id: string, errorText: string): Promise<boolean>;
   ackItem(id: string): Promise<boolean>;
+  retireStuckInboxItems(options?: { ttlHours?: number; nowMs?: number; dryRun?: boolean }): Promise<{ retired: number; eventsClosed: number; dryRun: boolean; cutoffIso: string; ids: string[] }>;
   countStalledInbox(cutoffIso: string): Promise<number>;
   drainHealthOnlyGithubInbox(): Promise<number | null>;
   recordAlertEvent(ev: import("./alertEvents").AlertEventInput, opts?: { suppressRepeatOpen?: boolean }): Promise<{ inserted: boolean }>;
@@ -430,6 +431,7 @@ export interface Env {
   SS_GITHUB_RULES_READ_TOKEN?: SecretsStoreSecret;
   OPENCLAW_PUBLIC_URL: string;
   MAIL_MCP_URL?: string;
+  HUB_REGISTRY_CHECKS?: string;
   CLINICAL_RAG_URL?: string;
   ZOTERO_MCP_URL?: string;
   WARD_FLOW_URL?: string;

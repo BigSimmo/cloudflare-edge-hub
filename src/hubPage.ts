@@ -549,13 +549,18 @@ h('dl',{c:'kv'},h('dt',{t:'Check-in'}),h('dd',{t:heartbeatFault(o)?'No recent he
 const reg=Object.keys(R).filter(i=>/^regagent-/.test(i)).sort((a,b)=>(R[a].parked?1:0)-(R[b].parked?1:0)||R[a].title.localeCompare(R[b].title));
 const out=[g.children.length?g:h('p',{c:'empty',t:S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'})];
 if(reg.length&&S.lane==='all')out.push(card('In the registry, not checking in',0,listOf(reg.map(i=>row(i,R[i].title,R[i].parked?'Parked on purpose':'No check-in on record',R[i].parked?h('span',{c:'tag park',t:'Parked'}):sg('off','agent'))))));
-out.push(ncCard('board'),h('a',{href:'#talk',t:'Agent talk'}));return out}
+out.push(dailyVersions(),ncCard('board'),h('a',{href:'#talk',t:'Agent talk'}));return out}
+function dailyVersions(){const daily=D.daily_checks;
+return h('section',{c:'card'},h('h2',{t:'Daily version check'}),h('p',{c:'sm',t:daily?'Perth date '+daily.day:'Waiting for the first configured daily check.'}),
+daily&&daily.versions.map(v=>h('div',{c:'row'},h('b',{t:v.id}),h('span',{t:(v.reported||'No fresh report')+' / '+v.expectedVersion}),sg(v.state==='drift'?'warn':v.state==='current'?'ok':'off',CAP(v.state)))))}
 function conns(){if(!D)return loading();const out=[h('div',{c:'card'},h('div',{c:'note'},ico('lock'),h('span',{t:'One sign-in: Cloudflare Access (passkey) covers every *.joshsimpson.me app. Recorded sign-in methods and expiry dates are listed below.'})))];
 ['Edge monitors','Check-in connections'].forEach(gr=>{const it=connIds().filter(i=>R[i].group===gr&&LF(R[i].lane));if(!it.length)return;
 out.push(card(gr,minAge(it),listOf(it.map(id=>{const o=R[id];return h('button',{c:'row cn'+(isStale(o)?' stale':''),type:'button','data-d':id},h('span',{c:'rm'},h('b',{t:o.title}),h('small',{t:'via '+o.facts[0][1]+' · '+o.lane}),h('small',{c:'imp',t:'If this is down: '+o.impact})),h('span',{c:'rt'},G(id)),h('span',{c:'rt r2'},h('small',{c:'mono',t:heartbeatFault(o)?'No recent heartbeat':agoS(o.age)})),ico('chev'))}))))});
 if(out.length===1)out.push(h('p',{c:'empty',t:'No connection check-ins reported yet.'}));
 out.push(...estateInventory(['connections','servers','browser-routes']));
-out.push(ncCard('signins'));return out}
+const daily=D.daily_checks;
+out.push(h('section',{c:'card'},h('h2',{t:'Daily read-only connection tests'}),h('p',{c:'sm',t:daily?'Perth date '+daily.day+' · '+daily.expiryThresholds+' expiry reminders due · '+daily.taskErrors+' task writes unconfirmed':'Waiting for the first configured daily check.'}),
+daily&&daily.connections.map(v=>h('div',{c:'row'},h('b',{t:v.id}),sg(v.state==='failed'?'bad':v.state==='ok'?'ok':'off',CAP(v.state))))),ncCard('signins'));return out}
 function rules(){
   if(!D)return loading();
   const r=D.tiles.rules,families=r.families||[],age=R['home-rules'].age;
