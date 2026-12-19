@@ -642,7 +642,7 @@ export async function flushPaperclipInbox(env: Env): Promise<{
   failed: number;
 }> {
   const state = getHubState(env);
-  const queued = (await state.listItems("queued", 25)).filter((i) => i.target === "paperclip");
+  const queued = await state.listQueuedForDelivery("paperclip", 25);
   let delivered = 0;
   let failed = 0;
 
@@ -709,9 +709,7 @@ export async function flushPcMailCommandQueue(env: Env): Promise<{
   failed: number;
 }> {
   const state = getHubState(env);
-  const queued = (await state.listItems("queued", 25))
-    .filter((i) => i.target === "pc-mail-cmd")
-    .reverse();
+  const queued = await state.listQueuedForDelivery("pc-mail-cmd", 25);
   let delivered = 0;
   let failed = 0;
 
