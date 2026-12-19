@@ -121,3 +121,10 @@ Setup step: each repo's edge hub webhook must send the `pull_request`, `deployme
   1. Create a Healthchecks.io check named `edge-hub` with period **5 min**, grace **15 min**, alerting to josh's existing Telegram integration.
   2. Set the Worker secret with `wrangler secret put HEALTHCHECKS_HUB_PING_URL`.
 - Proof: `node scripts/proof-outside-watch.mjs`.
+
+## Real-action checks (B8 F21/F79, plan I56)
+- A monitor target can carry `realAction` (`src/types.ts`): `method` GET/POST, optional JSON `body`, a `jsonPath` into the response and `expect` (`non-empty-array` or `present`). The probe passes only on HTTP 2xx AND the expected shape, so a service that answers 200 but cannot do work (empty tool list, JSON-RPC error, non-JSON) is down. Event-stream (MCP streamable HTTP) replies are read too.
+- Failures go through the normal incident engine (`monitor:<name>`): one repair re-probe, then exactly one alert (Paperclip task + one Telegram ping). That task is the reconnect task.
+- Safety: the request must be read-only; auth reuses the target's existing `headers` (Access client and `MAIL_MCP_TOKEN` bindings), nothing new is hard-coded; timeout bounded to 100 ms to 12 s (default 8 s); body capped at 512 KB; the stored reason is a short fixed string and never contains response text.
+- Wired today: none. Deploy-day: add targets in `buildMonitorTargets` that reuse existing auth, e.g. `mail-mcp` / `clinical-rag` / `zotero-mcp` MCP endpoints with body `{"jsonrpc":"2.0","id":1,"method":"tools/list"}` and `jsonPath: "result.tools"`, after confirming the endpoint path and that it needs no new secret. For OpenClaw, use a read-only API call once its endpoint and token binding are chosen (needs josh).
+- Proof: `node scripts/proof-real-action-checks.mjs`.
