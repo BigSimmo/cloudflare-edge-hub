@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import {
   RULES_SOURCE_ID,
+  buildHubSummary,
   compareRules,
   hubHostRouteAllowed,
   listCheckins,
@@ -100,6 +101,25 @@ describe("hub check-ins", () => {
     const rows = await listCheckins(e, t0 + 60000);
     assert.equal(rows?.length, 1);
     assert.equal(rows?.[0].status, "warn");
+  });
+
+  it("keeps PC silence grey and turns cloud silence red only after two hours", async () => {
+    const e = env();
+    const t = Date.parse("2026-12-19T00:00:00Z");
+    assert.equal((await buildHubSummary(e, t)).tiles.agents.ok, false);
+    for (const [agent, interval_min] of [["hermes-local", 10], ["hermes-cloud", 10], ["openclaw-cloud", 90], ["unknown", 10]] as const) {
+      await recordCheckin(e, validateCheckin({ agent, interval_min }), t);
+    }
+    const healthAt = async (ageMs: number) => {
+      const summary = await buildHubSummary(e, t + ageMs);
+      return Object.fromEntries(summary.tiles.agents.items.map(({ agent, health }) => [agent, health]));
+    };
+    assert.deepEqual(await healthAt(120 * 60000), {
+      "hermes-local": "offline", "hermes-cloud": "stale", "openclaw-cloud": "ok", unknown: "stale",
+    });
+    assert.deepEqual(await healthAt(120 * 60000 + 1), {
+      "hermes-local": "offline", "hermes-cloud": "silent", "openclaw-cloud": "silent", unknown: "stale",
+    });
   });
 
   it("marks a check-in stale after twice its interval", () => {

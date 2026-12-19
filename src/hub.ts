@@ -182,6 +182,17 @@ export function observeCheckin(row: CheckinRow, nowMs: number): CheckinView {
   return { ...row, observed: stale ? "stale" : row.status, age_min };
 }
 
+// Check-in IDs distinguish these runtimes even when the optional host label is absent.
+const CLOUD_AGENT_IDS = new Set(["hermes-cloud", "openclaw-cloud", "codex-cloud"]);
+const PC_AGENT_IDS = new Set(["hermes-local", "openclaw-local", "claude-desktop"]);
+
+export function checkinHealth(row: CheckinView, nowMs: number) {
+  if (row.kind !== "agent") return row.observed;
+  if (CLOUD_AGENT_IDS.has(row.agent) && nowMs - Date.parse(row.last_seen_at) > 2 * 60 * 60 * 1000) return "silent";
+  if (PC_AGENT_IDS.has(row.agent) && row.observed === "stale") return "offline";
+  return row.observed;
+}
+
 export async function listCheckins(env: Env, nowMs = Date.now()): Promise<CheckinView[] | null> {
   const db = await checkinDb(env);
   if (!db) return null;
@@ -235,12 +246,13 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
 
   const allCheckins = checkins.value ?? [];
   const agentItems = allCheckins.filter((a) => a.kind === "agent" || a.kind === "host" || a.kind === "timer");
-  const agents: Tile & { items: CheckinView[]; stale: number; failing: number } = {
-    ok: checkins.value !== null && agentItems.every((a) => a.observed === "ok"),
+  const healthItems = agentItems.map((a) => ({ ...a, health: checkinHealth(a, nowMs) }));
+  const agents: Tile & { items: typeof healthItems; stale: number; failing: number } = {
+    ok: checkins.value !== null && healthItems.length > 0 && healthItems.every((a) => a.health === "ok"),
     as_of: nowIso,
-    items: agentItems,
+    items: healthItems,
     stale: agentItems.filter((a) => a.observed === "stale").length,
-    failing: agentItems.filter((a) => a.observed === "fail").length,
+    failing: healthItems.filter((a) => a.health === "fail" || a.health === "silent").length,
     ...(checkins.error || checkins.value === null ? { error: checkins.error ?? "ops_db_unavailable" } : {}),
   };
   const rules = compareRules(allCheckins, nowIso);
@@ -377,7 +389,7 @@ export async function buildHubV3(env: Env, nowMs = Date.now()) {
           docs: docs.value,
           threads,
           agentsStale: agentItems.filter((a) => a.observed === "stale").length,
-          agentsFailing: agentItems.filter((a) => a.observed === "fail").length,
+          agentsFailing: agentItems.filter((a) => ["fail", "silent"].includes(checkinHealth(a, nowMs))).length,
           backupAgeHours: newest ? Math.round(((nowMs - Date.parse(newest.created_at)) / 3600000) * 10) / 10 : null,
           estopStopped: estop.value ? Boolean(estop.value.stopped || estop.value.corrupt) : true,
         })

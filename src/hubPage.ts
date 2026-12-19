@@ -226,11 +226,11 @@ const sg=(st,w)=>h('span',{c:'sg '+st},h('i',{'aria-hidden':'true'}),w===undefin
 /* ===== registry: everything that opens a popup (rebuilt from /hub-api/summary) ===== */
 const R={};
 const add=(id,o)=>(R[id]=Object.assign({id,facts:[],lane:'System',status:'ok',age:9999,link:L.edge,kw:'',nx:''},o),id);
-const isStale=o=>o.status==='stale'||(o.status!=='off'&&A(o.age)>15);
+const isStale=o=>o.status==='stale'||(!o.checkinHealth&&o.status!=='off'&&A(o.age)>15);
 const es=o=>o.status==='off'?'off':isStale(o)?'stale':o.status;
 const gl=o=>isStale(o)?sg('stale'):o.g?sg(o.g[0],o.g[1]):sg(es(o));
 const G=id=>gl(R[id]);
-const OS={ok:'ok',up:'ok',warn:'warn',degraded:'warn',fail:'bad',down:'bad',stale:'stale',unknown:'stale'};
+const OS={ok:'ok',up:'ok',warn:'warn',degraded:'warn',fail:'bad',down:'bad',silent:'bad',offline:'off',stale:'stale',unknown:'stale'};
 const LN=s=>s?s[0].toUpperCase()+s.slice(1):'System';
 const CAP=s=>String(s).replace(/_/g,' ').replace(/^./,c=>c.toUpperCase());
 const ageOf=(iso,ref)=>{const t=Date.parse(iso);return isFinite(t)?Math.max(0,Math.round((ref-t)/6e4)):9999};
@@ -252,9 +252,9 @@ function build(d){
 for(const k in R)delete R[k];
 const ref=Date.parse(d.generated_at)||Date.now(),t=d.tiles,ag=t.agents.items||[],rl=t.rules.items||[],rb={};rl.forEach(r=>rb[r.agent]=r);
 const rsrc=t.rules.source_version;
-ag.forEach(a=>{const r=rb[a.agent],o={title:a.agent,kind:'Agent · '+CAP(a.kind),lane:LN(a.lane),status:OS[a.observed]||'stale',age:ageOf(a.last_seen_at,ref),link:L.pc,kw:(a.host||'')+' '+a.kind,
+ag.forEach(a=>{const r=rb[a.agent],o={title:a.agent,kind:'Agent · '+CAP(a.kind),lane:LN(a.lane),status:OS[a.health||a.observed]||'stale',checkinHealth:true,g:a.health==='silent'?['bad','Silent over 2 h']:undefined,age:ageOf(a.last_seen_at,ref),link:L.pc,kw:(a.host||'')+' '+a.kind,
 facts:[['Host',a.host||'not reported'],['Version',a.version||'not reported'],['Rules version',(a.rules_version||'not reported')+(rsrc&&a.rules_version?(a.rules_version===rsrc?' (canonical)':' (canonical is '+rsrc+')'):'')],['Rules state',r?CAP(r.state):'unknown'],['Expected check-in','every '+a.interval_min+' min'],['Note',a.note||'none']]};
-o.nx=o.status==='ok'?'No action needed.':o.status==='bad'?'The agent reported a failure. Open Paperclip and check its note.':'No recent check-in. Check the host is on and the agent is running.';add(slug(a.agent),o)});
+o.nx=a.health==='silent'?'No cloud check-in for over two hours.':a.health==='offline'?'The PC agent has no recent check-in.':o.status==='ok'?'No action needed.':o.status==='bad'?'The agent reported a failure. Open Paperclip and check its note.':'No recent check-in. Check the host is on and the agent is running.';add(slug(a.agent),o)});
 (t.connections.items||[]).forEach((c,i)=>{let id='cn-'+slug(c.name);if(R[id])id+='-'+i;add(id,{title:c.name,kind:'Connection · '+c.via,lane:LN(c.lane),status:OS[c.status]||'stale',age:ageOf(c.as_of,ref),group:c.via==='edge monitor'?'Edge monitors':'Check-in connections',facts:[['Route',c.via],['Status',CAP(c.status)]],kw:c.via,nx:c.status==='ok'?'No action needed.':'Check the service or its check-in job.'})});
 const rst={aligned:['ok','Aligned'],drift:['warn','Differs'],unreported:['stale','Unreported'],no_source:['off','No source']};
 rl.forEach(r=>{const miss=r.missing.length,s=r.state==='drift'?['warn','Differs']:miss?['bad','Missing files']:rst[r.state]||['stale',r.state],ag1=ag.find(x=>x.agent===r.agent);
@@ -275,7 +275,7 @@ NC.forEach(n=>add(n[0],{title:n[1],kind:'Not connected yet',lane:n[4],status:'of
 function alerts(){const o=[],E=R.estop;if(!E)return o;
 if(E.status!=='ok')o.push(['estop','ESTOP is on',E.lane]);
 for(const id in R){const x=R[id];if(id==='estop')continue;
-if(/^cn-/.test(id)||(x.kind||'').indexOf('Agent ·')===0){if(es(x)!=='ok')o.push([id,x.title+' · '+(es(x)==='stale'?'no recent check-in':es(x)==='bad'?'failing':'attention'),x.lane])}
+if(/^cn-/.test(id)||(x.kind||'').indexOf('Agent ·')===0){if(es(x)!=='ok'&&es(x)!=='off')o.push([id,x.title+' · '+(es(x)==='stale'?'no recent check-in':es(x)==='bad'?(x.g?x.g[1]:'failing'):'attention'),x.lane])}
 else if(/^rules-/.test(id)){if(x.g&&x.g[0]!=='ok'&&x.g[0]!=='stale'&&x.g[0]!=='off')o.push([id,x.title+' · '+x.g[1],x.lane])}}
 ['pc-blocked','backups','inbox'].forEach(id=>{const x=R[id];if(x&&x.status!=='ok')o.push([id,id==='pc-blocked'?(R[id].facts[0][1]+' blocked Paperclip tasks'):x.title+' needs a look',x.lane])});
 return o}
@@ -389,7 +389,7 @@ function chrome(){const n=D?alerts().length:0,hl=D?health():{c:{bad:0,warn:0,sta
 $('#side').replaceChildren(h('div',{c:'brand'},h('span',{c:'mark',t:'H'}),'Hub'),h('nav',{'aria-label':'Sections'},V.map(v=>h('a',{c:'nv',href:'#'+v[0],'aria-current':cur===v[0]?'page':null},ico(v[2]),v[1],v[0]==='today'&&n?h('span',{c:'bdg',t:n}):null))),h('div',{c:'foot'},D&&R.estop?G('estop'):null,h('div',{t:'Signed in as '+(document.body.dataset.who||'unknown'),style:'margin-top:6px'})));
 $('#top').replaceChildren(h('div',{c:'tr'},h('h1',{t:TT(cur)}),h('span',{c:'sp'}),
 h('a',{c:'pill need',href:'#today','aria-label':n+' items need a look'},h('i'),h('span',{c:'n',t:n}),h('span',{t:'to check'})),
-h('button',{c:'pill',type:'button','data-go':'connections','aria-label':'System health '+hl.p+' percent'},sg(hl.c.bad?'bad':hl.c.warn||hl.c.stale?'warn':'ok',''),h('span',{c:'n',t:hl.p+'%'}),h('span',{c:'hx',t:'healthy'})),
+h('button',{c:'pill',type:'button','data-go':'connections','aria-label':'System health '+hl.p+' percent'},sg(hl.c.bad?'bad':hl.c.warn||hl.c.stale?'warn':!D||!hl.n||hl.c.ok===0?'off':'ok',''),h('span',{c:'n',t:hl.p+'%'}),h('span',{c:'hx',t:'healthy'})),
 h('button',{c:'ib',type:'button','data-pal':'1','aria-label':'Search everything'},ico('search'),h('kbd',{t:(/Mac|iP/.test(navigator.platform)?'⌘':'Ctrl ')+'K'})),
 h('button',{c:'ib',type:'button','data-theme-t':'1','aria-label':'Switch to '+(dk?'light':'dark')+' theme'},ico(dk?'sun':'moon'))),
 h('div',{c:'chips',role:'group','aria-label':'Lane'},['all','Personal','Work','Projects','System'].map(l=>h('button',{c:'chip',type:'button','data-lane':l,'aria-pressed':String(S.lane===l),t:l==='all'?'All lanes':l}))));
