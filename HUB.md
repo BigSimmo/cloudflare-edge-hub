@@ -272,3 +272,23 @@ The hub resolves the Paperclip API key in this fixed order (`resolvePaperclipKey
 3. Neither: `none`.
 
 An empty or unreadable store entry falls through to the Worker secret. A stale (non-empty but dead) store key still wins, so check the source first when Paperclip returns 401. The authenticated `GET /api/status` (Bearer) reports `paperclipKeySource`: `"secrets_store" | "worker_secret" | "none"`. It is the source NAME only, never the key.
+
+## Merged vs live (plan gap item 16)
+
+The dashboard card "Merged vs live" (beside "What changed (24 h)") shows, per deploy target, how many merges into the default branch are not live yet, with the newest three titles. It reads the `change_feed` rows the GitHub webhooks already record (kept 7 days) and is returned as `deployGap` next to `changes` in `/hub-api/summary`.
+
+- Targets are the small `DEPLOY_TARGETS` constant in `src/hubDeployGap.ts` (repo names are GitHub `owner/name`, as `change_feed` stores them). Add a line to track another.
+- `cloudflare-edge-hub` is exact: `cloudflare.config.ts` binds `HUB_BUILD_COMMIT` and `HUB_BUILD_COMMIT_AT` as text at deploy time, from the same names in the environment if set, else `git rev-parse HEAD` and `git log -1 --format=%cI`. **Deploy from a git checkout** (or export those two variables first). If neither works nothing is bound, the deploy still succeeds and the card says unknown.
+- The other targets use the newest recorded `deploy` event for the repo as "live". No deploy event, or a live point older than the 7-day feed, shows **unknown** (grey), never up to date.
+- A merge within 2 minutes after the live time counts as live (merge commit time vs `merged_at` skew).
+
+## Repair playbooks (plan F78)
+
+`src/playbooks.ts` maps an incident key (`monitor:<target>` or `checkin:<agent>`) to a playbook: an optional safe in-worker `autoAction` plus short manual `steps`. The incident engine rules in "Repair then alert" are unchanged (one repair, one alert, 3 per 24 h then one flapping alert). The repair now runs the playbook's action, and the alert detail (limit raised from 400 to 700 characters) ends with `Playbook <id>: tried <repair result>. Next: 1) ... 2) ...` so the Paperclip task carries the evidence and the next steps. Under ESTOP nothing runs.
+
+- Monitor targets: re-probe once (as before). `monitor-github-webhook` adds webhook steps.
+- `checkin:ai-rules`: forces the same rules-source pull as `POST /api/rules-refresh` (read-only on GitHub, upserts, never deletes).
+- Other check-ins: recorded no-op, steps only. Unknown key shapes get the generic steps.
+- Not wired on purpose: `redeliverFailedGithubWebhooks` needs a repo and hook id that an incident key does not carry, so the webhook playbooks stay steps-only.
+
+To add a playbook: append an entry to `PLAYBOOKS` in `src/playbooks.ts` (specific matches first, first match wins) with a stable `id`, 2 to 4 short steps written for the agent (never ask Josh to press Retry), and an `autoAction` only if it is idempotent, uses only bindings the worker already has, touches no credential, never calls ESTOP and deletes nothing. Add a case to `test/playbooks.test.ts`.
