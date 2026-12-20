@@ -28,7 +28,7 @@ mcp_servers:
       Authorization: "Bearer ${EDGE_HUB_TOKEN}"
 ```
 
-> **Fallback URL:** If testing before custom domain propagation completes, temporarily use `https://josh-edge-hub.joshsimpson.workers.dev/mcp` and switch back to `https://edge.joshsimpson.me/mcp` once verified.
+> **No `workers.dev` fallback:** `cloudflare.config.ts` sets `workersDev: false`, so the old `josh-edge-hub.joshsimpson.workers.dev` URL no longer serves the hub. Always use `https://edge.joshsimpson.me/mcp` (the config also binds `hub.joshsimpson.me`).
 
 ---
 
@@ -59,4 +59,4 @@ mcp_servers:
 
 - **Antigravity:** `C:\Users\joshs\.gemini\config\mcp_config.json` -> `edge-hub` via `C:\Users\joshs\.gemini\config\launch-edge-hub-mcp.mjs` (reads `HermesSecrets/CLOUDFLARE_EDGE_HUB_TOKEN` from Windows Credential Manager at runtime).
 - **Codex:** `C:\Users\joshs\.codex\config.toml` -> `[mcp_servers.edge_hub]` via the same zero-secret launcher.
-- **Override endpoint for testing:** pass `--url https://josh-edge-hub.joshsimpson.workers.dev/mcp` or set `EDGE_HUB_MCP_URL`.
+- **Override endpoint for testing:** pass `--url <mcp-url>` or set `EDGE_HUB_MCP_URL` (the default is `https://edge.joshsimpson.me/mcp`; `workers.dev` is disabled).
