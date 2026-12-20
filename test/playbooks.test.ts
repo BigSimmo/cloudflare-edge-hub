@@ -119,3 +119,14 @@ describe("alert detail carries the playbook", () => {
     assert.match(playbookDetail("checkin:hermes", null), /^Playbook checkin-default: tried nothing\. Next: 1\) /);
   });
 });
+
+describe("alert detail keeps the playbook", () => {
+  it("truncates the impact line first, never the playbook id or steps", async () => {
+    const { composeAlertDetail } = await import("../src/incidents.ts");
+    const pb = playbookDetail("checkin:ai-rules", "pulled 3 rules");
+    const out = composeAlertDetail("checkin:ai-rules failed at 2026-12-20T00:00:00.000Z. One automatic repair was tried (pulled 3 rules) and it was still failing afterwards.", "If this is down: " + "very long impact ".repeat(60), pb, 700);
+    assert.ok(out.length <= 700);
+    assert.ok(out.includes("Playbook checkin-ai-rules"), out);
+    assert.ok(out.endsWith(pb), out);
+  });
+});

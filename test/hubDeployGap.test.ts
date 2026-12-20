@@ -1,20 +1,29 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { computeDeployGap } from "../src/hubDeployGap.ts";
+import { computeDeployGap, isProductionDeploy } from "../src/hubDeployGap.ts";
 import { resolveBuildInfo } from "../src/buildInfo.ts";
 import { HUB_JS } from "../src/hubPage.ts";
 import type { ChangeRow } from "../src/hubChanges.ts";
 
-const merge = (repo: string, ref: string, at: string, title = "fix", n = at): ChangeRow => ({ id: `merge:${repo}#${n}`, kind: "merge", repo, ref, title, at });
-const deploy = (repo: string, at: string): ChangeRow => ({ id: `deploy:${repo}:${at}`, kind: "deploy", repo, ref: "main", title: "production", at });
+const SHA_OLD = "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SHA_BUILD = "abcdef1234567890abcdef1234567890abcdef12";
+const SHA_NEW = "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const merge = (repo: string, ref: string, at: string, title = "fix", n = at, sha?: string): ChangeRow => ({ id: `merge:${repo}#${n}`, kind: "merge", repo, ref, title, at, ...(sha ? { sha } : {}) });
+const deploy = (repo: string, started_at: string, over: Partial<ChangeRow> = {}): ChangeRow => ({ id: `deploy:${repo}:${started_at}`, kind: "deploy", repo, ref: "main", title: "production", env: "production", at: started_at, started_at, ...over });
 const EDGE = "BigSimmo/cloudflare-edge-hub";
-const build = { commit: "ABCDEF1234567890", at: "2026-12-20T00:00:00.000Z" };
-const edge = (rows: ChangeRow[], b = build, since?: string) => computeDeployGap(rows, b, since).find((r) => r.target === "cloudflare-edge-hub")!;
+const EB = "phaseA-estop";
+const build = { commit: SHA_BUILD, at: "2026-12-20T00:00:00.000Z" };
+const buildMerge = merge(EDGE, EB, "2026-12-20T00:00:00.000Z", "build", "b", SHA_BUILD);
+const edge = (rows: ChangeRow[], b = build, since?: string, truncated: string[] = []) =>
+  computeDeployGap(rows, b, since, undefined, truncated).find((r) => r.target === "cloudflare-edge-hub")!;
+const AE = "BigSimmo/agent-estate";
+const ae = (rows: ChangeRow[], since?: string, truncated: string[] = []) =>
+  computeDeployGap(rows, build, since, undefined, truncated).find((r) => r.target === "agent-estate")!;
 
-describe("computeDeployGap", () => {
-  it("behind: merges into the default branch after the live build, newest first, capped list", () => {
-    const rows = [1, 2, 3, 4, 5, 6].map((i) => merge(EDGE, "phaseA-estop", `2026-12-20T0${i}:00:00.000Z`, `PR ${i}`, String(i)));
-    const r = edge(rows);
+describe("computeDeployGap: hub (sha-proven)", () => {
+  it("behind: merges strictly after the build commit time, newest first, capped list", () => {
+    const rows = [1, 2, 3, 4, 5, 6].map((i) => merge(EDGE, EB, `2026-12-20T0${i}:00:00.000Z`, `PR ${i}`, String(i), SHA_NEW));
+    const r = edge([buildMerge, ...rows]);
     assert.equal(r.status, "behind");
     assert.equal(r.count, 6);
     assert.equal(r.merges.length, 5);
@@ -22,54 +31,139 @@ describe("computeDeployGap", () => {
     assert.equal(r.live_commit, "abcdef1");
     assert.equal(r.live_at, "2026-12-20T00:00:00.000Z");
   });
-  it("up to date when nothing merged after the live build", () => {
-    const r = edge([merge(EDGE, "phaseA-estop", "2026-12-19T23:00:00.000Z")]);
+  it("up to date only when the build commit sha is the newest merge", () => {
+    const r = edge([merge(EDGE, EB, "2026-12-19T23:00:00.000Z", "old", "o", SHA_OLD), buildMerge]);
     assert.equal(r.status, "up_to_date");
     assert.equal(r.count, 0);
   });
-  it("ignores merges to other branches and other repos", () => {
-    const r = edge([merge(EDGE, "feature/x", "2026-12-20T05:00:00.000Z"), merge("BigSimmo/ai-rules", "phaseA-estop", "2026-12-20T05:00:00.000Z")]);
+  it("the build's own merge is not 'behind' even when merged_at is a second after the commit time", () => {
+    const r = edge([merge(EDGE, EB, "2026-12-20T00:00:01.000Z", "build", "b", SHA_BUILD)]);
     assert.equal(r.status, "up_to_date");
   });
-  it("a merge within the clock-skew grace of the live time counts as live", () => {
-    assert.equal(edge([merge(EDGE, "phaseA-estop", "2026-12-20T00:01:00.000Z")]).status, "up_to_date");
-    assert.equal(edge([merge(EDGE, "phaseA-estop", "2026-12-20T00:05:00.000Z")]).status, "behind");
+  it("unknown (not up to date) when nothing proves the build commit: no merge row carries its sha", () => {
+    assert.equal(edge([merge(EDGE, EB, "2026-12-19T23:00:00.000Z", "old", "o", SHA_OLD)]).status, "unknown");
+    assert.equal(edge([merge(EDGE, EB, "2026-12-19T23:00:00.000Z")]).status, "unknown"); // legacy row without sha
+    assert.equal(edge([]).status, "unknown");
   });
-  it("unknown when the build time is not reported, never up to date", () => {
-    const r = edge([merge(EDGE, "phaseA-estop", "2026-12-20T05:00:00.000Z")], {});
-    assert.equal(r.status, "unknown");
-    assert.equal(r.live_commit, null);
-    assert.equal(r.live_at, null);
+  it("a second merge 1 minute after the build is behind (no grace window)", () => {
+    const r = edge([buildMerge, merge(EDGE, EB, "2026-12-20T00:01:00.000Z", "second", "s", SHA_NEW)]);
+    assert.equal(r.status, "behind");
+    assert.equal(r.count, 1);
+  });
+  it("ignores merges to other branches and other repos", () => {
+    const r = edge([buildMerge, merge(EDGE, "feature/x", "2026-12-20T05:00:00.000Z", "x", "x", SHA_NEW), merge("BigSimmo/ai-rules", EB, "2026-12-20T05:00:00.000Z", "y", "y", SHA_NEW)]);
+    assert.equal(r.status, "up_to_date");
+  });
+  it("feature-branch build and dirty-tree build are unknown, never up to date", () => {
+    for (const [marker, word] of [["-branch", "branch"], ["-dirty", "uncommitted"]] as const) {
+      const r = edge([buildMerge], { commit: SHA_BUILD + marker, at: build.at });
+      assert.equal(r.status, "unknown");
+      assert.match(r.live_source, new RegExp(word));
+    }
+  });
+  it("unknown when the build is not reported, never up to date", () => {
+    assert.equal(edge([buildMerge], {}).status, "unknown");
+    assert.equal(edge([buildMerge], { commit: SHA_BUILD }).status, "unknown");
+    assert.equal(edge([buildMerge], { commit: "junk", at: build.at }).status, "unknown");
     assert.equal(computeDeployGap([], {}).every((x) => x.status === "unknown"), true);
   });
-  it("deploy-event targets: unknown without a deploy row, behind/up to date with one (repo match is case-insensitive)", () => {
-    const m = merge("BigSimmo/agent-estate", "review-base", "2026-12-18T00:00:00.000Z", "vm fix");
-    const find = (rows: ChangeRow[]) => computeDeployGap(rows, build).find((r) => r.target === "agent-estate")!;
-    assert.equal(find([m]).status, "unknown");
-    assert.equal(find([m, deploy("bigsimmo/AGENT-ESTATE", "2026-12-17T00:00:00.000Z")]).status, "behind");
-    assert.equal(find([m, deploy("BigSimmo/agent-estate", "2026-12-19T00:00:00.000Z")]).status, "up_to_date");
+  it("truncated feed: unknown, but behind is still shown", () => {
+    assert.equal(edge([buildMerge], build, undefined, [EDGE.toLowerCase()]).status, "unknown");
+    const r = edge([buildMerge, merge(EDGE, EB, "2026-12-20T03:00:00.000Z", "n", "n", SHA_NEW)], build, undefined, [EDGE]);
+    assert.equal(r.status, "behind");
   });
-  it("unknown when the live point is older than the feed history and nothing newer is seen", () => {
-    const r = edge([], build, "2026-12-21T00:00:00.000Z");
+});
+
+describe("computeDeployGap: deploy-event targets (time-based, never up to date)", () => {
+  const m = (at: string) => merge(AE, "review-base", at, "vm fix", at, SHA_NEW);
+  const dep = (at: string, over: Partial<ChangeRow> = {}) => deploy(AE, at, { ref: "review-base", ...over });
+  it("unknown without a production deploy row; repo match is case-insensitive", () => {
+    assert.equal(ae([m("2026-12-18T00:00:00.000Z")]).status, "unknown");
+    assert.equal(ae([m("2026-12-18T00:00:00.000Z"), dep("2026-12-17T00:00:00.000Z", { repo: "bigsimmo/AGENT-ESTATE" })]).status, "behind");
+  });
+  it("never up to date: a merge before the deploy start is only 'no newer merge seen'", () => {
+    const r = ae([m("2026-12-18T00:00:00.000Z"), dep("2026-12-19T00:00:00.000Z")]);
     assert.equal(r.status, "unknown");
+    assert.match(r.live_source, /no newer merge seen since last deploy \(not proven live\)/);
   });
+  it("a merge that lands during the deploy run is behind (uses start time, not completion)", () => {
+    const r = ae([m("2026-12-19T00:03:00.000Z"), dep("2026-12-19T00:00:00.000Z", { at: "2026-12-19T00:10:00.000Z" })]);
+    assert.equal(r.status, "behind");
+    assert.equal(r.live_at, "2026-12-19T00:00:00.000Z");
+  });
+  it("staging, preview and feature-branch deploys are ignored", () => {
+    const rows = [
+      m("2026-12-18T00:00:00.000Z"),
+      dep("2026-12-17T00:00:00.000Z"),
+      dep("2026-12-19T00:00:00.000Z", { env: "staging", id: "d2" }),
+      dep("2026-12-19T01:00:00.000Z", { env: "Preview", id: "d3" }),
+      dep("2026-12-19T02:00:00.000Z", { ref: "feature/x", id: "d4" }),
+    ];
+    const r = ae(rows);
+    assert.equal(r.status, "behind"); // live point is the 17th production deploy
+    assert.equal(r.live_at, "2026-12-17T00:00:00.000Z");
+    assert.equal(ae([m("2026-12-18T00:00:00.000Z"), dep("2026-12-19T00:00:00.000Z", { env: "staging" })]).status, "unknown");
+  });
+  it("a deploy row without a start time is ignored", () => {
+    assert.equal(ae([m("2026-12-18T00:00:00.000Z"), dep("2026-12-19T00:00:00.000Z", { started_at: null })]).live_at, null);
+  });
+  it("truncated feed or live point older than the feed: unknown", () => {
+    const rows = [dep("2026-12-19T00:00:00.000Z")];
+    assert.match(ae(rows, undefined, [AE.toLowerCase()]).live_source, /truncated/);
+    assert.match(ae(rows, "2026-12-21T00:00:00.000Z").live_source, /older than the change feed/);
+    assert.equal(ae(rows, "2026-12-21T00:00:00.000Z").status, "unknown");
+  });
+  it("no deploy-event target is ever up to date", () => {
+    const out = computeDeployGap([], build).filter((r) => r.target !== "cloudflare-edge-hub");
+    assert.ok(out.length === 4 && out.every((r) => r.status !== "up_to_date"));
+  });
+});
+
+describe("computeDeployGap: targets", () => {
   it("covers every target in the constant", () => {
     assert.deepEqual(computeDeployGap([], build).map((r) => r.target), ["cloudflare-edge-hub", "agent-estate", "clinical-rag-mcp", "josh-mcp-gateway", "ai-rules"]);
   });
 });
 
-describe("resolveBuildInfo (deploy-time git fallback)", () => {
+describe("isProductionDeploy", () => {
+  it("accepts production and unnamed-environment deploy workflows, rejects staging/preview", () => {
+    assert.equal(isProductionDeploy({ env: "production", title: "x" }), true);
+    assert.equal(isProductionDeploy({ env: "", title: "Deploy to prod" }), true);
+    assert.equal(isProductionDeploy({ env: "staging", title: "x" }), false);
+    assert.equal(isProductionDeploy({ env: "pr-12-preview", title: "x" }), false);
+    assert.equal(isProductionDeploy({ env: "", title: "Deploy staging" }), false);
+  });
+});
+
+describe("resolveBuildInfo (deploy-time trust rules)", () => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
+  const fakeGit = (o: { branch?: string; status?: string; origin?: string; fail?: string }) => (a: string) => {
+    if (o.fail && a.startsWith(o.fail)) throw new Error("git failed");
+    if (a === "rev-parse HEAD") return sha + "\n";
+    if (a.startsWith("log")) return "2026-12-20T08:00:00+08:00\n";
+    if (a === "status --porcelain") return o.status ?? "";
+    if (a === "rev-parse --abbrev-ref HEAD") return o.branch ?? "phaseA-estop";
+    if (a.startsWith("rev-parse origin/")) return o.origin ?? sha;
+    return "";
+  };
   it("prefers the environment", () => {
     const r = resolveBuildInfo({ HUB_BUILD_COMMIT: sha, HUB_BUILD_COMMIT_AT: "2026-12-20T08:00:00+08:00" }, () => { throw new Error("no git"); });
     assert.deepEqual(r, { commit: sha, at: "2026-12-20T00:00:00.000Z" });
   });
-  it("falls back to git", () => {
-    const r = resolveBuildInfo({}, (a) => (a.startsWith("rev-parse") ? sha + "\n" : "2026-12-20T08:00:00+08:00\n"));
-    assert.equal(r.commit, sha);
-    assert.equal(r.at, "2026-12-20T00:00:00.000Z");
+  it("clean checkout of phaseA-estop: plain commit", () => {
+    assert.deepEqual(resolveBuildInfo({}, fakeGit({})), { commit: sha, at: "2026-12-20T00:00:00.000Z" });
   });
-  it("binds nothing when git is unavailable or returns junk, and never throws", () => {
+  it("detached HEAD equal to origin/phaseA-estop and clean is trusted", () => {
+    assert.equal(resolveBuildInfo({}, fakeGit({ branch: "HEAD" })).commit, sha);
+  });
+  it("feature branch (HEAD not origin/phaseA-estop) gets -branch", () => {
+    assert.equal(resolveBuildInfo({}, fakeGit({ branch: "feature/x", origin: "f".repeat(40) })).commit, sha + "-branch");
+  });
+  it("dirty tree gets -dirty, even on phaseA-estop", () => {
+    assert.equal(resolveBuildInfo({}, fakeGit({ status: " M src/hub.ts" })).commit, sha + "-dirty");
+  });
+  it("binds nothing when git status fails, git is unavailable or returns junk, and never throws", () => {
+    assert.deepEqual(resolveBuildInfo({}, fakeGit({ fail: "status" })), {});
     assert.deepEqual(resolveBuildInfo({}, () => { throw new Error("git: not found"); }), {});
     assert.deepEqual(resolveBuildInfo({}, () => "fatal: not a git repository"), {});
   });

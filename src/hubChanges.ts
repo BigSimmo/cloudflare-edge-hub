@@ -13,10 +13,23 @@ export interface ChangeRow {
   ref: string;
   title: string;
   at: string;
+  /** Merge commit sha (merges) or deployed sha (deploys), lowercase hex, when the event carried one. */
+  sha?: string | null;
+  /** Deploy environment name as GitHub reported it (deployment_status only). */
+  env?: string | null;
+  /** Deploy START time (deployment created_at / run_started_at). `at` stays the completion time shown in the feed. */
+  started_at?: string | null;
 }
 
 export const CHANGE_FEED_SCHEMA =
   "CREATE TABLE IF NOT EXISTS change_feed (id TEXT PRIMARY KEY, kind TEXT, repo TEXT, ref TEXT, title TEXT, at TEXT)";
+/** Columns added after the table first shipped (safe ALTER; "duplicate column" is tolerated, as in opsDb COLUMN_ADDITIONS). */
+export const CHANGE_FEED_COLUMNS = [
+  "ALTER TABLE change_feed ADD COLUMN sha TEXT",
+  "ALTER TABLE change_feed ADD COLUMN env TEXT",
+  "ALTER TABLE change_feed ADD COLUMN started_at TEXT",
+];
+const COLS = "id, kind, repo, ref, title, at, sha, env, started_at";
 const DAY_MS = 86400000;
 const RETAIN_MS = 7 * DAY_MS;
 const MAX_ITEMS = 50;
@@ -25,6 +38,10 @@ const rec = (v: unknown): Record<string, unknown> | null =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const idPart = (v: unknown): string => (typeof v === "number" || typeof v === "string" ? String(v).replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 40) : "");
+const validSha = (v: unknown): string | undefined => {
+  const t = typeof v === "string" ? v.trim().toLowerCase() : "";
+  return /^[0-9a-f]{7,40}$/.test(t) ? t : undefined;
+};
 const validTime = (v: string): string | null => (v && Number.isFinite(Date.parse(v)) ? new Date(Date.parse(v)).toISOString() : null);
 
 function safeText(text: string, fallback: string): string {
@@ -53,6 +70,7 @@ export function changeFromGithubEvent(event: string, body: Record<string, unknow
       ref: str(rec(pr.base)?.ref).slice(0, 60),
       title: safeText(str(pr.title), `PR #${n}`),
       at,
+      ...(validSha(pr.merge_commit_sha) ? { sha: validSha(pr.merge_commit_sha) } : {}),
     };
   }
   if (ev === "deployment_status") {
@@ -69,6 +87,9 @@ export function changeFromGithubEvent(event: string, body: Record<string, unknow
       ref: str(dep?.ref).slice(0, 60),
       title: safeText(str(dep?.environment) || str(st.environment), "deployment"),
       at,
+      env: str(dep?.environment || st.environment).slice(0, 60),
+      ...(validTime(str(dep?.created_at)) ? { started_at: validTime(str(dep?.created_at)) } : {}),
+      ...(validSha(dep?.sha) ? { sha: validSha(dep?.sha) } : {}),
     };
   }
   if (ev === "workflow_run") {
@@ -84,6 +105,8 @@ export function changeFromGithubEvent(event: string, body: Record<string, unknow
       ref: str(run.head_branch).slice(0, 60),
       title: safeText(str(run.name), "deploy workflow"),
       at,
+      ...(validTime(str(run.run_started_at)) ? { started_at: validTime(str(run.run_started_at)) } : {}),
+      ...(validSha(run.head_sha) ? { sha: validSha(run.head_sha) } : {}),
     };
   }
   return null;
@@ -96,6 +119,13 @@ async function changeDb(env: Env): Promise<D1Database | null> {
   if (!db) return null;
   if (readyDb !== db) {
     await db.prepare(CHANGE_FEED_SCHEMA).run();
+    for (const ddl of CHANGE_FEED_COLUMNS) {
+      try {
+        await db.prepare(ddl).run();
+      } catch (err) {
+        if (!/duplicate column/i.test(err instanceof Error ? err.message : String(err))) throw err;
+      }
+    }
     readyDb = db;
   }
   return db;
@@ -106,8 +136,8 @@ export async function recordChange(env: Env, row: ChangeRow, nowMs = Date.now())
   const db = await changeDb(env);
   if (!db) return;
   await db
-    .prepare("INSERT OR IGNORE INTO change_feed (id, kind, repo, ref, title, at) VALUES (?, ?, ?, ?, ?, ?)")
-    .bind(row.id, row.kind, row.repo, row.ref, row.title, row.at)
+    .prepare("INSERT OR IGNORE INTO change_feed (id, kind, repo, ref, title, at, sha, env, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .bind(row.id, row.kind, row.repo, row.ref, row.title, row.at, row.sha ?? null, row.env ?? null, row.started_at ?? null)
     .run();
   await db.prepare("DELETE FROM change_feed WHERE at < ?").bind(new Date(nowMs - RETAIN_MS).toISOString()).run();
 }
@@ -133,14 +163,39 @@ export async function recordGithubChange(env: Env, event: string, body: Record<s
   }
 }
 
-/** Raw feed rows for the deploy-gap panel: the whole retention window (7 days), newest first. */
-export async function listChangeFeedWindow(env: Env, nowMs = Date.now()): Promise<{ since: string; items: ChangeRow[]; error?: string }> {
+/** Rows kept per (repo, kind) for the deploy-gap panel. Hitting it means the result is truncated. */
+export const GAP_ROW_LIMIT = 100;
+
+/**
+ * Raw feed rows for the deploy-gap panel: for each tracked repo, its merges into the tracked branch and its deploys of
+ * that branch over the retention window (7 days), newest first, bounded per repo. `truncated` lists (lowercase) repos
+ * where a bound was hit, so the panel can refuse to say "up to date" for them.
+ */
+export async function listChangeFeedWindow(
+  env: Env,
+  nowMs = Date.now(),
+  targets: ReadonlyArray<{ repo: string; branch: string }> = [],
+): Promise<{ since: string; items: ChangeRow[]; truncated: string[]; error?: string }> {
   const since = new Date(nowMs - RETAIN_MS).toISOString();
   const db = await changeDb(env);
-  if (!db) return { since, items: [], error: "no_db" };
-  const res = await db
-    .prepare("SELECT id, kind, repo, ref, title, at FROM change_feed WHERE at >= ? AND at <= ? ORDER BY at DESC LIMIT ?")
-    .bind(since, new Date(nowMs).toISOString(), 300)
-    .all<ChangeRow>();
-  return { since, items: res.results ?? [] };
+  if (!db) return { since, items: [], truncated: [], error: "no_db" };
+  const until = new Date(nowMs).toISOString();
+  const items: ChangeRow[] = [];
+  const truncated = new Set<string>();
+  const seen = new Set<string>();
+  for (const t of targets) {
+    for (const kind of ["merge", "deploy"] as const) {
+      const key = `${kind}|${t.repo.toLowerCase()}|${t.branch}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const res = await db
+        .prepare(`SELECT ${COLS} FROM change_feed WHERE kind = ? AND lower(repo) = lower(?) AND ref = ? AND at >= ? AND at <= ? ORDER BY at DESC LIMIT ?`)
+        .bind(kind, t.repo, t.branch, since, until, GAP_ROW_LIMIT + 1)
+        .all<ChangeRow>();
+      const rows = res.results ?? [];
+      if (rows.length > GAP_ROW_LIMIT) truncated.add(t.repo.toLowerCase());
+      items.push(...rows.slice(0, GAP_ROW_LIMIT));
+    }
+  }
+  return { since, items, truncated: [...truncated] };
 }

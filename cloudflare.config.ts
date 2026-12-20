@@ -2,18 +2,20 @@ import { defineConfig, bindings, exports, triggers } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 import { resolveBuildInfo } from "./src/buildInfo.ts";
 
-/** Runs one git command at deploy time. Returns "" when git (or Node's builtin loader) is unavailable. */
+/**
+ * Runs one git command at deploy time, in this config file's own directory (not whatever directory `cf` was started
+ * from). THROWS on any failure (git missing, not a repo, timeout) so resolveBuildInfo can tell "failed" from "empty".
+ */
 function gitRun(args: string): string {
-  try {
-    const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
-    const cp = proc?.getBuiltinModule?.("node:child_process") as
-      | { execSync(cmd: string, opts: Record<string, unknown>): unknown }
-      | undefined;
-    if (!cp) return "";
-    return String(cp.execSync("git " + args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 })).trim();
-  } catch {
-    return "";
-  }
+  const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
+  const cp = proc?.getBuiltinModule?.("node:child_process") as
+    | { execSync(cmd: string, opts: Record<string, unknown>): unknown }
+    | undefined;
+  const url = proc?.getBuiltinModule?.("node:url") as { fileURLToPath(u: string | URL): string } | undefined;
+  const path = proc?.getBuiltinModule?.("node:path") as { dirname(p: string): string } | undefined;
+  if (!cp || !url || !path) throw new Error("node builtins unavailable");
+  const cwd = path.dirname(url.fileURLToPath((import.meta as unknown as { url: string }).url));
+  return String(cp.execSync("git " + args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 })).trim();
 }
 
 // CLOUD_RULES_CANARY_HOST must be set in the environment at deploy time. If it is

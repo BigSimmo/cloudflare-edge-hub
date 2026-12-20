@@ -39,6 +39,15 @@ const MAX_OPEN_LISTED = 50;
 /** Alert task detail limit: evidence plus the playbook steps. Bounded; the pager text keeps its own shorter cap. */
 const ALERT_DETAIL_MAX = 700;
 
+/** Head + impact + playbook within `max`. The playbook id and steps are never cut: the impact line is truncated first. */
+export function composeAlertDetail(head: string, impact: string, playbook: string, max = ALERT_DETAIL_MAX): string {
+  const h = cleanText(head, max);
+  const pb = cleanText(playbook, max);
+  const room = max - h.length - pb.length - 2; // two joining spaces
+  const imp = room > 0 ? cleanText(impact, room) : "";
+  return cleanText([h, imp, pb].filter(Boolean).join(" "), max);
+}
+
 export interface IncidentState {
   key: string;
   phase: "repairing" | "alerted" | "closed";
@@ -352,19 +361,20 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
       const title = kind === "flapping"
         ? `Connection flapping: ${inc.key}`
         : `Connection down after one repair attempt: ${inc.key}`;
-      const impact = ` If this is down: ${incidentKeyImpact(inc.key)}.`;
+      const impact = `If this is down: ${incidentKeyImpact(inc.key)}.`;
       const detail = (kind === "flapping"
         ? `${inc.key} has failed repeatedly in 24 hours (alert cap reached). Latest failure at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried: ${inc.repair_result ?? "unknown"}.`
-        : `${inc.key} failed at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried (${inc.repair_result ?? "unknown"}) and it was still failing afterwards.`) + impact;
-      const detailWithPlaybook = `${detail} ${playbookDetail(inc.key, inc.repair_result, resolvePlaybook)}`;
+        : `${inc.key} failed at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried (${inc.repair_result ?? "unknown"}) and it was still failing afterwards.`);
+      const pagerDetail = `${detail} ${impact}`;
+      const detailWithPlaybook = composeAlertDetail(detail, impact, playbookDetail(inc.key, inc.repair_result, resolvePlaybook));
       const page = async () => {
         // The Telegram pager route is kept (josh 18:05): one ping per alert, after the idempotent task, best effort,
         // so a failed send is never retried into a second ping.
-        try { await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(detail, 300)}`, { category: "outage" }); } catch { /* task already holds the alert */ }
+        try { await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(pagerDetail, 300)}`, { category: "outage" }); } catch { /* task already holds the alert */ }
       };
       if (!viaPaperclip) {
         // Telegram is the only route here: a failed send throws so the alert stays pending and is retried next cycle.
-        if (!(await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(detail, 300)}`, { category: "outage" }))) throw new Error("telegram send failed");
+        if (!(await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(pagerDetail, 300)}`, { category: "outage" }))) throw new Error("telegram send failed");
         return;
       }
       const ev: AlertEventInput = {

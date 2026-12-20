@@ -40,7 +40,7 @@ import { IMPACTS, impactFor } from "./impacts";
 import { moneyForHub } from "./hubMoney";
 import { NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
 import { listChanges, listChangeFeedWindow } from "./hubChanges";
-import { computeDeployGap } from "./hubDeployGap";
+import { computeDeployGap, DEPLOY_TARGETS } from "./hubDeployGap";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
 import { buildDocsRegisterView, isDocsRegisterCheckin } from "./docsRegister";
 import { readBackupsOpen } from "./backupGate";
@@ -315,7 +315,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     safe(() => listBackups(env, 30)),
     safe(() => readPaperclipIssueCache(env)),
     safe(() => listChanges(env, nowMs)),
-    safe(() => listChangeFeedWindow(env, nowMs)),
+    safe(() => listChangeFeedWindow(env, nowMs, DEPLOY_TARGETS)),
     safe(() => listOpenIncidents(env)),
     readBackupsOpen(env, nowMs),
     readRegistryStatus(env, nowMs),
@@ -448,7 +448,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
       ? { ...changes.value, ...(changes.error ? { error: changes.error } : {}) }
       : { as_of: nowIso, items: [], error: changes.error ?? "unavailable" },
     deployGap: changeWindow.value
-      ? { as_of: nowIso, items: computeDeployGap(changeWindow.value.items, { commit: env.HUB_BUILD_COMMIT, at: env.HUB_BUILD_COMMIT_AT }, changeWindow.value.since), ...(changeWindow.value.error ? { error: changeWindow.value.error } : {}) }
+      ? { as_of: nowIso, items: computeDeployGap(changeWindow.value.items, { commit: env.HUB_BUILD_COMMIT, at: env.HUB_BUILD_COMMIT_AT }, changeWindow.value.since, DEPLOY_TARGETS, changeWindow.value.truncated), ...(changeWindow.value.error ? { error: changeWindow.value.error } : {}) }
       : { as_of: nowIso, items: [], error: changeWindow.error ?? "unavailable" },
     daily_checks: daily.value,
     money: money.value,
