@@ -395,6 +395,8 @@ export interface Env {
   APPROVAL_PUBLIC_KEYS?: string;
   /** Optional second accepted bearer during a token rotation grace window. Unset = current behaviour. */
   EDGE_HUB_TOKEN_NEXT?: string;
+  /** Optional secret: JSON {"<agent>":"<lowercase hex sha256 of that consumer's key>"}. Keys work only for POST /api/checkin for their own agent. Never set in cloudflare.config.ts. */
+  HUB_CHECKIN_KEYS?: string;
   WEBHOOK_SECRET: string;
   CF_WEBHOOK_AUTH_SECRET?: string;
   EDGE_WEBHOOK_SECRET?: string;
