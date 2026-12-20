@@ -41,6 +41,7 @@ import { moneyForHub } from "./hubMoney";
 import { NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
 import { listChanges } from "./hubChanges";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
+import { buildDocsRegisterView, isDocsRegisterCheckin } from "./docsRegister";
 import { readBackupsOpen } from "./backupGate";
 import { readRegistryStatus } from "./registryStatus";
 import { backupKinds, buildNeedsYou, buildOpenWork, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds } from "./hubPanels";
@@ -322,7 +323,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   ]);
 
   const allCheckins = checkins.value ?? [];
-  const agentItems = allCheckins.filter((a) => a.kind !== "connection" && a.kind !== "service" && !isPhaseCheckin(a));
+  const agentItems = allCheckins.filter((a) => a.kind !== "connection" && a.kind !== "service" && !isPhaseCheckin(a) && !isDocsRegisterCheckin(a));
   if (!agentItems.some((a) => a.agent === RULES_SOURCE_ID && a.kind === "source")) {
     agentItems.push(observeCheckin({
       ...validateCheckin({ agent: RULES_SOURCE_ID, kind: "source" }),
@@ -338,7 +339,9 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     failing: agentItems.filter((a) => a.observed === "fail").length,
     ...(checkins.error || checkins.value === null ? { error: checkins.error ?? "ops_db_unavailable" } : {}),
   };
-  const rules = compareRules(allCheckins, nowIso);
+  const docsRow = allCheckins.find(isDocsRegisterCheckin);
+  const docs_register = buildDocsRegisterView(docsRow, nowMs);
+  const rules = compareRules(allCheckins.filter((c) => !isDocsRegisterCheckin(c)), nowIso);
   const connectionCheckins = allCheckins.filter((a) => a.kind === "connection" || a.kind === "service");
 
   const monitorRows = new Map((summary.value?.monitors ?? []).map((m) => [m.target, m]));
@@ -428,6 +431,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     generated_at: nowIso,
     problems,
     tiles,
+    docs_register,
     backups_open: backupsOpen,
     registry_status: registryStatus,
     registry,
