@@ -43,7 +43,7 @@ function compareUnicode(a: string, b: string): number {
 
 // Python's sort_keys orders Unicode code points. Serialize keys directly so JS cannot reorder integer-like keys.
 // The issuer uses strings for metadata and integers for the version. Reject numbers outside the safe integer subset.
-function canonicalJson(value: unknown, depth = 0): string {
+export function canonicalJson(value: unknown, depth = 0): string {
   if (depth > 16) throw new Error("invalid_record");
   if (typeof value === "string" && !/\p{Surrogate}/u.test(value)) return JSON.stringify(value);
   if (value === null || typeof value === "boolean" || (Number.isSafeInteger(value) && !Object.is(value, -0))) {
@@ -99,7 +99,7 @@ async function parseRecord(request: Request): Promise<Record<string, unknown> | 
   }
 }
 
-async function verify(record: Record<string, unknown>, keys: Record<string, unknown>) {
+export async function verify(record: Record<string, unknown>, keys: Record<string, unknown>) {
   const { sig, ...unsigned } = record;
   const { v, id, kind, words, risk, key_id, scope, msg_ref, claude_msg_id } = unsigned;
   const limits = object(scope);

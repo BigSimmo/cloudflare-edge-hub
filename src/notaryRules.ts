@@ -1,0 +1,183 @@
+// Port of ai-rules channel_approval.check_event / approval_record owner-only rules (JOSA-993, B4).
+// Pure functions, no I/O. The notary runs these on updates it fetched from Telegram itself, so no agent can
+// supply the owner's words. Keep in step with ai-rules channel_approval.py and approval_record.py.
+
+export const LOW_TTL_MS = 60 * 60_000;
+export const HARD_TTL_MS = 30 * 60_000;
+export const SKEW_MS = 5 * 60_000;
+// The notary sees an update only when the agent fetches it, so an old yes must not become a fresh record.
+export const MAX_ANSWER_AGE_MS = 10 * 60_000;
+
+export const AGENTS = new Set([
+  "hermes-local", "hermes-cloud", "openclaw-local", "openclaw-cloud", "codex",
+  "claude-cli", "dot", "grok-bot", "antigravity",
+]);
+export const HARD_LINES = new Set([
+  "clinical-signoff", "wa-health-send", "patient-data", "secrets", "new-spend", "unrecoverable-delete",
+]);
+
+/** approval_record._norm: NFKC, NFKD, casefold, drop Cf/Mn/Me, collapse every non [0-9a-z] run to one space. */
+// Python str.casefold() beyond toLowerCase() for characters that fold to ASCII letters (as owner-record.mjs).
+const CASEFOLD_EXTRA: Record<string, string> = { "\u00df": "ss", "\u1e9e": "ss", "\u01f0": "j\u030c", "\u1e96": "h\u0331",
+  "\u1e97": "t\u0308", "\u1e98": "w\u030a", "\u1e99": "y\u030a", "\u1e9a": "a\u02be" };
+
+export function norm(text: unknown): string {
+  const t = String(text ?? "").normalize("NFKC").normalize("NFKD").toLowerCase()
+    .replace(/[\u00df\u1e9e\u01f0\u1e96-\u1e9a]/g, (c) => CASEFOLD_EXTRA[c]).replace(/[\p{Cf}\p{Mn}\p{Me}]/gu, "");
+  return t.replace(/[^0-9a-z]+/g, " ").trim();
+}
+
+// Python re.I is Unicode-aware and its "." matches U+2028/2029: use /iu and [^\n].
+const ESTOP_RE = /\b(release|clear|lift)\b[^\n]{0,20}\bestop\b|\bestop\b[^\n]{0,20}\b(release|clear|lift)\b/iu;
+const OWNER_ONLY_RE = new RegExp(
+  String.raw`\be ?stops?\b|\bemergency ?stops?\b|\bkill ?switch|\bstop all agents\b|\bagents? ?paus|\bun ?paus` +
+  String.raw`|\bresum(e|es|ed|ing)\b|\bre ?enabl|\bunfreez|\breactivat|\bturn \w+(?: \w+)? back on\b` +
+  String.raw`|\bpaused? agents?\b|\b(clear|lift|end|remove|release|cancel|drop)\b(?: \w+){0,4} paus`,
+);
+const OWNER_ONLY_FUSED = ["estop", "emergencystop", "killswitch", "stopallagents", "agentpause", "agentspause", "unpause",
+  "resume", "reenabl", "unfreez", "reactivat", "pausedagent"];
+
+export function ownerOnly(texts: unknown[], idents: unknown[] = []): boolean {
+  if ([...texts, ...idents].some((t) => OWNER_ONLY_RE.test(norm(t)))) return true;
+  return idents.some((i) => OWNER_ONLY_FUSED.some((f) => norm(i).replace(/ /g, "").includes(f)));
+}
+
+const YES_RE = /^(yes|yep|yeah|y|ok|okay|approve[ds]?|approved|go ahead|go|do it|proceed|confirmed?|sure|please do)\b/;
+const NO_RE = /\b(no|nope|nah|not|dont|wont|cant|[0-9a-z_]+n t|do not|never|stop|wait|hold|cancel|decline|reject|later|maybe|unsure|undo)\b/;
+
+export function affirmative(text: string): boolean {
+  const t = (text || "").trim();
+  const n = norm(t);
+  return n.length > 0 && t.length <= 400 && YES_RE.test(n) && !NO_RE.test(n);
+}
+
+const HARD_HINTS: [string, RegExp][] = [
+  ["clinical-signoff", /sign[^\n]?off|clinical (note|letter|report)/iu],
+  ["wa-health-send", /wa[^\n]?health[^\n]*(send|reply|forward)|(send|reply|forward)[^\n]*wa[^\n]?health/iu],
+  ["patient-data", /patient|umrn|\bmrn\b/iu],
+  ["secrets", /secret|api[^\n]?key|password|token(?!s? count)/iu],
+  ["new-spend", /spend|billing|top[^\n]?up|purchase|subscribe/iu],
+  ["unrecoverable-delete", /\bdrop\b|truncate|purge|delete (the )?(service|volume|database|bucket|project|repo|backup)/iu],
+];
+
+const FILLER = new Set(`please confirm confirmed this that these those want wants should would could with from your have
+will okay sure approve approved approval about into them then than there here what which when ahead proceed just also
+make need needs like right today thanks thank yes yeah agree agreed fine good great allow allowed you are
+were been being does done doing able going happy request requested action step`.split(/\s+/));
+
+function words(text: string): Set<string> {
+  return new Set(((text || "").toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((w) => w.length >= 4 && !FILLER.has(w)));
+}
+
+export interface Ask {
+  requestId: string;
+  chatId: string;
+  askedAtMs: number;
+  target: string;
+  step: string;
+  question: string;
+  askedBy: string;
+  hardLine: string | null;
+}
+
+export interface OwnerEvent {
+  chatId: string;
+  chatType: string;
+  senderId: string;
+  messageId: string;
+  text: string;
+  sentAtMs: number;
+  forwarded: boolean;
+  viaBot: boolean;
+  edited: boolean;
+}
+
+export function hardLineOf(ask: Pick<Ask, "hardLine" | "target" | "step" | "question">): string | null {
+  if (ask.hardLine) return ask.hardLine;
+  const text = `${ask.target} ${ask.step} ${ask.question}`;
+  // Also on normalised text, so combining marks or zero-width characters cannot split a hint word.
+  for (const [name, rx] of HARD_HINTS) if (rx.test(text) || rx.test(norm(text))) return name;
+  return null;
+}
+
+function namesTheAction(text: string, ask: Ask): boolean {
+  const said = words(text);
+  for (const whole of [ask.target, ask.step]) {
+    const parts = words(whole);
+    if (parts.size && [...parts].every((p) => said.has(p))) return true;
+  }
+  let shared = 0;
+  for (const w of words(ask.question)) if (said.has(w)) shared++;
+  return shared >= 2;
+}
+
+export class Declined extends Error {
+  readonly code: string;
+  constructor(code: string) { super(code); this.code = code; }
+}
+
+/** check_event for Telegram. Returns "low" | "hard_line" or throws Declined. */
+export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<string>, nowMs: number): "low" | "hard_line" {
+  if (ev.forwarded) throw new Declined("forwarded");
+  if (ev.viaBot) throw new Declined("bot-author");
+  if (ev.edited) throw new Declined("edited");
+  if (ev.chatType !== "private") throw new Declined("not-private-chat");
+  if (!/^\d{3,20}$/.test(ev.senderId) || !ownerIds.has(ev.senderId)) throw new Declined("sender-not-allowlisted");
+  if (ev.chatId !== ev.senderId) throw new Declined("not-private-chat");
+  if (ev.chatId !== ask.chatId) throw new Declined("wrong-chat");
+  if (!Number.isFinite(ev.sentAtMs) || !Number.isFinite(ask.askedAtMs)) throw new Declined("bad-time");
+  // Telegram dates are whole seconds; the ask time is the ask message's own Telegram date, so compare like for like.
+  if (ev.sentAtMs <= ask.askedAtMs) throw new Declined("before-request");
+  if (ev.sentAtMs > nowMs + SKEW_MS) throw new Declined("bad-time");
+  if (nowMs - ev.sentAtMs > MAX_ANSWER_AGE_MS) throw new Declined("stale-answer");
+  if (ESTOP_RE.test(ev.text) || ask.step === "estop-release" ||
+      ownerOnly([ev.text, ask.question], [ask.target, ask.step])) throw new Declined("estop-josh-only");
+  const hard = hardLineOf(ask);
+  if (hard && !HARD_LINES.has(hard)) throw new Declined("unknown-hard-line");
+  if (!affirmative(ev.text)) throw new Declined("not-affirmative");
+  if (hard && !namesTheAction(ev.text, ask)) throw new Declined("hard-line-needs-explicit-words");
+  return hard ? "hard_line" : "low";
+}
+
+const REF_RE = /^[ \t]*Approval ref:[ \t]*target=([A-Za-z0-9_.:/-]{1,120})[ \t]+step=([A-Za-z0-9_.:/-]{1,120})(?:[ \t]+hard=([a-z-]{1,40}))?[ \t]*$/gm;
+
+/** Parse an agent's ask message. The question is the message as the owner saw it, minus the ref line. */
+// Characters that can hide or reorder what the owner sees: controls other than newline, format characters (bidi
+// overrides, zero-width), and line/paragraph separators that JS and Telegram treat differently.
+const HIDING_CHARS = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\p{Cf}\u2028\u2029]/u;
+
+export function parseAsk(text: string): { target: string; step: string; hardLine: string | null; question: string } | null {
+  if (typeof text !== "string" || text.length > 4096 || HIDING_CHARS.test(text)) return null;
+  const lines = text.split("\n");
+  // The ref line is the last line, the ask is short, and no long run of blank lines pushes the scope out of view.
+  // Lines that only look blank (spaces of any kind, combining marks alone, Hangul and Khmer fillers, Braille blank)
+  // count as blank.
+  const blank = (line: string) => line.replace(/[\p{Z}\p{M}\t\u115f\u1160\u3164\uffa0\u2800\u17b4\u17b5]/gu, "") === "";
+  let run = 0;
+  for (const line of lines) {
+    run = blank(line) ? run + 1 : 0;
+    if (run > 2) return null;
+  }
+  if (lines.length > 40) return null;
+  if (!/^[ \t]*Approval ref:/.test(lines[lines.length - 1])) return null;
+  const refs = [...text.matchAll(REF_RE)];
+  if (refs.length !== 1) return null;
+  const [line, target, step, hard] = refs[0];
+  const at = refs[0].index ?? 0;
+  const question = (text.slice(0, at) + text.slice(at + line.length)).trim();
+  if (!question || question.length > 2000) return null;
+  if (hard && !HARD_LINES.has(hard)) return null;
+  if (ESTOP_RE.test(text) || step === "estop-release" || ownerOnly([question], [target, step])) return null;
+  return { target, step, hardLine: hard ?? null, question };
+}
+
+export function awst(ms: number): string {
+  return new Date(ms + 8 * 3600_000).toISOString().slice(0, 16).replace("T", " ") + " AWST";
+}
+
+/** Python datetime.isoformat() for a UTC instant: microseconds only when non-zero, +00:00 offset. */
+export function isoUtc(ms: number): string {
+  const base = new Date(ms).toISOString();
+  const frac = ms % 1000;
+  return base.slice(0, 19) + (frac ? "." + String(frac).padStart(3, "0") + "000" : "") + "+00:00";
+}
