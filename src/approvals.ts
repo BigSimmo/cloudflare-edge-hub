@@ -249,7 +249,8 @@ async function refuse(db: D1Database, env: Env, request: Request, id: string, ke
   }
   // The first report wins. Retrying after a partial failure is safe even if the approval has since expired.
   if (stored.alerted) return jsonResponse({ ok: true, id });
-  const eventId = `approval-refusal:${id}:${agent}`;
+  // cloud-health: prefix so the health-only bridge (ALERTS_TO_PAPERCLIP=health-only) delivers it instead of skipping it.
+  const eventId = `cloud-health:approval-refusal:${id}:${agent}`;
   await getHubState(env).recordAlertEvent({
     eventId, sourceKey: eventId, op: "open", kind: "health", priority: "high",
     title: "Agent refused a valid approval",
