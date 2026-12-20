@@ -774,7 +774,7 @@ function ledger(){
   if(ledgerError&&!ledgerFeed)return[h('div',{c:'card'},h('p',{c:'empty',t:'The ledger could not be loaded. Pull to refresh to try again.'}))];
   if(!ledgerFeed)return loading();
   const f=ledgerFeed;
-  if(f.state==='not_published')return[h('div',{c:'card'},h('p',{c:'empty',t:f.message||'Ledger not published yet (first run is daily at 07:00 AWST)'}))];
+  if(f.state==='not_published')return[h('div',{c:'card'},h('p',{c:'empty',t:f.message||'Ledger not reachable yet'}))];
   if(f.state!=='ok'||!f.data)return[h('div',{c:'card'},h('p',{c:'empty',t:f.message||'The ledger could not be read.'}))];
   const d=f.data,c=d.counts||{},ag=arr(d.agents),un=arr(d.unregistered),rc=arr(d.recent),quiet=ag.filter(a=>a.quiet);
   const out=[h('p',{c:'sm',t:(d.generatedAt?'Generated '+perthStamp(d.generatedAt):'Generation time unknown')+(f.stale?' · showing the last good copy, GitHub could not be reached':'')})];

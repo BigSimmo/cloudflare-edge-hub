@@ -1,5 +1,5 @@
 /**
- * Hub "Ledger" view: a read-only window on the agent-estate work ledger (registry/views/ledger.json on the `ledger` branch).
+ * Hub "Ledger" view: a read-only window on the system work ledger (views/ledger.json in the private BigSimmo/system-ledger repo, main).
  * Fetched from the GitHub contents API, validated defensively, cached about 10 minutes in OAUTH_KV.
  * A missing branch/file (404) is a calm "not published yet" state, never an error. Nothing is written back.
  * Token: optional read-only GitHub token held on Cloudflare (GITHUB_LEDGER_READ_TOKEN or Secrets Store SS_GITHUB_LEDGER_READ_TOKEN),
@@ -7,9 +7,8 @@
  */
 import type { Env } from "./types";
 import { checkStoreSendPatientData, redactSecrets, resolveSecret } from "./security";
-import { readRulesToken } from "./hubRules";
 
-export const LEDGER_URL = "https://api.github.com/repos/BigSimmo/agent-estate/contents/registry/views/ledger.json?ref=ledger";
+export const LEDGER_URL = "https://api.github.com/repos/BigSimmo/system-ledger/contents/views/ledger.json?ref=main";
 export const LEDGER_CACHE_KEY = "hub-ledger:v1";
 export const LEDGER_CACHE_TTL_MS = 10 * 60 * 1000;
 export const LEDGER_FETCH_TIMEOUT_MS = 8_000;
@@ -17,7 +16,7 @@ export const LEDGER_MAX_BODY_BYTES = 512 * 1024;
 export const LEDGER_MAX_AGENTS = 100;
 export const LEDGER_MAX_UNREGISTERED = 100;
 export const LEDGER_MAX_RECENT = 40;
-export const LEDGER_NOT_PUBLISHED_MESSAGE = "Ledger not published yet (first run is daily at 07:00 AWST)";
+export const LEDGER_NOT_PUBLISHED_MESSAGE = "Ledger not reachable yet: needs a read key for the system-ledger repo (refreshed daily at 07:00 AWST)";
 
 export interface LedgerAgent { id: string; status: string; lastWork: string | null; n7: number; n30: number; quiet: boolean }
 export interface LedgerRecent { date: string; agent: string; where: string; ref: string; refUrl: string | null; title: string }
@@ -35,7 +34,7 @@ export type LedgerView =
 
 export async function readLedgerToken(env: Env): Promise<string> {
   const own = await resolveSecret(env.GITHUB_LEDGER_READ_TOKEN, env.SS_GITHUB_LEDGER_READ_TOKEN);
-  return own || (await readRulesToken(env).catch(() => ""));
+  return own;
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);

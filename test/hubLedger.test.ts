@@ -65,7 +65,7 @@ describe("hub ledger", () => {
     const v = await loadLedger(mkEnv(), 1);
     assert.equal(v.state, "not_published");
     assert.equal((v as { message: string }).message, LEDGER_NOT_PUBLISHED_MESSAGE);
-    assert.match(LEDGER_NOT_PUBLISHED_MESSAGE, /07:00 AWST/);
+    assert.match(LEDGER_NOT_PUBLISHED_MESSAGE, /system-ledger/);
   });
 
   it("upstream failure never throws; stale copy is served when one exists", async () => {
@@ -126,7 +126,7 @@ describe("hub ledger", () => {
     assert.equal(refToUrl("abc123", "x"), null);
   });
 
-  it("sends the ledger token when configured, else the rules token, else none", async () => {
+  it("sends the ledger token when configured, never the rules token, else none", async () => {
     let seen = mockFetch(200, sample);
     await loadLedger(mkEnv({ GITHUB_LEDGER_READ_TOKEN: "synthetic-ledger-token" }), 1);
     assert.equal(seen[0].headers.authorization, "Bearer synthetic-ledger-token");
@@ -135,7 +135,7 @@ describe("hub ledger", () => {
     assert.equal(seen[0].headers.authorization, "Bearer synthetic-store-token");
     seen = mockFetch(200, sample);
     await loadLedger(mkEnv({ GITHUB_RULES_READ_TOKEN: "synthetic-rules-token" }), 1);
-    assert.equal(seen[0].headers.authorization, "Bearer synthetic-rules-token");
+    assert.equal(seen[0].headers.authorization, undefined);
     seen = mockFetch(200, sample);
     await loadLedger(mkEnv(), 1);
     assert.equal(seen[0].headers.authorization, undefined);

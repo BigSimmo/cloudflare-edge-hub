@@ -318,4 +318,4 @@ Keys live in the Worker secret `HUB_ASK_KEYS`, JSON `{"<agent>":"<lowercase hex 
 
 ## Ledger view (read-only)
 
-`/hub-api/ledger` and the **Ledger** page show `registry/views/ledger.json` from the `ledger` branch of `BigSimmo/agent-estate` (agents, work counts, unregistered names, 40 recent items). Cached about 10 minutes in `OAUTH_KV`; a missing branch shows "Ledger not published yet". Optional read token: `GITHUB_LEDGER_READ_TOKEN` (Worker secret) or Secrets Store binding `SS_GITHUB_LEDGER_READ_TOKEN`, falling back to the rules read token. No token = unauthenticated (works while the repo is public; needed once it is private, about 22 Dec 2026).
+`/hub-api/ledger` and the **Ledger** page show `views/ledger.json` from the private `BigSimmo/system-ledger` repo (main; refreshed daily 07:00 AWST by a PC task): agents, work counts, unregistered names, 40 recent items. Cached about 10 minutes in `OAUTH_KV`. Needs a read-only token with Contents read on system-ledger only: `GITHUB_LEDGER_READ_TOKEN` (Worker secret) or Secrets Store binding `SS_GITHUB_LEDGER_READ_TOKEN`. Without it, or on 404, the page shows a calm "not reachable yet" state.
