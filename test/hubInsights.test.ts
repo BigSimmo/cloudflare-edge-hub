@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { HUB_JS } from "../src/hubPage.ts";
+import { collectNeedsYou, truncateNeedsYou } from "../src/hubPanels.ts";
 import { decisionBatch, hostGroup, pcHealth, reasonFor, systemMap, withReasons } from "../src/hubInsights.ts";
 
 const need = (o: Record<string, unknown>) => ({ id: "x", kind: "stale", sev: "warn", title: "t", detail: "d", since: null, ...o }) as never;
@@ -31,6 +32,17 @@ describe("F204 decision batch", () => {
     assert.equal(b.count, 3);
     assert.deepEqual(b.items.map((i) => i.id), ["a", "b", "u"]);
     assert.ok(b.items.every((i) => i.reason));
+  });
+});
+
+describe("F204 decisions survive the Needs-you display limit", () => {
+  it("builds 30 decisions from 30 open tasks while the display list is truncated", () => {
+    const issues = Array.from({ length: 30 }, (_, n) => ({ id: `i${n}`, identifier: `JOSA-${n}`, status: "todo", owner_waiting: true, updatedAt: `2026-12-${String(1 + (n % 28)).padStart(2, "0")}T00:00:00Z` }));
+    const full = collectNeedsYou({ checkins: [], issues, issuesKnown: true, prompts: null, backupAgeHours: 1, estopStopped: false } as never);
+    const shown = truncateNeedsYou(full);
+    assert.ok(shown.items.length < 30);
+    assert.equal(shown.total, 30);
+    assert.equal(decisionBatch(full.items).count, 30);
   });
 });
 
