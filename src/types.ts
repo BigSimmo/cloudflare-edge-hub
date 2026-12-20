@@ -389,6 +389,8 @@ export interface Env {
   /** Read-only use: list nightly Paperclip VM dumps for the missed-backup alarm. */
   PAPERCLIP_BACKUPS_R2?: R2Bucket;
   PAPERCLIP_RUNTIME_PULSE?: string;
+  /** "off" restores the single 6 h silent rule for every agent (Q44 off-switch). */
+  HEALTH_AGENT_TIERS?: string;
   OPS_DB?: D1Database;
   AI?: Ai;
   PUBLIC_RAG_SEARCH?: PublicRagSearchBinding;
