@@ -320,7 +320,7 @@ export function checkinIncidentKey(agent: string): string {
 }
 
 export async function collectCheckinObservations(env: Env, nowMs: number): Promise<Array<{ key: string; ok: boolean }>> {
-  const rows = (await listCheckins(env, nowMs).catch(() => null)) ?? [];
+  const rows = (await listCheckins(env, nowMs, { includeRetiredProof: true }).catch(() => null)) ?? [];
   return rows
     // Only the ai-rules source heartbeat; phase-N gate check-ins are also kind "source" but are one-off, never alerted.
     .filter((c) => c.kind === "connection" || c.kind === "service" || (c.kind === "source" && c.agent === RULES_SOURCE_ID))
