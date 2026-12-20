@@ -67,6 +67,14 @@ const HEALTHY_STATUSES = new Set(["idle", "running", "active", "paused", "termin
 /** Parked on purpose: not expected to heartbeat, so an old heartbeat is not a fault. */
 const PARKED_STATUSES = new Set(["paused", "terminated"]);
 
+/** True only when Paperclip says this agent's scheduled heartbeat is off (it runs on demand). */
+function heartbeatDisabled(agent: Record<string, unknown>): boolean {
+  const runtime = agent.runtimeConfig;
+  if (!runtime || typeof runtime !== "object") return false;
+  const hb = (runtime as { heartbeat?: unknown }).heartbeat;
+  return !!hb && typeof hb === "object" && (hb as { enabled?: unknown }).enabled === false;
+}
+
 function safeAgentName(raw: unknown, index: number): string {
   const s = typeof raw === "string" ? raw.trim() : "";
   return /^[A-Za-z0-9][A-Za-z0-9_. -]{0,59}$/.test(s) ? s : `agent-${index + 1}`;
@@ -151,15 +159,19 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       const heartbeatAgeMs = Number.isFinite(hbMs) ? Math.max(0, nowMs - hbMs) : null;
       const heartbeatAgeHours = heartbeatAgeMs === null ? null : Math.round((heartbeatAgeMs / 3_600_000) * 10) / 10;
       const interactive = INTERACTIVE_AGENTS.has(name.toLowerCase());
+      // An agent whose scheduled heartbeat is switched off in Paperclip (runtimeConfig.heartbeat.enabled === false)
+      // only runs when woken for a task, so a quiet or missing heartbeat is expected, not a fault. Only an explicit
+      // false counts; a missing or unreadable setting keeps the normal silence check (fail closed).
+      const onDemandOnly = heartbeatDisabled(a);
       // Only agents that should be working can be silent; paused/terminated/pending ones are quiet by design.
       const expectedToBeat = status === "idle" || status === "running" || status === "active";
-      const quiet = expectedToBeat && (heartbeatAgeMs === null || heartbeatAgeMs > HEALTH_HEARTBEAT_HOURS * 3_600_000);
+      const quiet = expectedToBeat && !onDemandOnly && (heartbeatAgeMs === null || heartbeatAgeMs > HEALTH_HEARTBEAT_HOURS * 3_600_000);
       // Interactive seats are driven by a person, so a quiet heartbeat is not a fault for them, but only when they
       // have a heartbeat on record; a missing heartbeat is a fault for every agent.
       const interactiveExempt = interactive && lastHeartbeatAt !== null;
       const silent = quiet && !interactiveExempt;
       const idleInteractive = quiet && interactiveExempt;
-      const heartbeatStale = !error && !interactiveExempt && statusHealthy && !PARKED_STATUSES.has(status)
+      const heartbeatStale = !error && !interactiveExempt && !onDemandOnly && statusHealthy && !PARKED_STATUSES.has(status)
         && (heartbeatAgeMs === null || heartbeatAgeMs > HEALTH_AGENT_HEARTBEAT_MAX_HOURS * 3_600_000);
       // A healthy-looking status with an old or missing heartbeat is not confirmed healthy.
       const confirmedHealthy = statusHealthy && !silent && !heartbeatStale;

@@ -6,6 +6,7 @@
 import type { CheckinView } from "./hub";
 import type { NeedItem } from "./hubPanels";
 import { redactSecrets } from "./security";
+import { METRICS_MAX_AGE_MS } from "./pcMetrics";
 
 const clean = (s: unknown, n = 120): string => redactSecrets(String(s ?? "")).replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, n);
 const human = (id: string): string => String(id).replace(/[._-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
@@ -54,7 +55,7 @@ export function hostGroup(host: string | null | undefined): HostGroup {
   return "Unplaced";
 }
 
-export interface PcField { key: string; label: string; value: string | null }
+export interface PcField { key: string; label: string; value: string | null; level?: "ok" | "warn" | "bad" }
 export interface PcHealth {
   known: boolean;
   hosts: string[];
@@ -62,30 +63,73 @@ export interface PcHealth {
   observed: CheckinView["observed"] | null;
   fields: PcField[];
   helpers: Array<{ agent: string; version: string | null; observed: CheckinView["observed"] }>;
-  /** Fields the PC does not report yet; each needs a PC-side addition to POST /api/checkin. */
+  /** Fields the PC does not report (or reported too long ago); each needs the PC sender to be running. */
   not_reported: string[];
+  /** Worst threshold level across disk and CPU, or null when neither is reported. */
+  level: "ok" | "warn" | "bad" | null;
+  /** When the metrics shown were received, and the reported uptime. */
+  metrics_at: string | null;
+  uptime_hours: number | null;
 }
 
-/** F175: PC tile from existing check-ins only. Disk, CPU and sleep are not in the check-in body yet, so they read null. */
-export function pcHealth(checkins: readonly CheckinView[]): PcHealth {
+const worseLevel = (a: "ok" | "warn" | "bad", b: "ok" | "warn" | "bad"): "ok" | "warn" | "bad" => (a === "bad" || b === "bad" ? "bad" : a === "warn" || b === "warn" ? "warn" : "ok");
+
+/** Disk: free <5% is bad; free <10% or <20 GB is warn. CPU: >90% is warn. */
+export function diskLevel(pct: number | undefined, gb: number | undefined): "ok" | "warn" | "bad" {
+  if (pct !== undefined && pct < 5) return "bad";
+  if ((pct !== undefined && pct < 10) || (gb !== undefined && gb < 20)) return "warn";
+  return "ok";
+}
+export const cpuLevel = (pct: number): "ok" | "warn" => (pct > 90 ? "warn" : "ok");
+
+const SLEEP_LABEL: Record<string, string> = { awake: "Awake", sleep_blocked: "Sleep blocked by a running task", sleep_allowed: "Sleep allowed", unknown: "Unknown" };
+
+/** F175: PC tile from check-ins. Disk, CPU, sleep and helper versions come from the newest fresh PC check-in carrying `metrics`. */
+export function pcHealth(checkins: readonly CheckinView[], nowMs = Date.now()): PcHealth {
   const pc = checkins.filter((c) => c.kind !== "source" && hostGroup(c.host) === "PC");
   const newest = [...pc].sort((a, b) => Date.parse(b.last_seen_at) - Date.parse(a.last_seen_at))[0];
   const order = { fail: 0, stale: 1, warn: 2, ok: 3 } as const;
   const worst = pc.length ? [...pc].sort((a, b) => order[a.observed] - order[b.observed])[0].observed : null;
-  const fields: PcField[] = [
-    { key: "heartbeat", label: "Last check-in", value: newest ? (dateOf(newest.last_seen_at) ? newest.last_seen_at : null) : null },
-    { key: "disk", label: "Disk", value: null },
-    { key: "cpu", label: "CPU", value: null },
-    { key: "sleep", label: "Sleep state", value: null },
-  ];
+  const withMetrics = pc
+    .filter((c) => c.metrics && c.metrics.at && Number.isFinite(Date.parse(c.metrics.at)) && nowMs - Date.parse(c.metrics.at) <= METRICS_MAX_AGE_MS && Date.parse(c.metrics.at) - nowMs < 5 * 60_000)
+    .sort((a, b) => Date.parse(b.metrics!.at!) - Date.parse(a.metrics!.at!))[0];
+  const m = withMetrics?.metrics ?? null;
+  const num1 = (n: number): string => String(Math.round(n * 10) / 10);
+  const fields: PcField[] = [{ key: "heartbeat", label: "Last check-in", value: newest ? (dateOf(newest.last_seen_at) ? newest.last_seen_at : null) : null }];
+  let level: PcHealth["level"] = null;
+  if (m && (m.disk_free_pct !== undefined || m.disk_free_gb !== undefined)) {
+    const l = diskLevel(m.disk_free_pct, m.disk_free_gb);
+    const parts = [m.disk_free_pct !== undefined ? `${num1(m.disk_free_pct)}% free` : "", m.disk_free_gb !== undefined ? `${num1(m.disk_free_gb)} GB free` : ""].filter(Boolean);
+    fields.push({ key: "disk", label: "Disk", value: parts.join(" · "), level: l });
+    level = worseLevel(level ?? "ok", l);
+  } else fields.push({ key: "disk", label: "Disk", value: null });
+  if (m && m.cpu_pct !== undefined) {
+    const l = cpuLevel(m.cpu_pct);
+    fields.push({ key: "cpu", label: "CPU", value: `${num1(m.cpu_pct)}% recent average`, level: l });
+    level = worseLevel(level ?? "ok", l);
+  } else fields.push({ key: "cpu", label: "CPU", value: null });
+  fields.push({ key: "sleep", label: "Sleep state", value: m && m.sleep_state ? SLEEP_LABEL[m.sleep_state] ?? null : null });
+  const helpers = new Map<string, PcHealth["helpers"][number]>();
+  for (const c of pc) helpers.set(clean(c.agent, 48), { agent: clean(c.agent, 48), version: c.version ? clean(c.version, 40) : null, observed: c.observed });
+  if (m?.helpers) {
+    for (const [name, ver] of Object.entries(m.helpers)) {
+      const key = clean(name, 48);
+      const have = helpers.get(key);
+      if (have) have.version = have.version ?? clean(ver, 40);
+      else helpers.set(key, { agent: key, version: clean(ver, 40), observed: withMetrics!.observed });
+    }
+  }
   return {
     known: pc.length > 0,
     hosts: [...new Set(pc.map((c) => clean(c.host, 40)).filter(Boolean))],
     last_seen_at: newest?.last_seen_at ?? null,
     observed: worst,
     fields,
-    helpers: pc.map((c) => ({ agent: clean(c.agent, 48), version: c.version ? clean(c.version, 40) : null, observed: c.observed })).sort((a, b) => a.agent.localeCompare(b.agent)),
+    helpers: [...helpers.values()].sort((a, b) => a.agent.localeCompare(b.agent)),
     not_reported: fields.filter((f) => f.value === null && f.key !== "heartbeat").map((f) => f.key),
+    level,
+    metrics_at: m?.at ?? null,
+    uptime_hours: m?.uptime_hours ?? null,
   };
 }
 
