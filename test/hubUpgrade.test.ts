@@ -112,12 +112,11 @@ describe("theme-color follows the toggle", () => {
 
 describe("service worker caches no signed-in content", () => {
   const html = "<html>josh@example.com</html>";
-  function run(url: string, mode: string) {
+  function run(url: string, mode: string, fetchFn = async () => new Response(html)) {
     const puts: unknown[] = [];
     const listeners: Record<string, Function> = {};
     const caches = { open: async () => ({ addAll: async () => {}, put: (...a: unknown[]) => puts.push(a) }), match: async () => undefined, keys: async () => [], delete: async () => true };
     const self = { addEventListener: (n: string, f: Function) => { listeners[n] = f; }, location: { origin: "https://hub.joshsimpson.me" }, skipWaiting() {}, clients: { claim() {} } };
-    const fetchFn = async () => new Response(html);
     new Function("self", "caches", "fetch", HUB_SW_JS)(self, caches, fetchFn);
     let responded: Promise<Response> | null = null;
     listeners.fetch({ request: { method: "GET", url, mode }, respondWith: (p: Promise<Response>) => { responded = p; } });
@@ -133,6 +132,15 @@ describe("service worker caches no signed-in content", () => {
     assert.deepEqual([...HUB_SW_SHELL].sort(), ["/apple-touch-icon.png", "/icon.svg", "/manifest.webmanifest"]);
     assert.ok(!/cache\.put|c\.put/.test(HUB_SW_JS));
     assert.ok(!/@/.test(HUB_OFFLINE_HTML) && /1Password/.test(HUB_OFFLINE_HTML));
+  });
+  it("serves the lost-phone instructions on an offline navigation", async () => {
+    const { responded } = run("https://hub.joshsimpson.me/", "navigate", async () => { throw new Error("Offline"); });
+    assert.ok(responded);
+    const response = await responded;
+    assert.equal(response.status, 503);
+    const body = await response.text();
+    assert.match(body, /Lost-phone recovery.*1Password.*Report that your phone is lost.*rotate every agent key/);
+    assert.doesNotMatch(body, /@/);
   });
 });
 

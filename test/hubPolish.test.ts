@@ -148,7 +148,7 @@ describe("JOSA-978 dashboard rendering", () => {
   class Clock extends Date { static now() { return now + 60 * 60_000; } }
   let elapsed = 0;
   const ui = new Function("document", "Date", "performance", "drawer", "return " + HUB_JS.split("/* ===== events ===== */")[0].replace("dlg=ov.querySelector('.dlg')", "dlg=drawer") +
-    "return {load:data=>{D=build(data)},agents,conns,tasks,rules,estateInventory,hm,perthStamp,sg,openD,refreshHeartbeatView};})();")(document, Clock, { now: () => elapsed }, drawer);
+    "return {load:data=>{D=build(data)},build3,agents,conns,tasks,rules,review,estateInventory,hm,perthStamp,sg,openD,openEmerg,refreshHeartbeatView};})();")(document, Clock, { now: () => elapsed }, drawer);
   const elements = (node: Element | string): Element[] =>
     typeof node === "string" ? [] : [node, ...node.children.flatMap(elements)];
   const contents = (node: Element | string): string =>
@@ -242,6 +242,39 @@ describe("JOSA-978 dashboard rendering", () => {
     assert.equal(rows.length, 3);
     assert.ok(rows.every((e: Element) => e.className === "sg bad" && text(e) === "waiting on an agent"));
     assert.match(ui.estateInventory().map(contents).join(" "), /OpenClaw Cloud.*Paperclip task board/);
+  });
+
+  it("uses registry sign-ins in Connections and shows the placeholder when they are unavailable", () => {
+    const generated_at = new Date(now).toISOString();
+    ui.load({ generated_at });
+    assert.match(ui.conns().map(contents).join(" "), /Sign-in methods.*Not connected yet/);
+
+    ui.load({ generated_at, registry: {
+      connections: [{ id: "example", name: "Example connection", signInMethod: "OAuth" }],
+      servers: [{ id: "example-mcp", name: "Example MCP server" }],
+      "browser-routes": [{ id: "example-browser", name: "Example browser route", testCadence: "daily", lastTest: "unknown" }],
+    } });
+    const view = ui.conns().map(contents).join(" ");
+    assert.match(view, /Example connection · OAuth sign-in, expiry unknown/);
+    assert.match(view, /Example MCP server/);
+    assert.match(view, /Example browser route · daily test/);
+    assert.doesNotMatch(view, /Not connected yet/);
+  });
+
+  it("keeps pending prompts, opens Stoicable Drive, and shows lost-phone recovery in the emergency drawer", () => {
+    const as_of = new Date(now).toISOString();
+    ui.load({ generated_at: as_of });
+    ui.build3({ review: { as_of, headline: "ok", lines: [] }, not_connected: { shift_mode: { will_show: "Shift filtering" } } });
+    const review = ui.review().map(contents).join(" ");
+    assert.match(review, /Pending prompts/);
+    assert.doesNotMatch(review, /shift/i);
+
+    ui.openD("drive");
+    const drive = elements(drawer).find(e => e.attrs.href)?.attrs.href;
+    assert.equal(drive, "https://drive.google.com/drive/my-drive?authuser=josh%40stoicable.com");
+
+    ui.openEmerg();
+    assert.match(contents(drawer), /Lost-phone recovery.*1Password.*Report that your phone is lost.*rotate every agent key/);
   });
 
   it("renders only the five allowed task words, including unknown and legacy source states", () => {

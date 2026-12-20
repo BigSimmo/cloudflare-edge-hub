@@ -68,5 +68,4 @@ export function weeklyReview(input: {
 
 export const NOT_CONNECTED = {
   pending_prompts: nc("Prompts agents are waiting on you for, by agent, oldest first."),
-  shift_mode: nc("Quiet hours and alert filtering while you are on shift (needs the work calendar feed)."),
 };
