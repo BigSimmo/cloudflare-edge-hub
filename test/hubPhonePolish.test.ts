@@ -44,4 +44,9 @@ describe("hub phone polish", () => {
   it("page script still parses", () => {
     assert.doesNotThrow(() => new Function(HUB_JS));
   });
+
+  it("keeps the pinned side column's scroll position across re-renders of the same view", () => {
+    assert.match(HUB_JS, /pt=\(document\.querySelector\('\.tpin'\)\|\|\{\}\)\.scrollTop\|\|0/);
+    assert.match(HUB_JS, /if\(pt&&S\.view===pv\)\{const tp=document\.querySelector\('\.tpin'\);if\(tp\)tp\.scrollTop=pt\}/);
+  });
 });

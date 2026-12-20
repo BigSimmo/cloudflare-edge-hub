@@ -846,9 +846,9 @@ const laneBar=()=>h('div',{c:'chips',role:'group','aria-label':'Lane'},['all','P
 function sumInfo(){const n=D?needsList().length:0,tot=D?agentIds().length+connIds().length:0,lm=Math.floor((Date.now()-Tref)/6e4);return{text:summarySentence({loaded:!!D,error:ERR,problems:n,total:tot,lastMin:lm}),cls:!D?'':n?'bad':ERR||!tot?'warn':'ok'}}
 function metaBar(){const si=sumInfo(),sm=$('#sum');if(sm){sm.className='sum '+si.cls;sm.textContent=si.text}$('#meta').replaceChildren(h('span',{c:'tag',t:'Live · read-only'}),h('button',{c:'rf',type:'button','data-rf':'1','aria-label':'Refresh now','aria-busy':BUSY?'true':null},ico('refresh'),BUSY?'Refreshing…':D?'Refreshed '+hm(serverTime):'Not loaded'),h('span',{id:'nxt'}),...(ERR?[h('span',{c:'err',t:'Could not refresh ('+ERR+'). Showing the last data. Missed heartbeats are marked in red.'})]:[]))}
 const AT=['data-d','data-go','data-tf','data-lane','data-pal','data-emerg','data-theme-t'];
-function render(){const ae=document.activeElement,fk=ae&&ae.closest&&ae.closest('['+AT.join('],[')+']'),at=fk&&AT.find(a=>fk.hasAttribute(a)),sel=at&&ov.hidden?'['+at+'="'+fk.getAttribute(at)+'"]':'',y=scrollY;
+function render(){const ae=document.activeElement,fk=ae&&ae.closest&&ae.closest('['+AT.join('],[')+']'),at=fk&&AT.find(a=>fk.hasAttribute(a)),sel=at&&ov.hidden?'['+at+'="'+fk.getAttribute(at)+'"]':'',y=scrollY,pv=S.view,pt=(document.querySelector('.tpin')||{}).scrollTop||0;
 chrome();$('#view').replaceChildren(h('div',{c:'vh'},h('h1',{t:TT(S.view),style:'font-size:26px;font-weight:600;letter-spacing:-.02em'}),h('p',{t:sub1[S.view]})),laneBar(),...VIEWS[S.view]());applyFilter();
-document.title=TT(S.view)+' · Josh’s hub';if(sel){const e=document.querySelector(sel);e&&e.focus({preventScroll:true})}scrollTo(0,y)}
+document.title=TT(S.view)+' · Josh’s hub';if(sel){const e=document.querySelector(sel);e&&e.focus({preventScroll:true})}scrollTo(0,y);if(pt&&S.view===pv){const tp=document.querySelector('.tpin');if(tp)tp.scrollTop=pt}}
 function applyFilter(){const q=(S.q||'').trim(),v=$('#view'),n=$('#qn'),old=v.querySelector('#nm');if(old)old.remove();v.classList.toggle('q',!!q);
 const it='.row,.node,.stat,.more-i,.pc,.mx tbody tr,details li',all=[...v.querySelectorAll(it+',.card')];all.forEach(e=>{e.hidden=false});
 if(!q){if(n)n.textContent='';return}
