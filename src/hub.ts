@@ -44,6 +44,7 @@ import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
 import { buildDocsRegisterView, isDocsRegisterCheckin } from "./docsRegister";
 import { readBackupsOpen } from "./backupGate";
 import { readRegistryStatus } from "./registryStatus";
+import { decisionBatch, pcHealth, systemMap, withReasons } from "./hubInsights";
 import { backupKinds, buildNeedsYou, buildOpenWork, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds } from "./hubPanels";
 import { isRulesFingerprint, listRulesFingerprints, readCanaryReceipt, RULES_SOURCE_ID, storeRulesFingerprint, validateRulesFingerprint } from "./rulesCheckin";
 
@@ -435,7 +436,10 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     backups_open: backupsOpen,
     registry_status: registryStatus,
     registry,
-    needs_you,
+    needs_you: { ...needs_you, items: withReasons(needs_you.items) },
+    decisions: decisionBatch(needs_you.items),
+    pc_health: pcHealth(allCheckins),
+    system_map: systemMap(registry as unknown as Record<string, unknown>, allCheckins, monitorItems),
     open_work: buildOpenWork(cache.value, nowMs),
     prompts,
     incidents: incidentList.value ?? { open: [], ...(incidentList.error ? { error: incidentList.error } : {}) },
