@@ -146,16 +146,28 @@ export async function main(env = process.env) {
   if (!token || !repo || !number) { console.error('missing GITHUB_TOKEN, GITHUB_REPOSITORY or PR_NUMBER; refusing'); return 1; }
   const config = loadConfig();
   const pr = await call('GET', `/repos/${repo}/pulls/${number}`, token);
-  const files = [];
-  for (const f of await paged(`/repos/${repo}/pulls/${number}/files`, token)) {
-    files.push(f.filename);
-    if (f.previous_filename) files.push(f.previous_filename);
+  const head = pr.head?.sha;
+  if (!head) { console.error('no head sha; refusing'); return 1; }
+  const post = (state, description) => call('POST', `/repos/${repo}/statuses/${head}`, token, { state, context: CONTEXT, description });
+  // Invalidate any earlier success for this head before re-reading approvals, so a failed
+  // read below can never leave a stale approval effective.
+  await post('pending', 'reevaluating guard review');
+  let result;
+  try {
+    const files = [];
+    for (const f of await paged(`/repos/${repo}/pulls/${number}/files`, token)) {
+      files.push(f.filename);
+      if (f.previous_filename) files.push(f.previous_filename);
+    }
+    const comments = await paged(`/repos/${repo}/issues/${number}/comments`, token);
+    const reviews = await paged(`/repos/${repo}/pulls/${number}/reviews`, token);
+    result = evaluate({ pr, files, comments, reviews, config });
+  } catch (e) {
+    try { await post('failure', clip(`evaluation failed closed: ${e.message}`)); } catch { /* the pending status already stands */ }
+    throw e;
   }
-  const comments = await paged(`/repos/${repo}/issues/${number}/comments`, token);
-  const reviews = await paged(`/repos/${repo}/pulls/${number}/reviews`, token);
-  const result = evaluate({ pr, files, comments, reviews, config });
-  console.log(`PR #${number} head ${pr.head.sha}: ${result.state} (${result.description})`);
-  await call('POST', `/repos/${repo}/statuses/${pr.head.sha}`, token, { state: result.state, context: CONTEXT, description: result.description });
+  console.log(`PR #${number} head ${head}: ${result.state} (${result.description})`);
+  await post(result.state, result.description);
   return 0;
 }
 

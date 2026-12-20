@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, guardPaths, loadConfig, parseApproval } from './guard-review.mjs';
+import { readFileSync } from 'node:fs';
+import { main, evaluate, guardPaths, loadConfig, parseApproval } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -74,4 +75,39 @@ test('guard list catches the real guard files', () => {
   ];
   assert.deepEqual(guardPaths(files, config), [...files].sort());
   assert.deepEqual(guardPaths(['docs/graphics.md', 'src/dashboard.ts', 'README.md', 'src/hub.ts'], config), []);
+});
+
+test('workflow reevaluates when an approval comment is deleted', () => {
+  const wf = readFileSync(new URL('../../.github/workflows/guard-review.yml', import.meta.url), 'utf8');
+  assert.match(wf, /issue_comment:\s*\n\s*types: \[[^\]]*\bdeleted\b/);
+});
+
+async function runMain(failOn) {
+  const posts = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    const path = String(url).replace('https://api.github.com', '');
+    const method = opts.method || 'GET';
+    if (method === 'POST') { posts.push(JSON.parse(opts.body)); return new Response('{}', { status: 201 }); }
+    if (failOn && path.includes(failOn)) return new Response('boom', { status: 500 });
+    const body = path.includes('/pulls/7/files') ? [{ filename: 'README.md' }]
+      : path.match(/\/pulls\/7(\?|$)/) ? { head: { sha: 'a'.repeat(40) }, user: { login: 'x' }, body: '' } : [];
+    return new Response(JSON.stringify(body), { status: 200 });
+  };
+  let err = null;
+  try { await main({ GITHUB_TOKEN: 't', GITHUB_REPOSITORY: 'o/r', PR_NUMBER: '7' }); } catch (e) { err = e; }
+  finally { globalThis.fetch = real; }
+  return { posts, err };
+}
+
+test('main posts pending before evaluating, then the result', async () => {
+  const { posts, err } = await runMain(null);
+  assert.equal(err, null);
+  assert.deepEqual(posts.map((p) => p.state), ['pending', 'success']);
+});
+
+test('main replaces a stale success with failure when a read fails', async () => {
+  const { posts, err } = await runMain('/issues/7/comments');
+  assert.ok(err);
+  assert.deepEqual(posts.map((p) => p.state), ['pending', 'failure']);
 });
