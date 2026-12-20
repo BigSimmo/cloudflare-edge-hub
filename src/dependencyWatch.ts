@@ -9,6 +9,7 @@
  */
 import type { Env } from "./types";
 import { sendTelegramAlert } from "./monitor";
+import { dispatchTelegramAlert } from "./alertBudget";
 import { redactSecrets } from "./security";
 
 export const DEPENDENCY_WATCH_KEY = "dependency-watch:v1";
@@ -52,6 +53,8 @@ export interface VersionState {
   changed_at: string | null;
   checked_at: string | null;
   error?: string;
+  /** Major-version notice not yet delivered or queued; retried every run until dispatch confirms. */
+  pending_notice?: { from: string; to: string };
 }
 export interface DependencyChange { at: string; package: string; from: string; to: string; major: boolean }
 export interface DependencyWatchState {
@@ -179,16 +182,20 @@ export async function runDependencyWatchIfDue(
             cur.previous = cur.current;
             cur.current = version;
             cur.changed_at = nowIso;
-            if (major) {
-              await sendTelegramAlert(env, `Dependency major version: ${pkg} moved from ${cur.previous} to ${version}. Look before upgrading.`, {
-                category: "routine_notice",
-                digestText: `Major version: ${pkg} ${cur.previous} -> ${version}`.slice(0, 120),
-                nowMs,
-              }).catch(() => false);
-            }
+            if (major) cur.pending_notice = { from: cur.previous, to: version };
           }
         } catch (err) {
           cur.error = errText(err);
+        }
+        // Retry an undelivered major-version notice each run, even when this hour's registry read failed.
+        if (cur.pending_notice) {
+          const { from, to } = cur.pending_notice;
+          const res = await dispatchTelegramAlert(env, `Dependency major version: ${pkg} moved from ${from} to ${to}. Look before upgrading.`, {
+            category: "routine_notice",
+            digestText: `Major version: ${pkg} ${from} -> ${to}`.slice(0, 120),
+            nowMs,
+          }).catch(() => null);
+          if (res && (res.sent || res.queued)) delete cur.pending_notice; // else kept; retried next hour
         }
       }),
     ]);

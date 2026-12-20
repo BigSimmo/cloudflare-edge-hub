@@ -24,6 +24,7 @@ interface World {
   indicators: Record<string, string | "fail" | "hang">;
   versions: Record<string, string | "fail">;
   telegram: string[];
+  telegramFail?: boolean;
   calls: string[];
 }
 
@@ -34,6 +35,7 @@ function install(w: World) {
     w.calls.push(url);
     if (url.includes("api.telegram.org")) {
       w.telegram.push(String(init?.body ?? ""));
+      if (w.telegramFail) return new Response("down", { status: 503 });
       return Response.json({ ok: true, result: { message_id: 1 } });
     }
     const status = /^https:\/\/([^/]+)\/api\/v2\/status\.json$/.exec(url);
@@ -226,8 +228,51 @@ describe("dependency watch", () => {
     assert.doesNotThrow(() => new Function(HUB_JS));
     assert.ok(HUB_JS.includes("['deps','Dependencies','plug']"));
     assert.ok(HUB_JS.includes("deps,more}"));
+    assert.ok(HUB_JS.includes("['caps','Capabilities','plug']"), "merged caps view kept");
     const block = HUB_JS.slice(HUB_JS.indexOf("/* ===== F96"), HUB_JS.indexOf("/* ===== hub v3"));
     assert.ok(block.length > 200);
     assert.doesNotMatch(block, /innerHTML/);
+  });
+
+  it("keeps a major-version notice pending until dispatch succeeds, then clears it", async () => {
+    const { w, env, restore } = setup();
+    try {
+      w.versions = { wrangler: "4.1.0" };
+      await runDependencyWatchIfDue(env, T0);
+      w.versions = { wrangler: "5.0.0" };
+      w.telegramFail = true;
+      await runDependencyWatchIfDue(env, T0 + HOUR);
+      let v = (await dependencyWatchForHub(env)).versions.find((x) => x.package === "wrangler")!;
+      assert.deepEqual(v.pending_notice, { from: "4.1.0", to: "5.0.0" });
+      assert.equal(v.current, "5.0.0");
+
+      // Still failing, and the registry read itself fails: the notice is retried and kept.
+      w.versions = { wrangler: "fail" };
+      const before = w.telegram.length;
+      await runDependencyWatchIfDue(env, T0 + 2 * HOUR);
+      assert.ok(w.telegram.length > before, "retried");
+      v = (await dependencyWatchForHub(env)).versions.find((x) => x.package === "wrangler")!;
+      assert.ok(v.pending_notice);
+
+      w.telegramFail = false;
+      w.versions = { wrangler: "5.0.0" };
+      const before2 = w.telegram.length;
+      await runDependencyWatchIfDue(env, T0 + 3 * HOUR);
+      assert.equal(w.telegram.length, before2 + 1);
+      v = (await dependencyWatchForHub(env)).versions.find((x) => x.package === "wrangler")!;
+      assert.equal(v.pending_notice, undefined);
+
+      await runDependencyWatchIfDue(env, T0 + 4 * HOUR);
+      assert.equal(w.telegram.length, before2 + 1, "no repeat once delivered");
+    } finally {
+      restore();
+    }
+  });
+
+  it("hub page shows a package's read error and own checked time even with a cached version", () => {
+    const block = HUB_JS.slice(HUB_JS.indexOf("/* ===== F96"), HUB_JS.indexOf("/* ===== hub v3"));
+    assert.ok(block.includes("v.checked_at?' · checked '"));
+    assert.ok(block.includes("showing the previous version"));
+    assert.ok(block.includes("'Read failed'"));
   });
 });
