@@ -1,6 +1,6 @@
-import { describe, it } from "node:test";
+import { describe, it, before, after, mock } from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import worker from "../src/index.ts";
 import { AGENT_STOPS_KV_KEY, isAgentStopped, readAgentStops, setGlobalEstop } from "../src/estop.ts";
 import type { Env } from "../src/types.ts";
@@ -28,14 +28,29 @@ function memKV(): KVNamespace {
   } as unknown as KVNamespace;
 }
 const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
-function mkEnv(extra: Record<string, unknown> = {}) {
-  return { OAUTH_KV: memKV(), EDGE_HUB_TOKEN: MAIN, ...extra } as unknown as Env;
+const AUD = "fixture-dashboard-audience";
+const TEAM = "stop-fixture.cloudflareaccess.com";
+const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const b64 = (o: object) => Buffer.from(JSON.stringify(o)).toString("base64url");
+function accessJwt(email = "fixture-owner@example.test"): string {
+  const signed = b64({ alg: "RS256", kid: "fixture" }) + "." + b64({ aud: AUD, email, iss: `https://${TEAM}`, exp: Math.floor(Date.now() / 1000) + 60 });
+  return signed + "." + sign("sha256", Buffer.from(signed), privateKey).toString("base64url");
 }
-function call(e: Env, path: string, opts: { token?: string | null; method?: string; body?: unknown; host?: string; ct?: string } = {}) {
+let fetchMock: ReturnType<typeof mock.method> | undefined;
+before(() => {
+  fetchMock = mock.method(globalThis, "fetch", async () => Response.json({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "fixture", alg: "RS256" }] }));
+});
+after(() => fetchMock?.mock.restore());
+function mkEnv(extra: Record<string, unknown> = {}) {
+  return { OAUTH_KV: memKV(), EDGE_HUB_TOKEN: MAIN, ACCESS_TEAM_DOMAIN: TEAM, ACCESS_AUD: AUD, ...extra } as unknown as Env;
+}
+function call(e: Env, path: string, opts: { token?: string | null; method?: string; body?: unknown; host?: string; ct?: string; access?: boolean; extra?: Record<string, string> } = {}) {
   const method = opts.method ?? "POST";
   const headers: Record<string, string> = { "content-type": opts.ct ?? "application/json" };
   const token = opts.token === undefined ? MAIN : opts.token;
-  if (token !== null) headers.authorization = "Bearer " + token;
+  if (opts.access) headers["cf-access-jwt-assertion"] = accessJwt();
+  else if (token !== null) headers.authorization = "Bearer " + token;
+  Object.assign(headers, opts.extra);
   const init: RequestInit = { method, headers };
   if (method !== "GET") init.body = JSON.stringify(opts.body ?? {});
   return worker.fetch(new Request(`https://${opts.host ?? "edge.joshsimpson.me"}${path}`, init), e, ctx);
@@ -62,7 +77,7 @@ describe("per-agent stop (F42)", () => {
     const again = (await (await call(e, STOP, { body: { agent: "docs-register" } })).json()) as { changed: boolean };
     assert.equal(again.changed, false, "idempotent");
 
-    const r = await call(e, RESUME, { body: { agent: "docs-register" } });
+    const r = await call(e, RESUME, { access: true, body: { agent: "docs-register" } });
     assert.equal(r.status, 200);
     assert.equal(await isAgentStopped(e, "docs-register"), false);
   });
@@ -82,7 +97,7 @@ describe("per-agent stop (F42)", () => {
     const g = await setGlobalEstop(e, { setBy: "test", source: "edge-api" });
     assert.equal(g.ok, true);
     assert.equal(await isAgentStopped(e, "never-listed"), true);
-    await call(e, RESUME, { body: { agent: "a1" } });
+    await call(e, RESUME, { access: true, body: { agent: "a1" } });
     assert.equal(await isAgentStopped(e, "a1"), true, "global still stops a resumed agent");
     const state = (await (await call(e, "/api/estop", { method: "GET" })).json()) as { stopped: boolean };
     assert.equal(state.stopped, true);
@@ -92,7 +107,7 @@ describe("per-agent stop (F42)", () => {
     const e = mkEnv();
     for (const bad of ["", " ", "../x", "a b", "-lead", "a".repeat(65), "__proto__", "a/b", "<script>", 5, null, ["a"], { a: 1 }]) {
       for (const path of [STOP, RESUME]) {
-        const res = await call(e, path, { body: { agent: bad } });
+        const res = await call(e, path, { access: true, body: { agent: bad } });
         assert.equal(res.status, 400, `${path} ${JSON.stringify(bad)}`);
       }
     }
@@ -107,6 +122,7 @@ describe("per-agent stop (F42)", () => {
       assert.equal((await call(e, path, { token: "fixture-wrong", body: { agent: "a1" } })).status, 401);
     }
     assert.equal((await call(e, STOP, { body: { agent: "a1" }, ct: "text/plain" })).status, 415);
+    assert.equal((await call(e, RESUME, { access: true, body: { agent: "a1" }, ct: "text/plain" })).status, 415);
     assert.deepEqual((await readAgentStops(e)).agents, []);
   });
 
@@ -131,7 +147,7 @@ describe("per-agent stop (F42)", () => {
     await e.OAUTH_KV!.put(AGENT_STOPS_KV_KEY, JSON.stringify(raw));
     assert.equal((await readAgentStops(e)).corrupt, true);
     assert.equal(await isAgentStopped(e, "anyone"), true);
-    assert.equal((await call(e, RESUME, { body: { agent: "a1" } })).status, 409);
+    assert.equal((await call(e, RESUME, { access: true, body: { agent: "a1" } })).status, 409);
     assert.equal((await call(e, STOP, { body: { agent: "a2" } })).status, 409);
   });
 
@@ -145,6 +161,85 @@ describe("per-agent stop (F42)", () => {
     assert.equal(j.state, null);
     assert.deepEqual(Object.keys(j).sort(), ["agent_stops", "corrupt", "effective_expiry", "expired", "ok", "reason", "server_time", "state", "stopped"]);
     assert.deepEqual(j.agent_stops, { ok: true, corrupt: false, agents: [] });
+  });
+});
+
+describe("review fixes (F42 / F131)", () => {
+  it("resume refuses the shared Bearer token (a stopped agent cannot resume itself); Access works; stop still takes Bearer", async () => {
+    const e = mkEnv();
+    assert.equal((await call(e, STOP, { body: { agent: "a1" } })).status, 200);
+    const bearer = await call(e, RESUME, { body: { agent: "a1" } });
+    assert.equal(bearer.status, 403);
+    assert.equal(await isAgentStopped(e, "a1"), true, "still stopped after bearer resume attempt");
+    const ok = await call(e, RESUME, { access: true, body: { agent: "a1" } });
+    assert.equal(ok.status, 200);
+    assert.equal(await isAgentStopped(e, "a1"), false);
+  });
+
+  it("content-type must be exactly application/json (parameters allowed)", async () => {
+    const e = mkEnv();
+    for (const ct of ["text/plain;application/json", "text/plain; application/json", "application/jsonx", "application/json-patch+json", "multipart/form-data; x=application/json"]) {
+      assert.equal((await call(e, STOP, { body: { agent: "a1" }, ct })).status, 415, ct);
+      assert.equal((await call(e, "/dashboard-api/estop/stop", { host: "hub.joshsimpson.me", ct })).status, 415, "hub " + ct);
+    }
+    assert.equal((await call(e, STOP, { body: { agent: "a1" }, ct: "Application/JSON; charset=utf-8" })).status, 200);
+    assert.equal((await readAgentStops(e)).agents.length, 1);
+  });
+
+  it("rejects cross-site browser requests on the hub write and the new routes; headerless callers still work", async () => {
+    const e = mkEnv();
+    const HUB = "hub.joshsimpson.me";
+    const bad: Array<Record<string, string>> = [
+      { "sec-fetch-site": "cross-site" },
+      { "sec-fetch-site": "same-site" },
+      { origin: "https://evil.example" },
+      { origin: "null" },
+      { "sec-fetch-site": "same-origin", origin: "https://evil.example" },
+    ];
+    for (const extra of bad) {
+      assert.equal((await call(e, "/dashboard-api/estop/stop", { host: HUB, extra })).status, 403, JSON.stringify(extra));
+      assert.equal((await call(e, STOP, { body: { agent: "a1" }, extra })).status, 403, JSON.stringify(extra));
+      assert.equal((await call(e, RESUME, { access: true, body: { agent: "a1" }, extra })).status, 403, JSON.stringify(extra));
+    }
+    assert.equal((await readAgentStops(e)).agents.length, 0);
+    assert.equal(((await (await call(e, "/api/estop", { method: "GET" })).json()) as { stopped: boolean }).stopped, false);
+    // Same-origin browser, and non-browser (no headers), are accepted.
+    assert.equal((await call(e, STOP, { body: { agent: "a1" }, extra: { "sec-fetch-site": "same-origin", origin: "https://edge.joshsimpson.me" } })).status, 200);
+    assert.equal((await call(e, "/dashboard-api/estop/stop", { host: HUB, extra: { "sec-fetch-site": "same-origin", origin: "https://" + HUB } })).status, 200);
+  });
+
+  it("a lost concurrent write is detected, retried once, and otherwise refused with 409", async () => {
+    // Competing writer: the first put to the list is overwritten by a different (valid) list before it can be read back.
+    const e = mkEnv();
+    const kv = e.OAUTH_KV as unknown as { put: (k: string, v: string) => Promise<void>; get: (k: string) => Promise<string | null> };
+    const realPut = kv.put.bind(kv);
+    let puts = 0;
+    kv.put = async (k: string, v: string) => {
+      if (k === AGENT_STOPS_KV_KEY) {
+        puts++;
+        if (puts === 1) return; // first write lost
+      }
+      await realPut(k, v);
+    };
+    const res = await call(e, STOP, { body: { agent: "a1" } });
+    assert.equal(res.status, 200, "retry after a lost write succeeds");
+    assert.equal(puts, 2);
+    assert.equal(await isAgentStopped(e, "a1"), true);
+
+    const e2 = mkEnv();
+    const kv2 = e2.OAUTH_KV as unknown as { put: (k: string, v: string) => Promise<void> };
+    const real2 = kv2.put.bind(kv2);
+    kv2.put = async (k: string, v: string) => { if (k !== AGENT_STOPS_KV_KEY) await real2(k, v); };
+    const lost = await call(e2, STOP, { body: { agent: "a1" } });
+    assert.equal(lost.status, 409);
+    assert.equal(((await lost.json()) as { error: string }).error, "agent_stop_write_conflict");
+  });
+
+  it("the stop page says a per-agent stop is recorded, not an instant halt", async () => {
+    const page = await (await call(mkEnv(), "/dashboard/estop", { method: "GET" })).text();
+    assert.match(page, /advisory until each agent/);
+    assert.match(page, /stop recorded/i);
+    assert.doesNotMatch(page, /\(stopped\)/);
   });
 });
 

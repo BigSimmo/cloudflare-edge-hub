@@ -600,6 +600,34 @@ export type AgentStopResult =
   | { ok: true; agent: string; stopped: boolean; changed: boolean; agents: AgentStopEntry[] }
   | { ok: false; status: 400 | 409 | 500; error: string };
 
+/**
+ * Read-modify-write on eventually-consistent KV, then re-read to verify the entry landed (present when `wantStopped`,
+ * absent otherwise). One retry from a fresh read; if it still did not land, 409 so the caller never believes a lost write.
+ * `build` returns the new list, or an error string to refuse. A corrupt list is never rewritten.
+ */
+async function mutateAgentStops(
+  env: Env,
+  agent: string,
+  wantStopped: boolean,
+  build: (list: AgentStopsView) => AgentStopEntry[] | string,
+): Promise<{ ok: true; changed: boolean; agents: AgentStopEntry[] } | { ok: false; status: 409; error: string }> {
+  let changed = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const list = await readAgentStops(env);
+    if (list.corrupt) return { ok: false, status: 409, error: "agent_stop_state_corrupt" };
+    if (list.agents.some((a) => a.agent === agent) === wantStopped) {
+      return { ok: true, changed, agents: list.agents };
+    }
+    const next = build(list);
+    if (typeof next === "string") return { ok: false, status: 409, error: next };
+    await writeAgentStops(env, next);
+    changed = true;
+  }
+  const last = await readAgentStops(env);
+  if (!last.corrupt && last.agents.some((a) => a.agent === agent) === wantStopped) return { ok: true, changed, agents: last.agents };
+  return { ok: false, status: 409, error: "agent_stop_write_conflict" };
+}
+
 /** Adds `agent` to the stop list. Idempotent. Refuses bad ids and a corrupt list (never rewrites over tampering). */
 export async function stopAgent(
   env: Env,
@@ -609,22 +637,15 @@ export async function stopAgent(
   if (!isValidAgentId(opts.agent)) return { ok: false, status: 400, error: "invalid_agent_id" };
   const t0 = Date.now();
   const nowIso = new Date(opts.nowMs ?? t0).toISOString();
-  const list = await readAgentStops(env);
-  if (list.corrupt) return { ok: false, status: 409, error: "agent_stop_state_corrupt" };
-  if (list.agents.some((a) => a.agent === opts.agent)) {
-    return { ok: true, agent: opts.agent, stopped: true, changed: false, agents: list.agents };
-  }
-  if (list.agents.length >= MAX_STOPPED_AGENTS) return { ok: false, status: 409, error: "too_many_stopped_agents" };
-  const entry: AgentStopEntry = {
-    agent: opts.agent,
-    reason: redactSecrets((opts.reason || "").trim() || "Manual agent stop").slice(0, 300),
-    set_by: opts.setBy,
-    created_at: nowIso,
-  };
-  const agents = [...list.agents, entry];
-  await writeAgentStops(env, agents);
-  await writeAdminAudit(env.OAUTH_KV, "estop_agent_stop", opts.agent, t0, nowIso);
-  return { ok: true, agent: opts.agent, stopped: true, changed: true, agents };
+  const agent = opts.agent;
+  const reason = redactSecrets((opts.reason || "").trim() || "Manual agent stop").slice(0, 300);
+  const res = await mutateAgentStops(env, agent, true, (list) => {
+    if (list.agents.length >= MAX_STOPPED_AGENTS) return "too_many_stopped_agents";
+    return [...list.agents, { agent, reason, set_by: opts.setBy, created_at: nowIso }];
+  });
+  if (!res.ok) return res;
+  if (res.changed) await writeAdminAudit(env.OAUTH_KV, "estop_agent_stop", agent, t0, nowIso);
+  return { ok: true, agent, stopped: true, changed: res.changed, agents: res.agents };
 }
 
 /** Removes `agent` from the stop list. Does NOT lift the global stop (global still wins). Refuses a corrupt list. */
@@ -636,13 +657,9 @@ export async function resumeAgent(
   if (!isValidAgentId(opts.agent)) return { ok: false, status: 400, error: "invalid_agent_id" };
   const t0 = Date.now();
   const nowIso = new Date(opts.nowMs ?? t0).toISOString();
-  const list = await readAgentStops(env);
-  if (list.corrupt) return { ok: false, status: 409, error: "agent_stop_state_corrupt" };
-  if (!list.agents.some((a) => a.agent === opts.agent)) {
-    return { ok: true, agent: opts.agent, stopped: false, changed: false, agents: list.agents };
-  }
-  const agents = list.agents.filter((a) => a.agent !== opts.agent);
-  await writeAgentStops(env, agents);
-  await writeAdminAudit(env.OAUTH_KV, "estop_agent_resume", `${opts.agent} by ${opts.resumedBy}`.slice(0, 120), t0, nowIso);
-  return { ok: true, agent: opts.agent, stopped: false, changed: true, agents };
+  const agent = opts.agent;
+  const res = await mutateAgentStops(env, agent, false, (list) => list.agents.filter((a) => a.agent !== agent));
+  if (!res.ok) return res;
+  if (res.changed) await writeAdminAudit(env.OAUTH_KV, "estop_agent_resume", `${agent} by ${opts.resumedBy}`.slice(0, 120), t0, nowIso);
+  return { ok: true, agent, stopped: false, changed: res.changed, agents: res.agents };
 }

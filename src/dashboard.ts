@@ -343,6 +343,7 @@ a{color:inherit}
 <button type="submit" id="stop">STOP all agents</button>
 </form>
 <h2>Stop one agent</h2>
+<p class="meta">This records a stop for readers to see. It is advisory until each agent's reader honours it; it does not instantly halt the agent.</p>
 <form id="af">
 <label for="aid">Agent name</label>
 <input id="aid" maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false" pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,63}" required>
@@ -370,13 +371,13 @@ function agents(d){
   var a=(d&&d.agent_stops&&d.agent_stops.agents)||[];
   if(d&&d.agent_stops&&d.agent_stops.corrupt){document.getElementById("amsg").textContent="Per-agent stop list is unreadable: treat all agents as stopped."}
   a.forEach(function(x){var li=document.createElement("li"),sp=document.createElement("span"),b=document.createElement("button");
-    sp.textContent=x.agent+" (stopped)";b.type="button";b.textContent="Resume "+x.agent;
+    sp.textContent=x.agent+" (stop recorded)";b.type="button";b.textContent="Resume "+x.agent;
     b.addEventListener("click",function(){agentCall("resume",x.agent)});li.append(sp,b);ul.append(li)});
 }
 function agentCall(kind,id){
   var m=document.getElementById("amsg");m.textContent="Working...";
   fetch("/dashboard-api/estop/agents/"+kind,{method:"POST",credentials:"same-origin",headers:{"content-type":"application/json"},body:JSON.stringify({agent:id})})
-   .then(function(r){return r.json()}).then(function(d){m.textContent=d&&d.ok?(kind==="stop"?"Stopped ":"Resumed ")+id:"Failed: "+((d&&(d.detail||d.error))||"unknown");load()})
+   .then(function(r){return r.json()}).then(function(d){m.textContent=d&&d.ok?(kind==="stop"?"Stop recorded for ":"Stop cleared for ")+id:"Failed: "+((d&&(d.detail||d.error))||"unknown");load()})
    .catch(function(){m.textContent="Failed: network error"});
 }
 document.getElementById("af").addEventListener("submit",function(e){e.preventDefault();agentCall("stop",document.getElementById("aid").value.trim())});
@@ -405,9 +406,32 @@ load();
   });
 }
 
+/** True only when the media type is exactly application/json (parameters such as charset allowed). */
+export function isJsonContentType(request: Request): boolean {
+  return (request.headers.get("content-type") || "").split(";")[0].trim().toLowerCase() === "application/json";
+}
+
+/**
+ * Refuses browser cross-site requests: Sec-Fetch-Site other than same-origin/none, or an Origin that is not this
+ * request's own origin. Requests with neither header (non-browser callers) pass.
+ */
+export function crossSiteRefusal(request: Request): Response | null {
+  const site = (request.headers.get("sec-fetch-site") || "").trim().toLowerCase();
+  if (site && site !== "same-origin" && site !== "none") {
+    return jsonResponse({ error: "forbidden", detail: "cross-site request refused" }, 403);
+  }
+  const origin = request.headers.get("origin");
+  if (origin !== null && origin.trim() !== new URL(request.url).origin) {
+    return jsonResponse({ error: "forbidden", detail: "cross-site request refused" }, 403);
+  }
+  return null;
+}
+
 /** POST global STOP (Access JWT or Bearer, content-type application/json). Also reused by the hub host's stop-only route. */
 export async function handleGlobalStopPost(request: Request, env: Env, auth: DashboardAuthResult): Promise<Response> {
-  if (!(request.headers.get("content-type") || "").toLowerCase().includes("application/json")) {
+  const cross = crossSiteRefusal(request);
+  if (cross) return cross;
+  if (!isJsonContentType(request)) {
     return jsonResponse({ error: "invalid_request", detail: "content-type application/json required" }, 415);
   }
   const body = (await parseJsonObject(request)) || {};
@@ -460,9 +484,15 @@ export async function handleDashboardRoute(request: Request, env: Env, url: URL)
     return await handleGlobalStopPost(request, env, auth);
   }
 
-  // Per-agent stop/resume (F42). Same auth as the global stop. These never touch the global stop record.
+  // Per-agent stop/resume (F42). Stop: Access or Bearer (only adds protection). Resume: Access only. These never touch the global stop record.
   if (method === "POST" && (path === "/dashboard-api/estop/agents/stop" || path === "/dashboard-api/estop/agents/resume")) {
-    if (!(request.headers.get("content-type") || "").toLowerCase().includes("application/json")) {
+    // Resume needs the owner's sign-in: agents share the Bearer token, so a stopped agent must not be able to resume itself.
+    if (path.endsWith("/resume") && auth.via !== "access") {
+      return jsonResponse({ error: "forbidden", detail: "resume requires owner sign-in (Access); Bearer token refused" }, 403);
+    }
+    const cross = crossSiteRefusal(request);
+    if (cross) return cross;
+    if (!isJsonContentType(request)) {
       return jsonResponse({ error: "invalid_request", detail: "content-type application/json required" }, 415);
     }
     const body = (await parseJsonObject(request)) || {};
