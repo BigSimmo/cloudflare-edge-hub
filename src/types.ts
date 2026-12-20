@@ -249,7 +249,7 @@ export interface EdgeHubStateRpc {
   enqueueItem(input: Partial<InboxItem> & { id: string; source: string; title: string; body: string }): Promise<InboxItem>;
   listItems(status?: string, limit?: number): Promise<InboxItem[]>;
   listQueuedForDelivery(target: string, limit?: number): Promise<InboxItem[]>;
-  getInboxStuck(nowMs?: number, thresholdMs?: number): Promise<{ count: number; oldestAgeMs: number | null }>;
+  getInboxStuck(nowMs?: number, thresholdMs?: number): Promise<InboxStuck>;
   markDelivered(id: string, remoteId?: string | null): Promise<boolean>;
   markAttemptFailed(id: string, errorText: string): Promise<boolean>;
   ackItem(id: string): Promise<boolean>;
@@ -460,4 +460,17 @@ export interface Env {
   HUB_ACCESS_AUD?: string;
   AI_GATEWAY_ID: string;
   CF_ACCOUNT_ID: string;
+}
+
+/** Counts and timestamps only (never bodies, titles or ids) describing stuck inbox work. */
+export interface InboxStuckBreakdown {
+  paperclip: number;
+  pc_mail_cmd: number;
+  alert_events_pending: number;
+  alert_sources: Array<{ source: string; count: number; oldest_created_at: string }>;
+}
+export interface InboxStuck {
+  count: number;
+  oldestAgeMs: number | null;
+  breakdown: InboxStuckBreakdown;
 }

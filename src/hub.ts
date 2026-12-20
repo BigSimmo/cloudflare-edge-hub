@@ -15,7 +15,7 @@
  *  - WA Health mail NEVER appears on the dashboard.
  *  - No secrets and no patient details, ever.
  */
-import type { Env } from "./types";
+import type { Env, InboxStuckBreakdown } from "./types";
 import { handleAdminAuditCheckin } from "./adminAudit";
 import { checkStoreSendPatientData, jsonResponse, parseBoundedJsonObject, redactSecrets } from "./security";
 import { ensureOpsSchema } from "./opsDb";
@@ -370,11 +370,12 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   };
 
   const stuckV = stuckRes.value;
-  const inbox: Tile & { queued: number | null; stuck: { count: number; oldest_age_min: number | null } } = {
+  const inbox: Tile & { queued: number | null; stuck: { count: number; oldest_age_min: number | null }; stuck_breakdown: InboxStuckBreakdown } = {
     ok: summary.value !== null && (summary.value.inboxQueued ?? 0) <= 50 && !(stuckV && stuckV.count > 0),
     as_of: nowIso,
     queued: summary.value?.inboxQueued ?? null,
     stuck: { count: stuckV?.count ?? 0, oldest_age_min: stuckV?.oldestAgeMs == null ? null : Math.round(stuckV.oldestAgeMs / 60000) },
+    stuck_breakdown: stuckV?.breakdown ?? { paperclip: 0, pc_mail_cmd: 0, alert_events_pending: 0, alert_sources: [] },
   };
 
   const estopTile: Tile & { stopped: boolean; reason: string | null } = {

@@ -261,8 +261,11 @@ export default {
       const limitRaw = url.searchParams.get("limit");
       const parsedLimit = limitRaw ? Number(limitRaw) : undefined;
       const limit = parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : undefined;
-      const items = await getHubState(env).listItems(status, limit);
-      return jsonResponse({ ok: true, items });
+      const state = getHubState(env);
+      const items = await state.listItems(status, limit);
+      // Counts and timestamps only; the listing above is capped at 100 rows, so this shows the whole stuck picture.
+      const stuck = await state.getInboxStuck().catch(() => null);
+      return jsonResponse({ ok: true, items, ...(stuck ? { stuck_count: stuck.count, stuck_breakdown: stuck.breakdown } : {}) });
     }
 
     if (method === "POST" && path === "/api/inbox/enqueue") {
