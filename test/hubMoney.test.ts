@@ -196,3 +196,12 @@ describe("money refresh keeps good data (review fixes)", () => {
     assert.ok(!m.agents.connected && /too large/.test(m.agents.reason));
   });
 });
+
+describe("per-agent tile note (JOSA-1286)", () => {
+  it("says Antigravity reports no tokens yet, so its zero is not read as idle", () => {
+    const t = parseAgentCosts([{ agentName: "antigravity", inputTokens: 0 }], undefined, { from: "a", to: "b" });
+    assert.ok(t.connected);
+    assert.match(t.note, /Antigravity does not report tokens yet/);
+    assert.match(t.note, /subscription runs show tokens with no dollar cost/);
+  });
+});
