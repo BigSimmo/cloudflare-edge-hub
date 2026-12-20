@@ -405,6 +405,45 @@ describe("rules source check-ins", () => {
     assert.equal((await request(e, "manifest")).status, 503);
   });
 
+  for (const status of [401, 403, 404]) {
+    it(`drops the cached manifest when upstream rejects the credential (${status})`, async (t) => {
+      const { e } = fixture();
+      t.mock.timers.enable({ apis: ["Date"], now: Date.parse(session.reported_utc) });
+      let reject = false;
+      const upstream = mock.method(globalThis, "fetch", async () => {
+        if (reject) return new Response("denied", { status });
+        return Response.json([{ context: "cloud-rules/manifest", state: "success", creator: { login: "github-actions[bot]" },
+          description: "manifest " + session.manifest_sha256 }]);
+      });
+      t.after(() => upstream.mock.restore());
+      assert.equal((await request(e, "manifest")).status, 200);
+      reject = true;
+      tick(t, 10 * MIN);
+      assert.equal((await request(e, "manifest")).status, 503);
+      reject = false;
+      tick(t, 5 * MIN);
+      assert.equal((await request(e, "manifest")).status, 503, "rejection result is cached for the ten-minute window, never the old manifest");
+    });
+  }
+
+  for (const headers of [{ "x-ratelimit-remaining": "0" }, { "retry-after": "60" }]) {
+    it(`keeps the last good manifest when a 403 is a rate limit (${Object.keys(headers)[0]})`, async (t) => {
+      const { e } = fixture();
+      t.mock.timers.enable({ apis: ["Date"], now: Date.parse(session.reported_utc) });
+      let limited = false;
+      const upstream = mock.method(globalThis, "fetch", async () => {
+        if (limited) return new Response("rate limited", { status: 403, headers });
+        return Response.json([{ context: "cloud-rules/manifest", state: "success", creator: { login: "github-actions[bot]" },
+          description: "manifest " + session.manifest_sha256 }]);
+      });
+      t.after(() => upstream.mock.restore());
+      assert.equal((await request(e, "manifest")).status, 200);
+      limited = true;
+      tick(t, 10 * MIN);
+      assert.deepEqual(await (await request(e, "manifest")).json(), { manifest_sha256: session.manifest_sha256 });
+    });
+  }
+
   it("never serves a stale manifest once upstream reports a non-success status", async (t) => {
     const { e } = fixture();
     t.mock.timers.enable({ apis: ["Date"], now: Date.parse(session.reported_utc) });

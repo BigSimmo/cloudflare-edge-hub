@@ -16,7 +16,7 @@ import type {
 } from "./types";
 import { matchesClinicalPolicy, redactSecrets, validatePcMailCommand } from "./security";
 import { buildLegacyGithubAlertEvent, buildMonitorAlertEvent, buildStalledInboxAlert, INBOX_STALLED_MINUTES, type AlertEventInput } from "./alertEvents";
-import { fetchExpectedRulesManifest } from "./rulesCheckin";
+import { fetchExpectedRulesManifest, RulesManifestRejectedError } from "./rulesCheckin";
 import { readRulesToken } from "./hubRules";
 
 const RULES_MANIFEST_CACHE = "rules-manifest";
@@ -107,7 +107,12 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       // A definitive non-success clears the last good value; only transient errors fall back to it.
       await this.ctx.storage.put(RULES_MANIFEST_CACHE, { attemptedAt: now, goodAt: now, manifest });
       return manifest;
-    } catch {
+    } catch (err) {
+      // A rejected credential is definitive: drop the last good value so a stale manifest is never served as fresh.
+      if (err instanceof RulesManifestRejectedError) {
+        await this.ctx.storage.put(RULES_MANIFEST_CACHE, { attemptedAt: now, manifest: null });
+        return null;
+      }
       return lastGood(cached);
     }
   }
