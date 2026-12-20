@@ -1105,13 +1105,14 @@ describe("health-only skips alerts it will never bridge", () => {
 
 describe("Q44 silent agent tiers", () => {
   const H = 3_600_000;
-  const run = async (list: unknown[], env: Record<string, string> = {}, pcAwake = false) => {
+  const run = async (list: unknown[], env: Record<string, string> = {}, pcAwake: boolean | "down" = false) => {
     const f = createRealStateFixture();
     Object.assign(f.env as any, env);
     if (pcAwake) {
       const state = (f as any).state;
       const original = await state.getSummary();
-      const row = { target: "pc-watch", last_ok: 1, last_code: 200, last_latency_ms: 30, consecutive_failures: 0,
+      const down = pcAwake === "down";
+      const row = { target: "pc-watch", last_ok: down ? 0 : 1, last_code: down ? 0 : 200, last_latency_ms: 30, consecutive_failures: down ? 5 : 0,
         last_checked_at: new Date(Date.now() - 60_000).toISOString() };
       state.getSummary = async () => ({ ...original, monitors: [row] });
     }
@@ -1157,6 +1158,14 @@ describe("Q44 silent agent tiers", () => {
     assert.deepEqual(r.agents.silent, ["openclaw-local"]);
     assert.equal(r.agents.items[0].confirmedHealthy, false);
     assert.ok(r.problems.some((p) => p.startsWith("agent openclaw-local silent")));
+  });
+
+  it("a fresh PC monitor 'down' wins over a fresh hermes-local beat: PC agents stay asleep, report consistent (Codex, JOSA-1458)", async () => {
+    const now = Date.now();
+    const r = await run([mk("hermes-local", 0.1, now, "running"), mk("openclaw-local", 8, now)], {}, "down");
+    assert.equal(r.pc.status, "down");
+    assert.deepEqual(r.agents.silent, []);
+    assert.ok(r.agents.asleep.includes("openclaw-local"));
   });
 
   it("parked agents never go silent or stale, with either spelling", async () => {

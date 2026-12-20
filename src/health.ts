@@ -174,7 +174,12 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
     : undefined;
   const localBeatIso = toIso(localBeat);
   const localBeatAge = localBeatIso ? nowMs - Date.parse(localBeatIso) : NaN;
-  const pcSeenAwake = pcObservation === "up" || (Number.isFinite(localBeatAge) && localBeatAge >= -60_000 && localBeatAge <= PC_HEARTBEAT_MAX_AGE_MS);
+  // Same precedence as the PC row below: a fresh monitor verdict (up or down) wins; the heartbeat only counts when the
+  // monitor gives neither, so one report never shows the PC down while treating it as awake (Codex, JOSA-1458).
+  const monitorDecides = pcObservation === "up" || pcObservation === "down";
+  const pcSeenAwake = monitorDecides
+    ? pcObservation === "up"
+    : Number.isFinite(localBeatAge) && localBeatAge >= -60_000 && localBeatAge <= PC_HEARTBEAT_MAX_AGE_MS;
 
   const items: AgentHealth[] = [];
   if (agentRes.ok) {
