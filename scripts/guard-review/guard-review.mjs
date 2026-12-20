@@ -73,17 +73,21 @@ export function declared(text, re) {
 export const authorAgentOf = (body) => declared(body, AUTHOR_AGENT_RE);
 
 // Returns the reviewer label (string) for a valid independent approval comment that no later trusted
-// `REVIEW: CHANGES` comment cancels, else null. Comments arrive oldest first (GitHub's order).
+// `REVIEW: CHANGES` comment cancels, else null. Comments are ordered by when they were last written.
 // With no author login the PR cannot prove independence by login, so every approval needs the declarations.
+// A comment's verdict takes effect when it was last written: an edit moves it in the timeline.
+const effectiveAt = (c) => c.updated_at || c.created_at || '';
+const byEffectiveTime = (comments) => [...comments].sort((a, b) => (effectiveAt(a) < effectiveAt(b) ? -1 : effectiveAt(a) > effectiveAt(b) ? 1 : 0));
+
 // `cutoff` (from changesCutoff) also drops approvals posted at or before the latest changes request.
 export function commentApproval(comments, head, author, authorAgent, cutoff = '') {
   let approvedBy = null;
-  for (const c of comments) {
+  for (const c of byEffectiveTime(comments)) {
     if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) continue;
     const user = c.user || {};
     if (user.type === 'Bot' && user.login === 'github-actions[bot]') continue;
     if (requestsChanges(c.body)) { approvedBy = null; continue; }
-    if (cutoff && !((c.created_at || '') > cutoff)) continue;
+    if (cutoff && !(effectiveAt(c) > cutoff)) continue;
     if (!shaMatches(parseApproval(c.body), head)) continue;
     const login = (user.login || '').toLowerCase();
     if (!author || !login || login === author.toLowerCase()) {
@@ -103,7 +107,7 @@ export function changesCutoff(comments, reviews) {
   let cutoff = '';
   for (const c of comments) {
     if (!TRUSTED_ASSOCIATIONS.has(c.author_association) || !requestsChanges(c.body)) continue;
-    if ((c.created_at || '') > cutoff) cutoff = c.created_at;
+    if (effectiveAt(c) > cutoff) cutoff = effectiveAt(c);
   }
   for (const r of reviews) {
     if (!TRUSTED_ASSOCIATIONS.has(r.author_association) || r.state !== 'CHANGES_REQUESTED') continue;
