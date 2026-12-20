@@ -57,6 +57,7 @@ import { pruneOpsDb } from "./opsDb";
 import { checkHubSnapshotFreshness, checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { refreshPaperclipIssueCacheIfDue } from "./paperclipIssueCache";
 import { refreshMoneyIfDue } from "./hubMoney";
+import { runDependencyWatchIfDue } from "./dependencyWatch";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
 import { handleBackupGatePost } from "./backupGate";
 import { handleRegistryStatusPost } from "./registryStatus";
@@ -895,6 +896,10 @@ export default {
         // Money tiles (spend meter and per-agent cost), at most every 30 min. A failed read keeps the last good tile per tile, marked with the failure reason and its own as_of.
         refreshMoneyIfDue(env).catch((err) => {
           console.log(`[hub-money] refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+        }),
+        // Dependency watch (F96): outside service status and tool versions, at most hourly. Never throws.
+        runDependencyWatchIfDue(env, controller.scheduledTime).catch((err) => {
+          console.log(`[dependency-watch] failed: ${err instanceof Error ? err.message : String(err)}`);
         }),
       ]).then((results) => pingOutsideWatch(env, results.every((r) => r.status === "fulfilled"))),
     );
