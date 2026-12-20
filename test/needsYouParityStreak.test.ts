@@ -52,6 +52,23 @@ describe("B11 gate: needs-you parity streak (JOSA-1285)", () => {
     assert.ok(!streakLine(parityStreak(readLedger(text), "2026-12-20")).includes("GATE PASS"));
   });
 
+  it("array-valued, non-string and impossible ledger days fail closed and never extend a streak (JOSA-1435)", () => {
+    const text = [
+      JSON.stringify(m("2026-12-18")),
+      JSON.stringify({ day: ["2026-12-19"], result: "MATCH" }),
+      JSON.stringify({ day: 20261219, result: "MATCH" }),
+      JSON.stringify({ day: "2026-02-30", result: "MATCH" }),
+      JSON.stringify({ day: "2026-12-19", result: ["MATCH"] }),
+      JSON.stringify(m("2026-12-20")),
+    ].join("\n");
+    const entries = readLedger(text);
+    assert.deepEqual(entries, [m("2026-12-18"), { malformed: true }, { malformed: true }, { malformed: true }, { malformed: true }, m("2026-12-20")]);
+    assert.equal(parityStreak(entries, "2026-12-20"), 1);
+    // Without the fix the array entry kept 12-18 alive and a real 12-19 would have reached 3.
+    const withReal = readLedger([JSON.stringify(m("2026-12-17")), JSON.stringify(m("2026-12-18")), JSON.stringify({ day: ["2026-12-19"], result: "MATCH" }), JSON.stringify(m("2026-12-20"))].join("\n"));
+    assert.ok(parityStreak(withReal, "2026-12-20") < GATE_DAYS);
+  });
+
   it("readLedger flags malformed lines and unknown results as breaks (they can only shorten a streak)", () => {
     const text = [
       JSON.stringify({ day: "2026-12-18", result: "MATCH" }),

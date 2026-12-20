@@ -17,6 +17,7 @@ import type {
 import { matchesClinicalPolicy, redactSecrets, validatePcMailCommand } from "./security";
 import { buildLegacyGithubAlertEvent, buildMonitorAlertEvent, buildStalledInboxAlert, INBOX_STALLED_MINUTES, type AlertEventInput } from "./alertEvents";
 import { fetchExpectedRulesManifest } from "./rulesCheckin";
+import { readRulesToken } from "./hubRules";
 
 const RULES_MANIFEST_CACHE = "rules-manifest";
 const RULES_MANIFEST_TTL_MS = 10 * 60_000;
@@ -102,7 +103,7 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     // Persist the attempt before fetching so restarts and upstream failures still respect the quota.
     await this.ctx.storage.put(RULES_MANIFEST_CACHE, { ...cached, attemptedAt: now, manifest: cached?.manifest ?? null });
     try {
-      const manifest = await fetchExpectedRulesManifest();
+      const manifest = await fetchExpectedRulesManifest(await readRulesToken(this.env));
       // A definitive non-success clears the last good value; only transient errors fall back to it.
       await this.ctx.storage.put(RULES_MANIFEST_CACHE, { attemptedAt: now, goodAt: now, manifest });
       return manifest;

@@ -235,6 +235,33 @@ describe("change feed: webhook events seen (F55 setup check, JOSA-1285)", () => 
     const bad = { OPS_DB: { prepare() { throw new Error("d1 down"); }, async exec() { throw new Error("d1 down"); } } } as unknown as Env;
     await recordGithubChange(bad, "pull_request", mergedPr());
   });
+  // Wrap prepare() on the same D1 object (schema setup is cached per object), after the schema exists.
+  function failOn(env: Env, pattern: RegExp, message: string): void {
+    const db = env.OPS_DB as unknown as { prepare: (sql: string) => unknown };
+    const real = db.prepare.bind(db);
+    db.prepare = (sql: string) => {
+      if (pattern.test(sql)) throw new Error(message);
+      return real(sql);
+    };
+  }
+  it("recordGithubChange still writes the merge record when event telemetry throws", async () => {
+    const env = mkEnv();
+    await listChanges(env, Date.now()); // create the schema first
+    failOn(env, /INSERT INTO change_feed_events/, "telemetry down");
+    await recordGithubChange(env, "pull_request", mergedPr());
+    const out = await listChanges(env, Date.parse("2026-12-19T12:00:00Z"));
+    assert.equal(out.items.length, 1);
+    assert.equal(out.events_seen!.pull_request, null);
+  });
+  it("recordGithubChange still notes the event when the record write fails", async () => {
+    const env = mkEnv();
+    await listChanges(env, Date.now());
+    failOn(env, /INSERT OR IGNORE INTO change_feed /, "record down");
+    await recordGithubChange(env, "pull_request", mergedPr());
+    const out = await listChanges(env, Date.parse("2026-12-19T12:00:00Z"));
+    assert.equal(out.items.length, 0);
+    assert.ok(out.events_seen!.pull_request);
+  });
   it("summary carries events_missing and the page shows the setup line", async () => {
     const env = mkEnv();
     await noteFeedEvent(env, "pull_request", NOW);

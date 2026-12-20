@@ -1105,9 +1105,16 @@ describe("health-only skips alerts it will never bridge", () => {
 
 describe("Q44 silent agent tiers", () => {
   const H = 3_600_000;
-  const run = async (list: unknown[], env: Record<string, string> = {}) => {
+  const run = async (list: unknown[], env: Record<string, string> = {}, pcAwake = false) => {
     const f = createRealStateFixture();
     Object.assign(f.env as any, env);
+    if (pcAwake) {
+      const state = (f as any).state;
+      const original = await state.getSummary();
+      const row = { target: "pc-watch", last_ok: 1, last_code: 200, last_latency_ms: 30, consecutive_failures: 0,
+        last_checked_at: new Date(Date.now() - 60_000).toISOString() };
+      state.getSummary = async () => ({ ...original, monitors: [row] });
+    }
     (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json(list) } as unknown as Fetcher;
     const now = Date.now();
     return collectHealth(f.env, { nowMs: now });
@@ -1127,6 +1134,29 @@ describe("Q44 silent agent tiers", () => {
     assert.deepEqual(r.agents.asleep, ["hermes-local", "openclaw-local"]);
     assert.deepEqual(r.agents.silent, ["claude-local"]);
     assert.ok(!r.problems.some((p) => /hermes-local|openclaw-local/.test(p)));
+  });
+
+  it("a PC agent asleep for more than a day stays grey: no 24 h stale flag, no problem line (review JOSA-1412/1434)", async () => {
+    const r = await run([mk("openclaw-local", 30)]);
+    assert.deepEqual(r.agents.asleep, ["openclaw-local"]);
+    assert.equal(r.agents.items[0].heartbeatStale, false);
+    assert.equal(r.agents.items[0].confirmedHealthy, false, "asleep never counts toward recovery");
+    assert.ok(!r.problems.some((p) => /openclaw-local/.test(p)));
+  });
+
+  it("a fresh hermes-local heartbeat shows the PC awake, so a quiet PC agent is red (Codex review)", async () => {
+    const now = Date.now();
+    const r = await run([mk("hermes-local", 0.1, now, "running"), mk("openclaw-local", 8, now)]);
+    assert.deepEqual(r.agents.asleep, []);
+    assert.deepEqual(r.agents.silent, ["openclaw-local"]);
+  });
+
+  it("when the PC monitor shows the PC awake, a quiet PC agent is red, not asleep (review JOSA-1434)", async () => {
+    const r = await run([mk("openclaw-local", 8)], {}, true);
+    assert.deepEqual(r.agents.asleep, []);
+    assert.deepEqual(r.agents.silent, ["openclaw-local"]);
+    assert.equal(r.agents.items[0].confirmedHealthy, false);
+    assert.ok(r.problems.some((p) => p.startsWith("agent openclaw-local silent")));
   });
 
   it("parked agents never go silent or stale, with either spelling", async () => {

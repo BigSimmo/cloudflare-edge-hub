@@ -165,6 +165,17 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   const summary = summaryRes.ok ? summaryRes.v : { monitors: [] as Array<{ target: string; last_ok: number; consecutive_failures: number; last_checked_at: string }>, inboxQueued: 0 };
   if (!summaryRes.ok) problems.push("hub state unavailable (health_state_unavailable)");
 
+  const pcRow = summary.monitors.find((m) => /^pc[-_]/i.test(m.target));
+  const pcObservation = pcRow ? observedMonitorStatus(pcRow, nowMs) : null;
+  // A PC agent is only "asleep" when the PC is not seen awake: if the PC monitor reports it up, or hermes-local
+  // (the PC's own heartbeat, the same fallback the PC row below uses) beat in the last 15 minutes, a quiet PC agent is red.
+  const localBeat = agentRes.ok
+    ? agentRes.agents.find((a, i) => safeAgentName(a.name, i).toLowerCase() === "hermes-local")?.lastHeartbeatAt
+    : undefined;
+  const localBeatIso = toIso(localBeat);
+  const localBeatAge = localBeatIso ? nowMs - Date.parse(localBeatIso) : NaN;
+  const pcSeenAwake = pcObservation === "up" || (Number.isFinite(localBeatAge) && localBeatAge >= -60_000 && localBeatAge <= PC_HEARTBEAT_MAX_AGE_MS);
+
   const items: AgentHealth[] = [];
   if (agentRes.ok) {
     for (const [index, a] of agentRes.agents.entries()) {
@@ -192,14 +203,18 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       // Interactive seats are driven by a person, so a quiet heartbeat is not a fault for them, but only when they
       // have a heartbeat on record; a missing heartbeat is a fault for every agent.
       const interactiveExempt = interactive && lastHeartbeatAt !== null;
-      // PC agents sleep with the PC: quiet is grey "asleep", not red (only once they have a heartbeat on record).
-      const asleep = quiet && pc && !interactiveExempt && lastHeartbeatAt !== null;
+      // PC agents sleep with the PC: quiet is grey "asleep", not red (only once they have a heartbeat on record,
+      // and only while the PC monitor does not show the PC awake).
+      const asleep = quiet && pc && !interactiveExempt && lastHeartbeatAt !== null && !pcSeenAwake;
       const silent = quiet && !interactiveExempt && !asleep;
       const idleInteractive = quiet && interactiveExempt;
-      const heartbeatStale = !error && !interactiveExempt && !onDemandOnly && !parked && statusHealthy && !PARKED_STATUSES.has(status)
+      // An asleep PC agent stays grey however long the PC sleeps; the 24 h stale check does not turn it red.
+      const heartbeatStale = !error && !interactiveExempt && !onDemandOnly && !parked && !asleep && statusHealthy && !PARKED_STATUSES.has(status)
         && (heartbeatAgeMs === null || heartbeatAgeMs > HEALTH_AGENT_HEARTBEAT_MAX_HOURS * 3_600_000);
       // A healthy-looking status with an old or missing heartbeat is not confirmed healthy.
-      const confirmedHealthy = statusHealthy && !silent && !heartbeatStale;
+      // Asleep is a grey display state, not proof of health: it never counts toward recovery, so sleeping alone
+      // cannot close an error or silence incident.
+      const confirmedHealthy = statusHealthy && !silent && !heartbeatStale && !asleep;
       if (heartbeatStale) {
         problems.push(heartbeatAgeMs !== null
           ? `agent ${name} no heartbeat for ${Math.floor(heartbeatAgeMs / 3_600_000)}h`
@@ -228,8 +243,6 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   // One line per agent: a missing/stale heartbeat is already reported above.
   for (const a of items) if (a.silent && !a.heartbeatStale) problems.push(`agent ${a.name} silent${a.heartbeatAgeHours === null ? " (no heartbeat recorded)" : ` for ${a.heartbeatAgeHours}h`}`);
 
-  const pcRow = summary.monitors.find((m) => /^pc[-_]/i.test(m.target));
-  const pcObservation = pcRow ? observedMonitorStatus(pcRow, nowMs) : null;
   const localHeartbeat = items.find((a) => a.name.toLowerCase() === "hermes-local")?.lastHeartbeatAt ?? null;
   const heartbeatAge = localHeartbeat ? nowMs - Date.parse(localHeartbeat) : NaN;
   const pc: HealthReport["pc"] = pcRow && (pcObservation === "up" || pcObservation === "down")
