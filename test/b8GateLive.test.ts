@@ -5,6 +5,7 @@ import { runProof, parseArgs, planCalls, TEST_ID, INTERVAL_MIN } from "../script
 
 const TOKEN = "tok_SECRET_value_12345";
 const KEY = `checkin:${TEST_ID}`;
+const SEEN_AT = new Date(1_000_000).toISOString();
 
 type Call = { method: string; url: string; auth: string | null; body: string | null };
 
@@ -16,7 +17,7 @@ function clock() {
 
 function harness(
   summary: (elapsedMin: number, n: number) => Response | Promise<Response>,
-  opts: { checkin?: Response } = {},
+  opts: { checkin?: Response; retirement?: Response } = {},
 ) {
   const c = clock();
   const t0 = c.start();
@@ -25,7 +26,10 @@ function harness(
   const fetchImpl = async (url: string, init: RequestInit = {}) => {
     const h = new Headers(init.headers);
     calls.push({ method: init.method ?? "GET", url, auth: h.get("authorization"), body: (init.body as string) ?? null });
-    if ((init.method ?? "GET") === "POST") return opts.checkin ?? new Response(JSON.stringify({ ok: true, agent: TEST_ID }), { status: 200 });
+    if (init.method === "POST") {
+      if (JSON.parse(String(init.body)).status === "retired") return opts.retirement ?? new Response(null, { status: 200 });
+      return opts.checkin ?? Response.json({ ok: true, agent: TEST_ID, last_seen_at: SEEN_AT });
+    }
     polls++;
     return summary((c.now() - t0) / 60000, polls);
   };
@@ -35,7 +39,7 @@ function harness(
 
 const summaryBody = (status: string | null, incidents: Array<Record<string, unknown>>) =>
   new Response(JSON.stringify({
-    tiles: { connections: { items: status === null ? [] : [{ name: TEST_ID, source: "checkin", status }] } },
+    tiles: { connections: { items: status === null ? [] : [{ name: TEST_ID, source: "checkin", status, as_of: SEEN_AT }] } },
     incidents: { open: incidents },
   }), { status: 200 });
 
@@ -46,9 +50,11 @@ describe("proof-b8-gate-live", () => {
     assert.equal(r.pass, true);
     assert.match(r.line, /^\[PROOF\] b8-gate-live: PASS /);
     const post = h.calls.filter((c) => c.method === "POST");
-    assert.equal(post.length, 1, "exactly one check-in posted");
+    assert.equal(post.length, 2, "one heartbeat and one retirement");
     assert.ok(post[0].url.endsWith("/api/checkin"));
     assert.deepEqual(JSON.parse(post[0].body!), { agent: TEST_ID, kind: "connection", interval_min: INTERVAL_MIN, status: "ok" });
+    assert.equal(h.calls.at(-1), post[1], "retirement follows the last poll");
+    assert.deepEqual(JSON.parse(post[1].body!), { agent: TEST_ID, status: "retired", last_seen_at: SEEN_AT });
     assert.ok(h.calls.every((c) => c.auth === `Bearer ${TOKEN}`));
     assert.ok(h.calls.filter((c) => c.method === "GET").every((c) => c.url.endsWith("/hub-api/summary")));
   });
@@ -58,7 +64,15 @@ describe("proof-b8-gate-live", () => {
     const r = await h.run();
     // stale+alerted is only believed once elapsed > 2x interval
     assert.equal(r.pass, true);
-    assert.ok(r.elapsedMin >= 2 * INTERVAL_MIN);
+    assert.ok(r.elapsedMin > 2 * INTERVAL_MIN);
+  });
+
+  it("FAIL: retirement failure is reported without claiming a pass", async () => {
+    const h = harness(() => summaryBody("stale", [{ key: KEY, state: "alerted" }]), { retirement: new Response("private error", { status: 503 }) });
+    const r = await h.run();
+    assert.equal(r.pass, false);
+    assert.match(r.line, /FAIL .*retirement failed \(HTTP 503\)/);
+    assert.ok(!r.line.includes("private error"));
   });
 
   it("FAIL: duplicate incidents for the key", async () => {
@@ -73,6 +87,7 @@ describe("proof-b8-gate-live", () => {
     const r = await h.run({ timeoutMin: 15 });
     assert.equal(r.pass, false);
     assert.match(r.line, /^\[PROOF\] b8-gate-live: FAIL .*timeout/);
+    assert.equal(JSON.parse(h.calls.at(-1)!.body!).status, "retired");
   });
 
   it("FAIL on timeout when the id never shows as a fault", async () => {

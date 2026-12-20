@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import worker from "../src/index.ts";
 import { EdgeHubState } from "../src/state.ts";
+import { collectCheckinObservations } from "../src/incidents.ts";
 import {
   RULES_SOURCE_ID,
   buildHubSummary,
@@ -110,6 +111,38 @@ describe("hub check-ins", () => {
     const t = Date.parse("2026-12-19T00:00:00Z");
     assert.equal(observeCheckin(row, t + 19 * 60000).observed, "ok");
     assert.equal(observeCheckin(row, t + 21 * 60000).observed, "stale");
+  });
+
+  it("retires a finished B8 proof while leaving live proof and ordinary stale observations intact", async () => {
+    const token = "synthetic-edge-token";
+    const e = { ...env(), EDGE_HUB_TOKEN: token };
+    const post = (body: object, auth = true) => worker.fetch(new Request("https://edge.example/api/checkin", {
+      method: "POST",
+      headers: auth ? { authorization: `Bearer ${token}` } : {},
+      body: JSON.stringify(body),
+    }), e, {} as ExecutionContext);
+    const t0 = Date.parse("2026-12-19T00:00:00Z");
+    const later = t0 + 11 * 60_000;
+    const input = validateCheckin({ agent: "b8-gate-test", kind: "connection", interval_min: 5 });
+    const old = await recordCheckin(e, input, t0 - 60_000);
+    const current = await recordCheckin(e, input, t0);
+    await recordCheckin(e, { ...input, agent: "ordinary-connection" }, t0);
+    const retire = { agent: input.agent, status: "retired", last_seen_at: current.last_seen_at };
+    assert.equal((await post(retire, false)).status, 401);
+    assert.equal((await post({ ...retire, agent: "ordinary-connection" })).status, 400);
+    assert.equal((await post({ ...retire, last_seen_at: old.last_seen_at })).status, 409);
+    const statuses = async (now: number) => (await buildHubSummary(e, now)).tiles.connections.items
+      .map(({ name, status }) => [name, status]);
+    assert.deepEqual(await statuses(later), [[input.agent, "stale"], ["ordinary-connection", "stale"]]);
+    assert.ok((await collectCheckinObservations(e, later)).some((o) => o.key === `checkin:${input.agent}` && !o.ok));
+    assert.equal((await post(retire)).status, 200);
+    assert.equal((await post(retire)).status, 200, "retirement can be retried");
+    assert.deepEqual(await statuses(later), [["ordinary-connection", "stale"]]);
+    assert.deepEqual(await collectCheckinObservations(e, later), [
+      { key: `checkin:${input.agent}`, ok: true }, { key: "checkin:ordinary-connection", ok: false },
+    ]);
+    await recordCheckin(e, input, later);
+    assert.deepEqual(await statuses(later), [[input.agent, "ok"], ["ordinary-connection", "stale"]]);
   });
 });
 

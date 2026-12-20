@@ -51,6 +51,7 @@ export const HUB_HOST = "hub.joshsimpson.me";
 export const CHECKIN_MAX_AGENTS = 200;
 export const CHECKIN_NOTE_MAX = 200;
 const CHECKIN_STATUSES = new Set(["ok", "warn", "fail"]);
+const B8_PROOF_ID = "b8-gate-test";
 const CHECKIN_KINDS = new Set(["agent", "service", "timer", "host", "connection", "source"]);
 const CHECKIN_LANES = new Set(["system", "personal", "work", "projects"]);
 export const RULES_MAX_FILES = 160;
@@ -92,6 +93,8 @@ export interface CheckinRow extends CheckinInput {
   first_seen_at: string;
   last_seen_at: string;
 }
+
+type StoredCheckin = Omit<CheckinRow, "status"> & { status: CheckinRow["status"] | "retired" };
 
 export interface CheckinView extends CheckinRow {
   observed: "ok" | "warn" | "fail" | "stale";
@@ -200,11 +203,15 @@ export function observeCheckin(row: CheckinRow, nowMs: number): CheckinView {
   return { ...row, observed: stale ? "stale" : row.status, age_min, heartbeat_expires_at: valid ? expiresAt : null };
 }
 
-export async function listCheckins(env: Env, nowMs = Date.now()): Promise<CheckinView[] | null> {
+export async function listCheckins(env: Env, nowMs = Date.now(), { includeRetiredProof = false } = {}): Promise<CheckinView[] | null> {
   const db = await checkinDb(env);
   if (!db) return null;
-  const res = await db.prepare("SELECT * FROM agent_checkins WHERE instr(agent, '/') = 0 ORDER BY agent LIMIT ?").bind(CHECKIN_MAX_AGENTS).all<CheckinRow>();
-  return (res.results || []).map((r) => observeCheckin(r, nowMs));
+  const res = await db.prepare("SELECT * FROM agent_checkins WHERE instr(agent, '/') = 0 AND (? OR status <> 'retired') ORDER BY agent LIMIT ?")
+    .bind(Number(includeRetiredProof), CHECKIN_MAX_AGENTS).all<StoredCheckin>();
+  return (res.results || []).map(({ status, ...row }) => status === "retired"
+    // Let the incident cycle close the synthetic incident through its normal recovery path.
+    ? { ...row, status: "ok", observed: "ok", age_min: null, heartbeat_expires_at: null }
+    : observeCheckin({ ...row, status }, nowMs));
 }
 
 export async function handleCheckinPost(request: Request, env: Env): Promise<Response> {
@@ -213,6 +220,21 @@ export async function handleCheckinPost(request: Request, env: Env): Promise<Res
     body = (await parseBoundedJsonObject(request, 16384)) as Record<string, unknown>;
   } catch {
     return jsonResponse({ error: "invalid_json" }, 400);
+  }
+  if (body.agent === B8_PROOF_ID && body.status === "retired") {
+    if (typeof body.last_seen_at !== "string" || !Number.isFinite(Date.parse(body.last_seen_at))) {
+      return jsonResponse({ error: "invalid_last_seen_at" }, 400);
+    }
+    try {
+      const db = await checkinDb(env);
+      if (!db) return jsonResponse({ error: "ops_db_unavailable" }, 503);
+      // An older run's cleanup must leave a newer run's heartbeat intact.
+      const result = await db.prepare("UPDATE agent_checkins SET status = 'retired' WHERE agent = ? AND kind = 'connection' AND last_seen_at = ?")
+        .bind(B8_PROOF_ID, body.last_seen_at).run();
+      return result.meta.changes ? jsonResponse({ ok: true }) : jsonResponse({ error: "proof_checkin_changed" }, 409);
+    } catch {
+      return jsonResponse({ error: "ops_db_unavailable" }, 503);
+    }
   }
   if (body?.kind === "admin-audit") return handleAdminAuditCheckin(body, env);
   if (isRulesFingerprint(body)) {

@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // B8 gate live proof (JOSA-1141). Run by the hub thread on deploy day, never in CI.
 //
-// Posts ONE check-in for test id `b8-gate-test` (kind connection, interval 5 min) and does not post again, so it
+// Posts ONE heartbeat for test id `b8-gate-test` (kind connection, interval 5 min), so it
 // goes stale after 2x the interval (10 min). It then polls the token-authenticated read route
 // GET /hub-api/summary (same Bearer EDGE_HUB_TOKEN as /api/checkin, edge host; not the owner-only hub host) until:
 //   1. tiles.connections.items shows the id as a fault (status stale/fail) once more than 2x the interval has passed, and
 //   2. incidents.open holds exactly one incident for `checkin:b8-gate-test`, in state `alerted`
 //      (one repair cycle done, one alert raised; the engine alerts once per incident).
+// Retires that heartbeat once polling finishes, using the timestamp returned by the first POST.
 // The token is read from env EDGE_HUB_TOKEN and never printed; response bodies are never printed.
 import { pathToFileURL } from "node:url";
 
@@ -35,6 +36,7 @@ export function planCalls(baseUrl) {
     `POST ${baseUrl}/api/checkin  Authorization: Bearer <EDGE_HUB_TOKEN>  {"agent":"${TEST_ID}","kind":"connection","interval_min":${INTERVAL_MIN},"status":"ok"}  (once)`,
     `GET  ${baseUrl}/hub-api/summary  Authorization: Bearer <EDGE_HUB_TOKEN>  (poll every 30 s, up to the timeout)`,
     `Pass when the id shows stale/fail after ${2 * INTERVAL_MIN} min and exactly one open incident ${INCIDENT_KEY} is in state alerted.`,
+    `POST ${baseUrl}/api/checkin  Authorization: Bearer <EDGE_HUB_TOKEN>  {"agent":"${TEST_ID}","status":"retired","last_seen_at":"<check-in receipt timestamp>"}  (after polling finishes)`,
   ];
 }
 
@@ -58,8 +60,30 @@ export async function runProof({
     return finish(false, "check-in request failed (network error)", 0);
   }
   if (!post.ok) return finish(false, `check-in rejected (HTTP ${post.status})`, 0);
+  const receipt = await post.json().catch(() => null);
+  const seenAt = receipt?.last_seen_at;
+  if (typeof seenAt !== "string" || !Number.isFinite(Date.parse(seenAt))) {
+    return finish(false, "check-in receipt is missing its timestamp; retirement could not be attempted", elapsed());
+  }
   log(`check-in posted for ${TEST_ID}; waiting for it to pass ${2 * INTERVAL_MIN} min`);
 
+  const result = await pollProof({ baseUrl, headers, fetchImpl, timeoutMin, elapsed, sleep, pollMs, log, seenAt });
+  let retirementError;
+  try {
+    const retired = await fetchImpl(`${baseUrl}/api/checkin`, {
+      method: "POST", headers, signal: AbortSignal.timeout(10_000),
+      body: JSON.stringify({ agent: TEST_ID, status: "retired", last_seen_at: seenAt }),
+    });
+    if (!retired.ok) retirementError = `HTTP ${retired.status}`;
+  } catch {
+    retirementError = "network error";
+  }
+  return retirementError
+    ? finish(false, `${result.detail}; proof check-in retirement failed (${retirementError})`, result.elapsedMin)
+    : result;
+}
+
+async function pollProof({ baseUrl, headers, fetchImpl, timeoutMin, elapsed, sleep, pollMs, log, seenAt }) {
   let lastStatus = "unknown";
   let lastIncidents = 0;
   let sawFault = false;
@@ -77,6 +101,9 @@ export async function runProof({
     let body;
     try { body = await res.json(); } catch { log("poll: unreadable reply, retrying"); continue; }
     const item = (body?.tiles?.connections?.items ?? []).find((i) => i?.name === TEST_ID && i?.source === "checkin");
+    if (item && item.as_of !== seenAt) {
+      return finish(false, "proof check-in was replaced while polling", elapsed());
+    }
     lastStatus = typeof item?.status === "string" ? item.status : "missing";
     const mins = elapsed();
     sawFault = mins > 2 * INTERVAL_MIN && FAULT.has(lastStatus);
