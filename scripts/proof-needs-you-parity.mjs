@@ -16,6 +16,13 @@ const RESULTS = new Set(["MATCH", "MISMATCH", "UNKNOWN", "ERROR", "SKIPPED"]);
 const CLOSED = new Set(["done", "cancelled"]);
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+/** True only for a real calendar date written as a YYYY-MM-DD string (fail closed on any other type or impossible date). */
+function validDay(day) {
+  if (typeof day !== "string" || !DAY_RE.test(day)) return false;
+  const d = new Date(`${day}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === day;
+}
+
 /** YYYY-MM-DD in Australia/Perth for the given time. */
 export function perthDay(ms) {
   return new Date(ms).toLocaleDateString("en-CA", { timeZone: "Australia/Perth" });
@@ -31,7 +38,8 @@ export function readLedger(text) {
     if (!line.trim()) continue;
     try {
       const e = JSON.parse(line);
-      if (e && DAY_RE.test(e.day) && RESULTS.has(e.result)) out.push({ day: e.day, result: e.result });
+      // typeof check first: DAY_RE.test() coerces, so an array like ["2026-12-19"] would otherwise pass as a day string.
+      if (e && validDay(e.day) && typeof e.result === "string" && RESULTS.has(e.result)) out.push({ day: e.day, result: e.result });
       else out.push({ malformed: true });
     } catch {
       out.push({ malformed: true });

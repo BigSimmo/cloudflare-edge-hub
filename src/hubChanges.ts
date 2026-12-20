@@ -191,14 +191,21 @@ export async function listChanges(env: Env, nowMs = Date.now()): Promise<{
   return { as_of, items: res.results || [], events_seen, events_missing: missingFeedEvents(events_seen, nowMs) };
 }
 
-/** Webhook hook: never throws, never changes the response. */
+/**
+ * Webhook hook: never throws, never changes the response. The merge/deploy record is written first; the event
+ * telemetry is best effort, so a telemetry failure cannot stop the record (and a record failure is still logged).
+ */
 export async function recordGithubChange(env: Env, event: string, body: Record<string, unknown>): Promise<void> {
   try {
-    await noteFeedEvent(env, event);
     const row = changeFromGithubEvent(event, body);
     if (row) await recordChange(env, row);
   } catch (err) {
     console.log(`[change-feed] record failed: ${redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 120)}`);
+  }
+  try {
+    await noteFeedEvent(env, event);
+  } catch (err) {
+    console.log(`[change-feed] event telemetry failed: ${redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 120)}`);
   }
 }
 

@@ -20,7 +20,8 @@ const MAX_AGENTS = 60;
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_WARN: WeeklyBudget = { tokens: 10_000_000, usd: 5 };
 export const SPEND_NOTE = "Alert only: nothing stops automatically. Going over the cap needs Josh's typed OK.";
-export const AGENT_NOTE = "Token counts come from agent run reports; subscription runs show tokens with no dollar cost. Antigravity does not report tokens yet, so a missing or zero Antigravity row does not mean it did no work.";
+export const AGENT_NOTE = "Token counts come from agent run reports; subscription runs show tokens with no dollar cost.";
+export const ANTIGRAVITY_NOTE = "Antigravity has reported no tokens, so a missing or zero Antigravity row does not mean it did no work.";
 
 export interface WeeklyBudget { tokens: number; usd: number }
 /** Per tile freshness: as_of is the time of the last successful read; last_error is the latest failed refresh since. */
@@ -142,7 +143,10 @@ export function parseAgentCosts(raw: unknown, warnRaw: string | undefined, windo
     out.push({ agent, tokens, cost_usd, events: num(r.eventCount) ?? 0, over: tokens > budget.tokens || cost_usd > budget.usd });
   }
   out.sort((a, b) => b.tokens - a.tokens || b.cost_usd - a.cost_usd);
-  return { connected: true, from: window.from, to: window.to, rows: out.slice(0, MAX_AGENTS), budget: warn.fallback, note: AGENT_NOTE };
+  // Show the Antigravity caveat only while no Antigravity row has reported any usage.
+  const antigravityReported = out.some((r) => /antigravity/i.test(r.agent) && (r.tokens > 0 || r.cost_usd > 0));
+  const note = antigravityReported ? AGENT_NOTE : `${AGENT_NOTE} ${ANTIGRAVITY_NOTE}`;
+  return { connected: true, from: window.from, to: window.to, rows: out.slice(0, MAX_AGENTS), budget: warn.fallback, note };
 }
 
 async function getJson(env: Env, apiKey: string, url: string): Promise<{ status: number; json?: unknown; tooLarge?: boolean }> {
