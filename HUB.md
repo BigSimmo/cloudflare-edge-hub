@@ -165,6 +165,7 @@ The monthly PC backup gate posts its result to `POST /api/backup-gate` (Bearer `
 - `kind` matches `^[a-z0-9][a-z0-9-]{0,39}$`, max 20 kinds. `passed`/`failed`/`skipped`/`files`/`msElapsed` are non-negative integers. `reason` fields are secret-redacted, trimmed and capped at 160 characters.
 - `/hub-api/summary` gains `backups_open: {known, ok, state, checked_at, age_days, kinds[]}`. `state` is `green` (ok, no failed kind, checked within 35 days), `red` (ok false, any kind failed, or older than 35 days) or `unknown` (nothing stored yet: "No backup gate result yet").
 - The hub shows it as the first row of the Backups card (Today and Backups views); each kind's result is in the row hover and the popup. It is not fed into Needs you.
+- Real restore drills (`source: "real-drill"`, the only accepted `source` value, or every kind name starting `real-`) are stored apart in KV `backup-gate:real-latest`, so they never overwrite the synthetic result and vice versa. `/hub-api/summary` gains `real_restore_drill` (same shape; `state` `never` when nothing is stored, shown amber as "Never run", not an alarm; red when failed or older than 35 days) and the Backups card gets a "Real restore drill" row. Any other `source` is a 400.
 - Proof: `node scripts/proof-backups-open.mjs`.
 
 ## Registry status → Expiry radar (B11)

@@ -42,7 +42,7 @@ import { NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
 import { listChanges } from "./hubChanges";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
 import { buildDocsRegisterView, isDocsRegisterCheckin } from "./docsRegister";
-import { readBackupsOpen } from "./backupGate";
+import { readBackupsOpen, readRealDrill } from "./backupGate";
 import { readRegistryStatus } from "./registryStatus";
 import { backupKinds, buildNeedsYou, buildOpenWork, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds } from "./hubPanels";
 import { isRulesFingerprint, listRulesFingerprints, readCanaryReceipt, RULES_SOURCE_ID, storeRulesFingerprint, validateRulesFingerprint } from "./rulesCheckin";
@@ -306,7 +306,7 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [stuckRes, checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, registryStatus, daily, money, taskAuth] = await Promise.all([
+  const [stuckRes, checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, realDrill, registryStatus, daily, money, taskAuth] = await Promise.all([
     safe(() => getHubState(env).getInboxStuck(nowMs)),
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
@@ -316,6 +316,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     safe(() => listChanges(env, nowMs)),
     safe(() => listOpenIncidents(env)),
     readBackupsOpen(env, nowMs),
+    readRealDrill(env, nowMs),
     readRegistryStatus(env, nowMs),
     safe(() => readHubDailyReport(env)),
     safe(() => moneyForHub(env, nowMs)),
@@ -433,6 +434,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     tiles,
     docs_register,
     backups_open: backupsOpen,
+    real_restore_drill: realDrill,
     registry_status: registryStatus,
     registry,
     needs_you,
