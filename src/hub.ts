@@ -37,7 +37,7 @@ import { readAgentTalk } from "./agentTalk";
 import { PAPERCLIP_AUTH_ERROR, PAPERCLIP_KEY_REJECTED, PaperclipKeyRejected } from "./paperclipAuth";
 import registry from "./estate-registry.generated.json" with { type: "json" };
 import { servePwaAsset } from "./hubPwa";
-import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
+import { readRulesToken, loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
 import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubDocs";
 import { IMPACTS, impactFor } from "./impacts";
 import { moneyForHub } from "./hubMoney";
@@ -301,6 +301,8 @@ export async function handleCheckinGet(url: URL, env: Env): Promise<Response> {
     return jsonResponse({ error: "not_found" }, 404);
   }
   if (view === "manifest") {
+    // Without the read-only rules token the private ai-rules repo cannot be read: report that plainly (not 503).
+    if (!(await readRulesToken(env))) return jsonResponse({ error: "rules_manifest_not_configured", hint: "GITHUB_RULES_READ_TOKEN is not set" }, 404);
     const manifest = await getHubState(env).getExpectedRulesManifest().catch(() => null);
     return manifest
       ? jsonResponse({ manifest_sha256: manifest })
