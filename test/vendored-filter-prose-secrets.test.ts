@@ -13,6 +13,13 @@ const MUST_BLOCK: Array<[string, string]> = [
   ["prose-password-is-colon", join("Your pass", "word is: ", "Xy7!", "kQ9z")],
   ["prose-passcode", join("Pass", "code: ", "482", "193")],
   ["prose-pin", join("P", "IN: ", "48", "21")],
+  ["json-pin", join('{"p', 'in":"48', '21"}')],
+  ["json-pin-spaced-upper", join('{"PI', 'N": "48', '21"}')],
+  ["json-passcode", join('{"pass', 'code":"99', '11"}')],
+  ["json-user-pin", join('{"user_p', 'in":"12', '34"}')],
+  ["json-pin-nested", join('{"a":1,"b":{"p', 'in":"48', '21","c":2}}')],
+  ["json-pin-escaped-quotes", join('{\\"p', 'in\\":\\"48', '21\\"}')],
+  ["json-pin-number", join('{"p', 'in":48', '21}')],
   ["auth-bearer-header", join("Authori", "zation: Bear", "er ", "m7KpQ2vX9", "rL4wN8zB3cF")],
 ];
 
@@ -20,6 +27,10 @@ const MUST_PASS: Array<[string, string]> = [
   ["prose-password-reset-done", "password reset done"],
   ["prose-password-was-changed", "your password was changed"],
   ["prose-pin-code-sent", "PIN code sent to your phone"],
+  ["json-pinned-flag", '{"pinned":true}'],
+  ["json-spin-key", '{"spin":"x"}'],
+  ["json-pinned-digits", '{"pinned":"1234"}'],
+  ["json-pin-null", '{"pin":null}'],
 ];
 
 describe("vendored canonical filter: prose secrets (ai-rules JOSA-1138)", () => {
