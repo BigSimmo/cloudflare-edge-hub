@@ -313,6 +313,16 @@ h1,h2,h3{text-wrap:balance}
 @media(min-width:1100px){.g12>.c4{grid-column:span 4}.g12>.c5{grid-column:span 5}.g12>.c6{grid-column:span 6}.g12>.c7{grid-column:span 7}.g12>.c8{grid-column:span 8}}
 .stack{display:flex;flex-direction:column;gap:var(--sp4);min-width:0}
 #view{max-width:1480px;margin:0 auto;width:100%}
+/* Today columns: independent stacks (no row gaps); the side column is pinned under the header and scrolls on its own */
+.tcols{display:flex;flex-direction:column;gap:var(--sp4)}.tcols>.tcol{display:contents}
+@media(min-width:700px){
+.tcols{display:grid;flex-direction:initial;gap:var(--sp4);grid-template-columns:minmax(0,1.2fr) minmax(300px,1fr);align-items:start}
+.tcols>.tcol{display:flex;flex-direction:column;gap:var(--sp4);min-width:0}
+.tcols>.tcol>*{order:0!important}
+.tcols>.tpin{position:sticky;top:calc(var(--toph,120px) + var(--sp3));max-height:calc(100vh - var(--toph,120px) - var(--sp5,24px) - var(--botb,0px));max-height:calc(100dvh - var(--toph,120px) - var(--sp5,24px) - var(--botb,0px));overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;margin:-6px -8px;padding:6px 8px}
+}
+@media(min-width:700px) and (max-width:959px){.tcols{--botb:72px}}
+@media(min-width:1100px){.tcols{grid-template-columns:minmax(0,2fr) minmax(300px,1fr)}}
 /* status chips: tinted pill with a shape-coded dot (colour is never the only signal) */
 .sg{padding:2px 10px 2px 8px;border-radius:999px;background:color-mix(in srgb,var(--c) 11%,transparent);border:1px solid color-mix(in srgb,var(--c) 30%,transparent);line-height:20px}
 .sg.need{--c:var(--brassT)}
@@ -561,11 +571,11 @@ const openWorkCard=()=>{
     h('div',{c:'hd'},h('h2',{t:'Open work'}),h('span',{c:'asof',t:'as of '+(p.as_of?perthStamp(p.as_of):'unknown')})),
     listOf(groups,known?'No open work.':'Unknown: no current Paperclip issue cache.'));
 };
-const MORE_OPEN=new Set(),MORE_KEEP=3,NARROW='(max-width:600px)';
-function shortenLists(nodes){if(!window.matchMedia||!matchMedia(NARROW).matches)return nodes;
+const MORE_OPEN=new Set(),MORE_KEEP=3,MORE_KEEP_WIDE=8,NARROW='(max-width:600px)';
+function shortenLists(nodes){if(!window.matchMedia)return nodes;const narrow=matchMedia(NARROW).matches,keep=narrow?MORE_KEEP:MORE_KEEP_WIDE;
 nodes.forEach(n=>{if(!n||!n.querySelectorAll)return;n.querySelectorAll('.card .list').forEach(l=>{const card=l.closest('.card');
-if(l.classList.contains('mini'))return;
-const key=((card.querySelector('h2')||{}).textContent||'')+'|'+[...card.querySelectorAll('.list')].indexOf(l),extra=[...l.children].slice(MORE_KEEP).filter(x=>!x.querySelector('.sg.bad,.sg.warn,.sg.need,.need-n')&&!x.matches('.sg.bad,.sg.warn,.sg.need')),open=MORE_OPEN.has(key),
+if(l.classList.contains('mini'))return;if(!narrow&&l.children.length<MORE_KEEP_WIDE+3)return;
+const key=((card.querySelector('h2')||{}).textContent||'')+'|'+[...card.querySelectorAll('.list')].indexOf(l),extra=[...l.children].slice(keep).filter(x=>!x.querySelector('.sg.bad,.sg.warn,.sg.need,.need-n')&&!x.matches('.sg.bad,.sg.warn,.sg.need')),open=MORE_OPEN.has(key),
 b=h('button',{c:'more-t',type:'button','aria-expanded':String(open)});
 const paint=o=>{extra.forEach(x=>{x.classList.toggle('mhide',!o)});b.setAttribute('aria-expanded',String(o));b.textContent=o?'Show fewer':'Show '+extra.length+' more'};
 b.addEventListener('click',()=>{const o=b.getAttribute('aria-expanded')!=='true';o?MORE_OPEN.add(key):MORE_OPEN.delete(key);paint(o)});
@@ -592,14 +602,15 @@ ring.append(rs,lg);
 const ai=agentIds(),na=ai.length,on=ai.filter(i=>es(R[i])==='ok').length,cn=connIds(),cnOK=cn.filter(i=>es(R[i])==='ok').length,E=R.estop;
 const hc=h('div',{},ring,h('div',{c:'mini list'},goRow('agents','Agents',on+' of '+na+' online and fresh',sg(ai.some(i=>es(R[i])==='bad')?'bad':on===na&&na?'ok':'warn')),goRow('connections','Connections',cnOK+' of '+cn.length+' responding',sg(cn.some(i=>es(R[i])==='bad')?'bad':cnOK<cn.length||!cn.length?'warn':'ok')),goRow('backups','ESTOP',E.facts[0][1],G('estop'))));
 const pcs=D.tiles.paperclip,pcRows=Object.keys(pcs.by_status||{}).map(k=>row('pc-'+k,pcs.by_status[k]+(pcs.by_status[k]===1?' task':' tasks'),null,G('pc-'+k)));
-const w=(c,n)=>{n.className+=' '+c;return n};
+/* Today cards live in two independent column stacks so a long card never leaves blank rows beside it. Inline order keeps the one-column phone order identical to the old flat grid. */
+const todayCols=items=>{const m=h('div',{c:'tcol'}),sd=h('div',{c:'tcol tpin'});items.forEach(([k,n],i)=>{n.style.order=String(i);(k==='s'?sd:m).append(n)});return h('div',{c:'tcols'},m,sd)};
 const agentsCard=card('Agents',minAge(agentIds()),[listOf(agentRowsCompact(),S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'),goRow('agents','All agents','Last seen, lane, version, parked',ico('bot'))]);
-return shortenLists([h('nav',{c:'qa','aria-label':'Quick actions'},h('a',{c:'qb',href:L.pc[1],target:'_blank',rel:'noopener noreferrer'},ico('check'),h('span',{},h('b',{t:'Open Paperclip'}),h('small',{t:'Tasks and approvals'}))),h('a',{c:'qb warn',href:L.edge[1],target:'_blank',rel:'noopener noreferrer'},ico('shield'),h('span',{},h('b',{t:'ESTOP backup switch'}),h('small',{t:'Stop agents if the hub is down'}))),stopAll()),h('div',{c:'g12'},w('c8',needsCard()),w('c4',card('System health',minAge(agentIds().concat(connIds())),hc)),
-w('c5',planCard(true)),w('c7',agentsCard),
-w('c4',backupsCard()),w('c4',expiryCard()),w('c4',changesCard()),w('c4',deployGapCard()),w('c4',card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(pcs.total==null?'unknown':pcs.total)+' total',G('paperclip'))].concat(pcRows)),R.paperclip.label?'paperclip-rejected':undefined)),
-w('c4',card('Edge inbox',R.inbox.age,listOf([row('inbox','Queued items',R.inbox.facts[0][1]+' queued',G('inbox'))]))),w('c4',promptsCard()),w('c4',ncCard('board')),w('c4',linksCard()),
-w('c6',openWorkCard()),
-w('c6',ncCard('cal','Next calendar blocks')),w('c6',ncCard('todoist','Today’s to-dos')))])}
+return shortenLists([h('nav',{c:'qa','aria-label':'Quick actions'},h('a',{c:'qb',href:L.pc[1],target:'_blank',rel:'noopener noreferrer'},ico('check'),h('span',{},h('b',{t:'Open Paperclip'}),h('small',{t:'Tasks and approvals'}))),h('a',{c:'qb warn',href:L.edge[1],target:'_blank',rel:'noopener noreferrer'},ico('shield'),h('span',{},h('b',{t:'ESTOP backup switch'}),h('small',{t:'Stop agents if the hub is down'}))),stopAll()),todayCols([['m',needsCard()],['s',card('System health',minAge(agentIds().concat(connIds())),hc)],
+['m',planCard(true)],['m',agentsCard],
+['s',backupsCard()],['s',expiryCard()],['m',changesCard()],['m',deployGapCard()],['s',card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(pcs.total==null?'unknown':pcs.total)+' total',G('paperclip'))].concat(pcRows)),R.paperclip.label?'paperclip-rejected':undefined)],
+['s',card('Edge inbox',R.inbox.age,listOf([row('inbox','Queued items',R.inbox.facts[0][1]+' queued',G('inbox'))]))],['m',promptsCard()],['m',ncCard('board')],['s',linksCard()],
+['m',openWorkCard()],
+['s',ncCard('cal','Next calendar blocks')],['s',ncCard('todoist','Today’s to-dos')]])])}
 function plan(){if(!D)return loading();return[planCard(false),h('div',{c:'g'},...(D.plan||[]).map(p=>card('Phase '+p.n+' · '+p.name,0,h('div',{c:'stack'},h('p',{t:p.goal}),h('dl',{c:'kv'},h('dt',{t:'Builds'}),h('dd',{c:'mono',t:(p.builds||[]).join(', ')}),h('dt',{t:'Gate test'}),h('dd',{t:p.gate}),h('dt',{t:'Gate'}),h('dd',{t:p.gate_label}),h('dt',{t:'Last report'}),h('dd',{t:p.gate_as_of?perthStamp(p.gate_as_of):'none yet'})),pchip(p)))))]}
 function tasks(){if(!D)return loading();const bs=D.tiles.paperclip.by_status||{},ks=Object.keys(bs),tot=ks.reduce((a,k)=>a+bs[k],0),st=h('div',{c:'stat-row'});
 [['all','All',tot]].concat(ks.map(k=>[k,statusWord(k),bs[k]])).forEach(([k,l,n])=>st.append(h('button',{c:'stat',type:'button','data-tf':k,'aria-pressed':String(S.tf===k)},h('span',{c:'n',t:n}),h('span',{c:'sm',t:l}))));
@@ -938,6 +949,8 @@ let py=null,pd=0;const pt=h('div',{c:'ptr',role:'status'});document.body.append(
 addEventListener('touchstart',e=>{py=scrollY<=0&&ov.hidden&&e.touches.length===1?e.touches[0].clientY:null;pd=0},{passive:true});
 addEventListener('touchmove',e=>{if(py==null)return;pd=e.touches[0].clientY-py;if(pd>70){pt.textContent='Release to refresh';pt.classList.add('on')}else pt.classList.remove('on')},{passive:true});
 addEventListener('touchend',()=>{if(py!=null&&pd>70&&!BUSY)refresh();py=null;pd=0;pt.classList.remove('on')},{passive:true});
+const topEl=$('#top'),setTopH=()=>document.documentElement.style.setProperty('--toph',topEl.offsetHeight+'px');
+setTopH();addEventListener('resize',setTopH);if(window.ResizeObserver)new ResizeObserver(setTopH).observe(topEl);
 S.view=Object.hasOwn(VIEWS,location.hash.slice(1))?location.hash.slice(1):'today';metaBar();render();refresh();
 if('serviceWorker' in navigator)addEventListener('load',()=>{navigator.serviceWorker.register('/sw.js').catch(()=>{})});
 })();

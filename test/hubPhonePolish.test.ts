@@ -26,6 +26,21 @@ describe("hub phone polish", () => {
   it("needs-you count badge uses a dark brass for AA contrast in light mode", () => {
     assert.match(HUB_CSS, /\.need-n\{[^}]*background:var\(--brassT\)/);
   });
+  it("Today uses independent column stacks with a pinned, self-scrolling side column", () => {
+    assert.match(HUB_JS, /const todayCols=items=>/);
+    assert.match(HUB_JS, /return shortenLists\(\[h\('nav'[\s\S]*todayCols\(\[/);
+    // phone: flat flex column, order set inline so the one-column order is unchanged
+    assert.match(HUB_CSS, /\.tcols\{display:flex;flex-direction:column;gap:var\(--sp4\)\}\.tcols>\.tcol\{display:contents\}/);
+    assert.match(HUB_JS, /n\.style\.order=String\(i\)/);
+    // wider: two stacks, no row alignment gaps, side stack sticky under the header and scrolls on its own
+    assert.match(HUB_CSS, /\.tcols\{display:grid;[^}]*align-items:start\}/);
+    assert.match(HUB_CSS, /\.tcols>\.tpin\{position:sticky;top:calc\(var\(--toph,120px\)[^}]*max-height:calc\(100dvh[^}]*overflow-y:auto/);
+    assert.match(HUB_JS, /setProperty\('--toph'/);
+  });
+  it("long lists collapse behind Show more on wider screens too", () => {
+    assert.match(HUB_JS, /MORE_KEEP_WIDE=8/);
+    assert.match(HUB_JS, /keep=narrow\?MORE_KEEP:MORE_KEEP_WIDE/);
+  });
   it("page script still parses", () => {
     assert.doesNotThrow(() => new Function(HUB_JS));
   });
