@@ -224,7 +224,11 @@ export type JobPayload =
 export type GithubWorkflowEffect = "queue" | "telegram" | "paperclip";
 export type GithubWorkflowEffectStatus = "pending" | "sending" | "sent" | "uncertain" | "not_required";
 
+export type PaperclipReadSource = "spend" | "costs" | "tasks" | "feed";
+
 export interface EdgeHubStateRpc {
+  paperclipKeyRejected(source: PaperclipReadSource): Promise<boolean>;
+  recordPaperclipAuth(source: PaperclipReadSource, rejected: boolean, startedAt: number): Promise<boolean>;
   getExpectedRulesManifest(): Promise<string | null>;
   getGithubWorkflowEffect(id: string, effect: GithubWorkflowEffect): Promise<GithubWorkflowEffectStatus | null>;
   admitGithubWorkflow(ev: WebhookEventRecord, message: IntakeMessage): Promise<{ duplicate: boolean; message: IntakeMessage | null }>;

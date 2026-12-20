@@ -148,13 +148,32 @@ describe("JOSA-978 dashboard rendering", () => {
   class Clock extends Date { static now() { return now + 60 * 60_000; } }
   let elapsed = 0;
   const ui = new Function("document", "Date", "performance", "drawer", "return " + HUB_JS.split("/* ===== events ===== */")[0].replace("dlg=ov.querySelector('.dlg')", "dlg=drawer") +
-    "return {load:data=>{D=build(data)},build3,agents,conns,tasks,rules,review,estateInventory,hm,perthStamp,sg,openD,openEmerg,refreshHeartbeatView};})();")(document, Clock, { now: () => elapsed }, drawer);
+    "return {load:data=>{D=build(data)},build3,agents,conns,tasks,money,talk,refreshTalk,rules,review,estateInventory,hm,perthStamp,sg,openD,openEmerg,refreshHeartbeatView};})();")(document, Clock, { now: () => elapsed }, drawer);
   const elements = (node: Element | string): Element[] =>
     typeof node === "string" ? [] : [node, ...node.children.flatMap(elements)];
   const contents = (node: Element | string): string =>
     typeof node === "string" ? node : node.textContent + node.children.map(contents).join("");
   const badge = (item: Element) => elements(item).find(e => e.className.startsWith("sg "))!;
   const text = (item: Element) => item.children.filter(c => typeof c === "string").join("");
+
+  it("renders the Paperclip rejection in red even when cached data is old or missing", async (t) => {
+    const old = now - 60 * 60_000;
+    const reason = "Paperclip key rejected";
+    ui.load({
+      generated_at: new Date(now).toISOString(),
+      tiles: { paperclip: { ok: false, as_of: new Date(old).toISOString(), error: reason, error_code: "paperclip_key_rejected", by_status: { todo: 2 } } },
+      money: { built_at: old, spend: { connected: true, as_of: old, last_error: { reason, at: now } }, agents: { connected: false, reason } },
+    });
+    t.mock.method(globalThis, "fetch", async () => Response.json({ error: "paperclip_key_rejected" }, { status: 503 }));
+    await ui.refreshTalk();
+    const cards = [...ui.tasks(), ...ui.money(), ...ui.talk()].flatMap(elements).filter(e => e.className.includes("paperclip-rejected"));
+    assert.equal(cards.length, 4);
+    for (const card of cards) {
+      assert.equal(badge(card).className, "sg bad");
+      assert.equal(text(badge(card)), reason);
+      assert.doesNotMatch(card.className, /\bstale\b/);
+    }
+  });
 
   it("parses the rules page and renders an absent check-in as grey Unknown", () => {
     assert.doesNotThrow(() => new Function(HUB_JS));

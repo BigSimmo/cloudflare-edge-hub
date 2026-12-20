@@ -9,6 +9,7 @@ import type {
   InboxItem,
   IntakeMessage,
   MonitorRow,
+  PaperclipReadSource,
   ProbeResult,
   WebhookEventRecord,
 } from "./types";
@@ -59,6 +60,29 @@ function toSourceRow(r: Record<string, SqlStorageValue>): AlertSourceRow {
 export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc {
   private rulesManifestRead?: Promise<string | null>;
 
+  async paperclipKeyRejected(source: PaperclipReadSource): Promise<boolean> {
+    return this.ctx.storage.sql.exec(
+      "SELECT 1 FROM paperclip_auth WHERE source = ? AND rejected = 1", source,
+    ).toArray().length > 0;
+  }
+
+  /** Claim one alert across all readers until the rejected sources confirm recovery. */
+  async recordPaperclipAuth(source: PaperclipReadSource, rejected: boolean, startedAt: number): Promise<boolean> {
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const alreadyRejected = sql.exec("SELECT 1 FROM paperclip_auth WHERE rejected = 1 LIMIT 1").toArray().length > 0;
+      const updated = sql.exec(
+        `INSERT INTO paperclip_auth (source, rejected, started_at) VALUES (?, ?, ?)
+         ON CONFLICT(source) DO UPDATE SET rejected = excluded.rejected, started_at = excluded.started_at
+         WHERE excluded.started_at > paperclip_auth.started_at
+            OR (excluded.started_at = paperclip_auth.started_at AND excluded.rejected > paperclip_auth.rejected)
+         RETURNING source`,
+        source, Number(rejected), startedAt,
+      ).toArray();
+      return rejected && !alreadyRejected && updated.length > 0;
+    });
+  }
+
   async getExpectedRulesManifest(): Promise<string | null> {
     if (this.rulesManifestRead) return this.rulesManifestRead;
     this.rulesManifestRead = this.refreshExpectedRulesManifest();
@@ -90,6 +114,11 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     super(ctx, env);
     this.ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS paperclip_auth (
+          source TEXT PRIMARY KEY,
+          rejected INTEGER NOT NULL,
+          started_at INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS inbox_items (
           id TEXT PRIMARY KEY,
           created_at TEXT NOT NULL,

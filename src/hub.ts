@@ -31,6 +31,7 @@ import { handleHubSearch } from "./hubSearch";
 import { readHubDailyReport } from "./hubDaily";
 import { HUB_CSS, HUB_JS } from "./hubPage";
 import { readAgentTalk } from "./agentTalk";
+import { PAPERCLIP_AUTH_ERROR, PAPERCLIP_KEY_REJECTED, PaperclipKeyRejected } from "./paperclipAuth";
 import registry from "./estate-registry.generated.json" with { type: "json" };
 import { servePwaAsset } from "./hubPwa";
 import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSource, repairsFromIssues, rulesDb, sameFingerprint, setManualTick, validateRuleResults } from "./hubRules";
@@ -304,7 +305,7 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [stuckRes, checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, registryStatus, daily, money] = await Promise.all([
+  const [stuckRes, checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, registryStatus, daily, money, taskAuth] = await Promise.all([
     safe(() => getHubState(env).getInboxStuck(nowMs)),
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
@@ -317,6 +318,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     readRegistryStatus(env, nowMs),
     safe(() => readHubDailyReport(env)),
     safe(() => moneyForHub(env, nowMs)),
+    safe(() => getHubState(env).paperclipKeyRejected("tasks")),
   ]);
 
   const allCheckins = checkins.value ?? [];
@@ -398,12 +400,13 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     const s = issue.status || "unknown";
     byStatus[s] = (byStatus[s] ?? 0) + 1;
   }
-  const paperclip: Tile & { by_status: Record<string, number>; total: number | null } = {
-    ok: cache.value !== null && (byStatus.blocked ?? 0) === 0,
+  const paperclip: Tile & { by_status: Record<string, number>; total: number | null; error_code?: string } = {
+    ok: !taskAuth.value && cache.value !== null && (byStatus.blocked ?? 0) === 0,
     as_of: cache.value ? new Date(cache.value.built_at).toISOString() : null,
     by_status: byStatus,
     total: cache.value?.count ?? null,
-    ...(cache.value === null ? { error: cache.error ?? "cache_empty" } : {}),
+    ...(taskAuth.value ? { error: PAPERCLIP_KEY_REJECTED, error_code: PAPERCLIP_AUTH_ERROR }
+      : cache.value === null ? { error: cache.error ?? "cache_empty" } : {}),
   };
 
   const tiles = { agents, connections, rules, monitors, inbox, estop: estopTile, backups: backupTile, paperclip };
@@ -678,8 +681,13 @@ export async function handleHubRoute(request: Request, env: Env, url: URL, auth:
   if (url.pathname === "/hub-api/agent-talk") {
     const headers = { "cache-control": "no-store" };
     if (method === "HEAD") return new Response(null, { headers });
-    const feed = await readAgentTalk(env);
-    return jsonResponse(feed ?? { error: "agent_talk_unavailable" }, feed ? 200 : 503, headers);
+    try {
+      const feed = await readAgentTalk(env);
+      return jsonResponse(feed ?? { error: "agent_talk_unavailable" }, feed ? 200 : 503, headers);
+    } catch (error) {
+      if (!(error instanceof PaperclipKeyRejected)) throw error;
+      return jsonResponse({ error: PAPERCLIP_AUTH_ERROR }, 503, headers);
+    }
   }
   if (url.pathname === "/hub-api/summary") return jsonResponse(await buildHubSummary(env));
   if (url.pathname === "/hub-api/v3") return jsonResponse(await buildHubV3(env));

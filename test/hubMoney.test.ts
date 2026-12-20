@@ -139,11 +139,11 @@ describe("money refresh", () => {
     assert.equal(urls.length, calls);
     assert.equal(await refreshMoneyIfDue(e, now + 31 * 60_000), "refreshed");
   });
-  it("keeps honest reasons when reads fail", async (t) => {
-    t.mock.method(globalThis, "fetch", async () => new Response("no", { status: 403 }));
+  it("keeps the HTTP reason for ordinary upstream failures", async (t) => {
+    t.mock.method(globalThis, "fetch", async () => new Response("no", { status: 500 }));
     const m = await buildMoney(env());
-    assert.ok(!m.spend.connected && /HTTP 403/.test(m.spend.reason));
-    assert.ok(!m.agents.connected && /HTTP 403/.test(m.agents.reason));
+    assert.ok(!m.spend.connected && /HTTP 500/.test(m.spend.reason));
+    assert.ok(!m.agents.connected && /HTTP 500/.test(m.agents.reason));
   });
 });
 
