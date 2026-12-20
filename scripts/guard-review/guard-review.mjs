@@ -1,0 +1,164 @@
+#!/usr/bin/env node
+// guard-review: commit status `guard-review` on a PR head sha.
+//   success: no guard files changed, or an independent `REVIEW: APPROVE <exact head sha>` exists.
+//   failure: guard files changed and no valid independent approval for the current head.
+// Mirrors BigSimmo/ai-rules scripts/agent_approved_merge.py (parse_approval, approved_for_head).
+// Every agent shares one GitHub login, so independence is honour-based: the PR body declares
+// `AUTHOR-AGENT: <name>`, the approval comment declares `REVIEWER: <name>` on its own line, and they must differ.
+// A comment or review from a DIFFERENT GitHub login is accepted without the declarations.
+// Runs from the default branch only (see .github/workflows/guard-review.yml); PR code is never executed.
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
+export const CONTEXT = 'guard-review';
+export const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+const APPROVE_RE = /^REVIEW(?:ER)?: APPROVE ([0-9a-fA-F]{7,40})(?:[ \t].*)?$/;
+const AUTHOR_AGENT_RE = /^AUTHOR-AGENT:[ \t]*([A-Za-z0-9._-]+)[ \t]*$/m;
+const REVIEWER_RE = /^REVIEWER:[ \t]*([A-Za-z0-9._-]+)[ \t]*$/m;
+
+export function loadConfig(path = join(dirname(fileURLToPath(import.meta.url)), 'guard-review.config.json')) {
+  return JSON.parse(readFileSync(path, 'utf8'));
+}
+
+export function guardPaths(files, config) {
+  const words = (config.words || []).map((w) => w.toLowerCase());
+  const prefixes = (config.prefixes || []).map((p) => p.toLowerCase());
+  const paths = new Set((config.paths || []).map((p) => p.toLowerCase()));
+  const basenames = new Set((config.basenames || []).map((p) => p.toLowerCase()));
+  const hit = new Set();
+  for (const f of files) {
+    const low = f.toLowerCase();
+    const base = low.split('/').pop();
+    if (
+      paths.has(low) ||
+      basenames.has(base) ||
+      prefixes.some((p) => low.startsWith(p)) ||
+      words.some((w) => low.includes(w)) ||
+      (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(base))
+    ) hit.add(f);
+  }
+  return [...hit].sort();
+}
+
+export function parseApproval(body) {
+  for (const line of String(body || '').replace(/\r/g, '').split('\n')) {
+    const m = APPROVE_RE.exec(line.trim());
+    if (m) return m[1].toLowerCase();
+  }
+  return null;
+}
+
+export function shaMatches(approved, head) {
+  return Boolean(approved) && approved.length >= 7 && Boolean(head) && head.toLowerCase().startsWith(approved.toLowerCase());
+}
+
+export function declared(text, re) {
+  const m = re.exec(String(text || '').replace(/\r/g, ''));
+  return m ? m[1].toLowerCase() : null;
+}
+
+export const authorAgentOf = (body) => declared(body, AUTHOR_AGENT_RE);
+
+// Returns the reviewer label (string) for the first valid independent approval comment, else null.
+export function commentApproval(comments, head, author, authorAgent) {
+  for (const c of comments) {
+    if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) continue;
+    const user = c.user || {};
+    if (user.type === 'Bot' && user.login === 'github-actions[bot]') continue;
+    if (!shaMatches(parseApproval(c.body), head)) continue;
+    const login = (user.login || '').toLowerCase();
+    if (author && login === author.toLowerCase()) {
+      const reviewer = declared(c.body, REVIEWER_RE);
+      if (!authorAgent || !reviewer || reviewer === authorAgent) continue;
+      return reviewer;
+    }
+    return user.login || 'another account';
+  }
+  return null;
+}
+
+// Formal GitHub review: the latest decisive review per login must be APPROVED on exactly the head sha.
+export function reviewApproval(reviews, head, author) {
+  const latest = new Map();
+  for (const r of reviews) {
+    if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) continue;
+    latest.set((r.user?.login || '').toLowerCase(), r);
+  }
+  for (const [login, r] of latest) {
+    if (r.state !== 'APPROVED' || !login || login === (author || '').toLowerCase()) continue;
+    if (!TRUSTED_ASSOCIATIONS.has(r.author_association)) continue;
+    if ((r.commit_id || '').toLowerCase() !== head.toLowerCase()) continue;
+    return r.user.login;
+  }
+  return null;
+}
+
+const clip = (s) => (s.length > 140 ? s.slice(0, 137) + '...' : s);
+
+// Pure: returns { state, description }.
+export function evaluate({ pr, files, comments, reviews, config }) {
+  const head = pr.head?.sha || '';
+  if (!head) return { state: 'failure', description: 'no head sha' };
+  if (!files.length || files.length >= 3000) return { state: 'failure', description: 'file list empty or truncated; cannot classify' };
+  const guards = guardPaths(files, config);
+  if (!guards.length) return { state: 'success', description: 'no guard files changed' };
+  const author = pr.user?.login || '';
+  const authorAgent = authorAgentOf(pr.body);
+  const reviewer = commentApproval(comments, head, author, authorAgent) || reviewApproval(reviews, head, author);
+  if (reviewer) return { state: 'success', description: clip(`independent approval for ${head.slice(0, 12)} by ${reviewer}`) };
+  const why = authorAgent
+    ? `needs REVIEW: APPROVE ${head.slice(0, 12)} + REVIEWER: <name != ${authorAgent}>`
+    : 'PR body needs AUTHOR-AGENT: <name>, then an independent REVIEW: APPROVE <head sha>';
+  return { state: 'failure', description: clip(`${guards.length} guard file(s) changed (${guards[0]}); ${why}`) };
+}
+
+// ---- GitHub I/O ----
+async function call(method, path, token, body) {
+  const res = await fetch('https://api.github.com' + path, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': 'guard-review',
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error(`${method} ${path} -> ${res.status}`);
+  const text = await res.text();
+  return text ? JSON.parse(text) : {};
+}
+
+async function paged(path, token) {
+  const out = [];
+  for (let page = 1; page <= 30; page++) {
+    const items = await call('GET', `${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`, token);
+    out.push(...items);
+    if (items.length < 100) break;
+  }
+  return out;
+}
+
+export async function main(env = process.env) {
+  const token = env.GITHUB_TOKEN, repo = env.GITHUB_REPOSITORY, number = Number(env.PR_NUMBER);
+  if (!token || !repo || !number) { console.error('missing GITHUB_TOKEN, GITHUB_REPOSITORY or PR_NUMBER; refusing'); return 1; }
+  const config = loadConfig();
+  const pr = await call('GET', `/repos/${repo}/pulls/${number}`, token);
+  const files = [];
+  for (const f of await paged(`/repos/${repo}/pulls/${number}/files`, token)) {
+    files.push(f.filename);
+    if (f.previous_filename) files.push(f.previous_filename);
+  }
+  const comments = await paged(`/repos/${repo}/issues/${number}/comments`, token);
+  const reviews = await paged(`/repos/${repo}/pulls/${number}/reviews`, token);
+  const result = evaluate({ pr, files, comments, reviews, config });
+  console.log(`PR #${number} head ${pr.head.sha}: ${result.state} (${result.description})`);
+  await call('POST', `/repos/${repo}/statuses/${pr.head.sha}`, token, { state: result.state, context: CONTEXT, description: result.description });
+  return 0;
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  main().then((c) => process.exit(c), (e) => { console.error(`fail closed: ${e.message}`); process.exit(1); });
+}

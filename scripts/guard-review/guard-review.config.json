@@ -1,0 +1,18 @@
+{
+  "_comment": "Guard-file list for the guard-review status check. Edit here only; the script reads this file from the default branch. Matching is case-insensitive on repo-relative paths.",
+  "words": ["estop", "vital", "hardstop", "guard", "yolo"],
+  "phiBasenameWord": true,
+  "prefixes": [".github/workflows/"],
+  "paths": [
+    "src/estop.ts",
+    "src/security.ts",
+    "src/clientPolicy.ts",
+    "src/paperclipAuth.ts",
+    "src/paperclipKey.ts",
+    "src/approvals.ts",
+    "cloudflare.config.ts",
+    ".github/CODEOWNERS",
+    "AGENTS.md"
+  ],
+  "basenames": ["security.ts", "clientPolicy.ts", "estop.ts"]
+}
