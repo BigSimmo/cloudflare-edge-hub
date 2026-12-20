@@ -7,7 +7,7 @@ import { notarise, type NotaryEnv } from "../src/notaryWorker.ts";
 
 const OWNER = 5550001, BOT = "1111111";
 const seed = createHash("sha256").update("synthetic notary key").digest();
-function d1(db: DatabaseSync, gate: { n: number; hold?: Promise<void> }) {
+function d1(db: DatabaseSync, gate: { n: number; hold?: Promise<void>; reached?: () => void }) {
   return {
     prepare(sql: string) {
       const bound = (args: any[]) => ({
@@ -18,14 +18,22 @@ function d1(db: DatabaseSync, gate: { n: number; hold?: Promise<void> }) {
       return { ...bound([]), bind(...a: any[]) { return bound(a); } };
     },
     async batch(st: any[]) {
-      if (st.length === 2) { gate.n++; if (gate.n === 2 && gate.hold) await gate.hold; }
+      if (st.length === 2) {
+        // Hold the first copy until the second has also passed its checks, then hold the second until released.
+        gate.n++;
+        if (gate.n === 1) await gate.second;
+        if (gate.n >= 2 && gate.hold && !gate.done) { gate.done = true; gate.reached?.(); await gate.hold; }
+      }
       db.exec("BEGIN"); const out = []; for (const s of st) out.push(await s.run()); db.exec("COMMIT"); return out;
     },
   } as any;
 }
 it("a duplicate in-flight yes cannot bring back a record the owner withdrew", async () => {
   const db = new DatabaseSync(":memory:");
-  let release!: () => void; const gate: any = { n: 0, hold: new Promise<void>((r) => (release = r)) };
+  let release!: () => void; let reached!: Promise<void>;
+  const gate: any = { n: 0, hold: new Promise<void>((r) => (release = r)) };
+  reached = new Promise<void>((r) => (gate.reached = r));
+  gate.second = reached;
   const env: NotaryEnv = { OPS_DB: d1(db, gate), NOTARY_SIGNING_KEY: seed.toString("base64"), NOTARY_BOTS: JSON.stringify({ [BOT]: "hermes-cloud" }), NOTARY_OWNER_TELEGRAM_IDS: String(OWNER) };
   const T = 1_900_000_000;
   const ask = { message_id: 10, date: T, chat: { id: OWNER, type: "private" }, from: { id: Number(BOT), is_bot: true }, text: "Restart worker?\nApproval ref: target=w step=restart" };
@@ -36,11 +44,11 @@ it("a duplicate in-flight yes cannot bring back a record the owner withdrew", as
   const body = JSON.stringify({ ok: true, result: [yes] });
   const r1 = notarise(env, BOT, "getUpdates", body, now);
   const r2 = notarise(env, BOT, "getUpdates", body, now);   // agent re-fetches same offset concurrently
-  await r1;
   // let the second copy reach its held batch
-  await new Promise((r) => setTimeout(r, 50));
+  await reached; await Promise.race([r1, r2]);   // whichever copy was let through first
+  assert.equal((db.prepare("SELECT count(*) c FROM approvals").get() as any).c, 1, "first copy signed");
   await notarise(env, BOT, "getUpdates", JSON.stringify({ ok: true, result: [no] }), now);
-  release(); await r2;
+  release(); await Promise.all([r1, r2]);
   const c = (db.prepare("SELECT count(*) c FROM approvals").get() as any).c;
   assert.equal(c, 0, "record resurrected after owner said no");
 });

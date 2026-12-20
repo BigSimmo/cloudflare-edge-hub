@@ -416,3 +416,34 @@ it("refuses asks with link previews, quotes, or look-alike blank lines; hard-lin
     assert.ok(n.events().includes("hard-line-needs-explicit-words"));
   } finally { n.restore(); }
 });
+
+it("an edited yes stays withdrawn when the agent re-fetches the original on its own (review 4)", async (t) => {
+  t.mock.method(Date, "now", () => T0 + 10_000);
+  const n = setup();
+  try {
+    const id = await n.ask(ASK);
+    const yes = n.update("yes", n.replyTo(id));
+    const edit = { update_id: 999, edited_message: { ...yes.message, text: "no", edit_date: 1 } };
+    await n.call("getUpdates", { ok: true, result: [yes, edit] });
+    await n.call("getUpdates", { ok: true, result: [yes] });
+    assert.equal(n.records().length, 0);
+    assert.ok(n.events().includes("withdrawn"));
+    // An edit seen on its own, before the original, withdraws it too.
+    const id2 = await n.ask("Tidy the log folder?\nApproval ref: target=logs step=tidy");
+    const yes2 = n.update("yes", n.replyTo(id2));
+    await n.call("getUpdates", { ok: true, result: [{ update_id: 1000, edited_message: { ...yes2.message, text: "no", edit_date: 1 } }] });
+    await n.call("getUpdates", { ok: true, result: [yes2] });
+    assert.equal(n.records().length, 0);
+  } finally { n.restore(); }
+});
+
+it("lines of combining marks alone count as blank; pre blocks are refused (review 4)", async (t) => {
+  assert.equal(parseAsk("Check?" + "\n\u034f\u17b4".repeat(4) + "\nApproval ref: target=a step=b"), null);
+  t.mock.method(Date, "now", () => T0 + 10_000);
+  const n = setup();
+  try {
+    const id = await n.ask(ASK, { entities: [{ type: "pre", offset: 0, length: 5 }] });
+    await n.owner("yes", n.replyTo(id));
+    assert.equal(n.records().length, 0);
+  } finally { n.restore(); }
+});

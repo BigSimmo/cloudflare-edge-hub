@@ -37,9 +37,9 @@ const MAX_PARSE_BYTES = 4 * 1024 * 1024;
 const BOT_PATH = /^\/(file\/)?bot(\d{3,20}):([A-Za-z0-9_-]{20,80})(\/[A-Za-z0-9_./-]*)?$/;
 // getUpdates (owner replies) and the bot's own text sends and edits (asks).
 const WATCHED = /^(getupdates|sendmessage|editmessagetext)$/;
-// Formatting that cannot hide text. Spoilers, (expandable) blockquotes, text links and custom emoji can, so an ask
-// using them is not registered.
-const VISIBLE_ENTITIES = new Set(["bold", "italic", "underline", "code", "pre", "url", "mention", "hashtag", "cashtag",
+// Formatting that cannot hide text. Spoilers, (expandable) blockquotes, text links, custom emoji and pre blocks (which
+// do not wrap, so a long line scrolls off screen) can, so an ask using them is not registered.
+const VISIBLE_ENTITIES = new Set(["bold", "italic", "underline", "code", "url", "mention", "hashtag", "cashtag",
   "bot_command", "email", "phone_number"]);
 
 const SCHEMA = [
@@ -50,6 +50,10 @@ const SCHEMA = [
     edit_date INTEGER NOT NULL DEFAULT 0, asked_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
     status TEXT NOT NULL DEFAULT 'open', record_id TEXT, mac TEXT NOT NULL, PRIMARY KEY (bot_id, chat_id, message_id))`,
   `CREATE TABLE IF NOT EXISTS notary_events (at_ms INTEGER NOT NULL, bot_id TEXT NOT NULL, code TEXT NOT NULL)`,
+  // Owner answers he edited or took back. A tombstone outlives the batch, so the original yes fetched again later
+  // (an agent can re-read an unconfirmed update on its own) can never be signed.
+  `CREATE TABLE IF NOT EXISTS notary_withdrawn (bot_id TEXT NOT NULL, rec_id TEXT NOT NULL, at_ms INTEGER NOT NULL,
+    PRIMARY KEY (bot_id, rec_id))`,
 ];
 const schemaReady = new WeakMap<D1Database, Promise<void>>();
 
@@ -242,7 +246,9 @@ function recordIdFor(botId: string, chatId: string, messageId: number): Promise<
 /** He took it back: drop the record. Fails closed; an agent that withholds the update can still delay this. */
 async function revoke(db: D1Database, botId: string, recId: string, code: string, nowMs: number): Promise<void> {
   // Mark the ask revoked in the same batch, so a duplicate in-flight copy of the yes can never store it again.
-  const [, gone] = await db.batch([
+  // The tombstone also covers an answer that has not made a record yet.
+  const [, , gone] = await db.batch([
+    db.prepare("INSERT OR IGNORE INTO notary_withdrawn (bot_id, rec_id, at_ms) VALUES (?, ?, ?)").bind(botId, recId, nowMs),
     db.prepare("UPDATE notary_asks SET status = 'revoked' WHERE bot_id = ? AND record_id = ?").bind(botId, recId),
     db.prepare("DELETE FROM approvals WHERE id = ?").bind(recId),
   ]) as { meta?: { changes?: number } }[];
@@ -278,6 +284,11 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
       return;
     }
   }
+  const recId = await recordIdFor(botId, chatId, messageId);
+  if (await db.prepare("SELECT 1 AS w FROM notary_withdrawn WHERE bot_id = ? AND rec_id = ?").bind(botId, recId).first("w")) {
+    await logEvent(db, botId, "withdrawn", nowMs);
+    return;
+  }
   const bound = await bindAsk(db, env, botId, chatId, msg, nowMs);
   if (typeof bound === "string") {
     if (bound !== "not-a-reply") await logEvent(db, botId, bound, nowMs);
@@ -308,7 +319,6 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
   }
   // The record runs from when he said it, not from when the agent let the notary see it.
   const expiresMs = Math.min(nowMs, ev.sentAtMs) + (risk === "hard_line" ? HARD_TTL_MS : LOW_TTL_MS);
-  const recId = await recordIdFor(botId, chatId, messageId);
   const unsigned = {
     v: 1, id: recId, kind: "typed", claude_msg_id: "", said_at: isoUtc(ev.sentAtMs), issued_at: isoUtc(nowMs),
     expires_at: isoUtc(expiresMs), scope: { targets: [ask.target], steps: [ask.step] }, risk,
@@ -321,7 +331,9 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
   // Claim the ask and store the record together: either both happen or neither does.
   const [, stored] = await db.batch([
     db.prepare(`UPDATE notary_asks SET status = 'used', record_id = ?
-      WHERE bot_id = ? AND chat_id = ? AND message_id = ? AND status = 'open'`).bind(recId, botId, chatId, bound.message_id),
+      WHERE bot_id = ? AND chat_id = ? AND message_id = ? AND status = 'open' AND expires_at_ms > ?
+        AND NOT EXISTS (SELECT 1 FROM notary_withdrawn WHERE bot_id = ? AND rec_id = ?)`)
+      .bind(recId, botId, chatId, bound.message_id, nowMs, botId, recId),
     db.prepare(`INSERT INTO approvals (id, expires_at_us, record_json)
       SELECT ?, ?, ? WHERE changes() > 0 AND EXISTS (SELECT 1 FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
         AND status = 'used' AND record_id = ?) ON CONFLICT(id) DO NOTHING`)
@@ -333,6 +345,8 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
 async function purgeOld(db: D1Database, nowMs: number): Promise<void> {
   await db.prepare("DELETE FROM notary_events WHERE at_ms < ?").bind(nowMs - PURGE_AFTER_MS).run();
   await db.prepare("DELETE FROM notary_asks WHERE expires_at_ms < ?").bind(nowMs - PURGE_AFTER_MS).run();
+  // Answers older than the 10-minute freshness window can never be signed, so old tombstones are safe to drop.
+  await db.prepare("DELETE FROM notary_withdrawn WHERE at_ms < ?").bind(nowMs - PURGE_AFTER_MS).run();
 }
 
 /** Read a Bot API JSON response and notarise what it shows. Never throws; one bad item never stops the rest. */

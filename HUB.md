@@ -218,8 +218,9 @@ the fixed upstream `api.telegram.org` unchanged. The notary reads the responses:
   date) matches what the notary recorded. It is then checked with the `channel_approval` rules (affirmative, no
   negation, hard lines need typed words naming the action) and signed into one record in the `approvals` table,
   valid from when he said it (1 hour, hard line 30 minutes). A plain yes that replies to nothing is never signed.
-- Taking it back: editing the yes, or replying "no" to the same ask, deletes the record and marks the ask revoked (as
-  far as the agent lets the notary see those updates). This is best effort: an agent that already fetched the record,
+- Taking it back: editing the yes, or replying "no" to the same ask, deletes the record, marks the ask revoked and
+  leaves a tombstone, so the original yes is never signed later even if it is fetched again (as far as the agent lets
+  the notary see those updates). This is best effort: an agent that already fetched the record,
   or anyone with D1 write access, can still use or restore it until it expires (1 hour, hard line 30 minutes). Ask rows carry a MAC keyed from the signing seed, so a row changed in the database
   is never used; only a hash of the ask text is stored, and the hub's SQL tool cannot read the notary tables.
 - Agents read records with `GET /api/approvals?target=&step=`. Add the notary's public key to `APPROVAL_PUBLIC_KEYS`

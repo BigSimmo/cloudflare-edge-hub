@@ -240,7 +240,7 @@ export function validateReadOnlySelectSql(rawSql: string, requestedLimit?: numbe
   if (/\badmin_audit\b/i.test(trimmed)) {
     throw new Error("The admin audit table is owner-only");
   }
-  if (/\bnotary_(asks|events)\b/i.test(trimmed)) {
+  if (/\bnotary_\w+/i.test(trimmed)) {
     throw new Error("The approval notary tables are not readable through this tool");
   }
   const limit =

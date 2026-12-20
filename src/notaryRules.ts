@@ -150,8 +150,9 @@ export function parseAsk(text: string): { target: string; step: string; hardLine
   if (typeof text !== "string" || text.length > 4096 || HIDING_CHARS.test(text)) return null;
   const lines = text.split("\n");
   // The ref line is the last line, the ask is short, and no long run of blank lines pushes the scope out of view.
-  // Lines that only look blank (spaces of any kind, Hangul fillers, Braille blank) count as blank.
-  const blank = (line: string) => line.replace(/[\p{Z}\t\u115f\u1160\u3164\uffa0\u2800]/gu, "") === "";
+  // Lines that only look blank (spaces of any kind, combining marks alone, Hangul and Khmer fillers, Braille blank)
+  // count as blank.
+  const blank = (line: string) => line.replace(/[\p{Z}\p{M}\t\u115f\u1160\u3164\uffa0\u2800\u17b4\u17b5]/gu, "") === "";
   let run = 0;
   for (const line of lines) {
     run = blank(line) ? run + 1 : 0;
