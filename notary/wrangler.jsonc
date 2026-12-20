@@ -14,7 +14,7 @@
   "vars": {
     "NOTARY_KEY_ID": "notary-1",
     // {"<bot numeric id>": "<agent>"}; filled at switch-on with each agent's bot id (not secret).
-    "NOTARY_BOTS": "{}",
+    "NOTARY_BOTS": "{\"9127859250\":\"hermes-local\",\"8884289246\":\"hermes-cloud\"}",
     // The owner's numeric Telegram user id (same value as the hub's TELEGRAM_APPROVAL_CHAT_ID).
     "NOTARY_OWNER_TELEGRAM_IDS": "7094862245"
   }
