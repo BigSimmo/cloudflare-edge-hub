@@ -138,3 +138,36 @@ describe("source check-in alert", () => {
     assert.equal((await loadIncident(env, "checkin:ai-rules"))?.phase, "alerted");
   });
 });
+
+describe("pulled GitHub tree stands in as the ai-rules source check-in", () => {
+  const sha = (c: string) => c.repeat(40);
+  const NOW = Date.parse("2026-12-19T08:00:00Z");
+  const fetchOne = (async (url: string) =>
+    String(url).includes("/commits/")
+      ? new Response("1234567890abcdef1234567890abcdef12345678")
+      : Response.json({ tree: [{ path: "global-rules.md", type: "blob", sha: sha("a") }] })) as unknown as typeof fetch;
+
+  it("writes a fresh source row, goes stale when the pull stops, never overwrites a newer push", async () => {
+    const { publishPulledSourceCheckin, compareRules } = await import("../src/hub.ts");
+    const env = mkEnv();
+    const meta = await refreshRulesSource(env, { force: true, nowMs: NOW, fetchImpl: fetchOne });
+    assert.equal(await publishPulledSourceCheckin(env, meta, NOW + 1000), true);
+    let rows = (await listCheckins(env, NOW + 2000))!;
+    const row = rows.find((r) => r.agent === RULES_SOURCE_ID)!;
+    assert.equal(row.kind, "source");
+    assert.equal(row.observed, "ok");
+    assert.equal(compareRules(rows, new Date(NOW).toISOString()).source_files, 1);
+    // pull stops: row ages out (2 x 30 min) so the existing heartbeat incident still fires
+    rows = (await listCheckins(env, NOW + 61 * 60_000))!;
+    assert.equal(rows.find((r) => r.agent === RULES_SOURCE_ID)!.observed, "stale");
+    // a stale pull is not published
+    assert.equal(await publishPulledSourceCheckin(env, meta, NOW + 2 * 3600_000), false);
+    // waiting (no token) is not published
+    assert.equal(await publishPulledSourceCheckin(env, { state: "waiting", version: null, fetched_at: null }, NOW), false);
+    // a newer pushed check-in is kept
+    await recordCheckin(env, validateCheckin({ agent: RULES_SOURCE_ID, kind: "source", rules: { "x.md": "abcdef1234" } }), NOW + 10 * 60_000);
+    await publishPulledSourceCheckin(env, meta, NOW + 20 * 60_000);
+    const kept = (await listCheckins(env, NOW + 20 * 60_000))!.find((r) => r.agent === RULES_SOURCE_ID)!;
+    assert.match(kept.rules_json ?? "", /x\.md/);
+  });
+});

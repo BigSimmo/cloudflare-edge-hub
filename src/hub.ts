@@ -56,6 +56,7 @@ const CHECKIN_LANES = new Set(["system", "personal", "work", "projects"]);
 export const RULES_MAX_FILES = 160;
 const RULE_KEY_RE = /^[A-Za-z0-9._/-]{1,96}$/;
 const RULE_HASH_RE = /^[a-f0-9]{7,64}$/i;
+const PULLED_SOURCE_MAX_AGE_MS = 60 * 60_000;
 const ID_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const SHORT_RE = /^[A-Za-z0-9][A-Za-z0-9 ._:+@/-]{0,63}$/;
 
@@ -533,8 +534,37 @@ export async function buildHubV3(env: Env, nowMs = Date.now()) {
 }
 
 /** Cron step: pull fingerprints (no token = waiting), keep drift timers current, open at most one overdue-docs task. */
+/**
+ * Pull, not push: when the hub's own GitHub pull of BigSimmo/ai-rules is fresh, it stands in as the canonical
+ * "ai-rules" source check-in (kind "source"). last_seen_at is the PULL time, so a pull that stops working lets the
+ * heartbeat go stale and the existing incident alerts as before. A newer pushed check-in is never overwritten.
+ */
+export async function publishPulledSourceCheckin(env: Env, source: { state: string; version: string | null; fetched_at: string | null }, nowMs = Date.now()): Promise<boolean> {
+  if (source.state !== "ok" || !source.fetched_at || !source.version) return false;
+  const fetchedMs = Date.parse(source.fetched_at);
+  if (!Number.isFinite(fetchedMs) || nowMs - fetchedMs > PULLED_SOURCE_MAX_AGE_MS) return false;
+  const rdb = await rulesDb(env);
+  const db = await checkinDb(env);
+  if (!rdb || !db) return false;
+  const rows = (await rdb.prepare("SELECT path, sha FROM rule_source WHERE stale = 0 ORDER BY path LIMIT 600").all<{ path: string; sha: string }>()).results ?? [];
+  const files: Record<string, string> = {};
+  for (const r of rows) if (RULE_KEY_RE.test(r.path) && RULE_HASH_RE.test(r.sha)) files[r.path] = r.sha.toLowerCase();
+  if (Object.keys(files).length === 0) return false;
+  const note = "Pulled from GitHub by the hub (no push needed).";
+  await db.prepare(
+    `INSERT INTO agent_checkins (agent, kind, host, version, rules_version, status, note, interval_min, lane, rules_json, first_seen_at, last_seen_at)
+     VALUES (?, 'source', 'edge-hub-pull', NULL, ?, 'ok', ?, 30, 'system', ?, ?, ?)
+     ON CONFLICT(agent) DO UPDATE SET kind = 'source', host = excluded.host, rules_version = excluded.rules_version,
+       status = 'ok', note = excluded.note, interval_min = excluded.interval_min, rules_json = excluded.rules_json,
+       last_seen_at = excluded.last_seen_at
+     WHERE excluded.last_seen_at > agent_checkins.last_seen_at`,
+  ).bind(RULES_SOURCE_ID, source.version, note, JSON.stringify(files), source.fetched_at, source.fetched_at).run();
+  return true;
+}
+
 export async function hubV3Cycle(env: Env, opts: { hourly: boolean }, nowMs = Date.now()) {
   const source = await refreshRulesSource(env, { nowMs });
+  await publishPulledSourceCheckin(env, source, nowMs).catch(() => false);
   const checkins = (await listCheckins(env, nowMs)) ?? [];
   const drift = await reconcileRuleDrift(env, checkins, nowMs);
   let docs: Awaited<ReturnType<typeof checkDocsOverdue>> | null = null;
