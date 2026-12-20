@@ -367,7 +367,7 @@ body::before{background:#0e1217}
 export const HUB_JS = String.raw`(()=>{'use strict';
 const $=s=>document.querySelector(s);
 ${HUB_LOGIC_JS}
-const L={pc:['Paperclip','https://paperclip-mcp.joshsimpson.me'],edge:['Edge Hub dashboard','https://edge.joshsimpson.me/dashboard'],rules:['ai-rules on GitHub','https://github.com/BigSimmo/ai-rules'],drive:['Google Drive','https://drive.google.com'],notion:['Notion','https://www.notion.so'],todo:['Todoist','https://todoist.com/app'],cal:['Google Calendar','https://calendar.google.com'],cf:['Cloudflare','https://dash.cloudflare.com']};
+const L={pc:['Paperclip','https://paperclip-mcp.joshsimpson.me'],edge:['Edge Hub dashboard','https://edge.joshsimpson.me/dashboard'],rules:['ai-rules on GitHub','https://github.com/BigSimmo/ai-rules'],drive:['Google Drive','https://drive.google.com/drive/my-drive?authuser=josh%40stoicable.com'],notion:['Notion','https://www.notion.so'],todo:['Todoist','https://todoist.com/app'],cal:['Google Calendar','https://calendar.google.com'],cf:['Cloudflare','https://dash.cloudflare.com']};
 const Q={refresh_s:60};
 const LINKS=${JSON.stringify({items:QUICK_LINKS,note:QUICK_LINKS_NOTE})};
 const linksCard=()=>h('section',{c:'card'},h('div',{c:'hd'},h('h2',{},'Quick links')),h('div',{c:'list'},LINKS.items.map(([t,s,u])=>h('a',{c:'row',href:u,target:'_blank',rel:'noopener noreferrer'},h('span',{c:'rm'},h('b',{t}),h('small',{t:s})),ico('ext')))),h('p',{c:'sm',t:LINKS.note,style:'margin-top:8px'}));
@@ -563,7 +563,8 @@ if(out.length===1)out.push(h('p',{c:'empty',t:'No connection check-ins reported 
 out.push(...estateInventory(['connections','servers','browser-routes']));
 const daily=D.daily_checks;
 out.push(h('section',{c:'card'},h('h2',{t:'Daily read-only connection tests'}),h('p',{c:'sm',t:daily?'Perth date '+daily.day+' · '+daily.expiryThresholds+' expiry reminders due · '+daily.taskErrors+' task writes unconfirmed':'Waiting for the first configured daily check.'}),
-daily&&daily.connections.map(v=>h('div',{c:'row'},h('b',{t:v.id}),sg(v.state==='failed'?'bad':v.state==='ok'?'ok':'off',CAP(v.state))))),ncCard('signins'));return out}
+daily&&daily.connections.map(v=>h('div',{c:'row'},h('b',{t:v.id}),sg(v.state==='failed'?'bad':v.state==='ok'?'ok':'off',CAP(v.state))))));
+if(!D.registry?.connections?.length)out.push(ncCard('signins'));return out}
 function rules(){
   if(!D)return loading();
   const r=D.tiles.rules,families=r.families||[],age=R['home-rules'].age;
@@ -675,7 +676,7 @@ return out}
 function review(){if(!X)return loading();const v=X.review;if(!v)return[h('div',{c:'card'},h('p',{c:'empty',t:'Review unavailable.'}))];
 const nc=X.not_connected||{};
 return[card('This week · '+(v.headline==='ok'?'all clear':'needs attention'),ageOf(v.as_of,serverTime),listOf(v.lines.map(l=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:l.area}),h('small',{t:l.text})),h('span',{c:'rt'},sg(l.status)))))),
-h('div',{c:'g'},nc3('Pending prompts',(nc.pending_prompts||{}).will_show||'Prompts waiting on you.'),nc3('Shift mode',(nc.shift_mode||{}).will_show||'Shift filtering.'))]}
+nc3('Pending prompts',(nc.pending_prompts||{}).will_show||'Prompts waiting on you.')]}
 let talkFeed=null,talkPending=false,talkError=false;
 async function refreshTalk(){
   if(talkPending)return;
