@@ -48,6 +48,7 @@ import { readRegistryStatus } from "./registryStatus";
 import { decisionBatch, pcHealth, systemMap, withReasons } from "./hubInsights";
 import { backupKinds, buildOpenWork, collectNeedsYou, truncateNeedsYou, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds } from "./hubPanels";
 import { isRulesFingerprint, listRulesFingerprints, readCanaryReceipt, RULES_SOURCE_ID, storeRulesFingerprint, validateRulesFingerprint } from "./rulesCheckin";
+import { outsideWatchState } from "./outsideWatch";
 
 export { RULES_SOURCE_ID } from "./rulesCheckin";
 
@@ -457,6 +458,8 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
       : { as_of: nowIso, items: [], error: changeWindow.error ?? "unavailable" },
     daily_checks: daily.value,
     money: money.value,
+    // Display only: whether the outside watch (Healthchecks.io dead-man ping) secret is set. Never its value.
+    outside_watch: { state: outsideWatchState(env) },
   };
 }
 
