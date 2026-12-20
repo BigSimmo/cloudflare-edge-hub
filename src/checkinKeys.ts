@@ -54,7 +54,9 @@ export async function authorizeCheckinKey(request: Request, env: Env, path: stri
   let body: Record<string, unknown>;
   try {
     const clone = request.clone();
-    body = (await parseBoundedJsonObject(clone, MAX_BODY)) as Record<string, unknown>;
+    const parsed = await parseBoundedJsonObject(clone, MAX_BODY);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    body = parsed as Record<string, unknown>;
     text = JSON.stringify(body);
   } catch {
     return null;

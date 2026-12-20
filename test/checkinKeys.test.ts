@@ -87,6 +87,18 @@ describe("per-consumer check-in keys (HUB_CHECKIN_KEYS)", () => {
     assert.equal((await call(e, "/api/checkin", "fixture-wrong", {agent: "docs-register"})).status, 401);
   });
 
+  it("answers 401, never 500, for a non-object or malformed body", async () => {
+    const e = mkEnv({ HUB_CHECKIN_KEYS: KEYS });
+    for (const raw of ["not json", "[1]", "null"]) {
+      const res = await worker.fetch(
+        new Request("https://edge.joshsimpson.me/api/checkin", { method: "POST", headers: { authorization: `Bearer ${KEY_A}`, "content-type": "application/json" }, body: raw }),
+        e,
+        { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext,
+      );
+      assert.equal(res.status, 401, raw);
+    }
+  });
+
   it("is rejected exactly like an unknown key on every other route", async () => {
     const e = mkEnv({ HUB_CHECKIN_KEYS: KEYS });
     for (const [path, method] of [
