@@ -1,6 +1,6 @@
 import { getAgentBrief } from "./agentBrief";
 import { handleAdminAuditGet } from "./adminAudit";
-import { handleApprovals, purgeExpiredApprovals } from "./approvals";
+import { approvalKeyStatus, handleApprovals, purgeExpiredApprovals } from "./approvals";
 import { HUB_HOST, handleCheckinGet, handleCheckinPost, handleDocPost, handleHubRoute, handleRuleManualPost, handleRuleResultsPost, handleRulesRefreshPost, hubHostRouteAllowed, hubV3Cycle, listCheckins } from "./hub";
 import { runHubDailyChecks } from "./hubDaily";
 import { HUB_PUBLIC_ASSET_PATHS, servePwaAsset } from "./hubPwa";
@@ -180,7 +180,7 @@ export default {
     if (method === "POST" && path === "/api/rules-refresh") return await handleRulesRefreshPost(env);
 
     if (method === "GET" && path === "/api/status") {
-      return jsonResponse({ ok: true, ...(await getHubState(env).getSummary()), paperclipKeySource: await resolvePaperclipKeySource(env) });
+      return jsonResponse({ ok: true, ...(await getHubState(env).getSummary()), paperclipKeySource: await resolvePaperclipKeySource(env), approval_keys: approvalKeyStatus(env) });
     }
 
     if (method === "GET" && path === "/api/brief") {

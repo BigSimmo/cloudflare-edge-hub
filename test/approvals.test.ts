@@ -214,3 +214,26 @@ it("purges approvals and refusals expired more than 30 days ago and keeps newer 
   db.exec("DROP TABLE approvals");
   await purgeExpiredApprovals(env, expiry);
 });
+
+it("reports loaded approval key ids on authenticated /api/status without key values", async ({ mock }) => {
+  const { env, request } = setup(mock);
+  const pub = rawPublicKey();
+  env.APPROVAL_PUBLIC_KEYS = JSON.stringify({ [fixture.key_id]: pub, "notary-1": rawPublicKey(generateKeyPairSync("ed25519").publicKey) });
+  const res = await request("/api/status");
+  const text = await res.text();
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(text).approval_keys, { key_ids: [fixture.key_id, "notary-1"], count: 2, parse_ok: true });
+  assert.ok(!text.includes(pub));
+  assert.equal((await request("/api/status", undefined, false)).status, 401);
+});
+
+it("reports parse_ok false and no key ids for invalid approval key JSON or entries", async ({ mock }) => {
+  const { env, request } = setup(mock);
+  env.APPROVAL_PUBLIC_KEYS = "{not json";
+  assert.deepEqual((await (await request("/api/status")).json() as any).approval_keys, { key_ids: [], count: 0, parse_ok: false });
+  env.APPROVAL_PUBLIC_KEYS = JSON.stringify({ bad: "not-a-key", good: rawPublicKey() });
+  const partial = (await (await request("/api/status")).json() as any).approval_keys;
+  assert.deepEqual(partial, { key_ids: ["good"], count: 1, parse_ok: false });
+  env.APPROVAL_PUBLIC_KEYS = "";
+  assert.deepEqual((await (await request("/api/status")).json() as any).approval_keys, { key_ids: [], count: 0, parse_ok: true });
+});

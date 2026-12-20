@@ -82,6 +82,30 @@ function publicKeys(env: Env): Record<string, unknown> {
   }
 }
 
+/** Read-only diagnostic: which approval key ids loaded. Never returns key values. */
+export function approvalKeyStatus(env: Env): { key_ids: string[]; count: number; parse_ok: boolean } {
+  const raw = env.APPROVAL_PUBLIC_KEYS;
+  if (!raw) return { key_ids: [], count: 0, parse_ok: true };
+  let parsed: Record<string, unknown> | null;
+  try {
+    parsed = object(JSON.parse(raw));
+  } catch {
+    parsed = null;
+  }
+  if (!parsed) return { key_ids: [], count: 0, parse_ok: false };
+  const key_ids: string[] = [];
+  let parse_ok = true;
+  for (const [id, value] of Object.entries(parsed)) {
+    try {
+      decodeBase64(value, 32);
+      key_ids.push(id);
+    } catch {
+      parse_ok = false;
+    }
+  }
+  return { key_ids, count: key_ids.length, parse_ok };
+}
+
 async function parseRecord(request: Request): Promise<Record<string, unknown> | null> {
   const bytes = await readBoundedBytes(request, 32 * 1024);
   try {
