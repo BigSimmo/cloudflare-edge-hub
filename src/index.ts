@@ -70,6 +70,9 @@ function parseJsonObject(request: Request, maxBytes = 131072): Promise<Record<st
   return parseBoundedJsonObject(request, maxBytes);
 }
 
+/** The hub replaced the old Edge Hub dashboard page; /dashboard and / on the edge host redirect here. */
+const HUB_URL = "https://hub.joshsimpson.me";
+
 async function checkEstopHttpGate(env: Env): Promise<Response | null> {
   const estop = await readEstopState(env);
   if (estop.stopped || estop.corrupt) {
@@ -131,7 +134,7 @@ export default {
     }
 
     if (method === "GET" && path === "/" && (request.headers.get("accept") || "").includes("text/html")) {
-      return Response.redirect(new URL("/dashboard", url).toString(), 302);
+      return Response.redirect(HUB_URL, 302);
     }
 
     if ((method === "GET" || method === "HEAD") && HUB_PUBLIC_ASSET_PATHS.has(path)) {
@@ -144,7 +147,11 @@ export default {
       return await handleHubRoute(request, env, url, auth);
     }
 
-    if (path === "/dashboard" || path === "/dashboard/" || path === "/dashboard/health" || path.startsWith("/dashboard-api/")) {
+    if ((method === "GET" || method === "HEAD") && (path === "/dashboard" || path === "/dashboard/")) {
+      return Response.redirect(HUB_URL, 302);
+    }
+
+    if (path === "/dashboard/estop" || path === "/dashboard/health" || path.startsWith("/dashboard-api/")) {
       return await handleDashboardRoute(request, env, url);
     }
 

@@ -1376,21 +1376,17 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
     }
   });
 
-  it("dashboard has no workflow approve/reject buttons and the decision route is gone", async () => {
+  it("redirects /dashboard and / to the hub, and the workflow decision route stays gone", async () => {
     const { env, sentEvents } = createFakeEnv({ OPS_DB: createMemoryD1() });
-    const dashResp = await worker.fetch(
-      new Request("https://edge.joshsimpson.me/dashboard", {
-        method: "GET",
-        headers: { authorization: "Bearer test-edge-hub-token" },
-      }),
-      env,
-      {} as ExecutionContext,
-    );
-    assert.equal(dashResp.status, 200);
-    const dashHtml = await dashResp.text();
-    assert.doesNotMatch(dashHtml, /id="btn-wf-approve"/);
-    assert.doesNotMatch(dashHtml, /id="btn-wf-reject"/);
-    assert.match(dashHtml, /URLSearchParams\(location\.search\)\.get\("wf"\)/);
+    for (const [path, headers] of [
+      ["/dashboard", {}],
+      ["/dashboard/", {}],
+      ["/", { accept: "text/html" }],
+    ] as const) {
+      const r = await worker.fetch(new Request(`https://edge.joshsimpson.me${path}`, { headers }), env, {} as ExecutionContext);
+      assert.equal(r.status, 302, path);
+      assert.equal(r.headers.get("location"), "https://hub.joshsimpson.me/", path);
+    }
 
     const decision = await worker.fetch(
       new Request("https://edge.joshsimpson.me/dashboard-api/workflow/wf-valid-99/decision", {
@@ -1403,6 +1399,61 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
     );
     assert.ok(decision.status >= 400, `decision route should be gone, got ${decision.status}`);
     assert.equal(sentEvents.length, 0);
+  });
+
+  it("serves the ESTOP-only fallback page behind auth, with stop but no clear control", async () => {
+    const { env } = createFakeEnv({ OPS_DB: createMemoryD1() });
+    const ctx = {} as ExecutionContext;
+    const anon = await worker.fetch(new Request("https://edge.joshsimpson.me/dashboard/estop"), env, ctx);
+    assert.equal(anon.status, 401);
+    const anonApi = await worker.fetch(new Request("https://edge.joshsimpson.me/dashboard-api/estop"), env, ctx);
+    assert.equal(anonApi.status, 401);
+    const anonStop = await worker.fetch(
+      new Request("https://edge.joshsimpson.me/dashboard-api/estop/stop", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }),
+      env,
+      ctx,
+    );
+    assert.equal(anonStop.status, 401);
+
+    const auth = { authorization: "Bearer test-edge-hub-token" };
+    const page = await worker.fetch(new Request("https://edge.joshsimpson.me/dashboard/estop", { headers: auth }), env, ctx);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("content-security-policy") || "", /frame-ancestors 'none'/);
+    const html = await page.text();
+    assert.match(html, /STOP all agents/);
+    assert.match(html, /\/dashboard-api\/estop\/stop/);
+    assert.match(html, /cannot clear a stop/);
+    assert.doesNotMatch(html, /estop\/(go|release)/);
+    // Fail closed: "clear" only after an HTTP-OK response with ok === true and stopped === false.
+    assert.match(html, /d\.httpOk=r\.ok/);
+    assert.match(html, /d\.httpOk===true&&\(stopped\|\|\(d\.ok===true&&d\.stopped===false\)\)/);
+
+    const before = await (await worker.fetch(new Request("https://edge.joshsimpson.me/dashboard-api/estop", { headers: auth }), env, ctx)).json() as { stopped: boolean };
+    assert.equal(before.stopped, false);
+
+    const noJson = await worker.fetch(
+      new Request("https://edge.joshsimpson.me/dashboard-api/estop/stop", { method: "POST", headers: { ...auth, "content-type": "text/plain" }, body: "x" }),
+      env,
+      ctx,
+    );
+    assert.equal(noJson.status, 415);
+
+    const stop = await worker.fetch(
+      new Request("https://edge.joshsimpson.me/dashboard-api/estop/stop", { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ reason: "fallback test" }) }),
+      env,
+      ctx,
+    );
+    assert.equal(stop.status, 200);
+    const after = await (await worker.fetch(new Request("https://edge.joshsimpson.me/dashboard-api/estop", { headers: auth }), env, ctx)).json() as { stopped: boolean; reason: string };
+    assert.equal(after.stopped, true);
+    assert.match(after.reason, /fallback test/);
+
+    const release = await worker.fetch(
+      new Request("https://edge.joshsimpson.me/dashboard-api/estop/go", { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: "{}" }),
+      env,
+      ctx,
+    );
+    assert.equal(release.status, 404);
   });
 
   it("handles /stop [reason] and /go Telegram DM flow with inline confirmation, estop.v2 schema, and /status display", async () => {
