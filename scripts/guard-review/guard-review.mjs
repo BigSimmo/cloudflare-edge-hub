@@ -75,13 +75,15 @@ export const authorAgentOf = (body) => declared(body, AUTHOR_AGENT_RE);
 // Returns the reviewer label (string) for a valid independent approval comment that no later trusted
 // `REVIEW: CHANGES` comment cancels, else null. Comments arrive oldest first (GitHub's order).
 // With no author login the PR cannot prove independence by login, so every approval needs the declarations.
-export function commentApproval(comments, head, author, authorAgent) {
+// `cutoff` (from changesCutoff) also drops approvals posted at or before the latest changes request.
+export function commentApproval(comments, head, author, authorAgent, cutoff = '') {
   let approvedBy = null;
   for (const c of comments) {
     if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) continue;
     const user = c.user || {};
     if (user.type === 'Bot' && user.login === 'github-actions[bot]') continue;
     if (requestsChanges(c.body)) { approvedBy = null; continue; }
+    if (cutoff && !((c.created_at || '') > cutoff)) continue;
     if (!shaMatches(parseApproval(c.body), head)) continue;
     const login = (user.login || '').toLowerCase();
     if (!author || !login || login === author.toLowerCase()) {
@@ -95,8 +97,23 @@ export function commentApproval(comments, head, author, authorAgent) {
   return approvedBy;
 }
 
+// Latest trusted changes request from either source (a `REVIEW: CHANGES` comment or a formal CHANGES_REQUESTED
+// review), as an ISO timestamp; '' when none. Approvals from either source count only if posted after it.
+export function changesCutoff(comments, reviews) {
+  let cutoff = '';
+  for (const c of comments) {
+    if (!TRUSTED_ASSOCIATIONS.has(c.author_association) || !requestsChanges(c.body)) continue;
+    if ((c.created_at || '') > cutoff) cutoff = c.created_at;
+  }
+  for (const r of reviews) {
+    if (!TRUSTED_ASSOCIATIONS.has(r.author_association) || r.state !== 'CHANGES_REQUESTED') continue;
+    if ((r.submitted_at || '') > cutoff) cutoff = r.submitted_at;
+  }
+  return cutoff;
+}
+
 // Formal GitHub review: the latest decisive review per login must be APPROVED on exactly the head sha.
-export function reviewApproval(reviews, head, author) {
+export function reviewApproval(reviews, head, author, cutoff = '') {
   if (!author) return null;
   const latest = new Map();
   for (const r of reviews) {
@@ -107,6 +124,7 @@ export function reviewApproval(reviews, head, author) {
     if (r.state !== 'APPROVED' || !login || login === (author || '').toLowerCase()) continue;
     if (!TRUSTED_ASSOCIATIONS.has(r.author_association)) continue;
     if ((r.commit_id || '').toLowerCase() !== head.toLowerCase()) continue;
+    if (cutoff && !((r.submitted_at || '') > cutoff)) continue;
     return r.user.login;
   }
   return null;
@@ -123,10 +141,11 @@ export function evaluate({ pr, files, comments, reviews, config }) {
   if (!guards.length) return { state: 'success', description: 'no guard files changed' };
   const author = pr.user?.login || '';
   const authorAgent = authorAgentOf(pr.body);
-  const reviewer = commentApproval(comments, head, author, authorAgent) || reviewApproval(reviews, head, author);
+  const cutoff = changesCutoff(comments, reviews);
+  const reviewer = commentApproval(comments, head, author, authorAgent, cutoff) || reviewApproval(reviews, head, author, cutoff);
   if (reviewer) return { state: 'success', description: clip(`independent approval for ${head.slice(0, 12)} by ${reviewer}`) };
   const why = authorAgent
-    ? `needs REVIEW: APPROVE ${head.slice(0, 12)} + REVIEWER: <name != ${authorAgent}>`
+    ? `needs REVIEW: APPROVE <full 40-char head sha> + REVIEWER: <name != ${authorAgent}>`
     : 'PR body needs AUTHOR-AGENT: <name>, then an independent REVIEW: APPROVE <head sha>';
   return { state: 'failure', description: clip(`${guards.length} guard file(s) changed (${guards[0]}); ${why}`) };
 }
