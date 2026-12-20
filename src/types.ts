@@ -408,6 +408,8 @@ export interface Env {
   PAPERCLIP_SPEND_HUB_ISSUE_ID?: string;
   /** Non-secret JSON of weekly warning budgets per agent, e.g. {"default":{"tokens":10000000,"usd":5}}. */
   AGENT_WEEKLY_WARN?: string;
+  /** Optional ISO time: per-agent cost reports before it are left out of the hub's 7-day tile (bad-data floor). */
+  AGENT_USAGE_SINCE?: string;
   PAPERCLIP_FEED_READ_KEY?: string;
   CF_ACCESS_CLIENT_ID?: string;
   CF_ACCESS_CLIENT_SECRET?: string;
