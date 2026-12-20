@@ -17,6 +17,12 @@ export interface ChangeRow {
 
 export const CHANGE_FEED_SCHEMA =
   "CREATE TABLE IF NOT EXISTS change_feed (id TEXT PRIMARY KEY, kind TEXT, repo TEXT, ref TEXT, title TEXT, at TEXT)";
+/** Last time each feed-relevant GitHub event name was received (name + time only; no payload content). */
+export const CHANGE_EVENTS_SCHEMA =
+  "CREATE TABLE IF NOT EXISTS change_feed_events (event TEXT PRIMARY KEY, last_at TEXT)";
+/** The webhook events the feed reads. A repo webhook missing one of these leaves the feed silently empty. */
+export const FEED_EVENTS = ["pull_request", "deployment_status", "workflow_run"] as const;
+export type FeedEvent = (typeof FEED_EVENTS)[number];
 const DAY_MS = 86400000;
 const RETAIN_MS = 7 * DAY_MS;
 const MAX_ITEMS = 50;
@@ -96,6 +102,7 @@ async function changeDb(env: Env): Promise<D1Database | null> {
   if (!db) return null;
   if (readyDb !== db) {
     await db.prepare(CHANGE_FEED_SCHEMA).run();
+    await db.prepare(CHANGE_EVENTS_SCHEMA).run();
     readyDb = db;
   }
   return db;
@@ -112,7 +119,33 @@ export async function recordChange(env: Env, row: ChangeRow, nowMs = Date.now())
   await db.prepare("DELETE FROM change_feed WHERE at < ?").bind(new Date(nowMs - RETAIN_MS).toISOString()).run();
 }
 
-export async function listChanges(env: Env, nowMs = Date.now()): Promise<{ as_of: string; items: ChangeRow[]; error?: string }> {
+/** Note that a feed-relevant event name arrived (any action), so the page can tell "nothing changed" from "never wired". */
+export async function noteFeedEvent(env: Env, event: string, nowMs = Date.now()): Promise<void> {
+  const ev = event.trim().toLowerCase();
+  if (!(FEED_EVENTS as readonly string[]).includes(ev)) return;
+  const db = await changeDb(env);
+  if (!db) return;
+  await db
+    .prepare("INSERT INTO change_feed_events (event, last_at) VALUES (?, ?) ON CONFLICT(event) DO UPDATE SET last_at = excluded.last_at")
+    .bind(ev, new Date(nowMs).toISOString())
+    .run();
+}
+
+/** Pure: feed events not received in the last 7 days (or never), in FEED_EVENTS order. */
+export function missingFeedEvents(seen: Partial<Record<FeedEvent, string | null>>, nowMs: number): FeedEvent[] {
+  return FEED_EVENTS.filter((ev) => {
+    const t = Date.parse(seen[ev] || "");
+    return !Number.isFinite(t) || nowMs - t > RETAIN_MS;
+  });
+}
+
+export async function listChanges(env: Env, nowMs = Date.now()): Promise<{
+  as_of: string;
+  items: ChangeRow[];
+  events_seen?: Record<FeedEvent, string | null>;
+  events_missing?: FeedEvent[];
+  error?: string;
+}> {
   const as_of = new Date(nowMs).toISOString();
   const db = await changeDb(env);
   if (!db) return { as_of, items: [], error: "no_db" };
@@ -120,12 +153,18 @@ export async function listChanges(env: Env, nowMs = Date.now()): Promise<{ as_of
     .prepare("SELECT id, kind, repo, ref, title, at FROM change_feed WHERE at >= ? AND at <= ? ORDER BY at DESC LIMIT ?")
     .bind(new Date(nowMs - DAY_MS).toISOString(), as_of, MAX_ITEMS)
     .all<ChangeRow>();
-  return { as_of, items: res.results || [] };
+  const ev = await db.prepare("SELECT event, last_at FROM change_feed_events").all<{ event: string; last_at: string }>();
+  const events_seen = Object.fromEntries(FEED_EVENTS.map((name) => [name, null])) as Record<FeedEvent, string | null>;
+  for (const r of ev.results || []) {
+    if ((FEED_EVENTS as readonly string[]).includes(r.event) && validTime(str(r.last_at))) events_seen[r.event as FeedEvent] = validTime(str(r.last_at));
+  }
+  return { as_of, items: res.results || [], events_seen, events_missing: missingFeedEvents(events_seen, nowMs) };
 }
 
 /** Webhook hook: never throws, never changes the response. */
 export async function recordGithubChange(env: Env, event: string, body: Record<string, unknown>): Promise<void> {
   try {
+    await noteFeedEvent(env, event);
     const row = changeFromGithubEvent(event, body);
     if (row) await recordChange(env, row);
   } catch (err) {
