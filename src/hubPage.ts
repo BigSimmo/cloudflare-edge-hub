@@ -323,6 +323,9 @@ h1,h2,h3{text-wrap:balance}
 }
 @media(min-width:700px) and (max-width:959px){.tcols{--botb:72px}}
 @media(min-width:1100px){.tcols{grid-template-columns:minmax(0,2fr) minmax(300px,1fr)}}
+/* Equal cards (plan phases, docs shelves): CSS columns pack them into independent stacks, so a long card never leaves a gap beside it */
+.mcols{column-width:300px;column-gap:var(--sp4)}
+.mcols>*{break-inside:avoid;margin-bottom:var(--sp4)}.mcols>:last-child{margin-bottom:0}
 /* status chips: tinted pill with a shape-coded dot (colour is never the only signal) */
 .sg{padding:2px 10px 2px 8px;border-radius:999px;background:color-mix(in srgb,var(--c) 11%,transparent);border:1px solid color-mix(in srgb,var(--c) 30%,transparent);line-height:20px}
 .sg.need{--c:var(--brassT)}
@@ -542,6 +545,8 @@ const agentIds=()=>Object.keys(R).filter(i=>R[i].group==='Agents').sort(bySev);
 const connIds=()=>Object.keys(R).filter(i=>/^cn-/.test(i)).sort(bySev);
 function health(){const c={ok:0,warn:0,bad:0,off:0,stale:0},ids=agentIds().concat(connIds());ids.forEach(i=>c[es(R[i])]++);return{c,n:ids.length,p:ids.length?Math.round(c.ok/ids.length*100):0}}
 const ncCard=(id,title)=>{const o=R[id];return card(title||o.title,'nc',h('div',{c:'nc'},h('div',{c:'note'},ico('lock'),h('span',{t:'Not connected yet'})),h('p',{c:'sm',t:'Will show: '+o.facts[1][1],style:'margin:8px 0'}),h('div',{c:'list'},row(id,o.title,'Details',h('span',{c:'tag',t:'Not connected'})))))};
+const pinCols=items=>{const m=h('div',{c:'tcol'}),sd=h('div',{c:'tcol tpin'});items.forEach(([k,n],i)=>{n.style.order=String(i);(k==='s'?sd:m).append(n)});return h('div',{c:'tcols'},m,sd)};
+const mcols=nodes=>h('div',{c:'mcols'},...nodes);
 const skel=c=>h('div',{c:'card '+c,'aria-hidden':'true'},h('div',{c:'skc'},h('span',{c:'sk t'}),h('span',{c:'sk w3'}),h('span',{c:'sk w2'}),h('span',{c:'sk b'}),h('span',{c:'sk w1'})));
 const loading=()=>ERR?[h('div',{c:'card'},h('p',{c:'empty',t:'Unavailable: could not load status ('+ERR+'). Retrying every minute.',role:'alert'}))]:[h('div',{c:'g12','aria-busy':'true','aria-label':'Loading status'},skel('c8'),skel('c4'),skel('c5'),skel('c7'),skel('c4'),skel('c4'),skel('c4'))];
 /* ===== views ===== */
@@ -603,7 +608,7 @@ const ai=agentIds(),na=ai.length,on=ai.filter(i=>es(R[i])==='ok').length,cn=conn
 const hc=h('div',{},ring,h('div',{c:'mini list'},goRow('agents','Agents',on+' of '+na+' online and fresh',sg(ai.some(i=>es(R[i])==='bad')?'bad':on===na&&na?'ok':'warn')),goRow('connections','Connections',cnOK+' of '+cn.length+' responding',sg(cn.some(i=>es(R[i])==='bad')?'bad':cnOK<cn.length||!cn.length?'warn':'ok')),goRow('backups','ESTOP',E.facts[0][1],G('estop'))));
 const pcs=D.tiles.paperclip,pcRows=Object.keys(pcs.by_status||{}).map(k=>row('pc-'+k,pcs.by_status[k]+(pcs.by_status[k]===1?' task':' tasks'),null,G('pc-'+k)));
 /* Today cards live in two independent column stacks so a long card never leaves blank rows beside it. Inline order keeps the one-column phone order identical to the old flat grid. */
-const todayCols=items=>{const m=h('div',{c:'tcol'}),sd=h('div',{c:'tcol tpin'});items.forEach(([k,n],i)=>{n.style.order=String(i);(k==='s'?sd:m).append(n)});return h('div',{c:'tcols'},m,sd)};
+const todayCols=items=>pinCols(items);
 const agentsCard=card('Agents',minAge(agentIds()),[listOf(agentRowsCompact(),S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'),goRow('agents','All agents','Last seen, lane, version, parked',ico('bot'))]);
 return shortenLists([h('nav',{c:'qa','aria-label':'Quick actions'},h('a',{c:'qb',href:L.pc[1],target:'_blank',rel:'noopener noreferrer'},ico('check'),h('span',{},h('b',{t:'Open Paperclip'}),h('small',{t:'Tasks and approvals'}))),h('a',{c:'qb warn',href:L.edge[1],target:'_blank',rel:'noopener noreferrer'},ico('shield'),h('span',{},h('b',{t:'ESTOP backup switch'}),h('small',{t:'Stop agents if the hub is down'}))),stopAll()),todayCols([['m',needsCard()],['s',card('System health',minAge(agentIds().concat(connIds())),hc)],
 ['m',planCard(true)],['m',agentsCard],
@@ -611,12 +616,12 @@ return shortenLists([h('nav',{c:'qa','aria-label':'Quick actions'},h('a',{c:'qb'
 ['s',card('Edge inbox',R.inbox.age,listOf([row('inbox','Queued items',R.inbox.facts[0][1]+' queued',G('inbox'))]))],['m',promptsCard()],['m',ncCard('board')],['s',linksCard()],
 ['m',openWorkCard()],
 ['s',ncCard('cal','Next calendar blocks')],['s',ncCard('todoist','Today’s to-dos')]])])}
-function plan(){if(!D)return loading();return[planCard(false),h('div',{c:'g'},...(D.plan||[]).map(p=>card('Phase '+p.n+' · '+p.name,0,h('div',{c:'stack'},h('p',{t:p.goal}),h('dl',{c:'kv'},h('dt',{t:'Builds'}),h('dd',{c:'mono',t:(p.builds||[]).join(', ')}),h('dt',{t:'Gate test'}),h('dd',{t:p.gate}),h('dt',{t:'Gate'}),h('dd',{t:p.gate_label}),h('dt',{t:'Last report'}),h('dd',{t:p.gate_as_of?perthStamp(p.gate_as_of):'none yet'})),pchip(p)))))]}
+function plan(){if(!D)return loading();return[planCard(false),mcols((D.plan||[]).map(p=>card('Phase '+p.n+' · '+p.name,0,h('div',{c:'stack'},h('p',{t:p.goal}),h('dl',{c:'kv'},h('dt',{t:'Builds'}),h('dd',{c:'mono',t:(p.builds||[]).join(', ')}),h('dt',{t:'Gate test'}),h('dd',{t:p.gate}),h('dt',{t:'Gate'}),h('dd',{t:p.gate_label}),h('dt',{t:'Last report'}),h('dd',{t:p.gate_as_of?perthStamp(p.gate_as_of):'none yet'})),pchip(p)))))]}
 function tasks(){if(!D)return loading();const bs=D.tiles.paperclip.by_status||{},ks=Object.keys(bs),tot=ks.reduce((a,k)=>a+bs[k],0),st=h('div',{c:'stat-row'});
 [['all','All',tot]].concat(ks.map(k=>[k,statusWord(k),bs[k]])).forEach(([k,l,n])=>st.append(h('button',{c:'stat',type:'button','data-tf':k,'aria-pressed':String(S.tf===k)},h('span',{c:'n',t:n}),h('span',{c:'sm',t:l}))));
-const g=h('div',{c:'g w'}),sc=h('div',{style:'display:flex;flex-direction:column;gap:16px;min-width:0'});
-g.append(card('Agent tasks (counts)',R.paperclip.age,[R.paperclip.label?G('paperclip'):null,listOf(ks.filter(k=>S.tf==='all'||k===S.tf).map(k=>row('pc-'+k,bs[k]+' task'+(bs[k]===1?'':'s'),null,G('pc-'+k))),R.paperclip.label?'Task counts unavailable.':'No tasks match this filter.'),h('p',{c:'sm',t:R.paperclip.label&&ks.length?'Showing last available counts.':'Counts only. Open Paperclip for task titles and detail.',style:'margin-top:8px'})],R.paperclip.label?'paperclip-rejected':undefined));
-sc.append(ncCard('suggested'),ncCard('deferred'),ncCard('todoist','Personal to-dos · Todoist'));g.append(sc);return[st,g]}
+const g=[];
+g.push(['m',card('Agent tasks (counts)',R.paperclip.age,[R.paperclip.label?G('paperclip'):null,listOf(ks.filter(k=>S.tf==='all'||k===S.tf).map(k=>row('pc-'+k,bs[k]+' task'+(bs[k]===1?'':'s'),null,G('pc-'+k))),R.paperclip.label?'Task counts unavailable.':'No tasks match this filter.'),h('p',{c:'sm',t:R.paperclip.label&&ks.length?'Showing last available counts.':'Counts only. Open Paperclip for task titles and detail.',style:'margin-top:8px'})],R.paperclip.label?'paperclip-rejected':undefined)]);
+g.push(['s',ncCard('suggested')],['s',ncCard('deferred')],['s',ncCard('todoist','Personal to-dos · Todoist')]);return[st,pinCols(g)]}
 function agents(){if(!D)return loading();const g=h('div',{c:'ag-grid'}),parkedIds=Array.isArray(D.parked_agents)?D.parked_agents:[];
 agentIds().filter(i=>LF(R[i].lane)).forEach(id=>{const o=R[id],f=k=>(o.facts.find(x=>x[0]===k)||[0,''])[1],rr=R['rules-'+o.agent],pk=parkedIds.includes(o.agent);
 g.append(h('button',{c:'card acard'+(isStale(o)?' stale':''),type:'button','data-d':id},h('div',{c:'ah'},h('div',{},h('b',{t:o.title}),h('div',{c:'sm',t:subLabel(o.kind,f('Host'))})),G(id)),
@@ -673,11 +678,11 @@ return card('Subscriptions and spend',moneyAge(m,s),[h('p',{c:'sm',t:s.summary,s
 const agentCostCard=()=>{const m=D.money,a=m&&m.agents;if(moneyRejected(a))return card('Tokens and cost per agent · 7 days',a.connected?moneyAge(m,a):null,sg('bad','paperclipKeyRejected'),'paperclip-rejected');
 if(!a||!a.connected)return ncWhy('subs','Tokens and cost per agent',a&&a.reason);
 return card('Tokens and cost per agent · 7 days',moneyAge(m,a),[listOf(arr(a.rows).map(r=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:r.agent}),h('small',{t:fmtTok(r.tokens)+' tokens · '+(r.cost_usd>0?'US$'+r.cost_usd.toFixed(2):'no dollar cost')})),h('span',{c:'rt'},h('span',{c:'sg '+(r.over?'warn':'ok')},h('i',{'aria-hidden':'true'}),r.over?'Over weekly warning':'Within warning')))),'No agent usage reported in the last 7 days.'),h('p',{c:'sm',t:'Warning budget: '+fmtTok(a.budget.tokens)+' tokens or US$'+a.budget.usd+' a week (warning only, nothing stops). '+a.note,style:'margin-top:8px'}),moneyNote(a)])};
-function money(){if(!D)return loading();return[h('div',{c:'g'},spendCard(),agentCostCard(),expiryCard())]}
+function money(){if(!D)return loading();return[pinCols([['s',spendCard()],['m',agentCostCard()],['m',expiryCard()]])]}
 function backups(){if(!D)return loading();const E=R.estop,priv=['priv-phi','priv-secrets','priv-live','priv-wa'];
-return[h('div',{c:'g'},card('ESTOP',E.age,h('button',{c:'row','data-d':'estop',type:'button',style:'display:block;border:0'},h('div',{style:'display:flex;gap:12px;align-items:center'},ico('power'),h('div',{},h('b',{t:E.facts[0][1],style:'font-size:17px'}),h('div',{c:'sm',t:E.facts[1][1]==='none'?'No reason recorded':E.facts[1][1]}))),h('div',{style:'margin-top:8px'},G('estop')))),
-backupsCard(),expiryCard()),
-card('Privacy rules',0,listOf(priv.map(p=>row(p,R[p].title,R[p].facts[0][1],G(p)))))]}
+return[pinCols([['s',card('ESTOP',E.age,h('button',{c:'row','data-d':'estop',type:'button',style:'display:block;border:0'},h('div',{style:'display:flex;gap:12px;align-items:center'},ico('power'),h('div',{},h('b',{t:E.facts[0][1],style:'font-size:17px'}),h('div',{c:'sm',t:E.facts[1][1]==='none'?'No reason recorded':E.facts[1][1]}))),h('div',{style:'margin-top:8px'},G('estop'))))],
+['m',backupsCard()],['m',expiryCard()],
+['s',card('Privacy rules',0,listOf(priv.map(p=>row(p,R[p].title,R[p].facts[0][1],G(p)))))]])]}
 const openRegistryGroups=new Set();
 function estateInventory(kinds=Object.keys(D.registry||{})){
   if(!D.registry)return [];
@@ -795,7 +800,7 @@ return out}
 function docs(){if(!X)return loading();const d=X.docs;if(!d)return[h('div',{c:'card'},h('p',{c:'empty',t:'Docs unavailable ('+(X.docs_error||'no data')+').'}))];
 const out=[h('div',{c:'stat-row'},h('div',{c:'stat'},h('span',{c:'n',t:d.total}),h('span',{c:'sm',t:'documents'})),h('div',{c:'stat'},h('span',{c:'n',t:d.overdue}),h('span',{c:'sm',t:'overdue'})),h('div',{c:'stat'},h('span',{c:'n',t:d.due_soon}),h('span',{c:'sm',t:'due in 14 days'})))];
 out.push(h('p',{c:'sm',t:'Six shelves. Each document has an owner, a last-verified date and a review-by date. Overdue documents open one Paperclip task (never a second while it is open).'}));
-const g=h('div',{c:'g'});d.shelves.forEach(s=>g.append(card(s.label+' · '+s.count,d.as_of?ageOf(d.as_of,serverTime):null,[h('p',{c:'sm',t:s.what,style:'margin-bottom:8px'}),listOf(s.docs.slice(0,40).map(x=>row('doc-'+slug(x.id),x.title,humanName(x.owner)+' · review by '+x.review_by,G('doc-'+slug(x.id)))),'No documents registered yet. Add with POST /api/docs.')])));out.push(g);return out}
+const g=[];d.shelves.forEach(s=>g.push(card(s.label+' · '+s.count,d.as_of?ageOf(d.as_of,serverTime):null,[h('p',{c:'sm',t:s.what,style:'margin-bottom:8px'}),listOf(s.docs.slice(0,40).map(x=>row('doc-'+slug(x.id),x.title,humanName(x.owner)+' · review by '+x.review_by,G('doc-'+slug(x.id)))),'No documents registered yet. Add with POST /api/docs.')])));out.push(mcols(g));return out}
 function threads(){if(!X)return loading();const t=X.threads,out=[];
 out.push(card('Open threads · '+t.total,D&&D.tiles.paperclip?D.tiles.paperclip.as_of&&ageOf(D.tiles.paperclip.as_of,serverTime):null,[listOf(t.items.map(i=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:i.title}),h('small',{t:'Owner: '+(i.owner?humanName(i.owner):'Not reported')+(i.updated_at?' · updated '+perthStamp(i.updated_at):'')})),h('span',{c:'rt'},sg(i.status==='blocked'?'bad':taskColor(taskState(i.status)),taskState(i.status))))),'No open threads.'),t.owners_connected?null:h('p',{c:'sm',t:'Owners: Not connected yet (Paperclip list does not carry them here).',style:'margin-top:8px'})]));
 return out}

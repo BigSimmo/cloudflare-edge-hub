@@ -31,11 +31,26 @@ describe("hub phone polish", () => {
     assert.match(HUB_JS, /return shortenLists\(\[h\('nav'[\s\S]*todayCols\(\[/);
     // phone: flat flex column, order set inline so the one-column order is unchanged
     assert.match(HUB_CSS, /\.tcols\{display:flex;flex-direction:column;gap:var\(--sp4\)\}\.tcols>\.tcol\{display:contents\}/);
-    assert.match(HUB_JS, /n\.style\.order=String\(i\)/);
+    assert.match(HUB_JS, /const pinCols=items=>\{[\s\S]*?n\.style\.order=String\(i\)/);
+    assert.match(HUB_JS, /const todayCols=items=>pinCols\(items\)/);
     // wider: two stacks, no row alignment gaps, side stack sticky under the header and scrolls on its own
     assert.match(HUB_CSS, /\.tcols\{display:grid;[^}]*align-items:start\}/);
     assert.match(HUB_CSS, /\.tcols>\.tpin\{position:sticky;top:calc\(var\(--toph,120px\)[^}]*max-height:calc\(100dvh[^}]*overflow-y:auto/);
     assert.match(HUB_JS, /setProperty\('--toph'/);
+  });
+  it("other views use the same independent stacks instead of the row-aligned card grid", () => {
+    // tasks, money and backups: short side column pinned, main stack on the left; array order is the phone order
+    assert.match(HUB_JS, /function tasks\(\)[\s\S]*?return\[st,pinCols\(g\)\]/);
+    assert.match(HUB_JS, /return\[pinCols\(\[\['s',spendCard\(\)\],\['m',agentCostCard\(\)\],\['m',expiryCard\(\)\]\]\)\]/);
+    assert.match(HUB_JS, /function backups\(\)[\s\S]*?return\[pinCols\(\[\['s',card\('ESTOP'[\s\S]*?\['m',backupsCard\(\)\],\['m',expiryCard\(\)\],[\s\S]*?\['s',card\('Privacy rules'/);
+    // plan phases and docs shelves: equal cards packed by CSS columns
+    assert.match(HUB_JS, /const mcols=nodes=>h\('div',\{c:'mcols'\}/);
+    assert.match(HUB_JS, /return\[planCard\(false\),mcols\(\(D\.plan/);
+    assert.match(HUB_JS, /out\.push\(mcols\(g\)\)/);
+    assert.match(HUB_CSS, /\.mcols\{column-width:300px;column-gap:var\(--sp4\)\}/);
+    assert.match(HUB_CSS, /\.mcols>\*\{break-inside:avoid;margin-bottom:var\(--sp4\)\}/);
+    // no remaining auto-fit card grid for view cards (.g is only used by nothing now)
+    assert.doesNotMatch(HUB_JS, /h\('div',\{c:'g( w)?'\}/);
   });
   it("long lists collapse behind Show more on wider screens too", () => {
     assert.match(HUB_JS, /MORE_KEEP_WIDE=8/);
