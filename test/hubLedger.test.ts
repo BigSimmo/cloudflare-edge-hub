@@ -154,4 +154,20 @@ describe("hub ledger", () => {
     assert.match(HUB_JS, /\['ledger','Ledger'/);
     assert.match(HUB_JS, /\/hub-api\/ledger/);
   });
+
+  it("applies the change-feed patient-data and secret guards to ledger text", () => {
+    const token = "ghp_" + "A".repeat(36);
+    const view = validateLedger({
+      agents: [{ id: "codex", status: "active", lastWork: "2026-12-20T00:00:00Z", n7: 1, n30: 2 }],
+      recent: [
+        { date: "2026-12-20T01:00:00Z", agent: "codex", where: "agent-estate", ref: "", title: "MRN: 1234567 follow-up" },
+        { date: "2026-12-20T02:00:00Z", agent: "codex", where: "agent-estate", ref: "", title: `rotate Authorization: Bearer ${token}` },
+      ],
+    });
+    assert.ok(view);
+    assert.equal(view.recent.length, 2);
+    assert.equal(view.recent[0].title, "(text withheld)");
+    assert.ok(!JSON.stringify(view).includes("1234567"));
+    assert.ok(!JSON.stringify(view).includes(token));
+  });
 });

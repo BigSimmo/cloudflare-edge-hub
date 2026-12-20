@@ -6,7 +6,7 @@
  * falling back to the rules read token. No token = no Authorization header (the file is public until about 22 Dec 2026).
  */
 import type { Env } from "./types";
-import { resolveSecret } from "./security";
+import { checkStoreSendPatientData, redactSecrets, resolveSecret } from "./security";
 import { readRulesToken } from "./hubRules";
 
 export const LEDGER_URL = "https://api.github.com/repos/BigSimmo/agent-estate/contents/registry/views/ledger.json?ref=ledger";
@@ -69,6 +69,15 @@ export function refToUrl(ref: string, where: string): string | null {
 }
 
 /** Defensive shape check: bad rows are dropped, strings bounded, arrays capped. Returns null when the document is not an object. */
+/** Same guards as the change feed (hubChanges safeText): drop text a patient-data check blocks, redact secrets, re-check. */
+export function guardText(text: string, fallback: string): string {
+  if (!text) return text;
+  if (checkStoreSendPatientData(text).blocked) return fallback;
+  const redacted = redactSecrets(text);
+  if (checkStoreSendPatientData(redacted).blocked) return fallback;
+  return redacted;
+}
+
 export function validateLedger(raw: unknown): LedgerData | null {
   if (!isObj(raw)) return null;
   const c = isObj(raw.counts) ? raw.counts : {};
@@ -76,25 +85,25 @@ export function validateLedger(raw: unknown): LedgerData | null {
   for (const a of Array.isArray(raw.agents) ? raw.agents : []) {
     if (agents.length >= LEDGER_MAX_AGENTS) break;
     if (!isObj(a)) continue;
-    const id = str(a.id, 80);
+    const id = guardText(str(a.id, 80), "");
     if (!id) continue;
     const n7 = num(a.n7);
-    agents.push({ id, status: str(a.status, 40) || "unknown", lastWork: dateOrNull(a.lastWork), n7, n30: num(a.n30), quiet: n7 === 0 });
+    agents.push({ id, status: guardText(str(a.status, 40), "") || "unknown", lastWork: dateOrNull(a.lastWork), n7, n30: num(a.n30), quiet: n7 === 0 });
   }
   const unregistered = (Array.isArray(raw.unregistered) ? raw.unregistered : [])
-    .map((u) => str(isObj(u) ? u.id ?? u.name : u, 80))
+    .map((u) => guardText(str(isObj(u) ? u.id ?? u.name : u, 80), ""))
     .filter(Boolean)
     .slice(0, LEDGER_MAX_UNREGISTERED);
   const recent: LedgerRecent[] = [];
   for (const r of Array.isArray(raw.recent) ? raw.recent : []) {
     if (recent.length >= LEDGER_MAX_RECENT) break;
     if (!isObj(r)) continue;
-    const title = str(r.title, 200);
-    const agent = str(r.agent, 80);
+    const title = guardText(str(r.title, 200), "(text withheld)");
+    const agent = guardText(str(r.agent, 80), "");
     const date = dateOrNull(r.date);
     if (!title || !agent || !date) continue;
-    const where = str(r.where, 100);
-    const ref = str(r.ref, 300);
+    const where = guardText(str(r.where, 100), "");
+    const ref = guardText(str(r.ref, 300), "");
     recent.push({ date, agent, where, ref, refUrl: refToUrl(ref, where), title });
   }
   return {
