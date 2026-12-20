@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { changeFromGithubEvent, recordChange, listChanges } from "../src/hubChanges.ts";
+import { changeFromGithubEvent, recordChange, listChanges, noteFeedEvent, missingFeedEvents, recordGithubChange, FEED_EVENTS } from "../src/hubChanges.ts";
 import { buildHubSummary } from "../src/hub.ts";
 import { HUB_JS } from "../src/hubPage.ts";
 import type { Env } from "../src/types.ts";
@@ -138,5 +138,64 @@ describe("summary integration", () => {
   });
   it("page script has the change panel", () => {
     assert.ok(HUB_JS.includes("What changed (24 h)") && HUB_JS.includes("No merges or deploys in the last 24 h"));
+  });
+});
+
+describe("change feed: webhook events seen (F55 setup check, JOSA-1285)", () => {
+  it("a fresh hub reports every feed event as missing", async () => {
+    const out = await listChanges(mkEnv(), NOW);
+    assert.deepEqual(out.events_seen, { pull_request: null, deployment_status: null, workflow_run: null });
+    assert.deepEqual(out.events_missing, [...FEED_EVENTS]);
+  });
+  it("any pull_request delivery (even one that is not a merge) marks pull_request as seen", async () => {
+    const env = mkEnv();
+    await noteFeedEvent(env, "pull_request", NOW - 3600_000);
+    const out = await listChanges(env, NOW);
+    assert.equal(out.items.length, 0);
+    assert.equal(out.events_seen!.pull_request, new Date(NOW - 3600_000).toISOString());
+    assert.deepEqual(out.events_missing, ["deployment_status", "workflow_run"]);
+  });
+  it("only the three feed event names are stored; others (push, issues, junk) are ignored", async () => {
+    const env = mkEnv();
+    for (const ev of ["push", "issues", "", "pull_request; DROP TABLE x", "check_run"]) await noteFeedEvent(env, ev, NOW);
+    await noteFeedEvent(env, " Workflow_Run ", NOW);
+    const n = await env.OPS_DB!.prepare("SELECT COUNT(*) AS n FROM change_feed_events").first<{ n: number }>();
+    assert.equal(n!.n, 1);
+    assert.deepEqual((await listChanges(env, NOW)).events_missing, ["pull_request", "deployment_status"]);
+  });
+  it("a redelivery updates the time instead of adding a row", async () => {
+    const env = mkEnv();
+    await noteFeedEvent(env, "deployment_status", NOW - 10 * 86400_000);
+    await noteFeedEvent(env, "deployment_status", NOW - 60_000);
+    const n = await env.OPS_DB!.prepare("SELECT COUNT(*) AS n FROM change_feed_events").first<{ n: number }>();
+    assert.equal(n!.n, 1);
+    assert.equal((await listChanges(env, NOW)).events_seen!.deployment_status, new Date(NOW - 60_000).toISOString());
+  });
+  it("missingFeedEvents: older than 7 days, unparsable or absent counts as missing", () => {
+    const fresh = new Date(NOW - 6 * 86400_000).toISOString();
+    const old = new Date(NOW - 8 * 86400_000).toISOString();
+    assert.deepEqual(missingFeedEvents({ pull_request: fresh, deployment_status: old, workflow_run: "nope" }, NOW), ["deployment_status", "workflow_run"]);
+    assert.deepEqual(missingFeedEvents({ pull_request: fresh, deployment_status: fresh, workflow_run: fresh }, NOW), []);
+    assert.deepEqual(missingFeedEvents({}, NOW), [...FEED_EVENTS]);
+  });
+  it("recordGithubChange notes the event and still records a merge", async () => {
+    const env = mkEnv();
+    await recordGithubChange(env, "pull_request", mergedPr());
+    await recordGithubChange(env, "pull_request", { ...mergedPr(), action: "opened" });
+    const out = await listChanges(env, Date.now());
+    assert.ok(out.events_seen!.pull_request);
+    assert.ok(!out.events_missing!.includes("pull_request"));
+  });
+  it("recordGithubChange never throws when D1 is down", async () => {
+    const bad = { OPS_DB: { prepare() { throw new Error("d1 down"); }, async exec() { throw new Error("d1 down"); } } } as unknown as Env;
+    await recordGithubChange(bad, "pull_request", mergedPr());
+  });
+  it("summary carries events_missing and the page shows the setup line", async () => {
+    const env = mkEnv();
+    await noteFeedEvent(env, "pull_request", NOW);
+    const s = await buildHubSummary(env, NOW);
+    assert.deepEqual((s as any).changes.events_missing, ["deployment_status", "workflow_run"]);
+    assert.ok(HUB_JS.includes("Webhook events not received in 7 days: "));
+    assert.ok(HUB_JS.includes("c.events_missing"));
   });
 });
