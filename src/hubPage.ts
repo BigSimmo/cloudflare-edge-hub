@@ -265,10 +265,20 @@ button.pc:hover{border-color:var(--ink)}
 .row.blk{grid-template-columns:auto minmax(0,1fr) 16px}.row.blk .rt{display:none}
 .row.blk time{min-width:84px}
 }
+/* phone polish: shorter Today, tap targets, no overflow */
+.more-t{display:flex;align-items:center;justify-content:center;width:100%;min-height:44px;margin-top:6px;padding:0 16px;border:1px solid var(--ln);border-radius:10px;background:var(--s1);color:var(--ink);font:inherit;font-weight:500;cursor:pointer}
+.more-t:hover{background:var(--s3)}
+.more-t:focus-visible,.lnk:focus-visible{outline:2px solid var(--info);outline-offset:2px}
+.list>[hidden]{display:none!important}
+#view:not(.q) .list>.mhide{display:none!important}
+.lnk{display:inline-flex;align-items:center;min-height:44px;padding:0 8px;margin:-4px 0;color:var(--info);font-weight:500}
+.map,.tier,.homes,.home,.cloud{min-width:0;max-width:100%}
+.node{max-width:100%;min-width:0}
+.node .sg{white-space:normal}
 @media(max-width:380px){.tr{gap:4px}.pill{padding:0 8px;gap:5px}.pill .hx,.pill.need span:last-child{display:none}.ib{padding:0 6px}.tabs a{font-size:12px}}
 body::before{content:"";position:fixed;top:0;left:0;right:0;height:env(safe-area-inset-top);background:#0e1217;z-index:70}
 .err{color:var(--bad)}
-.nc{opacity:.85}
+.nc{opacity:1}
 /* ===== v4 design system: tokens, elevation, type scale, chips, skeletons, sheets and panels ===== */
 :root{--sp1:4px;--sp2:8px;--sp3:12px;--sp4:16px;--sp5:24px;--sp6:32px;--rs:10px;--r:14px;--fs-xs:12px;--fs-sm:13px;--fs-md:14px;--fs-lg:16px;--fs-xl:20px;--fs-2xl:26px;--e1:0 1px 2px rgba(20,32,50,.06);--e2:0 1px 2px rgba(20,32,50,.05),0 10px 26px -14px rgba(20,32,50,.18);--e3:0 2px 4px rgba(20,32,50,.06),0 22px 44px -18px rgba(20,32,50,.32);--sh:var(--e2);--tc:#eceff3}
 [data-theme=dark]{--e1:0 1px 2px rgba(0,0,0,.35);--e2:0 1px 2px rgba(0,0,0,.3),0 12px 30px -16px rgba(0,0,0,.7);--e3:0 2px 4px rgba(0,0,0,.4),0 26px 50px -18px rgba(0,0,0,.85);--tc:#0e1217}
@@ -307,8 +317,8 @@ h1,h2,h3{text-wrap:balance}
 /* needs-you */
 .need-strip{border-width:1px;box-shadow:var(--e3)}
 .need-strip h2{color:var(--brassT)}
-.need-n{font:600 var(--fs-xs) var(--m);padding:1px 8px;border-radius:999px;background:var(--brass);color:#fff}
-[data-theme=dark] .need-n{color:#0e1217}
+.need-n{font:600 var(--fs-xs) var(--m);padding:1px 8px;border-radius:999px;background:var(--brassT);color:#fff}
+[data-theme=dark] .need-n{background:var(--brass);color:#0e1217}
 .row .rm small{display:block}
 .row:hover{background:var(--s1)}
 .list>.row.nr{cursor:default}
@@ -381,6 +391,7 @@ body::before{background:#0e1217}
 @media(prefers-contrast:more){:root{--mu:#3a4454}[data-theme=dark]{--mu:#c3ccd8}}
 @media(display-mode:standalone){html{overscroll-behavior-y:contain}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+@media(max-width:600px){#view{gap:10px}.card{padding:12px 12px 8px}.card>.hd{margin-bottom:var(--sp1)}}
 `;
 
 export const HUB_JS = String.raw`(()=>{'use strict';
@@ -537,6 +548,15 @@ const openWorkCard=()=>{
     h('div',{c:'hd'},h('h2',{t:'Open work'}),h('span',{c:'asof',t:'as of '+(p.as_of?perthStamp(p.as_of):'unknown')})),
     listOf(groups,known?'No open work.':'Unknown: no current Paperclip issue cache.'));
 };
+const MORE_OPEN=new Set(),MORE_KEEP=3,NARROW='(max-width:600px)';
+function shortenLists(nodes){if(!window.matchMedia||!matchMedia(NARROW).matches)return nodes;
+nodes.forEach(n=>{if(!n||!n.querySelectorAll)return;n.querySelectorAll('.card .list').forEach(l=>{const card=l.closest('.card');
+if(l.classList.contains('mini'))return;
+const key=((card.querySelector('h2')||{}).textContent||'')+'|'+[...card.querySelectorAll('.list')].indexOf(l),extra=[...l.children].slice(MORE_KEEP).filter(x=>!x.querySelector('.sg.bad,.sg.warn,.sg.need,.need-n')&&!x.matches('.sg.bad,.sg.warn,.sg.need')),open=MORE_OPEN.has(key),
+b=h('button',{c:'more-t',type:'button','aria-expanded':String(open)});
+const paint=o=>{extra.forEach(x=>{x.classList.toggle('mhide',!o)});b.setAttribute('aria-expanded',String(o));b.textContent=o?'Show fewer':'Show '+extra.length+' more'};
+b.addEventListener('click',()=>{const o=b.getAttribute('aria-expanded')!=='true';o?MORE_OPEN.add(key):MORE_OPEN.delete(key);paint(o)});
+if(extra.length<2)return;paint(open);l.after(b)})});return nodes}
 const changesCard=()=>{const c=D.changes||{items:[]};const it=arr(c.items);return card('What changed (24 h)',0,[listOf(it.map(i=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:i.title}),h('small',{t:(i.kind==='merge'?'Merged · ':'Deployed · ')+i.repo+(i.ref?' · '+i.ref:'')+' · '+perthStamp(i.at)})),h('span',{c:'rt'},h('span',{c:'sg '+(i.kind==='merge'?'ok':'warn')},h('i',{'aria-hidden':'true'}),i.kind==='merge'?'Merge':'Deploy')))),c.error?'Change feed unavailable: '+c.error:'No merges or deploys in the last 24 h'),arr(c.events_missing).length&&!c.error?h('p',{c:'sm',t:'Webhook events not received in 7 days: '+arr(c.events_missing).join(', ')+'. If a repo should send these, add them to its GitHub webhook.'}):null])};
 const deployGapCard=()=>{const g=D.deployGap||{items:[]};const it=arr(g.items);return card('Merged vs live',0,listOf(it.map(i=>{const st=i.status==='behind'?'warn':i.status==='up_to_date'?'ok':'off';const lbl=i.status==='behind'?'Behind':i.status==='up_to_date'?'Up to date':'Unknown';
 const sub=i.status==='behind'?i.count+' merged since the last deploy'+(i.live_at?' · deploy start '+perthStamp(i.live_at):''):i.status==='up_to_date'?'Matches latest merge · live '+(i.live_commit||'')+(i.live_at?' · '+perthStamp(i.live_at):''):'Not proven live · '+(i.live_source||'');
@@ -558,12 +578,12 @@ const hc=h('div',{},ring,h('div',{c:'mini list'},goRow('agents','Agents',on+' of
 const pcs=D.tiles.paperclip,pcRows=Object.keys(pcs.by_status||{}).map(k=>row('pc-'+k,pcs.by_status[k]+(pcs.by_status[k]===1?' task':' tasks'),null,G('pc-'+k)));
 const w=(c,n)=>{n.className+=' '+c;return n};
 const agentsCard=card('Agents',minAge(agentIds()),[listOf(agentRowsCompact(),S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'),goRow('agents','All agents','Last seen, lane, version, parked',ico('bot'))]);
-return[h('nav',{c:'qa','aria-label':'Quick actions'},h('a',{c:'qb',href:L.pc[1],target:'_blank',rel:'noopener noreferrer'},ico('check'),h('span',{},h('b',{t:'Open Paperclip'}),h('small',{t:'Tasks and approvals'}))),h('a',{c:'qb warn',href:L.edge[1],target:'_blank',rel:'noopener noreferrer'},ico('shield'),h('span',{},h('b',{t:'ESTOP backup switch'}),h('small',{t:'Stop agents if the hub is down'})))),h('div',{c:'g12'},w('c8',needsCard()),w('c4',card('System health',minAge(agentIds().concat(connIds())),hc)),
+return shortenLists([h('nav',{c:'qa','aria-label':'Quick actions'},h('a',{c:'qb',href:L.pc[1],target:'_blank',rel:'noopener noreferrer'},ico('check'),h('span',{},h('b',{t:'Open Paperclip'}),h('small',{t:'Tasks and approvals'}))),h('a',{c:'qb warn',href:L.edge[1],target:'_blank',rel:'noopener noreferrer'},ico('shield'),h('span',{},h('b',{t:'ESTOP backup switch'}),h('small',{t:'Stop agents if the hub is down'})))),h('div',{c:'g12'},w('c8',needsCard()),w('c4',card('System health',minAge(agentIds().concat(connIds())),hc)),
 w('c5',planCard(true)),w('c7',agentsCard),
 w('c4',backupsCard()),w('c4',expiryCard()),w('c4',changesCard()),w('c4',deployGapCard()),w('c4',card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(pcs.total==null?'unknown':pcs.total)+' total',G('paperclip'))].concat(pcRows)),R.paperclip.label?'paperclip-rejected':undefined)),
 w('c4',card('Edge inbox',R.inbox.age,listOf([row('inbox','Queued items',R.inbox.facts[0][1]+' queued',G('inbox'))]))),w('c4',promptsCard()),w('c4',ncCard('board')),w('c4',linksCard()),
 w('c6',openWorkCard()),
-w('c6',ncCard('cal','Next calendar blocks')),w('c6',ncCard('todoist','Today’s to-dos')))]}
+w('c6',ncCard('cal','Next calendar blocks')),w('c6',ncCard('todoist','Today’s to-dos')))])}
 function plan(){if(!D)return loading();return[planCard(false),h('div',{c:'g'},...(D.plan||[]).map(p=>card('Phase '+p.n+' · '+p.name,0,h('div',{c:'stack'},h('p',{t:p.goal}),h('dl',{c:'kv'},h('dt',{t:'Builds'}),h('dd',{c:'mono',t:(p.builds||[]).join(', ')}),h('dt',{t:'Gate test'}),h('dd',{t:p.gate}),h('dt',{t:'Gate'}),h('dd',{t:p.gate_label}),h('dt',{t:'Last report'}),h('dd',{t:p.gate_as_of?perthStamp(p.gate_as_of):'none yet'})),pchip(p)))))]}
 function tasks(){if(!D)return loading();const bs=D.tiles.paperclip.by_status||{},ks=Object.keys(bs),tot=ks.reduce((a,k)=>a+bs[k],0),st=h('div',{c:'stat-row'});
 [['all','All',tot]].concat(ks.map(k=>[k,statusWord(k),bs[k]])).forEach(([k,l,n])=>st.append(h('button',{c:'stat',type:'button','data-tf':k,'aria-pressed':String(S.tf===k)},h('span',{c:'n',t:n}),h('span',{c:'sm',t:l}))));
@@ -577,7 +597,7 @@ h('dl',{c:'kv'},h('dt',{t:'Check-in'}),h('dd',{t:heartbeatFault(o)?'No recent he
 const reg=Object.keys(R).filter(i=>/^regagent-/.test(i)).sort((a,b)=>(R[a].parked?1:0)-(R[b].parked?1:0)||R[a].title.localeCompare(R[b].title));
 const out=[g.children.length?g:h('p',{c:'empty',t:S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'})];
 if(reg.length&&S.lane==='all')out.push(card('In the registry, not checking in',0,listOf(reg.map(i=>row(i,R[i].title,R[i].parked?'Parked on purpose':'No check-in on record',R[i].parked?h('span',{c:'tag park',t:'Parked'}):sg('off','agent'))))));
-out.push(dailyVersions(),ncCard('board'),h('a',{href:'#talk',t:'Agent talk'}));return out}
+out.push(dailyVersions(),ncCard('board'),h('a',{c:'lnk',href:'#talk',t:'Agent talk'}));return out}
 function dailyVersions(){const daily=D.daily_checks;
 return h('section',{c:'card'},h('h2',{t:'Daily version check'}),h('p',{c:'sm',t:daily?'Perth date '+daily.day:'Waiting for the first configured daily check.'}),
 daily&&daily.versions.map(v=>h('div',{c:'row'},h('b',{t:v.id}),h('span',{t:(v.reported||'No fresh report')+' / '+v.expectedVersion}),sg(v.state==='drift'?'warn':v.state==='current'?'ok':'off',CAP(v.state)))))}
@@ -774,7 +794,7 @@ const AT=['data-d','data-go','data-tf','data-lane','data-pal','data-emerg','data
 function render(){const ae=document.activeElement,fk=ae&&ae.closest&&ae.closest('['+AT.join('],[')+']'),at=fk&&AT.find(a=>fk.hasAttribute(a)),sel=at&&ov.hidden?'['+at+'="'+fk.getAttribute(at)+'"]':'',y=scrollY;
 chrome();$('#view').replaceChildren(h('div',{c:'vh'},h('h1',{t:TT(S.view),style:'font-size:26px;font-weight:600;letter-spacing:-.02em'}),h('p',{t:sub1[S.view]})),laneBar(),...VIEWS[S.view]());applyFilter();
 document.title=TT(S.view)+' · Josh’s hub';if(sel){const e=document.querySelector(sel);e&&e.focus({preventScroll:true})}scrollTo(0,y)}
-function applyFilter(){const q=(S.q||'').trim(),v=$('#view'),n=$('#qn'),old=v.querySelector('#nm');if(old)old.remove();
+function applyFilter(){const q=(S.q||'').trim(),v=$('#view'),n=$('#qn'),old=v.querySelector('#nm');if(old)old.remove();v.classList.toggle('q',!!q);
 const it='.row,.node,.stat,.more-i,.pc,.mx tbody tr,details li',all=[...v.querySelectorAll(it+',.card')];all.forEach(e=>{e.hidden=false});
 if(!q){if(n)n.textContent='';return}
 let shown=0;
