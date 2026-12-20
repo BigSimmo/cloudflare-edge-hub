@@ -2,7 +2,7 @@ import { describe, it, before, after, mock } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import worker from "../src/index.ts";
-import { AGENT_STOPS_KV_KEY, isAgentStopped, readAgentStops, setGlobalEstop } from "../src/estop.ts";
+import { AGENT_STOPS_KV_KEY, AGENT_STOP_KEY_PREFIX, isAgentStopped, readAgentStops, resumeAgent, setGlobalEstop, stopAgent } from "../src/estop.ts";
 import type { Env } from "../src/types.ts";
 
 // Made-up fixture values only.
@@ -22,8 +22,13 @@ function memKV(): KVNamespace {
     async delete(k: string) {
       store.delete(k);
     },
-    async list() {
-      return { keys: [], list_complete: true, cursor: "" };
+    async list(opts?: { prefix?: string; cursor?: string; limit?: number }) {
+      // Small pages so pagination is exercised.
+      const all = [...store.keys()].filter((k) => k.startsWith(opts?.prefix ?? "")).sort();
+      const start = opts?.cursor ? Number(opts.cursor) : 0;
+      const page = all.slice(start, start + 2);
+      const done = start + 2 >= all.length;
+      return { keys: page.map((name) => ({ name })), list_complete: done, cursor: done ? "" : String(start + 2) };
     },
   } as unknown as KVNamespace;
 }
@@ -139,16 +144,103 @@ describe("per-agent stop (F42)", () => {
     assert.equal(await isAgentStopped(e, "agent-a"), true);
   });
 
-  it("fails closed when the stop list is tampered with, and refuses to rewrite over it", async () => {
+  it("a corrupt single entry fails closed for that agent only, is never overwritten, and resume repairs it", async () => {
     const e = mkEnv();
     await call(e, STOP, { body: { agent: "a1" } });
-    const raw = JSON.parse((await e.OAUTH_KV!.get(AGENT_STOPS_KV_KEY))!);
-    raw.agents = [];
-    await e.OAUTH_KV!.put(AGENT_STOPS_KV_KEY, JSON.stringify(raw));
+    await call(e, STOP, { body: { agent: "a3" } });
+    const key = AGENT_STOP_KEY_PREFIX + "a1";
+    const raw = JSON.parse((await e.OAUTH_KV!.get(key))!);
+    raw.entry.reason = "tampered";
+    await e.OAUTH_KV!.put(key, JSON.stringify(raw));
+    const view = await readAgentStops(e);
+    assert.equal(view.corrupt, false, "other agents unaffected");
+    assert.equal(view.agents.find((a) => a.agent === "a1")?.reason, "corrupt_entry");
+    assert.equal(await isAgentStopped(e, "a1"), true);
+    assert.equal(await isAgentStopped(e, "a3"), true);
+    assert.equal(await isAgentStopped(e, "a2"), false);
+    assert.equal((await call(e, STOP, { body: { agent: "a1" } })).status, 409, "no overwrite of a corrupt entry");
+    assert.equal((await call(e, STOP, { body: { agent: "a2" } })).status, 200, "other agents can still be stopped");
+    assert.equal((await call(e, RESUME, { access: true, body: { agent: "a1" } })).status, 200, "resume repairs it");
+    assert.equal(await isAgentStopped(e, "a1"), false);
+    assert.equal(await isAgentStopped(e, "a3"), true);
+  });
+
+  it("fails closed for everyone when the listing itself fails or the legacy record is tampered", async () => {
+    const e = mkEnv();
+    const kv = e.OAUTH_KV as unknown as { list: () => Promise<never> };
+    const realList = kv.list;
+    kv.list = async () => { throw new Error("kv down"); };
+    assert.equal((await readAgentStops(e)).corrupt, true);
+    assert.equal(await isAgentStopped(e, "anyone"), true);
+    assert.equal((await call(e, STOP, { body: { agent: "a2" } })).status, 409);
+    kv.list = realList;
+    assert.equal(await isAgentStopped(e, "anyone"), false);
+    await e.OAUTH_KV!.put(AGENT_STOPS_KV_KEY, "{not json");
     assert.equal((await readAgentStops(e)).corrupt, true);
     assert.equal(await isAgentStopped(e, "anyone"), true);
     assert.equal((await call(e, RESUME, { access: true, body: { agent: "a1" } })).status, 409);
-    assert.equal((await call(e, STOP, { body: { agent: "a2" } })).status, 409);
+  });
+
+  it("concurrent stops for two different agents both persist", async () => {
+    const e = mkEnv();
+    // Slow every KV op a little so both requests interleave read-then-write.
+    const kv = e.OAUTH_KV as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    for (const m of ["get", "put", "list"]) {
+      const real = kv[m].bind(kv);
+      kv[m] = async (...a: unknown[]) => { await new Promise((r) => setTimeout(r, 2)); return real(...a); };
+    }
+    const [r1, r2, r3] = await Promise.all([
+      call(e, STOP, { body: { agent: "a1" } }),
+      call(e, STOP, { body: { agent: "a2" } }),
+      call(e, STOP, { body: { agent: "a3" } }),
+    ]);
+    assert.deepEqual([r1.status, r2.status, r3.status], [200, 200, 200]);
+    const v = await readAgentStops(e);
+    assert.deepEqual(v.agents.map((a) => a.agent).sort(), ["a1", "a2", "a3"]);
+  });
+
+  it("concurrent stop of one agent and resume of another does not lose the stop", async () => {
+    const e = mkEnv();
+    await call(e, STOP, { body: { agent: "a2" } });
+    const kv = e.OAUTH_KV as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+    for (const m of ["get", "put", "list", "delete"]) {
+      const real = kv[m].bind(kv);
+      kv[m] = async (...a: unknown[]) => { await new Promise((r) => setTimeout(r, 2)); return real(...a); };
+    }
+    const [s, r] = await Promise.all([call(e, STOP, { body: { agent: "a1" } }), call(e, RESUME, { access: true, body: { agent: "a2" } })]);
+    assert.deepEqual([s.status, r.status], [200, 200]);
+    assert.equal(await isAgentStopped(e, "a1"), true);
+    assert.equal(await isAgentStopped(e, "a2"), false);
+  });
+
+  it("a legacy estop:agents record is still honoured; resume removes the agent from it", async () => {
+    const e = mkEnv();
+    const agents = [
+      { agent: "old1", reason: "legacy", set_by: "dashboard:token", created_at: "2026-01-01T00:00:00.000Z" },
+      { agent: "old2", reason: "legacy", set_by: "dashboard:token", created_at: "2026-01-01T00:00:00.000Z" },
+    ];
+    const tuple = [1, agents.map((a) => [a.agent, a.reason, a.set_by, a.created_at])];
+    const value = sha(JSON.stringify(tuple));
+    await e.OAUTH_KV!.put(AGENT_STOPS_KV_KEY, JSON.stringify({ schema_version: 1, agents, integrity: { alg: "sha256", value } }));
+    assert.equal(await isAgentStopped(e, "old1"), true);
+    assert.equal(await isAgentStopped(e, "old2"), true);
+    await call(e, STOP, { body: { agent: "new1" } });
+    assert.deepEqual((await readAgentStops(e)).agents.map((a) => a.agent).sort(), ["new1", "old1", "old2"]);
+    const r = await resumeAgent(e, { agent: "old1", resumedBy: "test" });
+    assert.equal(r.ok, true);
+    assert.equal(await isAgentStopped(e, "old1"), false);
+    assert.equal(await isAgentStopped(e, "old2"), true, "other legacy entries untouched");
+    assert.equal(await isAgentStopped(e, "new1"), true);
+    assert.ok(await e.OAUTH_KV!.get(AGENT_STOPS_KV_KEY), "legacy record is not deleted");
+    // Stopping an agent already in the legacy record is an idempotent no-op.
+    const again = await stopAgent(e, { agent: "old2", setBy: "test" });
+    assert.equal(again.ok && again.changed, false);
+  });
+
+  it("pagination: more entries than one KV list page are all read", async () => {
+    const e = mkEnv();
+    for (const id of ["p1", "p2", "p3", "p4", "p5"]) await call(e, STOP, { body: { agent: id } });
+    assert.equal((await readAgentStops(e)).agents.length, 5);
   });
 
   it("GET /api/estop keeps every existing field and only adds agent_stops", async () => {
@@ -208,14 +300,13 @@ describe("review fixes (F42 / F131)", () => {
     assert.equal((await call(e, "/dashboard-api/estop/stop", { host: HUB, extra: { "sec-fetch-site": "same-origin", origin: "https://" + HUB } })).status, 200);
   });
 
-  it("a lost concurrent write is detected, retried once, and otherwise refused with 409", async () => {
-    // Competing writer: the first put to the list is overwritten by a different (valid) list before it can be read back.
+  it("a lost write for the same agent is detected, retried once, and otherwise refused with 409", async () => {
     const e = mkEnv();
-    const kv = e.OAUTH_KV as unknown as { put: (k: string, v: string) => Promise<void>; get: (k: string) => Promise<string | null> };
+    const kv = e.OAUTH_KV as unknown as { put: (k: string, v: string) => Promise<void> };
     const realPut = kv.put.bind(kv);
     let puts = 0;
     kv.put = async (k: string, v: string) => {
-      if (k === AGENT_STOPS_KV_KEY) {
+      if (k.startsWith(AGENT_STOP_KEY_PREFIX)) {
         puts++;
         if (puts === 1) return; // first write lost
       }
@@ -229,7 +320,7 @@ describe("review fixes (F42 / F131)", () => {
     const e2 = mkEnv();
     const kv2 = e2.OAUTH_KV as unknown as { put: (k: string, v: string) => Promise<void> };
     const real2 = kv2.put.bind(kv2);
-    kv2.put = async (k: string, v: string) => { if (k !== AGENT_STOPS_KV_KEY) await real2(k, v); };
+    kv2.put = async (k: string, v: string) => { if (!k.startsWith(AGENT_STOP_KEY_PREFIX)) await real2(k, v); };
     const lost = await call(e2, STOP, { body: { agent: "a1" } });
     assert.equal(lost.status, 409);
     assert.equal(((await lost.json()) as { error: string }).error, "agent_stop_write_conflict");

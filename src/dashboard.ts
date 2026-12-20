@@ -371,7 +371,7 @@ function agents(d){
   var a=(d&&d.agent_stops&&d.agent_stops.agents)||[];
   if(d&&d.agent_stops&&d.agent_stops.corrupt){document.getElementById("amsg").textContent="Per-agent stop list is unreadable: treat all agents as stopped."}
   a.forEach(function(x){var li=document.createElement("li"),sp=document.createElement("span"),b=document.createElement("button");
-    sp.textContent=x.agent+" (stop recorded)";b.type="button";b.textContent="Resume "+x.agent;
+    sp.textContent=x.agent+(x.reason==="corrupt_entry"?" (corrupt entry, treated as stopped: Resume to repair)":" (stop recorded)");b.type="button";b.textContent="Resume "+x.agent;
     b.addEventListener("click",function(){agentCall("resume",x.agent)});li.append(sp,b);ul.append(li)});
 }
 function agentCall(kind,id){
