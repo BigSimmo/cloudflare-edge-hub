@@ -137,7 +137,11 @@ describe("isProductionDeploy", () => {
 
 describe("resolveBuildInfo (deploy-time trust rules)", () => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
-  const fakeGit = (o: { branch?: string; status?: string; origin?: string; fail?: string }) => (a: string) => {
+  const fakeGit = (o: { branch?: string; status?: string; origin?: string; fail?: string; ancestor?: boolean }) => (a: string) => {
+    if (a.startsWith("merge-base --is-ancestor")) {
+      if (o.ancestor) return "";
+      throw new Error("not an ancestor");
+    }
     if (o.fail && a.startsWith(o.fail)) throw new Error("git failed");
     if (a === "rev-parse HEAD") return sha + "\n";
     if (a.startsWith("log")) return "2026-12-20T08:00:00+08:00\n";
@@ -155,6 +159,15 @@ describe("resolveBuildInfo (deploy-time trust rules)", () => {
   });
   it("detached HEAD equal to origin/phaseA-estop and clean is trusted", () => {
     assert.equal(resolveBuildInfo({}, fakeGit({ branch: "HEAD" })).commit, sha);
+  });
+  it("detached HEAD that is an ancestor of origin/phaseA-estop and clean is trusted", () => {
+    assert.equal(resolveBuildInfo({}, fakeGit({ branch: "HEAD", origin: "f".repeat(40), ancestor: true })).commit, sha);
+  });
+  it("detached HEAD not on origin/phaseA-estop gets -branch", () => {
+    assert.equal(resolveBuildInfo({}, fakeGit({ branch: "HEAD", origin: "f".repeat(40) })).commit, sha + "-branch");
+  });
+  it("dirty detached HEAD on origin history still gets -dirty", () => {
+    assert.equal(resolveBuildInfo({}, fakeGit({ branch: "HEAD", status: "?? x", ancestor: true })).commit, sha + "-dirty");
   });
   it("feature branch (HEAD not origin/phaseA-estop) gets -branch", () => {
     assert.equal(resolveBuildInfo({}, fakeGit({ branch: "feature/x", origin: "f".repeat(40) })).commit, sha + "-branch");
