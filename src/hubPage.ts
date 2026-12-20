@@ -535,8 +535,8 @@ const ncCard=(id,title)=>{const o=R[id];return card(title||o.title,'nc',h('div',
 const skel=c=>h('div',{c:'card '+c,'aria-hidden':'true'},h('div',{c:'skc'},h('span',{c:'sk t'}),h('span',{c:'sk w3'}),h('span',{c:'sk w2'}),h('span',{c:'sk b'}),h('span',{c:'sk w1'})));
 const loading=()=>ERR?[h('div',{c:'card'},h('p',{c:'empty',t:'Unavailable: could not load status ('+ERR+'). Retrying every minute.',role:'alert'}))]:[h('div',{c:'g12','aria-busy':'true','aria-label':'Loading status'},skel('c8'),skel('c4'),skel('c5'),skel('c7'),skel('c4'),skel('c4'),skel('c4'))];
 /* ===== views ===== */
-const V=[['today','Today','cal'],['plan','Plan','route'],['tasks','Tasks','check'],['agents','Agents','bot'],['connections','Connections','plug'],['rules','Rules','list'],['rulescheck','Rules check','list'],['docs','Docs','file'],['threads','Open threads','check'],['review','Weekly review','shield'],['money','Money & keys','key'],['backups','Backups & safety','shield'],['structure','Structure','share'],['mail','Mail','mail'],['talk','Agent talk','share'],['decide','Decide','check'],['pctile','PC health','bot'],['hostmap','Host map','share'],['caps','Capabilities','plug'],['deps','Dependencies','plug']];
-const sub1={today:'What needs you, and how the system is doing',plan:'Phases 1 to 7 and the one test that closes each',tasks:'Agent task counts, suggestions, deferred work and your to-dos',agents:'Where each agent runs and when it last checked in',connections:'Every service and monitor, and how it is doing',rules:'Are all agents running the same rules?',rulescheck:'Every rule, guard, agent and tool file: present, current, working, consistent',docs:'The six documentation shelves, owners and review dates',threads:'What is in progress or blocked, and who owns it',review:'One page for the week',money:'Subscriptions, the monthly cap and anything expiring',backups:'Backups, expiry radar, ESTOP and privacy rules',structure:'The live map of how the whole system fits together',mail:'Shown live, never stored',talk:'Recent Paperclip comments',decide:'Open questions for you in one sitting, oldest first',pctile:'Disk, CPU, sleep and helper versions',hostmap:'Every registered agent and service by host',caps:'What each agent can do, and who to route to now',deps:'Outside services and tool versions, checked hourly',more:'Everything else'};
+const V=[['today','Today','cal'],['plan','Plan','route'],['tasks','Tasks','check'],['agents','Agents','bot'],['connections','Connections','plug'],['rules','Rules','list'],['rulescheck','Rules check','list'],['docs','Docs','file'],['threads','Open threads','check'],['review','Weekly review','shield'],['money','Money & keys','key'],['backups','Backups & safety','shield'],['structure','Structure','share'],['mail','Mail','mail'],['talk','Agent talk','share'],['decide','Decide','check'],['pctile','PC health','bot'],['hostmap','Host map','share'],['caps','Capabilities','plug'],['deps','Dependencies','plug'],['ledger','Ledger','file']];
+const sub1={today:'What needs you, and how the system is doing',plan:'Phases 1 to 7 and the one test that closes each',tasks:'Agent task counts, suggestions, deferred work and your to-dos',agents:'Where each agent runs and when it last checked in',connections:'Every service and monitor, and how it is doing',rules:'Are all agents running the same rules?',rulescheck:'Every rule, guard, agent and tool file: present, current, working, consistent',docs:'The six documentation shelves, owners and review dates',threads:'What is in progress or blocked, and who owns it',review:'One page for the week',money:'Subscriptions, the monthly cap and anything expiring',backups:'Backups, expiry radar, ESTOP and privacy rules',structure:'The live map of how the whole system fits together',mail:'Shown live, never stored',talk:'Recent Paperclip comments',decide:'Open questions for you in one sitting, oldest first',pctile:'Disk, CPU, sleep and helper versions',hostmap:'Every registered agent and service by host',caps:'What each agent can do, and who to route to now',deps:'Outside services and tool versions, checked hourly',ledger:'Every agent and the work done on the system, read-only',more:'Everything else'};
 const pchip=p=>{const st=p.status==='done'?'ok':p.gate_state==='failing'?'bad':p.status==='in_progress'?'info':'off',w=p.status==='done'?'Done':p.gate_state==='failing'?'Gate failing':p.status==='in_progress'?'In progress':'Not started';return h('span',{c:'sg '+st},h('i',{'aria-hidden':'true'}),w)};
 const planRows=()=>(D.plan||[]).map(p=>h('button',{c:'row ph',type:'button','data-d':'phase-'+p.n},h('span',{c:'pn '+p.status,'aria-hidden':'true',t:p.n}),h('span',{c:'rm'},h('b',{t:p.name}),h('small',{t:p.gate_label||'gate: not yet passed'})),h('span',{c:'rt'},pchip(p)),ico('chev')));
 const planCard=compact=>{const pl=D.plan||[];if(!pl.length)return card('Plan progress','nc',h('div',{c:'note'},ico('lock'),h('span',{t:'Not connected yet: the plan is not in this summary.'})));
@@ -706,8 +706,8 @@ const hs=h('div',{c:'homes'}),hb=(t,k)=>hs.append(h('div',{c:'home'},h('small',{
 hb('Rules',nd('home-rules','ai-rules','file'));hb('Files',nd('drive','Google Drive','folder'));hb('Docs',nd('notion','Notion','file'));hb('Library',nd('library','Library search','db'));hb('To-dos',nd('todoist','Todoist','check'));hb('Calendar',nd('cal','Calendars','cal'));hb('Agent talk',nd('board','Agent board','share'));
 m.append(hs);return[card('System map',minAge(agentIds().concat(connIds())),m),...estateInventory(),h('p',{c:'sm',t:'Every node opens its detail. Nodes outside the selected lane are dimmed. A dashed circle shows a source that is waiting for a connection.'})]}
 function mail(){if(!D)return loading();return[ncCard('mail'),h('div',{c:'card'},h('div',{c:'note'},ico('lock'),h('span',{t:'Personal and project mail are shown live and never stored. WA Health mail never appears on this dashboard.'})))]}
-function more(){const ds={plan:'Phases 1 to 7 and their gates',rules:'Agents vs canonical rules',rulescheck:'Four checks per file per agent',docs:'Six shelves, owners, review dates',threads:'Open work and owners',review:'One page for the week',money:'Subscriptions and keys',backups:'ESTOP, backups, privacy',structure:'Live system map',mail:'Shown live, never stored',talk:'Recent Paperclip comments',decide:'Open questions, oldest first',pctile:'Disk, CPU, sleep, helper versions',hostmap:'Registry by host',caps:'Who can do what, now',deps:'Outages and new versions'};
-return[h('div',{c:'list',style:'gap:10px'},['plan','rules','rulescheck','docs','threads','review','money','backups','structure','mail','talk','decide','pctile','hostmap','caps','deps'].map(k=>{const v=V.find(x=>x[0]===k);return h('button',{c:'more-i',type:'button','data-go':k},ico(v[2]),h('span',{c:'t'},v[1],h('small',{t:ds[k],style:'display:block'})),ico('chev'))}))]}
+function more(){const ds={plan:'Phases 1 to 7 and their gates',rules:'Agents vs canonical rules',rulescheck:'Four checks per file per agent',docs:'Six shelves, owners, review dates',threads:'Open work and owners',review:'One page for the week',money:'Subscriptions and keys',backups:'ESTOP, backups, privacy',structure:'Live system map',mail:'Shown live, never stored',talk:'Recent Paperclip comments',decide:'Open questions, oldest first',pctile:'Disk, CPU, sleep, helper versions',hostmap:'Registry by host',caps:'Who can do what, now',deps:'Outages and new versions',ledger:'Agents and all work done'};
+return[h('div',{c:'list',style:'gap:10px'},['plan','rules','rulescheck','docs','threads','review','money','backups','structure','mail','talk','decide','pctile','hostmap','caps','deps','ledger'].map(k=>{const v=V.find(x=>x[0]===k);return h('button',{c:'more-i',type:'button','data-go':k},ico(v[2]),h('span',{c:'t'},v[1],h('small',{t:ds[k],style:'display:block'})),ico('chev'))}))]}
 /* ===== F206 / F204 / F175 / F58: reasons, decisions, PC health, host map (text only, built with h()) ===== */
 const whyOf=i=>{if(i&&typeof i.reason==='string'&&i.reason)return i.reason;const s=D&&D.needs_you&&arr(D.needs_you.items).find(x=>x.id===(i&&i.id));if(s&&s.reason)return s.reason;
 const o=i&&R[i.id];if(o&&o.heartbeat)return heartbeatFault(o)?'Heartbeat rule: no recent check-in from '+o.title:es(o)==='bad'?'Check-in rule: '+o.title+' reported a failure':'Check-in rule: '+o.title+' needs a look';
@@ -758,6 +758,31 @@ return[h('p',{c:'sm',t:'Public status pages and the npm registry, read once an h
 card('Outside services · '+pr.length,w.checked_at?minAgeIso(w.checked_at):0,listOf(pr,'No services watched.')),
 card('Tool versions',w.checked_at?minAgeIso(w.checked_at):0,listOf(vr,'No packages watched.')),
 card('Recent changes · '+ch.length,0,listOf(ch,'No version changes seen yet.'))]}
+/* ===== Ledger (read-only; text only, built with h(); every string goes in with textContent) ===== */
+let ledgerFeed=null,ledgerPending=false,ledgerError=false;
+async function refreshLedger(){
+  if(ledgerPending)return;
+  ledgerPending=true;
+  try{
+    const r=await fetch('/hub-api/ledger',{credentials:'same-origin',cache:'no-store'});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    ledgerFeed=await r.json();ledgerError=false;
+  }catch{ledgerError=true}
+  finally{ledgerPending=false;if(S.view==='ledger'&&ov.hidden)render()}
+}
+function ledger(){
+  if(ledgerError&&!ledgerFeed)return[h('div',{c:'card'},h('p',{c:'empty',t:'The ledger could not be loaded. Pull to refresh to try again.'}))];
+  if(!ledgerFeed)return loading();
+  const f=ledgerFeed;
+  if(f.state==='not_published')return[h('div',{c:'card'},h('p',{c:'empty',t:f.message||'Ledger not published yet (first run is daily at 07:00 AWST)'}))];
+  if(f.state!=='ok'||!f.data)return[h('div',{c:'card'},h('p',{c:'empty',t:f.message||'The ledger could not be read.'}))];
+  const d=f.data,c=d.counts||{},ag=arr(d.agents),un=arr(d.unregistered),rc=arr(d.recent),quiet=ag.filter(a=>a.quiet);
+  const out=[h('p',{c:'sm',t:(d.generatedAt?'Generated '+perthStamp(d.generatedAt):'Generation time unknown')+(f.stale?' · showing the last good copy, GitHub could not be reached':'')})];
+  out.push(card('Work counts',0,listOf([['Total',c.total],['Pull requests',c.pr],['Pushes',c.push],['Backups',c.backup],['Edits',c.edit],['Tasks',c.task]].map(k=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:k[0]})),h('span',{c:'rt'},h('b',{t:String(k[1]==null?0:k[1])})))))));
+  if(un.length)out.push(card('Unregistered agents · '+un.length,0,[h('div',{c:'note'},ico('lock'),h('span',{t:'These names did work but are not in the registry: '+un.join(', ')})),listOf(un.map(u=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:u})),h('span',{c:'rt'},stDot('warn','Unregistered')))))]));
+  out.push(card('Agents · '+ag.length+(quiet.length?' · '+quiet.length+' quiet 7 d':''),0,listOf(ag.map(a=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:a.id}),h('small',{t:a.status+' · last work '+(a.lastWork?perthStamp(a.lastWork):'never')+' · 7 d: '+a.n7+' · 30 d: '+a.n30})),h('span',{c:'rt'},a.quiet?stDot('warn','No work in 7 d'):stDot('ok','Active')))),'No agents in the ledger.')));
+  out.push(card('Recent work · '+rc.length,0,listOf(rc.map(r=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:r.title}),h('small',{t:perthStamp(r.date)+' · '+r.agent+(r.where?' · '+r.where:'')}),r.ref?(r.refUrl&&/^https:/.test(r.refUrl)?h('a',{href:r.refUrl,target:'_blank',rel:'noopener noreferrer',style:'display:inline-flex;align-items:center;min-height:44px;word-break:break-all',t:r.ref}):h('small',{c:'mono',t:r.ref})):null))),'No recent work recorded.')));
+  return out}
 /* ===== hub v3 (JOSA-942): rules check, docs, threads, weekly review ===== */
 let X=null;
 const CK={pass:['ok','OK'],fail:['bad','Fails'],stale:['stale','Stale'],none:['off','No result'],na:['off','n/a']};
@@ -819,7 +844,7 @@ function talk(){
       h('p',{t:c.text})))):h('p',{c:'empty',t:'No recent comments to show.'})
   ])];
 }
-const VIEWS={today,plan,tasks,agents,connections:conns,rules,rulescheck,docs,threads,review,money,backups,structure,mail,talk,decide,pctile:pcTile,hostmap,caps,deps,more};
+const VIEWS={today,plan,tasks,agents,connections:conns,rules,rulescheck,docs,threads,review,money,backups,structure,mail,talk,decide,pctile:pcTile,hostmap,caps,ledger,deps,more};
 const TT=v=>(V.find(x=>x[0]===v)||['','More'])[1];
 /* ===== chrome ===== */
 function chrome(){const n=D?needsList().length:0,hl=D?health():{c:{bad:0,warn:0,stale:0},p:0},cur=S.view,dk=document.documentElement.dataset.theme==='dark';
@@ -849,7 +874,7 @@ const any=[...own].some(e=>!e.hidden);c.hidden=!any&&!(t&&matchesQuery(t.textCon
 else{const m=matchesQuery(c.textContent,q);c.hidden=!m;if(m)shown++}});
 if(n)n.textContent=shown?shown+(shown===1?' match':' matches'):'No matches';
 if(!shown)v.append(h('p',{c:'nomatch',id:'nm',t:'Nothing on this page matches “'+q+'”.'}))}
-function nav(v){if(!Object.hasOwn(VIEWS,v))v='today';S.view=v;if(v==='talk')refreshTalk();if(location.hash!=='#'+v)history.replaceState(null,'','#'+v);render();scrollTo(0,0)}
+function nav(v){if(!Object.hasOwn(VIEWS,v))v='today';S.view=v;if(v==='talk')refreshTalk();if(v==='ledger')refreshLedger();if(location.hash!=='#'+v)history.replaceState(null,'','#'+v);render();scrollTo(0,0)}
 /* ===== overlay ===== */
 let stack=[],last=null,refreshUnderOverlay=false;const ov=$('#ov'),dlg=ov.querySelector('.dlg');
 function show(nodes,cls){if(ov.hidden){last=document.activeElement;ov.hidden=false;$('#app').inert=true;$('#tabs').inert=true;document.body.classList.add('ovo');history.pushState({ov:1},'',location.href)}dlg.className='dlg'+(cls?' '+cls:'');dlg.replaceChildren(...nodes)}
@@ -924,7 +949,7 @@ const qf=$('#qf');if(qf)qf.addEventListener('input',()=>{S.q=qf.value;applyFilte
 addEventListener('popstate',()=>{if(!ov.hidden)closeOv(true)});
 const V3V=['rulescheck','docs','threads','review'];
 async function getJ(u,ms){const ac=new AbortController(),t=setTimeout(()=>ac.abort(),ms);try{const r=await fetch(u,{credentials:'same-origin',cache:'no-store',headers:{accept:'application/json'},signal:ac.signal});if(!r.ok)throw new Error('HTTP '+r.status);return await r.json()}finally{clearTimeout(t)}}
-async function refresh(){if(S.view==='talk')refreshTalk();if(BUSY)return;BUSY=true;Ttry=Date.now();metaBar();let n3=null;
+async function refresh(){if(S.view==='talk')refreshTalk();if(S.view==='ledger')refreshLedger();if(BUSY)return;BUSY=true;Ttry=Date.now();metaBar();let n3=null;
 try{const want3=!X||V3V.includes(S.view)||Date.now()-T3>3e5,p3=want3?getJ('/hub-api/v3',15000).catch(()=>null):Promise.resolve(null),d=await getJ('/hub-api/summary',15000),received=performance.now();n3=await p3;
 if(!d||typeof d!=='object'||!d.tiles)throw new Error('bad response');
 Tref=Date.now();D=build(d,received);ERR=null;if(n3){X=n3;T3=Date.now()}if(X)build3(X)}
