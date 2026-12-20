@@ -237,3 +237,34 @@ it("reports parse_ok false and no key ids for invalid approval key JSON or entri
   env.APPROVAL_PUBLIC_KEYS = "";
   assert.deepEqual((await (await request("/api/status")).json() as any).approval_keys, { key_ids: [], count: 0, parse_ok: true });
 });
+
+it("raises one deduplicated health alert for a refused record claiming to be an owner approval, without leaking values", async ({ mock }) => {
+  const { db, request } = setup(mock);
+  const forged = { ...fixture, sig: fixture.sig.slice(0, -4) + "AAAA" };
+  assert.equal((await request(route, forged)).status, 403);
+  assert.equal((await request(route, { ...fixture, key_id: "unknown" })).status, 403);
+  assert.equal((await request(route, { ...fixture, scope: { ...fixture.scope, steps: ["other"] } })).status, 403);
+  const alerts = db.prepare("SELECT kind, priority, title, detail FROM alert_events").all();
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].kind, "health");
+  assert.equal(alerts[0].title, "Refused a forged owner approval");
+  const dump = JSON.stringify(alerts);
+  for (const secret of [forged.sig, fixture.sig, fixture.words, fixture.key_id, fixture.id]) assert.ok(!dump.includes(secret));
+  assert.equal(db.prepare("SELECT count(*) AS n FROM approvals").get()?.n, 0);
+});
+
+it("does not alert for a valid record, malformed JSON, or a body that does not claim to be an approval", async ({ mock }) => {
+  const { db, request } = setup(mock);
+  assert.equal((await request(route, fixture)).status, 201);
+  assert.equal((await request(route, "{not json")).status, 400);
+  assert.equal((await request(route, { hello: "world" })).status, 403);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM alert_events").get()?.n, 0);
+});
+
+it("still returns 403 approval_refused when the forgery alert cannot be recorded", async ({ mock }) => {
+  const { request, state } = setup(mock);
+  mock.method(state, "recordAlertEvent", async () => { throw new Error("synthetic outage"); });
+  const res = await request(route, { ...fixture, sig: fixture.sig.slice(0, -4) + "AAAA" });
+  assert.equal(res.status, 403);
+  assert.deepEqual(await res.json(), { error: "approval_refused" });
+});

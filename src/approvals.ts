@@ -159,11 +159,38 @@ export async function verify(record: Record<string, unknown>, keys: Record<strin
   return null;
 }
 
-async function submit(db: D1Database, request: Request, keys: Record<string, unknown>): Promise<Response> {
+/** True when a refused body is shaped like an owner approval (what a forger would send). */
+function claimsToBeApproval(body: Record<string, unknown>): boolean {
+  return body.v === 1 && text(body.key_id) && text(body.sig) && (body.kind === "typed" || body.kind === "card");
+}
+
+/**
+ * Health-only, deduplicated (one per UTC day) alert for a refused record that claims to be the owner's approval.
+ * The detail is fixed text: no token, signature, key id or record content is ever logged. Never throws, so the
+ * caller still returns the plain 403.
+ */
+async function alertForgedApproval(env: Env): Promise<void> {
+  try {
+    const day = new Date().toISOString().slice(0, 10);
+    const sourceKey = `approval-forgery:${day}`;
+    await getHubState(env).recordAlertEvent({
+      eventId: `${sourceKey}:open`, sourceKey, op: "open", kind: "health", priority: "high",
+      title: "Refused a forged owner approval",
+      detail: "A record posted to /api/approvals claimed to be an owner approval and failed verification (HTTP 403). No signature or token values are recorded.",
+    }, { suppressRepeatOpen: true });
+  } catch {
+    // Alerting is best-effort and must not change the 403 response.
+  }
+}
+
+async function submit(db: D1Database, env: Env, request: Request, keys: Record<string, unknown>): Promise<Response> {
   const body = await parseRecord(request);
   if (!body) return jsonResponse({ error: "invalid_record" }, 400);
   const verified = await verify(body, keys);
-  if (!verified) return jsonResponse({ error: "approval_refused" }, 403);
+  if (!verified) {
+    if (claimsToBeApproval(body)) await alertForgedApproval(env);
+    return jsonResponse({ error: "approval_refused" }, 403);
+  }
 
   const { id, expires } = verified;
   const record = canonicalJson(body);
@@ -239,7 +266,7 @@ export async function handleApprovals(request: Request, env: Env, url: URL, refu
     const keys = publicKeys(env);
     if (refusalId) return await refuse(db, env, request, refusalId, keys);
     if (request.method === "GET") return await lookup(db, url, keys);
-    return await submit(db, request, keys);
+    return await submit(db, env, request, keys);
   } catch (err) {
     if (err instanceof PayloadTooLargeError) return jsonResponse({ error: "payload_too_large" }, 413);
     // Bound SQL/RPC errors to a fixed code because upstream diagnostics can contain record data.

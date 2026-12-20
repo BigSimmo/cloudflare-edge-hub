@@ -248,7 +248,7 @@ async function buildStatusCard(env: Env, recheck: boolean): Promise<string> {
   const estopText = estop.corrupt
     ? `CORRUPT (STOP — fail-closed: ${estop.reason})`
     : estop.stopped
-      ? `ACTIVE (${estop.state?.mode || "until_cleared"}, hard max ${estop.effective_expiry || "7d"})`
+      ? `ACTIVE (${estop.state?.mode || "until_cleared"}, ${estop.effective_expiry ? `expires ${estop.effective_expiry}` : "holds until you lift it"})`
       : "CLEAR";
   const killText = killSwitch.remote_pc_bridge_enabled ? "ENABLED" : "PAUSED (KILLED)";
   const crashText = crashes.available
@@ -290,7 +290,7 @@ function buildHelpText(): string {
   return [
     "Edge Hub DM Commands:",
     "/status — Check edge services, global ESTOP, kill switch, queue, and 24h crashes/failures",
-    "/stop [reason] — Engage global emergency stop (until cleared, 7d hard max, 12h reminder)",
+    "/stop [reason] — Engage global emergency stop (holds until you /go, 12h reminder)",
     "/go — Clear global emergency stop and resume agents (with confirmation)",
     "/rag <question> — Ask public clinical guidelines (non-patient only)",
     "/pc — Trigger allowlisted PC Outlook/mail actions (Draft-Only)",
@@ -624,7 +624,7 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
         confirmData = `bot:estop:stop:confirm:${rid}`;
       }
       const reasonLine = customReason ? `\nReason: ${customReason}` : "\nReason: Manual emergency stop";
-      const prompt = `Global ESTOP is currently ${currentLabel}.${reasonLine}\nConfirm engaging Global ESTOP (holds until /go, 7-day hard max, 12h reminder)?`;
+      const prompt = `Global ESTOP is currently ${currentLabel}.${reasonLine}\nConfirm engaging Global ESTOP (holds until /go, never auto-clears, 12h reminder)?`;
       await sendApprovalTelegramMessage(env, prompt, {
         replyMarkup: {
           inline_keyboard: [
@@ -750,7 +750,7 @@ export async function handleBotCallbackQuery(env: Env, cq: Record<string, unknow
       `🛑 Global ESTOP ENGAGED (${res.state.stop_id})`,
       `By: ${lock.by} (${res.state.set_by})`,
       `Reason: ${res.state.reason}`,
-      `Mode: ${res.state.mode} (hard max: ${res.state.hard_max_at}, reminder every ${res.state.reminder_interval_hours}h)`,
+      `Mode: ${res.state.mode} (${res.state.expires_at ? `expires ${res.state.expires_at}` : "holds until you lift it"}, reminder every ${res.state.reminder_interval_hours}h)`,
       "Remote PC bridge also paused. Send /go when ready to resume.",
     ].join("\n");
     const { callbackAnswered, messageEdited } = await finishCallback("Global ESTOP engaged", msg);

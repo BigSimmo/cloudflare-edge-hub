@@ -1615,7 +1615,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
     }
   });
 
-  it("enforces 12h Telegram reminder without invalidating digest and 7-day hard max auto-release", async () => {
+  it("enforces 12h Telegram reminder without invalidating digest and until_cleared never auto-releases", async () => {
     const oauthKv = createMemoryKV();
     const { env } = createFakeEnv({
       TELEGRAM_APPROVAL_CHAT_ID: "7094862245",
@@ -1670,18 +1670,59 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       assert.equal(ev6d23h.stopped, true);
       assert.equal(ev6d23h.expired, false);
 
-      // T0 + 7d + 1m: hard max reached -> auto-released and Josh notified
-      const r7d = await checkEstopReminderAndExpiry(env, t0 + ESTOP_MAX_HOLD_MS + 60_000);
-      assert.equal(r7d.action, "expired_released");
-      assert.equal(r7d.notified, true);
-      assert.equal(r7d.detail, "system:hard_max_7d");
-      const evAfter7d = await readEstopState(env, t0 + ESTOP_MAX_HOLD_MS + 120_000);
-      assert.equal(evAfter7d.stopped, false);
-      assert.equal(evAfter7d.state?.active, false);
-      assert.equal(evAfter7d.state?.released_by, "system:hard_max_7d");
+      // T0 + 7d + 1m and far beyond: an owner-set stop with no timer NEVER auto-clears
+      for (const later of [ESTOP_MAX_HOLD_MS + 60_000, 30 * 24 * 3600 * 1000, 365 * 24 * 3600 * 1000]) {
+        const ev = await readEstopState(env, t0 + later);
+        assert.equal(ev.stopped, true);
+        assert.equal(ev.expired, false);
+        assert.equal(ev.effective_expiry, null);
+        const cron = await checkEstopReminderAndExpiry(env, t0 + later);
+        assert.notEqual(cron.action, "expired_released");
+        assert.notEqual(cron.action, "clear");
+      }
+      const stillActive = await readEstopState(env, t0 + 400 * 24 * 3600 * 1000);
+      assert.equal(stillActive.state?.active, true);
+      assert.equal(stillActive.state?.released_by, null);
+
+      // Only the owner's release clears it
+      const released = await releaseGlobalEstop(env, { releasedBy: "josh", source: "telegram", nowMs: t0 + 400 * 24 * 3600 * 1000 });
+      assert.equal(released.ok, true);
+      assert.equal((await readEstopState(env, t0 + 401 * 24 * 3600 * 1000)).stopped, false);
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it("still expires an explicitly timed stop as the owner asked, and fails closed on a damaged record", async () => {
+    const oauthKv = createMemoryKV();
+    const { env } = createFakeEnv({
+      TELEGRAM_APPROVAL_CHAT_ID: "7094862245",
+      OAUTH_KV: oauthKv,
+      SS_TELEGRAM_APPROVAL_BOT_TOKEN: { async get() { return "222:APPROVAL_BOT"; } },
+    });
+    const t0 = Date.parse("2026-12-08T00:00:00.000Z");
+    const hour = 3600 * 1000;
+    const setRes = await setGlobalEstop(env, { reason: "Timed hold", setBy: "josh:cli", source: "cli", durationMs: 2 * hour, nowMs: t0 });
+    assert.equal(setRes.ok, true);
+    assert.equal((await readEstopState(env, t0 + hour)).stopped, true);
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      const ev = await readEstopState(env, t0 + 3 * hour);
+      assert.equal(ev.stopped, false);
+      assert.equal(ev.reason, "timed_expiry_reached");
+      const cron = await checkEstopReminderAndExpiry(env, t0 + 3 * hour);
+      assert.equal(cron.action, "expired_released");
+      assert.equal(cron.detail, "system:timed_expiry");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // A damaged record still fails closed (never silently clears)
+    await oauthKv.put("estop:global", "{not json");
+    const bad = await readEstopState(env, t0 + 1000 * hour);
+    assert.equal(bad.stopped, true);
+    assert.equal(bad.corrupt, true);
   });
 
   it("exposes GET /api/estop, POST /api/estop/stop, denies POST /api/estop/go (403), and gates execution routes (423) & queue()", async () => {
