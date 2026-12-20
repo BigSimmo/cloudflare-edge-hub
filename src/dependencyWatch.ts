@@ -91,7 +91,7 @@ async function getJson(url: string, timeoutMs: number): Promise<unknown> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { method: "GET", redirect: "manual", signal: controller.signal, headers: { accept: "application/json" } });
+    const res = await fetch(url, { method: "GET", redirect: "follow", signal: controller.signal, headers: { accept: "application/json" } });
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});
       throw new Error(`HTTP ${res.status}`);
