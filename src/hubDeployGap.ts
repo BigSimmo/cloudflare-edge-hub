@@ -14,6 +14,8 @@ export interface DeployTarget {
   name: string;
   /** As change_feed stores it: GitHub full_name (owner/name). */
   repo: string;
+  /** Former full_names (repo renames). Feed rows under these still count for this target. */
+  aliases?: string[];
   branch: string;
   /** "build" = this worker's own build commit (sha-proven); "deploy_event" = time-based, can only be behind or unknown. */
   live: "build" | "deploy_event";
@@ -22,7 +24,8 @@ export interface DeployTarget {
 
 /** Small constant on purpose: add a line here to track another deploy target. */
 export const DEPLOY_TARGETS: DeployTarget[] = [
-  { name: "cloudflare-edge-hub", repo: "BigSimmo/cloudflare-edge-hub", branch: "phaseA-estop", live: "build" },
+  // Repo renamed cloudflare-edge-hub -> edge-platform (20 Dec 2026); rows recorded under the old name still count.
+  { name: "edge-platform", repo: "BigSimmo/edge-platform", aliases: ["BigSimmo/cloudflare-edge-hub"], branch: "phaseA-estop", live: "build" },
   { name: "agent-estate", repo: "BigSimmo/agent-estate", branch: "review-base", live: "deploy_event", note: "Paperclip VM + PC" },
   { name: "clinical-rag-mcp", repo: "BigSimmo/clinical-rag-mcp", branch: "main", live: "deploy_event" },
   { name: "josh-mcp-gateway", repo: "BigSimmo/josh-mcp-gateway", branch: "main", live: "deploy_event" },
@@ -61,6 +64,9 @@ const ts = (v: string | undefined | null): number | null => {
   return Number.isFinite(n) ? n : null;
 };
 const sameRepo = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+/** True when a feed row's repo is the target's current name or one of its former names. */
+export const repoMatchesTarget = (rowRepo: string, t: Pick<DeployTarget, "repo" | "aliases">) =>
+  sameRepo(rowRepo, t.repo) || (t.aliases ?? []).some((a) => sameRepo(rowRepo, a));
 const shaOf = (v: string | null | undefined): string => ((v ?? "").trim().toLowerCase().match(/^[0-9a-f]{7,40}/)?.[0]) ?? "";
 /** Two shas match when one is a prefix of the other (at least 7 hex chars each). */
 const sameSha = (a: string, b: string) => a.length >= 7 && b.length >= 7 && (a.startsWith(b) || b.startsWith(a));
@@ -89,7 +95,7 @@ export function computeDeployGap(
   const truncatedSet = new Set(truncatedRepos.map((r) => r.toLowerCase()));
   return targets.map((t) => {
     const merges = rows
-      .filter((r) => r.kind === "merge" && sameRepo(r.repo, t.repo) && r.ref === t.branch)
+      .filter((r) => r.kind === "merge" && repoMatchesTarget(r.repo, t) && r.ref === t.branch)
       .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
     const truncated = truncatedSet.has(t.repo.toLowerCase());
     const mk = (
@@ -138,7 +144,7 @@ export function computeDeployGap(
 
     // Time-based: last production deploy of the default branch, by deploy START time. Can be behind or unknown only.
     const starts = rows
-      .filter((r) => r.kind === "deploy" && sameRepo(r.repo, t.repo) && r.ref === t.branch && isProductionDeploy(r))
+      .filter((r) => r.kind === "deploy" && repoMatchesTarget(r.repo, t) && r.ref === t.branch && isProductionDeploy(r))
       .map((r) => ts(r.started_at))
       .filter((n): n is number => n !== null);
     if (!starts.length) return mk("unknown", null, null, `no production deploy of ${t.branch} recorded`);
