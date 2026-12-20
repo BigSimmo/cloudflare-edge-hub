@@ -7,6 +7,7 @@ import type {
   GithubWorkflowEffect,
   GithubWorkflowEffectStatus,
   InboxItem,
+  InboxStuck,
   IntakeMessage,
   MonitorRow,
   PaperclipReadSource,
@@ -324,25 +325,39 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
   }
 
   /** Counts and age only (no contents): deliverable items and alert events still pending after `thresholdMs`. */
-  async getInboxStuck(nowMs = Date.now(), thresholdMs = 3600_000): Promise<{ count: number; oldestAgeMs: number | null }> {
+  async getInboxStuck(nowMs = Date.now(), thresholdMs = 3600_000): Promise<InboxStuck> {
     const cutoff = new Date(nowMs - thresholdMs).toISOString();
     const sql = this.ctx.storage.sql;
-    const a = sql
-      .exec<{ c: number; t: string | null }>(
-        "SELECT COUNT(*) AS c, MIN(created_at) AS t FROM inbox_items WHERE status = 'queued' AND target IN ('paperclip','pc-mail-cmd') AND created_at < ?",
+    const items = sql
+      .exec<{ target: string; c: number; t: string | null }>(
+        "SELECT target, COUNT(*) AS c, MIN(created_at) AS t FROM inbox_items WHERE status = 'queued' AND target IN ('paperclip','pc-mail-cmd') AND created_at < ? GROUP BY target",
         cutoff,
       )
-      .one();
-    const b = sql
-      .exec<{ c: number; t: string | null }>(
-        "SELECT COUNT(*) AS c, MIN(created_at) AS t FROM alert_events WHERE status = 'pending' AND created_at < ?",
+      .toArray();
+    const alerts = sql
+      .exec<{ k: string | null; c: number; t: string | null }>(
+        "SELECT CASE WHEN INSTR(source_key, ':') > 0 THEN SUBSTR(source_key, 1, INSTR(source_key, ':') - 1) ELSE source_key END AS k, COUNT(*) AS c, MIN(created_at) AS t FROM alert_events WHERE status = 'pending' AND created_at < ? GROUP BY k ORDER BY c DESC, k ASC",
         cutoff,
       )
-      .one();
-    const times = [a?.t, b?.t].filter((t): t is string => !!t).map((t) => Date.parse(t)).filter((n) => Number.isFinite(n));
+      .toArray();
+    const itemCount = (target: string) => Number(items.find((r) => r.target === target)?.c ?? 0);
+    const alertSources = alerts.map((r) => ({
+      // Prefix only, restricted to a safe charset so no stray content can leak through a malformed key.
+      source: (String(r.k ?? "").replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 40)) || "unknown",
+      count: Number(r.c ?? 0),
+      oldest_created_at: String(r.t ?? ""),
+    }));
+    const alertTotal = alertSources.reduce((n, r) => n + r.count, 0);
+    const paperclip = itemCount("paperclip");
+    const pcMail = itemCount("pc-mail-cmd");
+    const times = [...items.map((r) => r.t), ...alerts.map((r) => r.t)]
+      .filter((t): t is string => !!t)
+      .map((t) => Date.parse(t))
+      .filter((n) => Number.isFinite(n));
     return {
-      count: Number(a?.c ?? 0) + Number(b?.c ?? 0),
+      count: paperclip + pcMail + alertTotal,
       oldestAgeMs: times.length ? Math.max(0, nowMs - Math.min(...times)) : null,
+      breakdown: { paperclip, pc_mail_cmd: pcMail, alert_events_pending: alertTotal, alert_sources: alertSources },
     };
   }
 

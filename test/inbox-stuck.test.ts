@@ -179,4 +179,47 @@ describe("inbox stuck (JOSA-1109 / I23)", () => {
       assert.ok(!JSON.stringify(summary.tiles.inbox).includes("t s1"));
     } finally { f.db.close(); }
   });
+
+  it("getInboxStuck returns a content-free breakdown by target and alert source prefix", async () => {
+    const f = createRealStateFixture();
+    try {
+      const now = Date.now();
+      await seed(f, "p1", "paperclip", 3 * HOUR);
+      await seed(f, "p2", "paperclip", 2 * HOUR);
+      await seed(f, "m1", "pc-mail-cmd", 5 * HOUR);
+      const ev = (id: string, key: string, ageMs: number, status = "pending") =>
+        f.db
+          .prepare("INSERT INTO alert_events (event_id, source_key, op, kind, title, detail, priority, created_at, status) VALUES (?, ?, 'open', 'k', 'SECRET-TITLE', 'SECRET-DETAIL', 'normal', ?, ?)")
+          .run(id, key, new Date(now - ageMs).toISOString(), status);
+      ev("e1", "github:pr:1", 4 * HOUR);
+      ev("e2", "github:pr:2", 6 * HOUR);
+      ev("e3", "cloud-health:x", 2 * HOUR);
+      ev("e4", "nocolon", 90 * 60_000);
+      ev("e5", "github:fresh", 60_000);
+      ev("e6", "github:done", 9 * HOUR, "done");
+      const stuck = await f.state.getInboxStuck(now);
+      assert.equal(stuck.count, 2 + 1 + 4);
+      assert.equal(stuck.breakdown.paperclip, 2);
+      assert.equal(stuck.breakdown.pc_mail_cmd, 1);
+      assert.equal(stuck.breakdown.alert_events_pending, 4);
+      assert.deepEqual(stuck.breakdown.alert_sources.map((g) => [g.source, g.count]), [["github", 2], ["cloud-health", 1], ["nocolon", 1]]);
+      const gh = stuck.breakdown.alert_sources.find((g) => g.source === "github");
+      assert.equal(Date.parse(gh?.oldest_created_at ?? "") , Date.parse(new Date(now - 6 * HOUR).toISOString()));
+      const summary = await buildHubSummary(f.env, now);
+      assert.equal(summary.tiles.inbox.stuck_breakdown.alert_events_pending, 4);
+      assert.equal(summary.tiles.inbox.stuck.count, 7);
+      const text = JSON.stringify(summary.tiles.inbox);
+      assert.ok(!text.includes("SECRET") && !text.includes("p1") && !text.includes("e1"));
+    } finally { f.db.close(); }
+  });
+
+  it("getInboxStuck breakdown is empty and zeroed when nothing is stuck", async () => {
+    const f = createRealStateFixture();
+    try {
+      const stuck = await f.state.getInboxStuck(Date.now());
+      assert.equal(stuck.count, 0);
+      assert.equal(stuck.oldestAgeMs, null);
+      assert.deepEqual(stuck.breakdown, { paperclip: 0, pc_mail_cmd: 0, alert_events_pending: 0, alert_sources: [] });
+    } finally { f.db.close(); }
+  });
 });
