@@ -129,7 +129,7 @@ describe("service worker caches no signed-in content", () => {
     }
   });
   it("only lists static public assets and its offline page has no data", () => {
-    assert.deepEqual([...HUB_SW_SHELL].sort(), ["/apple-touch-icon.png", "/icon.svg", "/manifest.webmanifest"]);
+    assert.deepEqual([...HUB_SW_SHELL].sort(), ["/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png", "/icon.svg", "/manifest.webmanifest"]);
     assert.ok(!/cache\.put|c\.put/.test(HUB_SW_JS));
     assert.ok(!/@/.test(HUB_OFFLINE_HTML) && /1Password/.test(HUB_OFFLINE_HTML));
   });

@@ -625,7 +625,7 @@ describe("hub host", () => {
     const bytes = new Uint8Array(await png.arrayBuffer());
     assert.deepEqual([...bytes.slice(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
     assert.match((servePwaAsset("/icon.svg", "x", "GET")!.headers.get("content-type")) || "", /svg/);
-    assert.deepEqual([...HUB_PUBLIC_ASSET_PATHS].sort(), ["/apple-touch-icon.png", "/icon.svg", "/manifest.webmanifest"]);
+    assert.deepEqual([...HUB_PUBLIC_ASSET_PATHS].sort(), ["/apple-touch-icon.png", "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png", "/icon.svg", "/manifest.webmanifest"]);
     assert.equal(servePwaAsset("/hub", "x", "GET"), null);
   });
 

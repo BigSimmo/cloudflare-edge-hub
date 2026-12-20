@@ -362,6 +362,24 @@ h1,h2,h3{text-wrap:balance}
 }
 @media(max-width:380px){.tr{gap:var(--sp1)}.pill{padding:0 var(--sp2);gap:var(--sp1)}.ib{padding:0 var(--sp2)}#qn{display:none}}
 body::before{background:#0e1217}
+/* ===== v5 polish: quick actions, phone density, pull-to-refresh, contrast ===== */
+.qa{display:grid;gap:var(--sp3);grid-template-columns:repeat(2,minmax(0,1fr))}
+.qb{display:flex;align-items:center;gap:var(--sp3);min-height:56px;padding:var(--sp2) var(--sp4);border-radius:var(--r);border:1px solid var(--ln);background:var(--s2);box-shadow:var(--e1);text-decoration:none;color:var(--ink)}
+.qb:hover{background:var(--s1)}.qb:active{transform:scale(.985)}
+.qb span:last-child{display:flex;flex-direction:column;min-width:0}.qb b{font-weight:600}.qb small{overflow-wrap:anywhere}
+.qb.warn{border-color:color-mix(in srgb,var(--brass) 55%,var(--ln))}
+.ptr{position:fixed;left:50%;top:calc(8px + env(safe-area-inset-top));transform:translate(-50%,-80px);z-index:75;padding:8px 16px;border-radius:999px;background:var(--ink);color:var(--bg);font-weight:600;font-size:var(--fs-sm);transition:transform .15s;pointer-events:none}
+.ptr.on{transform:translate(-50%,0)}
+.rf{border:1px solid var(--ln);background:var(--s2);padding:0 12px;color:var(--ink)}
+@media(max-width:959px){
+.vh p{display:none}.vh h1{font-size:var(--fs-xl)}
+.qs{padding-top:6px}
+.qb{padding:var(--sp2) var(--sp3);min-height:52px}.qb small{display:none}
+#nxt{display:none}
+.tabs{padding-bottom:max(6px,env(safe-area-inset-bottom))}
+}
+@media(prefers-contrast:more){:root{--mu:#3a4454}[data-theme=dark]{--mu:#c3ccd8}}
+@media(display-mode:standalone){html{overscroll-behavior-y:contain}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
 `;
 
@@ -413,6 +431,7 @@ const NC=[
 ['library','Library search','Library',L.cf,'Projects','Library index status (R2 and AI Search).'],
 ['board','Agent talk','Agent talk',L.pc,'System','The Paperclip comment feed between agents, newest first, with who said what. Appears once the hub can read Paperclip comments.'],
 ['prompts','Pending prompts','Prompts',L.pc,'System','Prompts agents are waiting on you for, by agent, oldest first. Appears once Paperclip approvals are readable by the hub.']];
+const arr=v=>Array.isArray(v)?v:[];
 let ALERTS=[];
 function build(d0,received=performance.now()){
 for(const k in R)delete R[k];
@@ -447,7 +466,7 @@ const ib=t.inbox;add('inbox',{title:'Edge inbox',kind:'Queue',un:M('inbox'),stat
 add('edge-hub',{title:'Edge Hub',kind:'Cloud hub',status:d.ok?'ok':'warn',age:0,facts:[['Overall',d.ok?'All systems normal':'Needs a look'],['Problem tiles',(d.problems||[]).map(humanName).join(', ')||'none'],['Generated',perthStamp(d.generated_at)]],nx:d.ok?'No action needed.':'See the tiles marked as problems.'});
 NC.forEach(n=>add(n[0],{title:n[1],kind:'Not connected yet',lane:n[4],status:'off',link:n[3],facts:[['State','Not connected yet'],['Will show',n[5]]],nx:'This source is not wired into the hub yet.',kw:n[2]}));
 [['priv-phi','Patient-detail (PHI) guard','Patient details never leave clinical repos or reach this dashboard.'],['priv-secrets','No secrets in Git or on screen','Keys and tokens stay in Cloudflare Secrets.'],['priv-live','Mail and calendar are shown live, never stored','Personal and project mail and calendar detail may be shown; nothing is saved. Work calendar titles and shift times may be shown.'],['priv-wa','WA Health mail never appears here','Excluded from every view, count and popup.']].forEach(p=>add(p[0],{title:p[1],kind:'Privacy rule',age:0,task:'done',facts:[['Rule',p[2]],['Dashboard','Read-only: no action buttons']],nx:'Set by Josh on 19 Dec 2026.'}));
-const arr=v=>Array.isArray(v)?v:[],parked=arr(d.parked_agents);
+const parked=arr(d.parked_agents);
 arr(d.plan).forEach(p=>{const gs=p.gate_state,st=gs==='passed'?'ok':gs==='failing'?'bad':p.status==='in_progress'?'info':'off';
 add('phase-'+p.n,{title:'Phase '+p.n+' · '+p.name,kind:'Plan phase',lane:'System',status:st,age:0,pstate:p.status,link:L.edge,kw:'plan phase gate '+(p.builds||[]).join(' '),
 facts:[['Goal',p.goal],['Builds',(p.builds||[]).join(', ')||'none'],['Status',p.status==='done'?'Done':p.status==='in_progress'?'In progress':'Not started'],['Gate test',p.gate],['Gate',p.gate_label||'gate: not yet passed'],['Last gate report',p.gate_as_of?perthStamp(p.gate_as_of):'none yet']],
@@ -536,7 +555,7 @@ const hc=h('div',{},ring,h('div',{c:'mini list'},goRow('agents','Agents',on+' of
 const pcs=D.tiles.paperclip,pcRows=Object.keys(pcs.by_status||{}).map(k=>row('pc-'+k,pcs.by_status[k]+(pcs.by_status[k]===1?' task':' tasks'),null,G('pc-'+k)));
 const w=(c,n)=>{n.className+=' '+c;return n};
 const agentsCard=card('Agents',minAge(agentIds()),[listOf(agentRowsCompact(),S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'),goRow('agents','All agents','Last seen, lane, version, parked',ico('bot'))]);
-return[h('div',{c:'g12'},w('c8',needsCard()),w('c4',card('System health',minAge(agentIds().concat(connIds())),hc)),
+return[h('nav',{c:'qa','aria-label':'Quick actions'},h('a',{c:'qb',href:L.pc[1],target:'_blank',rel:'noopener noreferrer'},ico('check'),h('span',{},h('b',{t:'Open Paperclip'}),h('small',{t:'Tasks and approvals'}))),h('a',{c:'qb warn',href:L.edge[1],target:'_blank',rel:'noopener noreferrer'},ico('shield'),h('span',{},h('b',{t:'ESTOP backup switch'}),h('small',{t:'Stop agents if the hub is down'})))),h('div',{c:'g12'},w('c8',needsCard()),w('c4',card('System health',minAge(agentIds().concat(connIds())),hc)),
 w('c5',planCard(true)),w('c7',agentsCard),
 w('c4',backupsCard()),w('c4',expiryCard()),w('c4',changesCard()),w('c4',card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(pcs.total==null?'unknown':pcs.total)+' total',G('paperclip'))].concat(pcRows)),R.paperclip.label?'paperclip-rejected':undefined)),
 w('c4',card('Edge inbox',R.inbox.age,listOf([row('inbox','Queued items',R.inbox.facts[0][1]+' queued',G('inbox'))]))),w('c4',promptsCard()),w('c4',ncCard('board')),w('c4',linksCard()),
@@ -825,6 +844,10 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden&&Date.now(
 setInterval(()=>{if(document.hidden){const e=$('#nxt');if(e)e.textContent='Auto-refresh paused while this tab is hidden';return}
 if(heartbeatNow()>nextDeadline){nextDeadline=nextHeartbeatDeadline();metaBar();refreshHeartbeatView()}
 let ns=Q.refresh_s-Math.floor((Date.now()-Ttry)/1e3);if(ns<=0&&!BUSY){refresh();ns=Q.refresh_s}const e=$('#nxt');if(e)e.textContent='Auto-refresh every '+Q.refresh_s+' s · next in '+Math.max(ns,0)+' s'},1000);
+let py=null,pd=0;const pt=h('div',{c:'ptr',role:'status'});document.body.append(pt);
+addEventListener('touchstart',e=>{py=scrollY<=0&&ov.hidden&&e.touches.length===1?e.touches[0].clientY:null;pd=0},{passive:true});
+addEventListener('touchmove',e=>{if(py==null)return;pd=e.touches[0].clientY-py;if(pd>70){pt.textContent='Release to refresh';pt.classList.add('on')}else pt.classList.remove('on')},{passive:true});
+addEventListener('touchend',()=>{if(py!=null&&pd>70&&!BUSY)refresh();py=null;pd=0;pt.classList.remove('on')},{passive:true});
 S.view=Object.hasOwn(VIEWS,location.hash.slice(1))?location.hash.slice(1):'today';metaBar();render();refresh();
 if('serviceWorker' in navigator)addEventListener('load',()=>{navigator.serviceWorker.register('/sw.js').catch(()=>{})});
 })();
