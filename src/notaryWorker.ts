@@ -14,7 +14,7 @@
 
 import { canonicalJson } from "./approvals";
 import {
-  AGENTS, awst, checkTelegramEvent, Declined, HARD_TTL_MS, isoUtc, LOW_TTL_MS, parseAsk,
+  affirmative, AGENTS, awst, checkTelegramEvent, Declined, HARD_TTL_MS, isoUtc, LOW_TTL_MS, parseAsk,
   type Ask, type OwnerEvent,
 } from "./notaryRules";
 
@@ -46,9 +46,9 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY NOT NULL, expires_at_us INTEGER NOT NULL, record_json TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS notary_asks (
     bot_id TEXT NOT NULL, chat_id TEXT NOT NULL, message_id TEXT NOT NULL, asked_by TEXT NOT NULL,
-    target TEXT NOT NULL, step TEXT NOT NULL, question TEXT NOT NULL, hard_line TEXT, ask_text TEXT NOT NULL,
+    target TEXT NOT NULL, step TEXT NOT NULL, question TEXT NOT NULL, hard_line TEXT, ask_sha256 TEXT NOT NULL,
     edit_date INTEGER NOT NULL DEFAULT 0, asked_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
-    status TEXT NOT NULL DEFAULT 'open', record_id TEXT, PRIMARY KEY (bot_id, chat_id, message_id))`,
+    status TEXT NOT NULL DEFAULT 'open', record_id TEXT, mac TEXT NOT NULL, PRIMARY KEY (bot_id, chat_id, message_id))`,
   `CREATE TABLE IF NOT EXISTS notary_events (at_ms INTEGER NOT NULL, bot_id TEXT NOT NULL, code TEXT NOT NULL)`,
 ];
 const schemaReady = new WeakMap<D1Database, Promise<void>>();
@@ -84,10 +84,52 @@ function ownerIds(env: NotaryEnv): Set<string> {
   return new Set((env.NOTARY_OWNER_TELEGRAM_IDS || "").split(",").map((s) => s.trim()).filter((s) => /^\d{3,20}$/.test(s)));
 }
 
-async function signingKey(env: NotaryEnv): Promise<CryptoKey | null> {
+function seedBytes(env: NotaryEnv): Uint8Array | null {
   try {
     const seed = Uint8Array.from(atob((env.NOTARY_SIGNING_KEY || "").trim()), (c) => c.charCodeAt(0));
-    if (seed.length !== 32) return null;
+    return seed.length === 32 ? seed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** HMAC key derived from the signing seed. Ask rows live in a database other credentials can write, so every row
+ * carries a MAC and a row that fails it is never used: only the notary can create an ask. */
+async function macKey(env: NotaryEnv): Promise<CryptoKey | null> {
+  const seed = seedBytes(env);
+  if (!seed) return null;
+  try {
+    const base = await crypto.subtle.importKey("raw", seed, "HKDF", false, ["deriveKey"]);
+    return await crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: new TextEncoder().encode("josh-approval-notary ask-mac v1") },
+      base, { name: "HMAC", hash: "SHA-256", length: 256 }, false, ["sign", "verify"]);
+  } catch {
+    return null;
+  }
+}
+
+function askMacInput(f: (string | number | null)[]): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(f));
+}
+
+async function askMac(key: CryptoKey, f: (string | number | null)[]): Promise<string> {
+  const mac = await crypto.subtle.sign("HMAC", key, askMacInput(f));
+  return btoa(String.fromCharCode(...new Uint8Array(mac)));
+}
+
+async function askMacOk(key: CryptoKey, f: (string | number | null)[], mac: string): Promise<boolean> {
+  try {
+    const bytes = Uint8Array.from(atob(mac), (c) => c.charCodeAt(0));
+    return await crypto.subtle.verify("HMAC", key, bytes, askMacInput(f));
+  } catch {
+    return false;
+  }
+}
+
+async function signingKey(env: NotaryEnv): Promise<CryptoKey | null> {
+  try {
+    const seed = seedBytes(env);
+    if (!seed) return null;
     const prefix = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
     return await crypto.subtle.importKey("pkcs8", new Uint8Array([...prefix, ...seed]), "Ed25519", false, ["sign"]);
   } catch {
@@ -107,6 +149,8 @@ async function logEvent(db: D1Database, botId: string, code: string, nowMs: numb
 type TgMessage = Record<string, any>;
 
 function hidesText(msg: TgMessage): boolean {
+  // Buttons are agent-written visible text outside the question, so an ask carries none.
+  if (msg?.reply_markup?.inline_keyboard !== undefined) return true;
   const entities = msg?.entities;
   if (entities === undefined) return false;
   return !Array.isArray(entities) || entities.some((e) => !VISIBLE_ENTITIES.has(String(e?.type)));
@@ -114,8 +158,8 @@ function hidesText(msg: TgMessage): boolean {
 
 /** A message the bot sent or edited. An ask is registered or re-read (streamed replies arrive as edits) with its exact
  * text and edit date; an edit that drops the ref line, or hides text, voids it. A used ask never reopens. */
-async function noteOutbound(db: D1Database, botId: string, agent: string, msg: TgMessage, owners: Set<string>,
-                            nowMs: number, edited: boolean): Promise<void> {
+async function noteOutbound(db: D1Database, env: NotaryEnv, botId: string, agent: string, msg: TgMessage,
+                            owners: Set<string>, nowMs: number, edited: boolean): Promise<void> {
   const chatId = String(msg?.chat?.id ?? "");
   const messageId = Number(msg?.message_id);
   if (!owners.has(chatId) || msg?.chat?.type !== "private" || !Number.isSafeInteger(messageId)) return;
@@ -134,31 +178,46 @@ async function noteOutbound(db: D1Database, botId: string, agent: string, msg: T
   const editDate = edited ? Number(msg.edit_date) : 0;
   const askedAtMs = (edited ? editDate : Number(msg.date)) * 1000;
   if (!Number.isFinite(askedAtMs) || !Number.isSafeInteger(editDate)) return;
+  const key = await macKey(env);
+  if (!key) {
+    await logEvent(db, botId, "signing-key-unavailable", nowMs);
+    return;
+  }
+  const askSha = await sha256Hex(text);
+  const fields = [botId, chatId, String(messageId), agent, ask.target, ask.step, ask.question, ask.hardLine, askSha,
+    editDate, askedAtMs];
+  const mac = await askMac(key, fields);
   await db.prepare(`INSERT INTO notary_asks (bot_id, chat_id, message_id, asked_by, target, step, question, hard_line,
-      ask_text, edit_date, asked_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(bot_id, chat_id, message_id) DO UPDATE SET target = excluded.target, step = excluded.step,
-      question = excluded.question, hard_line = excluded.hard_line, ask_text = excluded.ask_text,
-      edit_date = excluded.edit_date, asked_at_ms = excluded.asked_at_ms, expires_at_ms = excluded.expires_at_ms,
-      status = 'open' WHERE notary_asks.status IN ('open', 'void')`)
-    .bind(botId, chatId, String(messageId), agent, ask.target, ask.step, ask.question, ask.hardLine,
-      text, editDate, askedAtMs, nowMs + ASK_TTL_MS).run();
+      ask_sha256, edit_date, asked_at_ms, expires_at_ms, mac) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(bot_id, chat_id, message_id) DO UPDATE SET asked_by = excluded.asked_by, target = excluded.target,
+      step = excluded.step, question = excluded.question, hard_line = excluded.hard_line,
+      ask_sha256 = excluded.ask_sha256, edit_date = excluded.edit_date, asked_at_ms = excluded.asked_at_ms,
+      expires_at_ms = excluded.expires_at_ms, mac = excluded.mac, status = 'open'
+      WHERE notary_asks.status IN ('open', 'void')`)
+    .bind(...fields, nowMs + ASK_TTL_MS, mac).run();
   await logEvent(db, botId, edited ? "ask-updated" : "ask-registered", nowMs);
 }
 
 interface AskRow {
   message_id: string; asked_by: string; target: string; step: string; question: string; hard_line: string | null;
-  ask_text: string; edit_date: number; asked_at_ms: number;
+  ask_sha256: string; edit_date: number; asked_at_ms: number; mac: string; status: string; record_id: string | null;
 }
 
 /** The open ask this owner message replies to, checked against the replied-to message Telegram itself attached. */
-async function bindAsk(db: D1Database, botId: string, chatId: string, msg: TgMessage, nowMs: number): Promise<AskRow | string> {
+async function bindAsk(db: D1Database, env: NotaryEnv, botId: string, chatId: string, msg: TgMessage,
+                       nowMs: number): Promise<AskRow | string> {
   const replied = msg?.reply_to_message;
   if (!replied || typeof replied !== "object") return "not-a-reply";
   const row = await db.prepare(`SELECT * FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
     AND status = 'open' AND expires_at_ms > ?`).bind(botId, chatId, String(replied.message_id), nowMs).first<AskRow>();
   if (!row) return "reply-to-not-an-open-ask";
+  const key = await macKey(env);
+  if (!key) return "signing-key-unavailable";
+  const fields = [botId, chatId, row.message_id, row.asked_by, row.target, row.step, row.question, row.hard_line,
+    row.ask_sha256, Number(row.edit_date), Number(row.asked_at_ms)];
+  if (!await askMacOk(key, fields, row.mac)) return "ask-row-tampered";
   if (String(replied?.from?.id ?? "") !== botId) return "reply-to-not-this-bot";
-  if (replied.text !== row.ask_text) return "reply-to-text-differs";
+  if (typeof replied.text !== "string" || await sha256Hex(replied.text) !== row.ask_sha256) return "reply-to-text-differs";
   if (Number(replied.edit_date ?? 0) !== Number(row.edit_date)) return "reply-to-edit-differs";
   if (hidesText(replied)) return "ask-hides-text";
   return row;
@@ -170,15 +229,46 @@ async function signRecord(key: CryptoKey, unsigned: Record<string, unknown>): Pr
 }
 
 /** An update fetched from Telegram: if it is the owner answering an open ask, sign and store one record. */
+function recordIdFor(botId: string, chatId: string, messageId: number): Promise<string> {
+  return sha256Hex(`telegram|${botId}:${chatId}|${messageId}`).then((h) => "ch-" + h.slice(0, 20));
+}
+
+/** He took it back: drop the record. Fails closed; an agent that withholds the update can still delay this. */
+async function revoke(db: D1Database, botId: string, recId: string, code: string, nowMs: number): Promise<void> {
+  const gone = await db.prepare("DELETE FROM approvals WHERE id = ?").bind(recId).run();
+  if (gone.meta?.changes) await logEvent(db, botId, code, nowMs);
+}
+
 async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent: string, update: TgMessage,
-                           owners: Set<string>, nowMs: number): Promise<void> {
+                           owners: Set<string>, nowMs: number, editedInBatch: Set<string>): Promise<void> {
   const edited = update?.edited_message;
   const msg = update?.message ?? edited;
   if (!msg || !owners.has(String(msg?.from?.id ?? ""))) return;
   const chatId = String(msg?.chat?.id ?? "");
   const messageId = Number(msg?.message_id);
   if (!Number.isSafeInteger(messageId)) return;
-  const bound = await bindAsk(db, botId, chatId, msg, nowMs);
+  if (edited) {
+    // An edited answer never counts, and an edit to one that already made a record withdraws it.
+    await revoke(db, botId, await recordIdFor(botId, chatId, messageId), "revoked-by-edit", nowMs);
+    return;
+  }
+  if (editedInBatch.has(`${chatId}:${messageId}`)) {
+    await logEvent(db, botId, "edited", nowMs);
+    return;
+  }
+  const replied = msg?.reply_to_message;
+  if (replied && typeof replied === "object") {
+    // A negative reply to an ask he already approved withdraws that approval.
+    const used = await db.prepare(`SELECT record_id FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
+      AND status = 'used'`).bind(botId, chatId, String(replied.message_id)).first<string>("record_id");
+    if (used) {
+      const n = (typeof msg.text === "string" ? msg.text : "");
+      if (!affirmative(n)) await revoke(db, botId, used, "revoked-by-reply", nowMs);
+      else await logEvent(db, botId, "ask-already-used", nowMs);
+      return;
+    }
+  }
+  const bound = await bindAsk(db, env, botId, chatId, msg, nowMs);
   if (typeof bound === "string") {
     if (bound !== "not-a-reply") await logEvent(db, botId, bound, nowMs);
     return;
@@ -208,7 +298,7 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
   }
   // The record runs from when he said it, not from when the agent let the notary see it.
   const expiresMs = Math.min(nowMs, ev.sentAtMs) + (risk === "hard_line" ? HARD_TTL_MS : LOW_TTL_MS);
-  const recId = "ch-" + (await sha256Hex(`telegram|${botId}:${chatId}|${messageId}`)).slice(0, 20);
+  const recId = await recordIdFor(botId, chatId, messageId);
   const unsigned = {
     v: 1, id: recId, kind: "typed", claude_msg_id: "", said_at: isoUtc(ev.sentAtMs), issued_at: isoUtc(nowMs),
     expires_at: isoUtc(expiresMs), scope: { targets: [ask.target], steps: [ask.step] }, risk,
@@ -223,7 +313,9 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     db.prepare(`UPDATE notary_asks SET status = 'used', record_id = ?
       WHERE bot_id = ? AND chat_id = ? AND message_id = ? AND status = 'open'`).bind(recId, botId, chatId, bound.message_id),
     db.prepare(`INSERT INTO approvals (id, expires_at_us, record_json)
-      SELECT ?, ?, ? WHERE changes() > 0 ON CONFLICT(id) DO NOTHING`).bind(recId, expiresMs * 1000, canonicalJson(record)),
+      SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
+        AND status = 'used' AND record_id = ?) ON CONFLICT(id) DO NOTHING`)
+      .bind(recId, expiresMs * 1000, canonicalJson(record), botId, chatId, bound.message_id, recId),
   ]) as { meta?: { changes?: number } }[];
   await logEvent(db, botId, claimed?.meta?.changes ? (risk === "hard_line" ? "signed-hard-line" : "signed") : "ask-already-used", nowMs);
 }
@@ -248,11 +340,16 @@ export async function notarise(env: NotaryEnv, botId: string, method: string, bo
     return;
   }
   const items = m === "getupdates" ? (Array.isArray(parsed.result) ? parsed.result : []) : [parsed.result];
+  const editedInBatch = new Set<string>();
+  for (const item of items) {
+    const e = item?.edited_message;
+    if (e) editedInBatch.add(`${e?.chat?.id}:${e?.message_id}`);
+  }
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
     try {
-      if (m === "getupdates") await noteInbound(env.OPS_DB, env, botId, agent, item, owners, nowMs);
-      else await noteOutbound(env.OPS_DB, botId, agent, item, owners, nowMs, m === "editmessagetext");
+      if (m === "getupdates") await noteInbound(env.OPS_DB, env, botId, agent, item, owners, nowMs, editedInBatch);
+      else await noteOutbound(env.OPS_DB, env, botId, agent, item, owners, nowMs, m === "editmessagetext");
     } catch {
       await logEvent(env.OPS_DB, botId, "item-error", nowMs).catch(() => undefined);
     }

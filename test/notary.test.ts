@@ -83,12 +83,16 @@ function setup(bots: Record<string, string> = { [BOT]: "hermes-cloud" }) {
       if (viaNotary) await call("editMessageText", { ok: true, result: msg });
     },
     update(text: string, extra: Msg = {}, from = OWNER) {
+      clock += 1000;   // a person answers at least a second after the message he answers
       const message_id = ++msgId;
       return { update_id: message_id, message: { message_id, date: sec(), chat: { id: from, type: "private" }, from: { id: from, is_bot: false }, text, ...extra } };
     },
     replyTo(id: number) { return { reply_to_message: sent.get(id) }; },
     async owner(text: string, extra: Msg = {}, from = OWNER) {
       await call("getUpdates", { ok: true, result: [api.update(text, extra, from)] });
+    },
+    async ownerEdits(update: { message: Msg }, text: string) {
+      await call("getUpdates", { ok: true, result: [{ update_id: ++msgId, edited_message: { ...update.message, text, edit_date: sec() } }] });
     },
     records() { return (db.prepare("SELECT record_json FROM approvals").all() as { record_json: string }[]).map((r) => JSON.parse(r.record_json)); },
     events() { return (db.prepare("SELECT code FROM notary_events").all() as { code: string }[]).map((r) => r.code); },
@@ -318,4 +322,64 @@ it("normalises like ai-rules: casefold, curly apostrophes and punctuation cannot
   assert.equal(affirmative("yes, don\u2019t wait"), false);
   assert.equal(affirmative("Yes please"), true);
   assert.equal(affirmative("okay go ahead"), true);
+});
+
+it("never uses an ask row changed in the database behind the notary", async (t) => {
+  t.mock.method(Date, "now", () => T0 + 10_000);
+  const n = setup();
+  try {
+    const id = await n.ask(ASK);
+    n.db.prepare("UPDATE notary_asks SET target = 'prod-db', step = 'drop'").run();
+    await n.owner("yes", n.replyTo(id));
+    assert.equal(n.records().length, 0);
+    assert.ok(n.events().includes("ask-row-tampered"));
+  } finally { n.restore(); }
+});
+
+it("refuses asks that can hide the scope line: separators, bidi, zero-width, buried or non-final ref, buttons", async (t) => {
+  for (const text of [
+    "Check the weather?\u2028Approval ref: target=prod step=deploy",
+    "Check the weather?\u202e\nApproval ref: target=prod step=deploy",
+    "Check\u200b the weather?\nApproval ref: target=prod step=deploy",
+    "Check the weather?\r\nApproval ref: target=prod step=deploy",
+    "Check the weather?" + "\n".repeat(5) + "Approval ref: target=prod step=deploy",
+    "Approval ref: target=prod step=deploy\nCheck the weather?",
+  ]) assert.equal(parseAsk(text), null, JSON.stringify(text));
+  t.mock.method(Date, "now", () => T0 + 10_000);
+  const n = setup();
+  try {
+    const id = await n.ask(ASK, { reply_markup: { inline_keyboard: [[{ text: "Water plants", callback_data: "x" }]] } });
+    await n.owner("yes", n.replyTo(id));
+    assert.equal(n.records().length, 0);
+  } finally { n.restore(); }
+});
+
+it("taking it back withdraws the record: an edit of the yes, an edit in the same batch, or a no in reply", async (t) => {
+  t.mock.method(Date, "now", () => T0 + 10_000);
+  let n = setup();
+  try {
+    const id = await n.ask(ASK);
+    const yes = n.update("yes", n.replyTo(id));
+    await n.call("getUpdates", { ok: true, result: [yes] });
+    assert.equal(n.records().length, 1);
+    await n.ownerEdits(yes, "no");
+    assert.equal(n.records().length, 0);
+    assert.ok(n.events().includes("revoked-by-edit"));
+  } finally { n.restore(); }
+  n = setup();
+  try {
+    const id = await n.ask(ASK);
+    const yes = n.update("yes", n.replyTo(id));
+    await n.call("getUpdates", { ok: true, result: [yes, { update_id: 999, edited_message: { ...yes.message, text: "no", edit_date: 1 } }] });
+    assert.equal(n.records().length, 0);
+  } finally { n.restore(); }
+  n = setup();
+  try {
+    const id = await n.ask(ASK);
+    await n.owner("yes", n.replyTo(id));
+    assert.equal(n.records().length, 1);
+    await n.owner("no wait", n.replyTo(id));
+    assert.equal(n.records().length, 0);
+    assert.ok(n.events().includes("revoked-by-reply"));
+  } finally { n.restore(); }
 });

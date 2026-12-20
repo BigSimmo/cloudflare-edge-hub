@@ -126,7 +126,7 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
   if (ev.chatId !== ask.chatId) throw new Declined("wrong-chat");
   if (!Number.isFinite(ev.sentAtMs) || !Number.isFinite(ask.askedAtMs)) throw new Declined("bad-time");
   // Telegram dates are whole seconds; the ask time is the ask message's own Telegram date, so compare like for like.
-  if (ev.sentAtMs < ask.askedAtMs) throw new Declined("before-request");
+  if (ev.sentAtMs <= ask.askedAtMs) throw new Declined("before-request");
   if (ev.sentAtMs > nowMs + SKEW_MS) throw new Declined("bad-time");
   if (nowMs - ev.sentAtMs > MAX_ANSWER_AGE_MS) throw new Declined("stale-answer");
   if (ESTOP_RE.test(ev.text) || ask.step === "estop-release" ||
@@ -141,8 +141,16 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
 const REF_RE = /^[ \t]*Approval ref:[ \t]*target=([A-Za-z0-9_.:/-]{1,120})[ \t]+step=([A-Za-z0-9_.:/-]{1,120})(?:[ \t]+hard=([a-z-]{1,40}))?[ \t]*$/gm;
 
 /** Parse an agent's ask message. The question is the message as the owner saw it, minus the ref line. */
+// Characters that can hide or reorder what the owner sees: controls other than newline, format characters (bidi
+// overrides, zero-width), and line/paragraph separators that JS and Telegram treat differently.
+const HIDING_CHARS = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\p{Cf}\u2028\u2029]/u;
+
 export function parseAsk(text: string): { target: string; step: string; hardLine: string | null; question: string } | null {
-  if (typeof text !== "string" || text.length > 4096) return null;
+  if (typeof text !== "string" || text.length > 4096 || HIDING_CHARS.test(text)) return null;
+  const lines = text.split("\n");
+  // The ref line is the last line, the ask is short, and no long run of blank lines pushes the scope out of view.
+  if (lines.length > 40 || /\n[ \t]*\n[ \t]*\n[ \t]*\n/.test(text)) return null;
+  if (!/^[ \t]*Approval ref:/.test(lines[lines.length - 1])) return null;
   const refs = [...text.matchAll(REF_RE)];
   if (refs.length !== 1) return null;
   const [line, target, step, hard] = refs[0];

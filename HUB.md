@@ -208,8 +208,9 @@ the fixed upstream `api.telegram.org` unchanged. The notary reads the responses:
 
 - An ask is a bot text message to the owner's private chat with one line `Approval ref: target=<target> step=<step>`
   (optional ` hard=<hard-line class>`), sent with `reply_markup: {"force_reply": true}` so his answer is a reply.
-  The question is the message minus that line. Formatting that can hide text (spoiler, blockquote, text link, custom
-  emoji) stops it being an ask. An edit through the notary re-reads and re-dates it; an edit that drops the line voids
+  The question is the message minus that line, which must be the last line. Plain text only: formatting that can
+  hide text (spoiler, blockquote, text link, custom emoji), buttons, control or format characters (bidi, zero-width,
+  line separators), long blank runs or more than 40 lines stop it being an ask. An edit through the notary re-reads and re-dates it; an edit that drops the line voids
   it. Owner-only switches (ESTOP, pause, resume) are never asks.
 - An update fetched with `getUpdates` counts only if it is from an allowlisted owner id
   (`NOTARY_OWNER_TELEGRAM_IDS`), in his private chat, not forwarded, edited or from a bot, sent after the ask and no
@@ -217,6 +218,9 @@ the fixed upstream `api.telegram.org` unchanged. The notary reads the responses:
   date) matches what the notary recorded. It is then checked with the `channel_approval` rules (affirmative, no
   negation, hard lines need typed words naming the action) and signed into one record in the `approvals` table,
   valid from when he said it (1 hour, hard line 30 minutes). A plain yes that replies to nothing is never signed.
+- Taking it back: editing the yes, or replying "no" to the same ask, deletes the record (as far as the agent lets
+  the notary see those updates). Ask rows carry a MAC keyed from the signing seed, so a row changed in the database
+  is never used; only a hash of the ask text is stored, and the hub's SQL tool cannot read the notary tables.
 - Agents read records with `GET /api/approvals?target=&step=`. Add the notary's public key to `APPROVAL_PUBLIC_KEYS`
   and to each verifier's `OWNER_APPROVAL_PUBKEYS_PATH` file. Bots are listed in `NOTARY_BOTS` (`{bot id: agent}`);
   unlisted bots pass through untouched. Decline codes (no message text) go to `notary_events`.
