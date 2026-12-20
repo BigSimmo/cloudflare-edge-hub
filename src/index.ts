@@ -8,6 +8,7 @@ import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayl
 import { bridgeInboxAlerts } from "./alertBridge";
 import { flushAlertDigest } from "./alertBudget";
 import { collectHealth } from "./health";
+import { resolvePaperclipKeySource } from "./paperclipKey";
 import {
   PayloadTooLargeError,
   assertSafePublicUrl,
@@ -179,7 +180,7 @@ export default {
     if (method === "POST" && path === "/api/rules-refresh") return await handleRulesRefreshPost(env);
 
     if (method === "GET" && path === "/api/status") {
-      return jsonResponse({ ok: true, ...(await getHubState(env).getSummary()) });
+      return jsonResponse({ ok: true, ...(await getHubState(env).getSummary()), paperclipKeySource: await resolvePaperclipKeySource(env) });
     }
 
     if (method === "GET" && path === "/api/brief") {
