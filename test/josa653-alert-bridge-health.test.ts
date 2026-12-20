@@ -6,7 +6,7 @@ import { drainExpiredInboxItems, runMonitorCycle } from "../src/monitor.ts";
 import { bridgeInboxAlerts } from "../src/alertBridge.ts";
 import { buildGithubAlertEvent, buildMonitorAlertEvent } from "../src/alertEvents.ts";
 import { flushPaperclipInbox } from "../src/monitor.ts";
-import { collectHealth, evaluateHealthAlerts } from "../src/health.ts";
+import { collectHealth, evaluateHealthAlerts, renderHealthHtml } from "../src/health.ts";
 import { EdgeHubState } from "../src/state.ts";
 import { handleWebhook } from "../src/webhooks.ts";
 import type { Env } from "../src/types.ts";
@@ -659,7 +659,7 @@ describe("JOSA-653 review round 3", () => {
 describe("JOSA-873 silent agents, PC feed, stuck inbox, auto-close", () => {
   const H = 3_600_000;
   const agentsAt = (now: number) => [
-    { id: "1", name: "antigravity", status: "idle", lastHeartbeatAt: new Date(now - 20 * H).toISOString() },
+    { id: "1", name: "legacy-bot", status: "idle", lastHeartbeatAt: new Date(now - 20 * H).toISOString() },
     { id: "2", name: "codex", status: "running", lastHeartbeatAt: new Date(now - 1 * H).toISOString() },
     { id: "3", name: "claude-desktop", status: "idle", lastHeartbeatAt: new Date(now - 100 * H).toISOString() },
     { id: "4", name: "Dot", status: "idle", lastHeartbeatAt: new Date(now - 18 * H).toISOString() },
@@ -673,15 +673,15 @@ describe("JOSA-873 silent agents, PC feed, stuck inbox, auto-close", () => {
     (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json(agentsAt(now)) } as unknown as Fetcher;
     const r = await collectHealth(f.env, { nowMs: now });
     const by = (n: string) => r.agents.items.find((a) => a.name === n)!;
-    assert.deepEqual(r.agents.silent, ["antigravity"]);
-    assert.equal(by("antigravity").confirmedHealthy, false);
-    assert.equal(by("antigravity").heartbeatAgeHours, 20);
+    assert.deepEqual(r.agents.silent, ["legacy-bot"]);
+    assert.equal(by("legacy-bot").confirmedHealthy, false);
+    assert.equal(by("legacy-bot").heartbeatAgeHours, 20);
     assert.equal(by("codex").confirmedHealthy, true);
     assert.deepEqual(r.agents.idleInteractive.sort(), ["Dot", "claude-desktop"]);
     assert.equal(by("claude-desktop").confirmedHealthy, true);
     assert.equal(by("paused-one").silent, false);
     assert.equal(r.ok, false);
-    assert.ok(r.problems.some((p) => p.startsWith("agent antigravity silent")));
+    assert.ok(r.problems.some((p) => p.startsWith("agent legacy-bot silent")));
   });
 
   it("PC is up (from the hermes-local heartbeat) when no PC row exists, and stale when that heartbeat is old", async () => {
@@ -703,21 +703,21 @@ describe("JOSA-873 silent agents, PC feed, stuck inbox, auto-close", () => {
     const calls: Call[] = [];
     (f.env as any).ALERTS_TO_PAPERCLIP = "true";
     const t0 = Date.now();
-    let agents: unknown[] = [{ id: "1", name: "antigravity", status: "idle", lastHeartbeatAt: new Date(t0 - 20 * H).toISOString() }];
+    let agents: unknown[] = [{ id: "1", name: "legacy-bot", status: "idle", lastHeartbeatAt: new Date(t0 - 20 * H).toISOString() }];
     const stub = paperclipStub(calls, []);
     (f.env as any).PAPERCLIP_SERVICE = { fetch: (u: string, i: RequestInit) => (i?.method || "GET") === "GET" && u.endsWith("/agents") ? Response.json(agents) : (stub as any).fetch(u, i) } as unknown as Fetcher;
     for (let i = 0; i < 3; i++) {
       const rep = await collectHealth(f.env, { nowMs: t0 + i * 60000, persist: true });
       const run = await evaluateHealthAlerts(f.env, rep, t0 + i * 60000);
-      assert.deepEqual(run.raised, i === 0 ? ["health:silent:antigravity"] : []);
+      assert.deepEqual(run.raised, i === 0 ? ["health:silent:legacy-bot"] : []);
     }
     const b = await bridgeInboxAlerts(f.env);
     assert.equal(b.created, 1);
     const post = calls.find((c) => c.method === "POST" && c.path.endsWith("/issues"))!;
-    assert.equal(post.body.title, "Agent silent: antigravity");
-    assert.match(post.body.description, /alert=health:silent:antigravity/);
+    assert.equal(post.body.title, "Agent silent: legacy-bot");
+    assert.match(post.body.description, /alert=health:silent:legacy-bot/);
     // agent reports again
-    const beat = (at: number) => [{ id: "1", name: "antigravity", status: "idle", lastHeartbeatAt: new Date(at).toISOString() }];
+    const beat = (at: number) => [{ id: "1", name: "legacy-bot", status: "idle", lastHeartbeatAt: new Date(at).toISOString() }];
     agents = beat(t0 + 10 * 60000);
     let rep = await collectHealth(f.env, { nowMs: t0 + 10 * 60000, persist: true });
     assert.deepEqual((await evaluateHealthAlerts(f.env, rep, t0 + 10 * 60000)).resolved, []);
@@ -726,12 +726,12 @@ describe("JOSA-873 silent agents, PC feed, stuck inbox, auto-close", () => {
     assert.deepEqual((await evaluateHealthAlerts(f.env, rep, t0 + 39 * 60000)).resolved, []); // 29 min
     agents = beat(t0 + 41 * 60000);
     rep = await collectHealth(f.env, { nowMs: t0 + 41 * 60000, persist: true });
-    assert.deepEqual((await evaluateHealthAlerts(f.env, rep, t0 + 41 * 60000)).resolved, ["health:silent:antigravity"]);
+    assert.deepEqual((await evaluateHealthAlerts(f.env, rep, t0 + 41 * 60000)).resolved, ["health:silent:legacy-bot"]);
     const b2 = await bridgeInboxAlerts(f.env);
     assert.equal(b2.closed, 1);
     const patch = calls.find((c) => c.method === "PATCH")!;
     assert.equal(patch.body.status, "done");
-    assert.match(patch.body.comment, /Proof: antigravity status=idle/);
+    assert.match(patch.body.comment, /Proof: legacy-bot status=idle/);
   });
 
   it("health-only mode closes agent alerts with proof but still never closes other incidents on expiry", async () => {
@@ -1079,5 +1079,56 @@ describe("health-only skips alerts it will never bridge", () => {
         if (!mode) assert.equal((await f.state.getInboxStuck(now)).breakdown.alert_events_pending, 3);
       } finally { f.db.close(); }
     }
+  });
+});
+
+describe("Q44 silent agent tiers", () => {
+  const H = 3_600_000;
+  const run = async (list: unknown[], env: Record<string, string> = {}) => {
+    const f = createRealStateFixture();
+    Object.assign(f.env as any, env);
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json(list) } as unknown as Fetcher;
+    const now = Date.now();
+    return collectHealth(f.env, { nowMs: now });
+  };
+  const mk = (name: string, ageH: number, now = Date.now(), status = "idle") =>
+    ({ id: name, name, status, lastHeartbeatAt: new Date(now - ageH * H).toISOString() });
+
+  it("always-on cloud agents go red after 2h; 1.5h is fine", async () => {
+    const r = await run([mk("hermes-cloud", 2.5), mk("openclaw-cloud", 1.5)]);
+    assert.deepEqual(r.agents.silent, ["hermes-cloud"]);
+    assert.equal(r.agents.items[0].silentAfterHours, 2);
+    assert.ok(r.problems.some((p) => p.startsWith("agent hermes-cloud silent")));
+  });
+
+  it("PC agents are grey asleep, not silent or a problem; a missing heartbeat is still a fault", async () => {
+    const r = await run([mk("hermes-local", 7), mk("openclaw-local", 20), { id: "x", name: "claude-local", status: "idle" }]);
+    assert.deepEqual(r.agents.asleep, ["hermes-local", "openclaw-local"]);
+    assert.deepEqual(r.agents.silent, ["claude-local"]);
+    assert.ok(!r.problems.some((p) => /hermes-local|openclaw-local/.test(p)));
+  });
+
+  it("parked agents never go silent or stale, with either spelling", async () => {
+    const r = await run([mk("grok-bot", 90), mk("antigravity", 90), mk("grokbot", 90)]);
+    assert.deepEqual(r.agents.silent, []);
+    assert.ok(r.agents.items.every((a) => a.parked && !a.heartbeatStale && a.confirmedHealthy));
+  });
+
+  it("other agents keep the old 6h rule", async () => {
+    const r = await run([mk("codex", 4), mk("claude-cli", 7)]);
+    assert.deepEqual(r.agents.silent, ["claude-cli"]);
+  });
+
+  it("HEALTH_AGENT_TIERS=off restores the single 6h rule for everyone", async () => {
+    const r = await run([mk("hermes-cloud", 3), mk("hermes-local", 7), mk("antigravity", 7)], { HEALTH_AGENT_TIERS: "off" });
+    assert.deepEqual(r.agents.silent, ["hermes-local", "antigravity"]);
+    assert.deepEqual(r.agents.asleep, []);
+  });
+
+  it("the health page shows asleep as grey and silent as red", async () => {
+    const r = await run([mk("hermes-cloud", 3), mk("hermes-local", 8)]);
+    const html = await renderHealthHtml(r).text();
+    assert.match(html, /<tr class="bad"><th>Agent hermes-cloud<\/th><td>idle · silent 3h/);
+    assert.match(html, /<tr class="asleep"><th>Agent hermes-local<\/th><td>idle · asleep 8h/);
   });
 });

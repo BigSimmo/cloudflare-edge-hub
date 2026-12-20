@@ -1,4 +1,5 @@
 import type { Env } from "./types";
+import { PARKED_AGENTS } from "./hubPlan";
 import { getHubState } from "./state";
 import { observedMonitorStatus } from "./monitorStatus";
 import { checkPaperclipBackupFreshness } from "./paperclipBackups";
@@ -12,6 +13,18 @@ export const HEALTH_BACKUP_MAX_AGE_HOURS = 36;
 export const HEALTH_BACKLOG_MAX = 50;
 /** Default expected heartbeat interval; an agent quiet for longer is "silent" (JOSA-873). */
 export const HEALTH_HEARTBEAT_HOURS = 6;
+/** Q44 (Josh, 19 Dec 2026): an always-on cloud agent with no check-in for this long turns red. */
+export const HEALTH_CLOUD_SILENT_HOURS = 2;
+/**
+ * Q44: classification is by agent name, as the Paperclip agent list carries no host field.
+ * "-cloud" agents are always-on; "-local" agents run on the PC and are grey "asleep" when quiet, never red.
+ * Anything else keeps the old HEALTH_HEARTBEAT_HOURS rule. Set HEALTH_AGENT_TIERS=off to restore the old rule for all.
+ */
+const isCloudAgent = (n: string) => /-cloud$/i.test(n);
+const isPcAgent = (n: string) => /-local$/i.test(n);
+const squash = (n: string) => n.toLowerCase().replace(/[-_ ]/g, "");
+/** Parked on purpose (no credits): never red. Reuses the hub's parked list; "grok-bot" and "grokbot" both match. */
+const isParkedAgent = (n: string) => PARKED_AGENTS.some((p) => squash(p) === squash(n));
 /** An agent must stay healthy this long before its alert issue is closed. */
 export const HEALTH_RECOVERY_MINUTES = 30;
 /** Interactive seats are driven by a person, so quiet is normal: flagged "idle-interactive", never unhealthy. */
@@ -34,6 +47,12 @@ export interface AgentHealth {
   heartbeatAgeHours: number | null;
   /** Active agent with no heartbeat inside its expected interval (or none ever recorded). */
   silent: boolean;
+  /** PC agent that is quiet: grey "asleep", informational, not a fault (Q44). */
+  asleep: boolean;
+  /** Parked agent (no credits): never silent or stale (Q44). */
+  parked: boolean;
+  /** Quiet threshold applied to this agent, in hours. */
+  silentAfterHours: number;
   /** Interactive seat that is quiet: informational, not unhealthy. */
   idleInteractive: boolean;
   /** Raw time continuously confirmedHealthy (persisted runs only). */
@@ -48,7 +67,7 @@ export interface AgentHealth {
 export interface HealthReport {
   ok: boolean;
   generatedAt: string;
-  agents: { ok: boolean; error?: string; items: AgentHealth[]; inError: number; silent: string[]; idleInteractive: string[] };
+  agents: { ok: boolean; error?: string; items: AgentHealth[]; inError: number; silent: string[]; asleep: string[]; idleInteractive: string[] };
   pc: { status: "unknown" | "ok" | "stale" | "down"; lastSeenAt: string | null; cpuPercent: number | null; reason?: string; source?: string };
   backup: { ageHours: number | null; newestUploadedAt: string | null; problem: string | null; ok: boolean; stale: boolean };
   inbox: { queued: number; overLimit: boolean; known: boolean; stalledWithoutAttempts: number | null };
@@ -153,13 +172,19 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       const interactive = INTERACTIVE_AGENTS.has(name.toLowerCase());
       // Only agents that should be working can be silent; paused/terminated/pending ones are quiet by design.
       const expectedToBeat = status === "idle" || status === "running" || status === "active";
-      const quiet = expectedToBeat && (heartbeatAgeMs === null || heartbeatAgeMs > HEALTH_HEARTBEAT_HOURS * 3_600_000);
+      const tiers = env.HEALTH_AGENT_TIERS !== "off";
+      const parked = tiers && isParkedAgent(name);
+      const pc = tiers && isPcAgent(name);
+      const silentAfterHours = tiers && isCloudAgent(name) ? HEALTH_CLOUD_SILENT_HOURS : HEALTH_HEARTBEAT_HOURS;
+      const quiet = expectedToBeat && !parked && (heartbeatAgeMs === null || heartbeatAgeMs > silentAfterHours * 3_600_000);
       // Interactive seats are driven by a person, so a quiet heartbeat is not a fault for them, but only when they
       // have a heartbeat on record; a missing heartbeat is a fault for every agent.
       const interactiveExempt = interactive && lastHeartbeatAt !== null;
-      const silent = quiet && !interactiveExempt;
+      // PC agents sleep with the PC: quiet is grey "asleep", not red (only once they have a heartbeat on record).
+      const asleep = quiet && pc && !interactiveExempt && lastHeartbeatAt !== null;
+      const silent = quiet && !interactiveExempt && !asleep;
       const idleInteractive = quiet && interactiveExempt;
-      const heartbeatStale = !error && !interactiveExempt && statusHealthy && !PARKED_STATUSES.has(status)
+      const heartbeatStale = !error && !interactiveExempt && !parked && statusHealthy && !PARKED_STATUSES.has(status)
         && (heartbeatAgeMs === null || heartbeatAgeMs > HEALTH_AGENT_HEARTBEAT_MAX_HOURS * 3_600_000);
       // A healthy-looking status with an old or missing heartbeat is not confirmed healthy.
       const confirmedHealthy = statusHealthy && !silent && !heartbeatStale;
@@ -177,7 +202,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
         problems.push(`agent timer unavailable (health_timer_unavailable)`);
       }
       items.push({
-        name, status, error, confirmedHealthy, statusHealthy, lastHeartbeatAt, heartbeatAgeHours, silent, idleInteractive,
+        name, status, error, confirmedHealthy, statusHealthy, lastHeartbeatAt, heartbeatAgeHours, silent, asleep, parked, silentAfterHours, idleInteractive,
         healthyForMs, heartbeatStale,
         errorForMinutes: errorForMs === null ? null : Math.floor(errorForMs / 60000), errorForMs,
       });
@@ -240,7 +265,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   return {
     ok: problems.length === 0,
     generatedAt: new Date(nowMs).toISOString(),
-    agents: { ok: agentRes.ok, ...(agentRes.ok ? {} : { error: agentRes.error }), items, inError, silent: silentNames, idleInteractive: items.filter((a) => a.idleInteractive).map((a) => a.name) },
+    agents: { ok: agentRes.ok, ...(agentRes.ok ? {} : { error: agentRes.error }), items, inError, silent: silentNames, asleep: items.filter((a) => a.asleep).map((a) => a.name), idleInteractive: items.filter((a) => a.idleInteractive).map((a) => a.name) },
     pc,
     backup: {
       ageHours: backupAge,
@@ -295,7 +320,7 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs
       checks.push({
         key: silentKey, bad: a.silent,
         title: `Agent silent: ${a.name}`,
-        detail: `alert=${silentKey}\nPaperclip agent ${a.name} (status=${a.status}) has not sent a heartbeat ${a.heartbeatAgeHours === null ? "ever" : `for ${a.heartbeatAgeHours}h`} (expected within ${HEALTH_HEARTBEAT_HOURS}h). Last heartbeat: ${a.lastHeartbeatAt ?? "none"}.`,
+        detail: `alert=${silentKey}\nPaperclip agent ${a.name} (status=${a.status}) has not sent a heartbeat ${a.heartbeatAgeHours === null ? "ever" : `for ${a.heartbeatAgeHours}h`} (expected within ${a.silentAfterHours}h). Last heartbeat: ${a.lastHeartbeatAt ?? "none"}.`,
         recovered: `Agent ${a.name} is reporting again. Proof: ${proof}`,
       });
     }
@@ -373,10 +398,10 @@ function esc(s: string): string {
 
 /** Small server-rendered, script-free read-only page. */
 export function renderHealthHtml(r: HealthReport): Response {
-  const row = (k: string, v: string, bad = false) => `<tr class="${bad ? "bad" : ""}"><th>${esc(k)}</th><td>${esc(v)}</td></tr>`;
-  const agents = r.agents.items.map((a) => row(`Agent ${a.name}`, `${a.status}${a.errorForMinutes ? ` (${a.errorForMinutes}m)` : ""}${a.silent ? ` · silent ${a.heartbeatAgeHours ?? "?"}h` : a.idleInteractive ? " · idle-interactive" : a.heartbeatStale ? " (no recent heartbeat)" : ""}`, a.error || a.silent || a.heartbeatStale)).join("");
+  const row = (k: string, v: string, bad = false, cls = "") => `<tr class="${bad ? "bad" : cls}"><th>${esc(k)}</th><td>${esc(v)}</td></tr>`;
+  const agents = r.agents.items.map((a) => row(`Agent ${a.name}`, `${a.status}${a.errorForMinutes ? ` (${a.errorForMinutes}m)` : ""}${a.silent ? ` · silent ${a.heartbeatAgeHours ?? "?"}h` : a.asleep ? ` · asleep ${a.heartbeatAgeHours ?? "?"}h` : a.parked ? " · parked" : a.idleInteractive ? " · idle-interactive" : a.heartbeatStale ? " (no recent heartbeat)" : ""}`, a.error || a.silent || a.heartbeatStale, a.asleep ? "asleep" : "")).join("");
   const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Edge health</title>
-<style>body{font:15px system-ui;margin:1.5rem;max-width:42rem}h1{font-size:1.2rem}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.35rem .5rem;border-bottom:1px solid #8884}.bad td,.bad th{color:#b00020;font-weight:600}</style>
+<style>body{font:15px system-ui;margin:1.5rem;max-width:42rem}h1{font-size:1.2rem}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.35rem .5rem;border-bottom:1px solid #8884}.bad td,.bad th{color:#b00020;font-weight:600}.asleep td,.asleep th{color:#6b7280}</style>
 <h1>${r.ok ? "All clear" : "Needs attention"} <small>${esc(r.generatedAt)}</small></h1>
 <table>${agents || row("Agents", r.agents.error || "none", !r.agents.ok)}
 ${row("PC", `${r.pc.status}${r.pc.lastSeenAt ? ` · last seen ${r.pc.lastSeenAt}` : ""}${r.pc.cpuPercent !== null ? ` · CPU ${r.pc.cpuPercent}%` : ""}`)}
