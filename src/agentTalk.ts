@@ -1,6 +1,7 @@
 import type { Env } from "./types";
 import { fetchTarget } from "./monitor";
 import { checkStoreSendPatientData, redactSecrets } from "./security";
+import { isPaperclipRejection, observePaperclipAuth, PaperclipKeyRejected } from "./paperclipAuth";
 
 const ISSUE_LIMIT = 12;
 const LOUNGE_LIMIT = 4;
@@ -39,6 +40,7 @@ export async function readAgentTalk(env: Env): Promise<{
 } | null> {
   const key = env.PAPERCLIP_FEED_READ_KEY;
   if (!key || !env.PAPERCLIP_PUBLIC_URL || !env.PAPERCLIP_COMPANY_ID) return null;
+  const startedAt = Date.now();
 
   async function list(path: string, limit: number, signal: AbortSignal): Promise<unknown[]> {
     const url = new URL(path, env.PAPERCLIP_PUBLIC_URL);
@@ -48,6 +50,7 @@ export async function readAgentTalk(env: Env): Promise<{
       headers: { authorization: `Bearer ${key}`, accept: "application/json" },
       signal,
     }, env);
+    if (isPaperclipRejection(response.status)) throw new PaperclipKeyRejected();
     if (!response.ok) throw new Error("Paperclip read failed");
     const rows: unknown = await response.json();
     if (!Array.isArray(rows) || rows.length > limit) throw new Error("Unexpected Paperclip response");
@@ -58,10 +61,14 @@ export async function readAgentTalk(env: Env): Promise<{
     const signal = AbortSignal.timeout(5000);
     const company = encodeURIComponent(env.PAPERCLIP_COMPANY_ID);
     const path = `/api/companies/${company}/issues`;
-    const [issues, lounges] = await Promise.all([
+    const [issueResult, loungeResult] = await Promise.allSettled([
       list(`${path}?sortField=updated&sortDir=desc&limit=${ISSUE_LIMIT}`, ISSUE_LIMIT, signal),
-      list(`${path}?sortField=created&sortDir=desc&limit=${LOUNGE_LIMIT}&q=Agent%20lounge`, LOUNGE_LIMIT, signal).catch(() => []),
+      list(`${path}?sortField=created&sortDir=desc&limit=${LOUNGE_LIMIT}&q=Agent%20lounge`, LOUNGE_LIMIT, signal),
     ]);
+    if (loungeResult.status === "rejected" && loungeResult.reason instanceof PaperclipKeyRejected) throw loungeResult.reason;
+    if (issueResult.status === "rejected") throw issueResult.reason;
+    const issues = issueResult.value;
+    const lounges = loungeResult.status === "fulfilled" ? loungeResult.value : [];
     const currentLounge = lounges
       .filter(row => typeof field(row, "title") === "string" && LOUNGE_TITLE.test(String(field(row, "title"))) &&
         ["todo", "in_progress"].includes(String(field(row, "status"))))
@@ -94,15 +101,23 @@ export async function readAgentTalk(env: Env): Promise<{
           if (text === null) withheld++;
           return text ? [{ issue, createdAt: new Date(createdAt).toISOString(), text }] : [];
         });
-      } catch {
+      } catch (error) {
+        if (error instanceof PaperclipKeyRejected) throw error;
         unavailable++;
         return [];
       }
     }));
     if (sources.length && unavailable === sources.length) return null;
     const comments = batches.flat().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, FEED_LIMIT);
+    if (!unavailable && loungeResult.status === "fulfilled") {
+      await observePaperclipAuth(env, "feed", false, startedAt);
+    }
     return { comments, withheld, unavailable };
-  } catch {
+  } catch (error) {
+    if (error instanceof PaperclipKeyRejected) {
+      await observePaperclipAuth(env, "feed", true, startedAt);
+      throw error;
+    }
     return null;
   }
 }

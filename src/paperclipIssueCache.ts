@@ -5,6 +5,7 @@
 import type { Env } from "./types";
 import { checkStoreSendPatientData, resolveSecret } from "./security";
 import { fetchTarget } from "./monitor";
+import { isPaperclipRejection, observePaperclipAuth, PaperclipKeyRejected } from "./paperclipAuth";
 
 export const PAPERCLIP_CACHE_KEY = "cache:paperclip-issues:v1";
 export const PAPERCLIP_CACHE_REFRESH_MS = 10 * 60 * 1000;
@@ -141,6 +142,7 @@ export async function buildPaperclipIssueCache(env: Env, now = Date.now()): Prom
       },
       env,
     );
+    if (isPaperclipRejection(resp.status)) throw new PaperclipKeyRejected();
     if (!resp.ok) throw new Error(`paperclip HTTP ${resp.status}`);
     const rows = issuesFrom(await resp.json());
     let fresh = 0;
@@ -213,8 +215,12 @@ export async function refreshPaperclipIssueCacheIfDue(env: Env, now = Date.now()
   if (!env.PAPERCLIP_PUBLIC_URL || !env.PAPERCLIP_COMPANY_ID || !env.OAUTH_KV) return "skipped";
   const current = await readPaperclipIssueCache(env);
   if (current && now - current.built_at < PAPERCLIP_CACHE_REFRESH_MS) return "fresh";
-  const cache = await buildPaperclipIssueCache(env, now);
+  const cache = await buildPaperclipIssueCache(env, now).catch(async (error: unknown) => {
+    if (error instanceof PaperclipKeyRejected) await observePaperclipAuth(env, "tasks", true, now);
+    throw error;
+  });
   await env.OAUTH_KV!.put(PAPERCLIP_CACHE_KEY, JSON.stringify(cache));
+  await observePaperclipAuth(env, "tasks", false, now);
   return "refreshed";
 }
 

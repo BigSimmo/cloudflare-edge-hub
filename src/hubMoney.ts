@@ -8,6 +8,7 @@
 import type { Env } from "./types";
 import { redactSecrets, resolveSecret } from "./security";
 import { fetchTarget, readCappedText } from "./monitor";
+import { isPaperclipRejection, observePaperclipAuth, PAPERCLIP_KEY_REJECTED } from "./paperclipAuth";
 
 export const MONEY_CACHE_KEY = "cache:hub-money:v1";
 export const MONEY_REFRESH_MS = 30 * 60 * 1000;
@@ -160,6 +161,7 @@ export async function buildMoney(env: Env, now = Date.now()): Promise<MoneyCache
     for (const date of [perthDate(now), perthDate(now - DAY_MS)]) {
       try {
         const r = await getJson(env, apiKey, `${base}/api/issues/${encodeURIComponent(issueId)}/documents/spend-meter-${date}`);
+        if (isPaperclipRejection(r.status)) return { connected: false, reason: PAPERCLIP_KEY_REJECTED };
         if (r.status === 404) continue;
         if (r.tooLarge) { last = "spend meter response too large"; continue; }
         if (r.json === undefined) { last = `spend meter read failed (HTTP ${r.status})`; continue; }
@@ -175,6 +177,7 @@ export async function buildMoney(env: Env, now = Date.now()): Promise<MoneyCache
     const window = { from: new Date(now - 7 * DAY_MS).toISOString(), to: new Date(now).toISOString() };
     try {
       const r = await getJson(env, apiKey, `${base}/api/companies/${encodeURIComponent(company)}/costs/by-agent?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}`);
+      if (isPaperclipRejection(r.status)) return { connected: false, reason: PAPERCLIP_KEY_REJECTED };
       if (r.tooLarge) return { connected: false, reason: "costs response too large" };
       if (r.json === undefined) return { connected: false, reason: `costs read failed (HTTP ${r.status})` };
       const tile = parseAgentCosts(r.json, env.AGENT_WEEKLY_WARN, window);
@@ -201,6 +204,8 @@ export async function readMoneyCache(env: Env): Promise<MoneyCache | null> {
  */
 function mergeTile<T extends SpendTile | AgentTile>(prev: T | undefined, next: T, now: number): T {
   if (next.connected) return { ...next, as_of: now, last_error: undefined } as T;
+  const previousReason = prev?.connected ? prev.last_error?.reason : prev?.reason;
+  if (prev && previousReason === PAPERCLIP_KEY_REJECTED && next.reason !== PAPERCLIP_KEY_REJECTED) return prev;
   if (prev && prev.connected) return { ...prev, last_error: { reason: redactSecrets(next.reason).slice(0, SUMMARY_CHARS), at: now } } as T;
   return next;
 }
@@ -230,6 +235,12 @@ export async function refreshMoneyIfDue(env: Env, now = Date.now()): Promise<"sk
   if (!env.PAPERCLIP_PUBLIC_URL || !env.OAUTH_KV || !(env.PAPERCLIP_SPEND_HUB_ISSUE_ID || env.PAPERCLIP_COMPANY_ID)) return "skipped";
   const current = await readMoneyCache(env);
   if (current && now - current.built_at < MONEY_REFRESH_MS) return "fresh";
-  await env.OAUTH_KV.put(MONEY_CACHE_KEY, JSON.stringify(mergeMoney(current, await buildMoney(env, now))));
+  const next = await buildMoney(env, now);
+  const auth = (["spend", "costs"] as const).map((source) => {
+    const tile = source === "spend" ? next.spend : next.agents;
+    if (tile.connected) return observePaperclipAuth(env, source, false, now);
+    if (tile.reason === PAPERCLIP_KEY_REJECTED) return observePaperclipAuth(env, source, true, now);
+  });
+  await Promise.all([env.OAUTH_KV.put(MONEY_CACHE_KEY, JSON.stringify(mergeMoney(current, next))), ...auth]);
   return "refreshed";
 }

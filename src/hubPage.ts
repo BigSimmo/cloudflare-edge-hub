@@ -5,6 +5,7 @@
  */
 import { EMERGENCY_FOOT, EMERGENCY_STEPS, EMERGENCY_TITLE } from "./hubEmergency";
 import { QUICK_LINKS, QUICK_LINKS_NOTE } from "./hubLinks";
+import { PAPERCLIP_AUTH_ERROR, PAPERCLIP_KEY_REJECTED } from "./paperclipAuth";
 
 /**
  * Pure hub logic (no DOM). Embedded into HUB_JS and also evaluated directly by tests.
@@ -13,7 +14,7 @@ import { QUICK_LINKS, QUICK_LINKS_NOTE } from "./hubLinks";
 export const HUB_LOGIC_JS = String.raw`const STALE_MIN=15;
 const ageOf=(iso,ref)=>{const t=Date.parse(iso);return isFinite(t)?Math.max(0,Math.round((ref-t)/6e4)):9999};
 const isStaleAge=(age,elapsedMin,status)=>status==='stale'||(status!=='off'&&age+elapsedMin>STALE_MIN);
-const WORD={working:'working',you:'waiting on you',agent:'waiting on an agent',done:'done',dropped:'dropped'};
+const WORD={working:'working',you:'waiting on you',agent:'waiting on an agent',done:'done',dropped:'dropped',paperclipKeyRejected:'${PAPERCLIP_KEY_REJECTED}'};
 const HEALTH_WORD={ok:'working',warn:'agent',bad:'agent',off:'agent',info:'done',stale:'agent',need:'you'};
 const statusWord=key=>Object.hasOwn(WORD,key)?WORD[key]:WORD.agent;
 const taskState=s=>s==='in_progress'?'working':s==='done'?'done':s==='cancelled'?'dropped':'agent';
@@ -392,7 +393,7 @@ const heartbeatFault=o=>o.heartbeat&&(o.status==='stale'||missedHeartbeat(o.expi
 const nextHeartbeatDeadline=()=>Object.values(R).reduce((next,o)=>o.heartbeat&&!heartbeatFault(o)?Math.min(next,o.expires):next,Infinity);
 const isStale=o=>typeof o.gray==='boolean'?o.gray:!o.heartbeat&&isStaleAge(o.age,A(0),o.status);
 const es=o=>heartbeatFault(o)?'bad':o.status==='off'?'off':isStale(o)?'stale':o.status;
-const gl=o=>{const color=o.un?'stale':es(o);return sg(color,o.task,heartbeatFault(o)?'Fault: no recent heartbeat':o.un?'Data unavailable':undefined)};
+const gl=o=>{const color=o.un?'stale':es(o);return sg(color,o.label||o.task,heartbeatFault(o)?'Fault: no recent heartbeat':o.un?'Data unavailable':undefined)};
 const G=id=>gl(R[id]);
 const OS={ok:'ok',warn:'warn',fail:'bad'};
 const observedStatus=s=>Object.hasOwn(OS,s)?OS[s]:'stale';
@@ -435,7 +436,8 @@ const pb={};
 Object.entries(rawCounts).forEach(([key,count])=>{const state=taskState(key);pb[state]=(pb[state]||0)+count});
 const wy=d.needs_you&&d.needs_you.waiting;if(wy&&wy.known)pb.you=wy.count;
 t.paperclip.by_status=pb;
-add('paperclip',{title:'Paperclip tasks',kind:'Agent tasks',un:M('paperclip'),status:t.paperclip.ok?'ok':'warn',age:ageOf(t.paperclip.as_of,ref),link:L.pc,facts:[['Total',t.paperclip.total==null?'unknown':t.paperclip.total]].concat(Object.keys(pb).map(k=>[statusWord(k),pb[k]])).concat(t.paperclip.error?[['Error',t.paperclip.error]]:[]),nx:(rawCounts.blocked||0)?'Unblock the blocked tasks in Paperclip.':'No action needed.'});
+const rejected=t.paperclip.error_code==='${PAPERCLIP_AUTH_ERROR}';
+add('paperclip',{title:'Paperclip tasks',kind:'Agent tasks',un:!rejected&&M('paperclip'),status:rejected?'bad':t.paperclip.ok?'ok':'warn',gray:rejected?false:undefined,label:rejected?'paperclipKeyRejected':undefined,age:ageOf(t.paperclip.as_of,ref),link:L.pc,facts:[['Total',t.paperclip.total==null?'unknown':t.paperclip.total]].concat(Object.keys(pb).map(k=>[statusWord(k),pb[k]])).concat(t.paperclip.error?[['Error',t.paperclip.error]]:[]),nx:rejected?'Check the hub’s Paperclip key.':(rawCounts.blocked||0)?'Unblock the blocked tasks in Paperclip.':'No action needed.'});
 Object.keys(pb).forEach(k=>add('pc-'+k,{title:'Paperclip tasks',kind:'Task count',status:k==='agent'&&rawCounts.blocked?'bad':taskColor(k),task:k,age:ageOf(t.paperclip.as_of,ref),link:L.pc,facts:[['Count',pb[k]],['Blocked',k==='agent'?rawCounts.blocked||0:0]],nx:k==='agent'&&rawCounts.blocked?'Check the blocked dependencies in Paperclip.':'Open Paperclip for task detail.'}));
 const bk=t.backups;add('backups',{title:'Backups',kind:'Backup',un:M('backups'),status:bk.ok?'ok':'warn',age:ageOf(bk.as_of,ref),link:L.edge,facts:[['Newest backup',bk.newest_at?perthStamp(bk.newest_at):'none found'],['Age',bk.age_hours==null?'unknown':bk.age_hours+' h'],['Policy','Backup under 36 h old'],['Error',bk.error||'none']],nx:bk.ok?'No action needed.':'Run a backup and check the backup job.'});
 const bo=d.backups_open&&typeof d.backups_open==='object'?d.backups_open:{known:false,state:'unknown',kinds:[]},boK=Array.isArray(bo.kinds)?bo.kinds:[],boSt=bo.state==='green'?'ok':bo.state==='red'?'bad':'off';
@@ -467,7 +469,8 @@ for(const id in R){const x=R[id];if(id==='estop')continue;
 if(x.heartbeat){if(es(x)!=='ok')o.push([id,x.title+' · '+(heartbeatFault(x)?'no recent heartbeat':es(x)==='bad'?'reported a failure':'needs a look'),x.lane])}
 else if(/^rules-/.test(id)){if(x.g&&x.g[0]!=='ok'&&x.g[0]!=='stale'&&x.g[0]!=='off')o.push([id,x.title+' · '+x.g[1],x.lane])}}
 const tasks=R['pc-agent'];
-if(tasks&&tasks.status==='bad')o.push(['pc-agent',tasks.facts[1][1]+' blocked Paperclip task'+(tasks.facts[1][1]===1?'':'s'),tasks.lane]);
+if(R.paperclip.label==='paperclipKeyRejected')o.push(['paperclip',WORD.paperclipKeyRejected,R.paperclip.lane]);
+else if(tasks&&tasks.status==='bad')o.push(['pc-agent',tasks.facts[1][1]+' blocked Paperclip task'+(tasks.facts[1][1]===1?'':'s'),tasks.lane]);
 ['backups','inbox'].forEach(id=>{const x=R[id];if(x&&x.status!=='ok')o.push([id,x.title+' needs a look',x.lane])});
 o.sort((a,b)=>sevRank(es(R[a[0]]))-sevRank(es(R[b[0]])));return o}
 function needsList(){const live=alerts().map(a=>({id:a[0],title:a[1],detail:R[a[0]]?R[a[0]].kind:'',lane:a[2],sev:es(R[a[0]])==='bad'?'bad':'warn',action:'Open the item to see what is needed'}));
@@ -476,7 +479,7 @@ return mergeNeeds(srv,live)}
 /* ===== helpers ===== */
 const LF=l=>S.lane==='all'||l===S.lane;
 const asof=a=>a==='nc'?h('span',{c:'asof',t:'not connected'}):h('span',{c:'asof'},a>=9999?'as of unknown':'as of '+tm(a),(a>=9999||A(a)>STALE_MIN)&&h('b',{t:a>=9999?'unavailable':'stale'}));
-const card=(t,a,kids,c)=>h('section',{c:'card'+(a!=='nc'&&(a==null||a>=9999||A(a)>STALE_MIN)?' stale':'')+(c?' '+c:'')},h('div',{c:'hd'},h('h2',{},t),asof(a==null?9999:a)),kids);
+const card=(t,a,kids,c)=>h('section',{c:'card'+(c!=='paperclip-rejected'&&a!=='nc'&&(a==null||a>=9999||A(a)>STALE_MIN)?' stale':'')+(c?' '+c:'')},h('div',{c:'hd'},h('h2',{},t),asof(a==null?9999:a)),kids);
 const lane=l=>h('span',{c:'lane',t:l});
 const row=(id,main,sub,right)=>{const o=R[id];return h('button',{c:'row'+(o&&isStale(o)?' stale':''),type:'button','data-d':id},h('span',{c:'rm'},h('b',{t:main}),sub&&h('small',{t:sub})),h('span',{c:'rt'},right),ico('chev'))};
 const goRow=(v,t,s,r)=>h('button',{c:'row',type:'button','data-go':v},h('span',{c:'rm'},h('b',{t}),h('small',{t:s})),h('span',{c:'rt'},r),ico('chev'));
@@ -535,7 +538,7 @@ const w=(c,n)=>{n.className+=' '+c;return n};
 const agentsCard=card('Agents',minAge(agentIds()),[listOf(agentRowsCompact(),S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'),goRow('agents','All agents','Last seen, lane, version, parked',ico('bot'))]);
 return[h('div',{c:'g12'},w('c8',needsCard()),w('c4',card('System health',minAge(agentIds().concat(connIds())),hc)),
 w('c5',planCard(true)),w('c7',agentsCard),
-w('c4',backupsCard()),w('c4',expiryCard()),w('c4',changesCard()),w('c4',card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(pcs.total==null?'unknown':pcs.total)+' total',G('paperclip'))].concat(pcRows)))),
+w('c4',backupsCard()),w('c4',expiryCard()),w('c4',changesCard()),w('c4',card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(pcs.total==null?'unknown':pcs.total)+' total',G('paperclip'))].concat(pcRows)),R.paperclip.label?'paperclip-rejected':undefined)),
 w('c4',card('Edge inbox',R.inbox.age,listOf([row('inbox','Queued items',R.inbox.facts[0][1]+' queued',G('inbox'))]))),w('c4',promptsCard()),w('c4',ncCard('board')),w('c4',linksCard()),
 w('c6',openWorkCard()),
 w('c6',ncCard('cal','Next calendar blocks')),w('c6',ncCard('todoist','Today’s to-dos')))]}
@@ -543,7 +546,7 @@ function plan(){if(!D)return loading();return[planCard(false),h('div',{c:'g'},..
 function tasks(){if(!D)return loading();const bs=D.tiles.paperclip.by_status||{},ks=Object.keys(bs),tot=ks.reduce((a,k)=>a+bs[k],0),st=h('div',{c:'stat-row'});
 [['all','All',tot]].concat(ks.map(k=>[k,statusWord(k),bs[k]])).forEach(([k,l,n])=>st.append(h('button',{c:'stat',type:'button','data-tf':k,'aria-pressed':String(S.tf===k)},h('span',{c:'n',t:n}),h('span',{c:'sm',t:l}))));
 const g=h('div',{c:'g w'}),sc=h('div',{style:'display:flex;flex-direction:column;gap:16px;min-width:0'});
-g.append(card('Agent tasks (counts)',R.paperclip.age,[listOf(ks.filter(k=>S.tf==='all'||k===S.tf).map(k=>row('pc-'+k,bs[k]+' task'+(bs[k]===1?'':'s'),null,G('pc-'+k))),'No tasks match this filter.'),h('p',{c:'sm',t:'Counts only. Open Paperclip for task titles and detail.',style:'margin-top:8px'})]));
+g.append(card('Agent tasks (counts)',R.paperclip.age,[R.paperclip.label?G('paperclip'):null,listOf(ks.filter(k=>S.tf==='all'||k===S.tf).map(k=>row('pc-'+k,bs[k]+' task'+(bs[k]===1?'':'s'),null,G('pc-'+k))),R.paperclip.label?'Task counts unavailable.':'No tasks match this filter.'),h('p',{c:'sm',t:R.paperclip.label&&ks.length?'Showing last available counts.':'Counts only. Open Paperclip for task titles and detail.',style:'margin-top:8px'})],R.paperclip.label?'paperclip-rejected':undefined));
 sc.append(ncCard('suggested'),ncCard('deferred'),ncCard('todoist','Personal to-dos · Todoist'));g.append(sc);return[st,g]}
 function agents(){if(!D)return loading();const g=h('div',{c:'ag-grid'}),parkedIds=Array.isArray(D.parked_agents)?D.parked_agents:[];
 agentIds().filter(i=>LF(R[i].lane)).forEach(id=>{const o=R[id],f=k=>(o.facts.find(x=>x[0]===k)||[0,''])[1],rr=R['rules-'+o.agent],pk=parkedIds.includes(o.agent);
@@ -593,10 +596,13 @@ const ncWhy=(id,title,why)=>{const o=R[id];return card(title||o.title,'nc',h('di
 const moneyAge=(m,t)=>{const ms=(t&&t.as_of)||(m&&m.built_at);return ms?ageOf(new Date(ms).toISOString(),serverTime):null};
 const moneyNote=t=>{const o=[];if(t.last_error)o.push('Last refresh failed ('+t.last_error.reason+'); showing copy from '+(t.as_of?perthStamp(new Date(t.as_of).toISOString()):'an earlier read')+'.');if(t.stale)o.push('Cached copy is old.');return o.length?h('p',{c:'sm',t:o.join(' '),style:'margin-top:4px'}):null};
 const fmtTok=n=>n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?Math.round(n/1e3)+'k':String(n);
-const spendCard=()=>{const m=D.money,s=m&&m.spend;if(!s||!s.connected)return ncWhy('subs','Subscriptions and spend',s&&s.reason);
+const moneyRejected=t=>t&&(t.connected?t.last_error&&t.last_error.reason:t.reason)===WORD.paperclipKeyRejected;
+const spendCard=()=>{const m=D.money,s=m&&m.spend;if(moneyRejected(s))return card('Subscriptions and spend',s.connected?moneyAge(m,s):null,sg('bad','paperclipKeyRejected'),'paperclip-rejected');
+if(!s||!s.connected)return ncWhy('subs','Subscriptions and spend',s&&s.reason);
 const lv=s.level==='unknown'?'off':s.level,word={ok:'Under 80% of cap',warn:'80% of cap or more',bad:'At or over the cap',off:'Forecast or cap unknown'}[lv];
 return card('Subscriptions and spend',moneyAge(m,s),[h('p',{c:'sm',t:s.summary,style:'margin-bottom:8px'}),h('div',{c:'list'},h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:'Forecast vs cap'}),h('small',{t:(s.forecast_aud==null?'Forecast unknown':'AUD '+s.forecast_aud.toFixed(2))+' of '+(s.cap_aud==null?'cap unknown':'AUD '+s.cap_aud.toFixed(2))+(s.pct==null?'':' · '+s.pct+'%')})),h('span',{c:'rt'},h('span',{c:'sg '+lv},h('i',{'aria-hidden':'true'}),word)))),h('p',{c:'sm',t:s.note,style:'margin-top:8px'}),h('p',{c:'sm',t:'Meter document dated '+s.date+'',style:'margin-top:4px'}),moneyNote(s)])};
-const agentCostCard=()=>{const m=D.money,a=m&&m.agents;if(!a||!a.connected)return ncWhy('subs','Tokens and cost per agent',a&&a.reason);
+const agentCostCard=()=>{const m=D.money,a=m&&m.agents;if(moneyRejected(a))return card('Tokens and cost per agent · 7 days',a.connected?moneyAge(m,a):null,sg('bad','paperclipKeyRejected'),'paperclip-rejected');
+if(!a||!a.connected)return ncWhy('subs','Tokens and cost per agent',a&&a.reason);
 return card('Tokens and cost per agent · 7 days',moneyAge(m,a),[listOf(arr(a.rows).map(r=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:r.agent}),h('small',{t:fmtTok(r.tokens)+' tokens · '+(r.cost_usd>0?'US$'+r.cost_usd.toFixed(2):'no dollar cost')})),h('span',{c:'rt'},h('span',{c:'sg '+(r.over?'warn':'ok')},h('i',{'aria-hidden':'true'}),r.over?'Over weekly warning':'Within warning')))),'No agent usage reported in the last 7 days.'),h('p',{c:'sm',t:'Warning budget: '+fmtTok(a.budget.tokens)+' tokens or US$'+a.budget.usd+' a week (warning only, nothing stops). '+a.note,style:'margin-top:8px'}),moneyNote(a)])};
 function money(){if(!D)return loading();return[h('div',{c:'g'},spendCard(),agentCostCard(),expiryCard())]}
 function backups(){if(!D)return loading();const E=R.estop,priv=['priv-phi','priv-secrets','priv-live','priv-wa'];
@@ -683,12 +689,15 @@ async function refreshTalk(){
   talkPending=true;
   try{
     const r=await fetch('/hub-api/agent-talk',{credentials:'same-origin',cache:'no-store'});
-    if(!r.ok)throw new Error();
-    talkFeed=await r.json();talkError=false;
+    if(!r.ok){
+      const failure=await r.json().catch(()=>null);
+      talkFeed=null;talkError=failure&&failure.error==='${PAPERCLIP_AUTH_ERROR}'?'paperclipKeyRejected':true;
+    }else{talkFeed=await r.json();talkError=false}
   }catch{talkFeed=null;talkError=true}
   finally{talkPending=false;if(S.view==='talk'&&ov.hidden)render()}
 }
 function talk(){
+  if(talkError==='paperclipKeyRejected')return[card('Recent comments',null,sg('bad','paperclipKeyRejected'),'paperclip-rejected')];
   if(talkError)return[h('p',{c:'empty',t:'Paperclip comments are unavailable.'})];
   if(!talkFeed)return loading();
   const {comments,withheld,unavailable}=talkFeed;
