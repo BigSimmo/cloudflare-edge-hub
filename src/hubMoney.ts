@@ -20,7 +20,7 @@ const MAX_AGENTS = 60;
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_WARN: WeeklyBudget = { tokens: 10_000_000, usd: 5 };
 export const SPEND_NOTE = "Alert only: nothing stops automatically. Going over the cap needs Josh's typed OK.";
-export const AGENT_NOTE = "Token counts come from agent run reports; subscription runs show tokens with no dollar cost.";
+export const AGENT_NOTE = "Token counts come from agent run reports; subscription runs show tokens with no dollar cost. Antigravity does not report tokens yet, so a missing or zero Antigravity row does not mean it did no work.";
 
 export interface WeeklyBudget { tokens: number; usd: number }
 /** Per tile freshness: as_of is the time of the last successful read; last_error is the latest failed refresh since. */

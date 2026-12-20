@@ -72,6 +72,12 @@ describe("per-agent cost parsing", () => {
     assert.ok(parseAgentCosts({ rows: [{ agentName: "a", inputTokens: 1 }] }, undefined, W).connected);
     const e = parseAgentCosts([], undefined, W); assert.ok(e.connected); assert.equal(e.rows.length, 0);
   });
+  it("note says Antigravity reports no tokens yet, so its zero is not read as idle (JOSA-1286)", () => {
+    const t = parseAgentCosts([{ agentName: "antigravity", inputTokens: 0 }], undefined, { from: "a", to: "b" });
+    assert.ok(t.connected);
+    assert.match(t.note, /Antigravity does not report tokens yet/);
+    assert.match(t.note, /subscription runs show tokens with no dollar cost/);
+  });
   it("unknown shape is not connected", () => {
     for (const bad of [{}, "x", 5, null, { rows: "no" }, [1, 2], { totalCents: 5 }]) assert.equal(parseAgentCosts(bad, undefined, W).connected, false);
   });
