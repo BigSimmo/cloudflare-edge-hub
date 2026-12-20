@@ -2,14 +2,19 @@ name: guard-review
 # Posts the `guard-review` commit status on a PR head: guard-file PRs need an independent
 # `REVIEW: APPROVE <exact head sha>` (PR body declares AUTHOR-AGENT, the approval comment declares REVIEWER).
 # Runs the script from the DEFAULT branch only; PR code is never checked out or executed.
-# pull_request_target and comment events only take effect once this file is on the default branch.
+# Only triggers that run the DEFAULT-branch workflow file are used. `pull_request_review` is deliberately absent:
+# it runs the workflow from the PR head, so a PR could edit this file and post its own success. Formal APPROVED
+# reviews still count; they are picked up at the next comment/push/edit or the 15-minute scheduled scan.
+# Limit: any workflow in a same-repo PR could post a status with the same name, so this is an accident guard
+# (like ai-rules' honour names), not a forgery guard; the schedule re-posts the real result.
+# pull_request_target, issue_comment and schedule only take effect once this file is on the default branch.
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, edited]
   issue_comment:
     types: [created, edited, deleted]
-  pull_request_review:
-    types: [submitted, dismissed]
+  schedule:
+    - cron: '*/15 * * * *'
 permissions:
   statuses: write
   pull-requests: read
@@ -21,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: guard-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      group: guard-review-${{ github.event.pull_request.number || github.event.issue.number || 'scan' }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -32,4 +37,4 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
-        run: node scripts/guard-review/guard-review.mjs
+        run: node scripts/guard-review/guard-review.mjs ${{ github.event_name == 'schedule' && '--scan' || '' }}
