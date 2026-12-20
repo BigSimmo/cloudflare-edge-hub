@@ -50,6 +50,10 @@ export interface MonitorAuthHeaders {
   accessClientId?: string;
   accessClientSecret?: string;
   mailMcpToken?: string;
+  /** Hub-only bearer for clinical-rag /mcp tools/list (optional; target is skipped when empty). */
+  clinicalRagToken?: string;
+  /** Hub-only bearer for zotero-mcp /mcp tools/list (optional; target is skipped when empty). */
+  zoteroMcpToken?: string;
 }
 
 function buildAccessHeaders(auth?: MonitorAuthHeaders): Record<string, string> {
@@ -63,6 +67,8 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
   const accessClientId = auth?.accessClientId ?? (env.CF_ACCESS_CLIENT_ID || "").trim();
   const accessClientSecret = auth?.accessClientSecret ?? (env.CF_ACCESS_CLIENT_SECRET || "").trim();
   const mailMcpToken = auth?.mailMcpToken ?? (env.MAIL_MCP_TOKEN || "").trim();
+  const clinicalRagToken = auth?.clinicalRagToken ?? (env.CLINICAL_RAG_TOKEN || "").trim();
+  const zoteroMcpToken = auth?.zoteroMcpToken ?? (env.ZOTERO_MCP_TOKEN || "").trim();
   const resolvedAuth: MonitorAuthHeaders = { accessClientId, accessClientSecret, mailMcpToken };
 
   const accessHeaders = buildAccessHeaders(resolvedAuth);
@@ -74,6 +80,13 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
   const mailMcpBase = (env.MAIL_MCP_URL || "https://mail-mcp.joshsimpson.me").replace(/\/+$/, "");
   const clinicalRagBase = (env.CLINICAL_RAG_URL || "https://clinical-rag.joshsimpson.me").replace(/\/+$/, "");
   const zoteroMcpBase = (env.ZOTERO_MCP_URL || "https://zotero-mcp.joshsimpson.me").replace(/\/+$/, "");
+
+  const toolsListAction: RealActionCheck = {
+    method: "POST",
+    body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    jsonPath: "result.tools",
+    expect: "non-empty-array",
+  };
 
   const targets: ProbeTarget[] = [
     {
@@ -140,6 +153,29 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
     },
   ];
 
+  // Real-action checks (JOSA-1068) for clinical-rag and zotero-mcp: only added once their hub-only bearer is set,
+  // so nothing goes red before the secret exists. The plain /health targets above stay unchanged.
+  if (clinicalRagToken) {
+    targets.push({
+      name: "clinical-rag-tools",
+      url: `${clinicalRagBase}/mcp`,
+      expectedStatuses: [200],
+      tunneled: true,
+      headers: { ...accessHeaders, Authorization: `Bearer ${clinicalRagToken}` },
+      realAction: { ...toolsListAction },
+    });
+  }
+  if (zoteroMcpToken) {
+    targets.push({
+      name: "zotero-mcp-tools",
+      url: `${zoteroMcpBase}/mcp`,
+      expectedStatuses: [200],
+      tunneled: true,
+      headers: { ...accessHeaders, Authorization: `Bearer ${zoteroMcpToken}` },
+      realAction: { ...toolsListAction },
+    });
+  }
+
   const optionalTargets: Array<{ name: string; url?: string; expectJsonOk?: boolean }> = [
     { name: "ward-flow", url: env.WARD_FLOW_URL },
     { name: "communication", url: env.COMMUNICATION_URL },
@@ -161,12 +197,15 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
 }
 
 export async function resolveAccessAndBridgeAuth(env: Env): Promise<MonitorAuthHeaders> {
-  const [accessClientId, accessClientSecret, mailMcpToken] = await Promise.all([
+  const [accessClientId, accessClientSecret, mailMcpToken, clinicalRagToken, zoteroMcpToken] = await Promise.all([
     resolveSecret(env.CF_ACCESS_CLIENT_ID, env.SS_CF_ACCESS_CLIENT_ID),
     resolveSecret(env.CF_ACCESS_CLIENT_SECRET, env.SS_CF_ACCESS_CLIENT_SECRET),
     resolveSecret(env.MAIL_MCP_TOKEN, env.SS_MAIL_MCP_TOKEN),
+    // Worker secrets only: no Secrets Store binding exists for these yet.
+    resolveSecret(env.CLINICAL_RAG_TOKEN, undefined),
+    resolveSecret(env.ZOTERO_MCP_TOKEN, undefined),
   ]);
-  return { accessClientId, accessClientSecret, mailMcpToken };
+  return { accessClientId, accessClientSecret, mailMcpToken, clinicalRagToken, zoteroMcpToken };
 }
 
 export async function buildMonitorTargetsAsync(env: Env): Promise<ProbeTarget[]> {

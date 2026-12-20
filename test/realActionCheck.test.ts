@@ -317,4 +317,65 @@ describe("real-action monitor targets (JOSA-1068)", () => {
     assert.equal(healed.results.find((r) => r.target === "mail-mcp-tools")?.ok, true);
     assert.equal(paperclipStats.creates, 1);
   });
+
+  it("clinical-rag-tools and zotero-mcp-tools are absent without tokens and keep the plain /health targets", async () => {
+    const { env } = createCycleFixture();
+    const targets = await buildMonitorTargetsAsync(env);
+    assert.equal(targets.find((t) => t.name === "clinical-rag-tools"), undefined);
+    assert.equal(targets.find((t) => t.name === "zotero-mcp-tools"), undefined);
+    assert.equal(targets.find((t) => t.name === "clinical-rag")?.url, "https://clinical-rag.joshsimpson.me/health");
+    assert.equal(targets.find((t) => t.name === "zotero-mcp")?.url, "https://zotero-mcp.joshsimpson.me/health");
+    const blank = await buildMonitorTargetsAsync({ ...env, CLINICAL_RAG_TOKEN: "  ", ZOTERO_MCP_TOKEN: "" } as Env);
+    assert.deepEqual(blank.filter((t) => t.realAction).map((t) => t.name), ["mail-mcp-tools"]);
+  });
+
+  it("clinical-rag-tools and zotero-mcp-tools are present with tokens, tunneled, with Access + their own bearer", async () => {
+    const { env } = createCycleFixture();
+    const targets = await buildMonitorTargetsAsync({ ...env, CLINICAL_RAG_TOKEN: "rag-bearer", ZOTERO_MCP_TOKEN: "zot-bearer" } as Env);
+    const rag = targets.find((t) => t.name === "clinical-rag-tools");
+    const zot = targets.find((t) => t.name === "zotero-mcp-tools");
+    assert.equal(rag?.url, "https://clinical-rag.joshsimpson.me/mcp");
+    assert.equal(zot?.url, "https://zotero-mcp.joshsimpson.me/mcp");
+    for (const t of [rag, zot]) {
+      assert.equal(t?.tunneled, true);
+      assert.equal(t?.headers?.["CF-Access-Client-Id"], "access-client-id");
+      assert.equal(t?.headers?.["CF-Access-Client-Secret"], "access-client-secret");
+      assert.deepEqual(t?.realAction, {
+        method: "POST",
+        body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        jsonPath: "result.tools",
+        expect: "non-empty-array",
+      });
+    }
+    assert.equal(rag?.headers?.Authorization, "Bearer rag-bearer");
+    assert.equal(zot?.headers?.Authorization, "Bearer zot-bearer");
+    assert.notEqual(rag?.headers?.Authorization, targets.find((t) => t.name === "mail-mcp-tools")?.headers?.Authorization);
+  });
+
+  it("probe sends bearer, Accept (json + event-stream) and Content-Type; empty tools -> down, tools -> up", async () => {
+    const { env } = createCycleFixture();
+    const targets = await buildMonitorTargetsAsync({ ...env, CLINICAL_RAG_TOKEN: "rag-bearer", ZOTERO_MCP_TOKEN: "zot-bearer" } as Env);
+    const seen: Record<string, Headers> = {};
+    let tools: unknown[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      seen[url] = new Headers(init?.headers);
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { tools } });
+    }) as typeof fetch;
+    for (const name of ["clinical-rag-tools", "zotero-mcp-tools"]) {
+      const target = targets.find((t) => t.name === name)!;
+      const down = await probeEndpoint(target, env);
+      assert.equal(down.ok, false, `${name} empty tools`);
+      assert.equal(down.status, "down");
+      const h = seen[target.url];
+      assert.equal(h.get("authorization"), name === "clinical-rag-tools" ? "Bearer rag-bearer" : "Bearer zot-bearer");
+      assert.equal(h.get("accept"), "application/json, text/event-stream");
+      assert.equal(h.get("content-type"), "application/json");
+      assert.equal(h.get("cf-access-client-id"), "access-client-id");
+    }
+    tools = [{ name: "search" }];
+    for (const name of ["clinical-rag-tools", "zotero-mcp-tools"]) {
+      assert.equal((await probeEndpoint(targets.find((t) => t.name === name)!, env)).ok, true);
+    }
+  });
 });
