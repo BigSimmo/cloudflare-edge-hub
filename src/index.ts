@@ -49,7 +49,7 @@ import {
 import { handleWebhook } from "./webhooks";
 import { getAiGatewayInfo, handleMcp } from "./mcp";
 import { EdgeJobWorkflow } from "./workflow";
-import { handleDashboardRoute, verifyDashboardAuth, verifyHubAuth, verifyOwnerHubAuth } from "./dashboard";
+import { handleDashboardRoute, handleGlobalStopPost, verifyDashboardAuth, verifyHubAuth, verifyOwnerHubAuth } from "./dashboard";
 import { getEncryptedBackup, listBackups, putEncryptedBackup } from "./backups";
 import { handleIncomingEmail, ingestStructuredEmail } from "./email";
 import { handleVoiceNote } from "./voice";
@@ -62,7 +62,7 @@ import { runDependencyWatchIfDue } from "./dependencyWatch";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
 import { handleBackupGatePost } from "./backupGate";
 import { handleRegistryStatusPost } from "./registryStatus";
-import { checkEstopReminderAndExpiry, readEstopState, setGlobalEstop } from "./estop";
+import { checkEstopReminderAndExpiry, readAgentStops, readEstopState, setGlobalEstop } from "./estop";
 import { pingOutsideWatch } from "./outsideWatch";
 
 export { EdgeHubState, EdgeJobWorkflow };
@@ -106,6 +106,12 @@ export default {
         const auth = await verifyOwnerHubAuth(request, env);
         if (auth instanceof Response) return auth;
         return await handleAdminAuditGet(url, env);
+      }
+      // One stop-only write, for the "Stop everything" button: owner sign-in required, can only add protection.
+      if (method === "POST" && path === "/dashboard-api/estop/stop") {
+        const auth = await verifyHubAuth(request, env);
+        if (auth instanceof Response) return auth;
+        return await handleGlobalStopPost(request, env, auth);
       }
       if (!hubHostRouteAllowed(method, path)) return jsonResponse({ error: "not_found" }, 404);
       // Manifest and icons hold no data and are fetched by iOS without cookies, so they skip auth.
@@ -219,6 +225,7 @@ export default {
         effective_expiry: ev.effective_expiry,
         state: ev.state,
         server_time: new Date().toISOString(),
+        agent_stops: await readAgentStops(env),
       });
     }
 
