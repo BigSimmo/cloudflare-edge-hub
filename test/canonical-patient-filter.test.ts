@@ -1,6 +1,6 @@
 // Shared B3 parity tests for the hub's vendored canonical ai-rules patient filter (JOSA-1060).
 // Vendored fixture: test/fixtures/safety-gate-cases.json
-// Source: BigSimmo/ai-rules main @ ab124b78ab74acb910548f13ac4d84b250e361f4 (unchanged from fccb28fe)
+// Source: BigSimmo/ai-rules main @ 660f32a fixtures/safety-gate-cases.json (byte-identical copy)
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -15,7 +15,7 @@ import {
 
 interface SafetyGateCase {
   id: string;
-  kind: "patient" | "secret";
+  kind: "patient" | "secret" | "clinical_path";
   expect: "must_block" | "must_pass" | "bare_id";
   text?: string;
   payload?: Record<string, unknown>;
@@ -25,7 +25,10 @@ interface SafetyGateCase {
 }
 
 const FIXTURE_URL = new URL("./fixtures/safety-gate-cases.json", import.meta.url);
-const CASES: SafetyGateCase[] = (JSON.parse(readFileSync(FIXTURE_URL, "utf8")) as SafetyGateCase[]).map((c) => {
+const ALL_CASES = JSON.parse(readFileSync(FIXTURE_URL, "utf8")) as SafetyGateCase[];
+// clinical_path cases (renamed clinical folder) carry no text: they test the PC door's path check, not this text
+// filter, and the ai-rules safety gate runs them against the door. Every other case runs here (same as agent-estate).
+const CASES: SafetyGateCase[] = ALL_CASES.filter((c) => c.kind !== "clinical_path").map((c) => {
   if (!c.secret_parts) return c;
   return {
     ...c,
@@ -63,6 +66,12 @@ function assertScalesLinearly(label: string, small: () => unknown, large: () => 
 describe("B3 shared case parity: hub core check and stricter store_send egress", () => {
   it("gives exact shared B3 verdicts from checkCorePatientData on every fixture case", () => {
     assert.ok(CASES.length >= 7, "vendored B3 case fixture is unexpectedly short");
+    // Only clinical_path cases may be skipped, and every case that runs must carry text or a payload, so a case
+    // with a missing input can never pass by being checked as an empty string.
+    assert.equal(ALL_CASES.length - CASES.length, ALL_CASES.filter((c) => c.kind === "clinical_path").length);
+    for (const fixture of CASES) {
+      assert.ok(fixture.payload !== undefined || typeof fixture.text === "string", `${fixture.id}: case has no input`);
+    }
     for (const fixture of CASES) {
       const input = fixture.payload ?? fixture.text ?? "";
       const result = checkCorePatientData(input);
@@ -221,7 +230,9 @@ describe("B3 shared case parity: hub core check and stricter store_send egress",
       const filterUrl = pathToFileURL(${JSON.stringify(filterPath)});
       const spec = JSON.parse(readFileSync(${JSON.stringify(patternsPath)}, 'utf8')).patient_filter;
       const cases = JSON.parse(readFileSync(${JSON.stringify(fileURLToPath(FIXTURE_URL))}, 'utf8'))
+        .filter(c => c.kind !== 'clinical_path')
         .map(c => c.secret_parts ? { ...c, text: c.secret_parts.join('') } : c);
+      assert.ok(cases.length >= 7, 'vendored B3 case fixture is unexpectedly short');
       registerHooks({
         resolve(specifier, context, next) {
           assert.ok(context.parentURL !== filterUrl.href || !specifier.startsWith('node:'), 'Worker filter imported a Node builtin');
@@ -231,7 +242,9 @@ describe("B3 shared case parity: hub core check and stricter store_send egress",
       globalThis.process = undefined;
       const { checkObjectCoreContent } = await import(filterUrl);
       for (const fixture of cases) {
-        const res = checkObjectCoreContent(fixture.payload ?? fixture.text, { spec });
+        const input = fixture.payload ?? fixture.text;
+        assert.ok(input !== undefined, fixture.id + ': case has no input');
+        const res = checkObjectCoreContent(input, { spec });
         assert.equal(res.degraded, false, fixture.id);
         assert.equal(res.blocked, fixture.expect === 'must_block', fixture.id);
       }
