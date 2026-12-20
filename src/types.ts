@@ -405,6 +405,10 @@ export interface Env {
   CF_ACCESS_CLIENT_ID?: string;
   CF_ACCESS_CLIENT_SECRET?: string;
   MAIL_MCP_TOKEN?: string;
+  /** Optional hub-only bearer for the clinical-rag `/mcp` tools/list real-action check. Unset = target not added. */
+  CLINICAL_RAG_TOKEN?: string;
+  /** Optional hub-only bearer for the zotero-mcp `/mcp` tools/list real-action check. Unset = target not added. */
+  ZOTERO_MCP_TOKEN?: string;
   /** Optional Healthchecks.io ping URL (https://hc-ping.com/...) for the outside watch. Unset = do nothing. */
   HEALTHCHECKS_HUB_PING_URL?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;
