@@ -126,7 +126,9 @@ export async function fetchExpectedRulesManifest(token = "", fetchImpl: typeof f
     redirect: "error",
     signal: AbortSignal.timeout(5000),
   });
-  if (response.status === 401 || response.status === 403 || response.status === 404) throw new RulesManifestRejectedError(response.status);
+  // GitHub also answers 403 (and 429) for primary/secondary rate limits: those stay transient.
+  const rateLimited = response.status === 429 || response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after");
+  if (!rateLimited && (response.status === 401 || response.status === 403 || response.status === 404)) throw new RulesManifestRejectedError(response.status);
   if (!response.ok) throw new Error("rules_manifest_upstream_" + response.status);
   const statuses = await response.json() as Array<{
     context: string; state: string; creator?: { login: string }; description?: string;
