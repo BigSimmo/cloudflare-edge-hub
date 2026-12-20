@@ -4,7 +4,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { checkObjectStoreSendPatientData, checkStoreSendPatientData } from "../src/security.ts";
 
 const digits = (n: number, seed = 4) => Array.from({ length: n }, (_, i) => (seed + i * 3) % 10).join("");
@@ -40,14 +39,14 @@ describe("store_send blocks a made-up name followed by a labelled record number 
 
 describe("hub fails closed when the canonical filter throws", () => {
   it("handleMcp returns no tool output when the vendored filter throws", () => {
-    const hooks = fileURLToPath(new URL("./mock-cf-workers.mjs", import.meta.url));
-    const mcp = fileURLToPath(new URL("../src/mcp.ts", import.meta.url));
-    const vendor = fileURLToPath(new URL("../src/vendor/patient-filter.mjs", import.meta.url));
+    // Node's ESM loader requires file:// URLs (not bare Windows drive paths) for --import and dynamic import().
+    const hooksUrl = new URL("./mock-cf-workers.mjs", import.meta.url).href;
+    const mcpUrl = new URL("../src/mcp.ts", import.meta.url).href;
+    const vendorUrl = new URL("../src/vendor/patient-filter.mjs", import.meta.url).href;
     const script = `
       import assert from 'node:assert/strict';
       import { registerHooks } from 'node:module';
-      import { pathToFileURL } from 'node:url';
-      const vendorUrl = pathToFileURL(${JSON.stringify(vendor)}).href;
+      const vendorUrl = ${JSON.stringify(vendorUrl)};
       const stub = 'data:text/javascript,' + encodeURIComponent(
         'export const CORE_REASONS = []; export function checkObjectCoreContent() { throw new Error("injected filter fault"); }');
       registerHooks({
@@ -56,7 +55,7 @@ describe("hub fails closed when the canonical filter throws", () => {
           return r.url === vendorUrl ? { ...r, url: stub, shortCircuit: true } : r;
         },
       });
-      const { handleMcp } = await import(${JSON.stringify(pathToFileURL(mcp).href)});
+      const { handleMcp } = await import(${JSON.stringify(mcpUrl)});
       const req = new Request('https://edge.example.test/mcp', {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: 'Bearer synthetic-test-token', 'x-edge-client-id': 'claude-local' },
@@ -77,7 +76,7 @@ describe("hub fails closed when the canonical filter throws", () => {
     `;
     const run = spawnSync(
       process.execPath,
-      ["--import", hooks, "--experimental-strip-types", "--input-type=module", "--eval", script],
+      ["--import", hooksUrl, "--experimental-strip-types", "--input-type=module", "--eval", script],
       { encoding: "utf8", timeout: 30_000 },
     );
     assert.equal(run.status, 0, [run.stdout, run.stderr].join("\n"));
