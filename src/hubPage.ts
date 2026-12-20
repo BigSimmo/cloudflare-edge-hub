@@ -50,6 +50,10 @@ const freshness=(age,elapsedMin,status)=>age>=9999?'unknown':isStaleAge(age,elap
 const matchesQuery=(text,q)=>{const w=String(q||'').toLowerCase().split(/\s+/).filter(Boolean),t=String(text||'').toLowerCase();return w.every(x=>t.includes(x))};
 const NEED_RANK={bad:0,need:1,warn:2};
 function mergeNeeds(server,live){const m=new Map();(server||[]).forEach(i=>{if(i&&i.id)m.set(i.id,i)});(live||[]).forEach(i=>{if(i&&i.id){const p=m.get(i.id);m.set(i.id,p&&p.action?Object.assign({},i,{action:p.action}):i)}});return[...m.values()].sort((a,b)=>(a.sev in NEED_RANK?NEED_RANK[a.sev]:3)-(b.sev in NEED_RANK?NEED_RANK[b.sev]:3))}
+const outsideWatchNote=ow=>{const st=ow&&typeof ow==='object'?ow.state:null;
+if(st==='not_set')return'Outside watch not set up: nothing outside Cloudflare will notice if the hub stops running its 5-minute checks. Set the HEALTHCHECKS_HUB_PING_URL secret (HUB.md, Outside watch).';
+if(st==='invalid')return'Outside watch not working: HEALTHCHECKS_HUB_PING_URL is set but is not an https://hc-ping.com/ check link, so no pings are sent (HUB.md, Outside watch).';
+return null};
 const subLabel=(...parts)=>parts.filter((x,i,a)=>x&&x!=='not reported'&&a.findIndex(y=>String(y).toLowerCase()===String(x).toLowerCase())===i).join(' · ');
 `;
 
@@ -613,7 +617,7 @@ out.push(dailyVersions(),ncCard('board'),h('a',{c:'lnk',href:'#talk',t:'Agent ta
 function dailyVersions(){const daily=D.daily_checks;
 return h('section',{c:'card'},h('h2',{t:'Daily version check'}),h('p',{c:'sm',t:daily?'Perth date '+daily.day:'Waiting for the first configured daily check.'}),
 daily&&daily.versions.map(v=>h('div',{c:'row'},h('b',{t:v.id}),h('span',{t:(v.reported||'No fresh report')+' / '+v.expectedVersion}),sg(v.state==='drift'?'warn':v.state==='current'?'ok':'off',CAP(v.state)))))}
-function conns(){if(!D)return loading();const out=[h('div',{c:'card'},h('div',{c:'note'},ico('lock'),h('span',{t:'One sign-in: Cloudflare Access (passkey) covers every *.joshsimpson.me app. Recorded sign-in methods and expiry dates are listed below.'})))];
+function conns(){if(!D)return loading();const own=outsideWatchNote(D.outside_watch);const out=[h('div',{c:'card'},h('div',{c:'note'},ico('lock'),h('span',{t:'One sign-in: Cloudflare Access (passkey) covers every *.joshsimpson.me app. Recorded sign-in methods and expiry dates are listed below.'})),own?h('div',{c:'note','data-outside-watch':'off',style:'margin-top:8px'},ico('alert'),h('span',{t:own})):null)];
 ['Edge monitors','Check-in connections'].forEach(gr=>{const it=connIds().filter(i=>R[i].group===gr&&LF(R[i].lane));if(!it.length)return;
 out.push(card(gr,minAge(it),listOf(it.map(id=>{const o=R[id];return h('button',{c:'row cn'+(isStale(o)?' stale':''),type:'button','data-d':id},h('span',{c:'rm'},h('b',{t:o.title}),h('small',{t:'via '+o.facts[0][1]+' · '+o.lane}),h('small',{c:'imp',t:'If this is down: '+o.impact})),h('span',{c:'rt'},G(id)),h('span',{c:'rt r2'},h('small',{c:'mono',t:heartbeatFault(o)?'No recent heartbeat':agoS(o.age)})),ico('chev'))}))))});
 if(out.length===1)out.push(h('p',{c:'empty',t:'No connection check-ins reported yet.'}));

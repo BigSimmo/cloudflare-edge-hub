@@ -141,6 +141,7 @@ Setup step: each repo's edge hub webhook must send the `pull_request`, `deployme
   1. Create a Healthchecks.io check named `edge-hub` with period **5 min**, grace **15 min**, alerting to josh's existing Telegram integration.
   2. Set the Worker secret with `wrangler secret put HEALTHCHECKS_HUB_PING_URL`.
 - Proof: `node scripts/proof-outside-watch.mjs`.
+- The Connections page shows a note when the outside watch is not set up, or is set to a link the ping ignores. `/hub-api/summary` carries `outside_watch: { state: "configured" | "not_set" | "invalid" }`; it reads only whether the secret is present and accepted, never its value, and it is not a tile, so it adds no problem, alert or incident.
 
 ## What breaks if this is down (B8 F12)
 - Every monitor and connection tile (and its popup) shows one plain line: "If this is down: <impact>". `/hub-api/summary` carries it as `impact` on each `tiles.monitors.items` and `tiles.connections.items` entry.
