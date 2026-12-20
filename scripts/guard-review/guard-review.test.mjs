@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { main, processPr, evaluate, guardPaths, loadConfig, parseApproval } from './guard-review.mjs';
+import { main, processPr, evaluate, guardPaths, loadConfig, parseApproval, paged } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -42,8 +42,54 @@ test('valid independent approval for head -> success naming reviewer', () => {
   assert.equal(r.state, 'success');
   assert.match(r.description, /agent-two/);
 });
-test('short sha prefix approval (>=7) -> success', () => {
-  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD.slice(0, 8)}\nREVIEWER: agent-two`)] }).state, 'success');
+test('short sha approval -> failure (full 40-char sha required)', () => {
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD.slice(0, 8)}\nREVIEWER: agent-two`)] }).state, 'failure');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD.slice(0, 39)}\nREVIEWER: agent-two`)] }).state, 'failure');
+});
+test('later REVIEW: CHANGES cancels an earlier approval; a later approval wins again', () => {
+  const ok = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  const no = comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-three`);
+  assert.equal(run({ comments: [ok, no] }).state, 'failure');
+  assert.equal(run({ comments: [comment('REVIEW: CHANGES\nREVIEWER: agent-three'), ok] }).state, 'success');
+  assert.equal(run({ comments: [ok, comment('REVIEW: CHANGES', { author_association: 'NONE' })] }).state, 'success');
+});
+test('a changes request cancels a formal approval before it, from either source', () => {
+  const rv = (state, at, login = 'other-human') => ({ state, commit_id: HEAD, submitted_at: at, author_association: 'COLLABORATOR', user: { login } });
+  const changes = comment('REVIEW: CHANGES\nREVIEWER: agent-three', { created_at: '2026-12-20T12:00:00Z' });
+  assert.equal(run({ reviews: [rv('APPROVED', '2026-12-20T11:00:00Z')], comments: [changes] }).state, 'failure');
+  assert.equal(run({ reviews: [rv('APPROVED', '2026-12-20T13:00:00Z')], comments: [changes] }).state, 'success');
+  const ok = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, { created_at: '2026-12-20T11:00:00Z' });
+  assert.equal(run({ comments: [ok], reviews: [rv('CHANGES_REQUESTED', '2026-12-20T12:00:00Z', 'third-human')] }).state, 'failure');
+  const later = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, { created_at: '2026-12-20T13:00:00Z' });
+  assert.equal(run({ comments: [later], reviews: [rv('CHANGES_REQUESTED', '2026-12-20T12:00:00Z', 'third-human')] }).state, 'success');
+});
+test('an edit moves a verdict in the timeline', () => {
+  const ok = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, { created_at: '2026-12-20T11:00:00Z' });
+  const editedToChanges = comment('REVIEW: CHANGES\nREVIEWER: agent-three', { created_at: '2026-12-20T10:00:00Z', updated_at: '2026-12-20T12:00:00Z' });
+  assert.equal(run({ comments: [editedToChanges, ok] }).state, 'failure');
+  const changes = comment('REVIEW: CHANGES\nREVIEWER: agent-three', { created_at: '2026-12-20T11:00:00Z' });
+  const editedToApprove = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, { created_at: '2026-12-20T10:00:00Z', updated_at: '2026-12-20T12:00:00Z' });
+  assert.equal(run({ comments: [editedToApprove, changes] }).state, 'success');
+});
+test('failure message asks for the full sha', () => assert.match(run({}).description, /full 40-char head sha/));
+test('indented or quoted approval line does not count', () => {
+  assert.equal(run({ comments: [comment(`    REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] }).state, 'failure');
+  assert.equal(run({ comments: [comment(`> REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] }).state, 'failure');
+});
+test('PR with no author login fails closed unless the declarations prove independence', () => {
+  const anon = { ...pr(), user: null };
+  const other = comment(`REVIEW: APPROVE ${HEAD}`, { user: { login: 'second-account', type: 'User' } });
+  const rv = { state: 'APPROVED', commit_id: HEAD, author_association: 'COLLABORATOR', user: { login: 'other-human' } };
+  assert.equal(run({ pr: anon, comments: [other] }).state, 'failure');
+  assert.equal(run({ pr: anon, reviews: [rv] }).state, 'failure');
+  assert.equal(run({ pr: anon, comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] }).state, 'success');
+});
+test('paged fails closed instead of truncating', async () => {
+  const full = async () => Array(100).fill({});
+  await assert.rejects(paged('/x', 't', full, 3), /refusing a truncated list/);
+  let n = 0;
+  const two = async () => (++n === 1 ? Array(100).fill({}) : [{}]);
+  assert.equal((await paged('/x', 't', two, 3)).length, 101);
 });
 test('formal APPROVED review from a different login on head -> success', () => {
   const rv = { state: 'APPROVED', commit_id: HEAD, author_association: 'COLLABORATOR', user: { login: 'other-human' } };
@@ -65,13 +111,17 @@ test('empty or truncated file list fails closed', () => {
 });
 test('parseApproval needs a whole line', () => {
   assert.equal(parseApproval(`please REVIEW: APPROVE ${HEAD}`), null);
-  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} lgtm`), HEAD);
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} lgtm`), null);
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} if tests pass`), null);
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD}  `), HEAD);
 });
 test('guard list catches the real guard files', () => {
   const files = [
     'src/estop.ts', 'src/security.ts', 'src/clientPolicy.ts', '.github/workflows/ci.yml', 'a13-c115/workers/shared/guard.ts',
     'recovered-workers/josh-mcp-gateway/src-from-sourcemap/src/security.ts', 'cloudflare.config.ts', 'AGENTS.md',
     '.github/CODEOWNERS', 'scripts/guard-review/guard-review.mjs',
+    'src/checkinKeys.ts', 'src/vendor/patient-filter.mjs', 'src/vendor/sensitive-patterns.json', 'a13-c115/c115-portal/policy.ts',
+    'recovered-workers/josh-mcp-gateway/src-from-sourcemap/src/oauth.ts',
   ];
   assert.deepEqual(guardPaths(files, config), [...files].sort());
   assert.deepEqual(guardPaths(['docs/graphics.md', 'src/dashboard.ts', 'README.md', 'src/hub.ts'], config), []);
