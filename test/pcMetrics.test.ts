@@ -180,4 +180,16 @@ describe("F175 page block", () => {
     assert.match(HUB_JS, /Numbers received/);
     assert.doesNotMatch(HUB_JS, /innerHTML\s*=\s*[^;]*p\.fields/);
   });
+
+  it("refuses helper names and versions that fail the patient-data filter; heartbeat still records", () => {
+    const bad = "Jane Citizen UMRN A1234567";
+    assert.throws(() => validateMetrics({ helpers: { node: bad } }), /invalid_metrics/);
+    assert.throws(() => validateMetrics({ helpers: { Jane: "Citizen UMRN A1234567" } }), /invalid_metrics/);
+    const c = validateCheckin({ agent: "a", status: "ok", metrics: { cpu_pct: 3, helpers: { node: bad } } });
+    assert.equal(c.metrics_json, null, "whole metrics object dropped");
+    assert.equal(c.agent, "a", "check-in itself is kept");
+    assert.ok(!JSON.stringify(c).includes("A1234567"));
+    assert.deepEqual(validateMetrics({ helpers: { node: "v22.1.0" } }), { helpers: { node: "v22.1.0" } });
+    assert.equal(parseMetrics(JSON.stringify({ helpers: { node: bad } })), null, "stored bad data reads as null");
+  });
 });
