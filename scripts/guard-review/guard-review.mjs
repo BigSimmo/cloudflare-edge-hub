@@ -6,6 +6,10 @@
 // Every agent shares one GitHub login, so independence is honour-based: the PR body declares
 // `AUTHOR-AGENT: <name>`, the approval comment declares `REVIEWER: <name>` on its own line, and they must differ.
 // A comment or review from a DIFFERENT GitHub login is accepted without the declarations.
+// Hardened 20 Dec 2026 (Antigravity review of PR 269): the approval line must be exactly
+// `REVIEW: APPROVE <full 40-char sha>` (no trailing text, no indentation); a later trusted
+// `REVIEW: CHANGES` comment cancels earlier approvals; a PR with no author login and a truncated
+// API listing both fail closed.
 // Runs from the default branch only (see .github/workflows/guard-review.yml); PR code is never executed.
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +17,10 @@ import { dirname, join } from 'node:path';
 
 export const CONTEXT = 'guard-review';
 export const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
-const APPROVE_RE = /^REVIEW(?:ER)?: APPROVE ([0-9a-fA-F]{7,40})(?:[ \t].*)?$/;
+const APPROVE_RE = /^REVIEW(?:ER)?: APPROVE ([0-9a-fA-F]{40})[ \t]*$/;
+// `REVIEW: CHANGES` with no sha, or with any sha (a reviewer flagging the head or an older head) cancels approvals posted before it.
+const CHANGES_RE = /^REVIEW(?:ER)?: (?:CHANGES|REQUEST[ _-]CHANGES|REJECT)\b/i;
+export const PAGE_LIMIT = 30;
 const AUTHOR_AGENT_RE = /^AUTHOR-AGENT:[ \t]*([A-Za-z0-9._-]+)[ \t]*$/m;
 const REVIEWER_RE = /^REVIEWER:[ \t]*([A-Za-z0-9._-]+)[ \t]*$/m;
 
@@ -41,16 +48,21 @@ export function guardPaths(files, config) {
   return [...hit].sort();
 }
 
+// Lines are matched from column 0 (trailing spaces allowed): an indented or quoted line is not a verdict.
+const lines = (body) => String(body || '').replace(/\r/g, '').split('\n').map((l) => l.replace(/[ \t]+$/, ''));
+
 export function parseApproval(body) {
-  for (const line of String(body || '').replace(/\r/g, '').split('\n')) {
-    const m = APPROVE_RE.exec(line.trim());
+  for (const line of lines(body)) {
+    const m = APPROVE_RE.exec(line);
     if (m) return m[1].toLowerCase();
   }
   return null;
 }
 
+export const requestsChanges = (body) => lines(body).some((l) => CHANGES_RE.test(l));
+
 export function shaMatches(approved, head) {
-  return Boolean(approved) && approved.length >= 7 && Boolean(head) && head.toLowerCase().startsWith(approved.toLowerCase());
+  return Boolean(approved) && approved.length === 40 && Boolean(head) && head.toLowerCase() === approved.toLowerCase();
 }
 
 export function declared(text, re) {
@@ -60,26 +72,32 @@ export function declared(text, re) {
 
 export const authorAgentOf = (body) => declared(body, AUTHOR_AGENT_RE);
 
-// Returns the reviewer label (string) for the first valid independent approval comment, else null.
+// Returns the reviewer label (string) for a valid independent approval comment that no later trusted
+// `REVIEW: CHANGES` comment cancels, else null. Comments arrive oldest first (GitHub's order).
+// With no author login the PR cannot prove independence by login, so every approval needs the declarations.
 export function commentApproval(comments, head, author, authorAgent) {
+  let approvedBy = null;
   for (const c of comments) {
     if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) continue;
     const user = c.user || {};
     if (user.type === 'Bot' && user.login === 'github-actions[bot]') continue;
+    if (requestsChanges(c.body)) { approvedBy = null; continue; }
     if (!shaMatches(parseApproval(c.body), head)) continue;
     const login = (user.login || '').toLowerCase();
-    if (author && login === author.toLowerCase()) {
+    if (!author || !login || login === author.toLowerCase()) {
       const reviewer = declared(c.body, REVIEWER_RE);
       if (!authorAgent || !reviewer || reviewer === authorAgent) continue;
-      return reviewer;
+      approvedBy = reviewer;
+      continue;
     }
-    return user.login || 'another account';
+    approvedBy = user.login;
   }
-  return null;
+  return approvedBy;
 }
 
 // Formal GitHub review: the latest decisive review per login must be APPROVED on exactly the head sha.
 export function reviewApproval(reviews, head, author) {
+  if (!author) return null;
   const latest = new Map();
   for (const r of reviews) {
     if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) continue;
@@ -131,14 +149,15 @@ async function call(method, path, token, body) {
   return text ? JSON.parse(text) : {};
 }
 
-async function paged(path, token) {
+// Fails closed rather than return a silently truncated list (e.g. a later REVIEW: CHANGES on page 31).
+export async function paged(path, token, get = call, limit = PAGE_LIMIT) {
   const out = [];
-  for (let page = 1; page <= 30; page++) {
-    const items = await call('GET', `${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`, token);
+  for (let page = 1; page <= limit; page++) {
+    const items = await get('GET', `${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`, token);
     out.push(...items);
-    if (items.length < 100) break;
+    if (items.length < 100) return out;
   }
-  return out;
+  throw new Error(`${path}: more than ${limit * 100} items; refusing a truncated list`);
 }
 
 // Evaluates one PR and posts the status. Event runs post `pending` first (as soon as the head sha is known) so a
