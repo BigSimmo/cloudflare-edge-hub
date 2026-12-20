@@ -149,8 +149,12 @@ async function logEvent(db: D1Database, botId: string, code: string, nowMs: numb
 type TgMessage = Record<string, any>;
 
 function hidesText(msg: TgMessage): boolean {
-  // Buttons are agent-written visible text outside the question, so an ask carries none.
+  // Buttons, link preview cards, and quoted or replied-to text are agent-chosen visible text outside the question.
   if (msg?.reply_markup?.inline_keyboard !== undefined) return true;
+  if (msg?.reply_to_message !== undefined || msg?.quote !== undefined || msg?.external_reply !== undefined) return true;
+  const preview = msg?.link_preview_options;
+  if (preview && typeof preview === "object" && preview.is_disabled !== true) return true;
+  if (Array.isArray(msg?.entities) && msg.entities.some((e: any) => e?.type === "url") && preview?.is_disabled !== true) return true;
   const entities = msg?.entities;
   if (entities === undefined) return false;
   return !Array.isArray(entities) || entities.some((e) => !VISIBLE_ENTITIES.has(String(e?.type)));
@@ -184,8 +188,9 @@ async function noteOutbound(db: D1Database, env: NotaryEnv, botId: string, agent
     return;
   }
   const askSha = await sha256Hex(text);
+  const expiresAtMs = nowMs + ASK_TTL_MS;
   const fields = [botId, chatId, String(messageId), agent, ask.target, ask.step, ask.question, ask.hardLine, askSha,
-    editDate, askedAtMs];
+    editDate, askedAtMs, expiresAtMs];
   const mac = await askMac(key, fields);
   await db.prepare(`INSERT INTO notary_asks (bot_id, chat_id, message_id, asked_by, target, step, question, hard_line,
       ask_sha256, edit_date, asked_at_ms, expires_at_ms, mac) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -194,13 +199,14 @@ async function noteOutbound(db: D1Database, env: NotaryEnv, botId: string, agent
       ask_sha256 = excluded.ask_sha256, edit_date = excluded.edit_date, asked_at_ms = excluded.asked_at_ms,
       expires_at_ms = excluded.expires_at_ms, mac = excluded.mac, status = 'open'
       WHERE notary_asks.status IN ('open', 'void')`)
-    .bind(...fields, nowMs + ASK_TTL_MS, mac).run();
+    .bind(...fields.slice(0, 11), expiresAtMs, mac).run();
   await logEvent(db, botId, edited ? "ask-updated" : "ask-registered", nowMs);
 }
 
 interface AskRow {
   message_id: string; asked_by: string; target: string; step: string; question: string; hard_line: string | null;
-  ask_sha256: string; edit_date: number; asked_at_ms: number; mac: string; status: string; record_id: string | null;
+  ask_sha256: string; edit_date: number; asked_at_ms: number; expires_at_ms: number; mac: string; status: string;
+  record_id: string | null;
 }
 
 /** The open ask this owner message replies to, checked against the replied-to message Telegram itself attached. */
@@ -214,7 +220,7 @@ async function bindAsk(db: D1Database, env: NotaryEnv, botId: string, chatId: st
   const key = await macKey(env);
   if (!key) return "signing-key-unavailable";
   const fields = [botId, chatId, row.message_id, row.asked_by, row.target, row.step, row.question, row.hard_line,
-    row.ask_sha256, Number(row.edit_date), Number(row.asked_at_ms)];
+    row.ask_sha256, Number(row.edit_date), Number(row.asked_at_ms), Number(row.expires_at_ms)];
   if (!await askMacOk(key, fields, row.mac)) return "ask-row-tampered";
   if (String(replied?.from?.id ?? "") !== botId) return "reply-to-not-this-bot";
   if (typeof replied.text !== "string" || await sha256Hex(replied.text) !== row.ask_sha256) return "reply-to-text-differs";
@@ -235,8 +241,12 @@ function recordIdFor(botId: string, chatId: string, messageId: number): Promise<
 
 /** He took it back: drop the record. Fails closed; an agent that withholds the update can still delay this. */
 async function revoke(db: D1Database, botId: string, recId: string, code: string, nowMs: number): Promise<void> {
-  const gone = await db.prepare("DELETE FROM approvals WHERE id = ?").bind(recId).run();
-  if (gone.meta?.changes) await logEvent(db, botId, code, nowMs);
+  // Mark the ask revoked in the same batch, so a duplicate in-flight copy of the yes can never store it again.
+  const [, gone] = await db.batch([
+    db.prepare("UPDATE notary_asks SET status = 'revoked' WHERE bot_id = ? AND record_id = ?").bind(botId, recId),
+    db.prepare("DELETE FROM approvals WHERE id = ?").bind(recId),
+  ]) as { meta?: { changes?: number } }[];
+  if (gone?.meta?.changes) await logEvent(db, botId, code, nowMs);
 }
 
 async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent: string, update: TgMessage,
@@ -260,7 +270,7 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
   if (replied && typeof replied === "object") {
     // A negative reply to an ask he already approved withdraws that approval.
     const used = await db.prepare(`SELECT record_id FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
-      AND status = 'used'`).bind(botId, chatId, String(replied.message_id)).first<string>("record_id");
+      AND status IN ('used', 'revoked')`).bind(botId, chatId, String(replied.message_id)).first<string>("record_id");
     if (used) {
       const n = (typeof msg.text === "string" ? msg.text : "");
       if (!affirmative(n)) await revoke(db, botId, used, "revoked-by-reply", nowMs);
@@ -309,15 +319,15 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
   };
   const record = await signRecord(key, unsigned);
   // Claim the ask and store the record together: either both happen or neither does.
-  const [claimed] = await db.batch([
+  const [, stored] = await db.batch([
     db.prepare(`UPDATE notary_asks SET status = 'used', record_id = ?
       WHERE bot_id = ? AND chat_id = ? AND message_id = ? AND status = 'open'`).bind(recId, botId, chatId, bound.message_id),
     db.prepare(`INSERT INTO approvals (id, expires_at_us, record_json)
-      SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
+      SELECT ?, ?, ? WHERE changes() > 0 AND EXISTS (SELECT 1 FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
         AND status = 'used' AND record_id = ?) ON CONFLICT(id) DO NOTHING`)
       .bind(recId, expiresMs * 1000, canonicalJson(record), botId, chatId, bound.message_id, recId),
   ]) as { meta?: { changes?: number } }[];
-  await logEvent(db, botId, claimed?.meta?.changes ? (risk === "hard_line" ? "signed-hard-line" : "signed") : "ask-already-used", nowMs);
+  await logEvent(db, botId, stored?.meta?.changes ? (risk === "hard_line" ? "signed-hard-line" : "signed") : "ask-already-used", nowMs);
 }
 
 async function purgeOld(db: D1Database, nowMs: number): Promise<void> {

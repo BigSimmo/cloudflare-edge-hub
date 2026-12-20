@@ -95,7 +95,8 @@ export interface OwnerEvent {
 export function hardLineOf(ask: Pick<Ask, "hardLine" | "target" | "step" | "question">): string | null {
   if (ask.hardLine) return ask.hardLine;
   const text = `${ask.target} ${ask.step} ${ask.question}`;
-  for (const [name, rx] of HARD_HINTS) if (rx.test(text)) return name;
+  // Also on normalised text, so combining marks or zero-width characters cannot split a hint word.
+  for (const [name, rx] of HARD_HINTS) if (rx.test(text) || rx.test(norm(text))) return name;
   return null;
 }
 
@@ -149,7 +150,14 @@ export function parseAsk(text: string): { target: string; step: string; hardLine
   if (typeof text !== "string" || text.length > 4096 || HIDING_CHARS.test(text)) return null;
   const lines = text.split("\n");
   // The ref line is the last line, the ask is short, and no long run of blank lines pushes the scope out of view.
-  if (lines.length > 40 || /\n[ \t]*\n[ \t]*\n[ \t]*\n/.test(text)) return null;
+  // Lines that only look blank (spaces of any kind, Hangul fillers, Braille blank) count as blank.
+  const blank = (line: string) => line.replace(/[\p{Z}\t\u115f\u1160\u3164\uffa0\u2800]/gu, "") === "";
+  let run = 0;
+  for (const line of lines) {
+    run = blank(line) ? run + 1 : 0;
+    if (run > 2) return null;
+  }
+  if (lines.length > 40) return null;
   if (!/^[ \t]*Approval ref:/.test(lines[lines.length - 1])) return null;
   const refs = [...text.matchAll(REF_RE)];
   if (refs.length !== 1) return null;

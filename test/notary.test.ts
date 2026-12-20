@@ -383,3 +383,36 @@ it("taking it back withdraws the record: an edit of the yes, an edit in the same
     assert.ok(n.events().includes("revoked-by-reply"));
   } finally { n.restore(); }
 });
+
+it("a withdrawn yes stays withdrawn when the same yes is fetched again", async (t) => {
+  t.mock.method(Date, "now", () => T0 + 10_000);
+  const n = setup();
+  try {
+    const id = await n.ask(ASK);
+    const yes = n.update("yes", n.replyTo(id));
+    await n.call("getUpdates", { ok: true, result: [yes] });
+    await n.owner("no", n.replyTo(id));
+    await n.call("getUpdates", { ok: true, result: [yes] });
+    assert.equal(n.records().length, 0);
+  } finally { n.restore(); }
+});
+
+it("refuses asks with link previews, quotes, or look-alike blank lines; hard-line hints survive combining marks", async (t) => {
+  t.mock.method(Date, "now", () => T0 + 10_000);
+  for (const extra of [{ link_preview_options: { url: "https://example.com" } }, { quote: { text: "x" } }]) {
+    const n = setup();
+    try {
+      const id = await n.ask(ASK, extra);
+      await n.owner("yes", n.replyTo(id));
+      assert.equal(n.records().length, 0, JSON.stringify(extra));
+    } finally { n.restore(); }
+  }
+  assert.equal(parseAsk("Check?" + "\n\u3164".repeat(4) + "\nApproval ref: target=a step=b"), null);
+  const n = setup();
+  try {
+    const id = await n.ask("Export pa\u034ftient list?\nApproval ref: target=report step=export");
+    await n.owner("yes", n.replyTo(id));
+    assert.equal(n.records().length, 0);
+    assert.ok(n.events().includes("hard-line-needs-explicit-words"));
+  } finally { n.restore(); }
+});
