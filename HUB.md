@@ -272,3 +272,25 @@ The hub resolves the Paperclip API key in this fixed order (`resolvePaperclipKey
 3. Neither: `none`.
 
 An empty or unreadable store entry falls through to the Worker secret. A stale (non-empty but dead) store key still wins, so check the source first when Paperclip returns 401. The authenticated `GET /api/status` (Bearer) reports `paperclipKeySource`: `"secrets_store" | "worker_secret" | "none"`. It is the source NAME only, never the key.
+
+## Merged vs live (plan gap item 16)
+
+The dashboard card "Merged vs live" (beside "What changed (24 h)") shows, per deploy target, how many merges into the default branch are not live yet, with the newest three titles. It reads the `change_feed` rows the GitHub webhooks already record (kept 7 days) and is returned as `deployGap` next to `changes` in `/hub-api/summary`.
+
+- Targets are the small `DEPLOY_TARGETS` constant in `src/hubDeployGap.ts` (repo names are GitHub `owner/name`, as `change_feed` stores them). Add a line to track another.
+- **Rule: "Up to date" is shown only when proven by commit sha.** Everything else is Behind or Unknown (grey, "Not proven live").
+- `cloudflare-edge-hub` is the only sha-proven target. `cloudflare.config.ts` binds `HUB_BUILD_COMMIT` and `HUB_BUILD_COMMIT_AT` as text at deploy time: from the same names in the environment if set, else git run in the config file's own directory. The commit is bound clean only when the checkout is on `phaseA-estop` (or HEAD equals `origin/phaseA-estop`) AND `git status --porcelain` is empty. A feature-branch build is bound as `<sha>-branch`, a dirty tree as `<sha>-dirty`, and git failures bind nothing; the card shows all of these as Unknown. Deploy from a clean, up-to-date `phaseA-estop` checkout (or export the two variables first).
+- Merge commit shas are stored in `change_feed` (`sha` column, added by a safe ALTER). Hub status: **Up to date** only when no merge into `phaseA-estop` has `merged_at` after the build commit time (the build's own merge excluded) AND a recorded merge has the build's sha. **Behind** when any merge into `phaseA-estop` has `merged_at` strictly after the build commit time (no grace window). Anything else is Unknown.
+- The other targets are time-based and can only be **Behind** or **Unknown**, never Up to date. Only deploy rows for the target's default branch with a production-like environment (not staging/preview) count, measured from the deploy START time (deployment `created_at`, workflow `run_started_at`), not completion. Behind = a merge into the default branch after that start. Otherwise Unknown: "no newer merge seen since last deploy (not proven live)". No such deploy row, or a deploy older than the 7-day feed, is Unknown.
+- The panel reads each tracked repo's merges and deploys separately, at most 100 rows per repo and kind. If that bound is hit the feed is truncated and the target shows Unknown (Behind is still shown, since newer merges were seen).
+
+## Repair playbooks (plan F78)
+
+`src/playbooks.ts` maps an incident key (`monitor:<target>` or `checkin:<agent>`) to a playbook: an optional safe in-worker `autoAction` plus short manual `steps`. The incident engine rules in "Repair then alert" are unchanged (one repair, one alert, 3 per 24 h then one flapping alert). The repair now runs the playbook's action, and the alert detail (limit raised from 400 to 700 characters; the "If this is down" impact line is truncated first so the playbook id and steps always survive) ends with `Playbook <id>: tried <repair result>. Next: 1) ... 2) ...` so the Paperclip task carries the evidence and the next steps. Under ESTOP nothing runs.
+
+- Monitor targets: re-probe once (as before). `monitor-github-webhook` adds webhook steps.
+- `checkin:ai-rules`: forces the same rules-source pull as `POST /api/rules-refresh` (read-only on GitHub, upserts, never deletes).
+- Other check-ins: recorded no-op, steps only. Unknown key shapes get the generic steps.
+- Not wired on purpose: `redeliverFailedGithubWebhooks` needs a repo and hook id that an incident key does not carry, so the webhook playbooks stay steps-only.
+
+To add a playbook: append an entry to `PLAYBOOKS` in `src/playbooks.ts` (specific matches first, first match wins) with a stable `id`, 2 to 4 short steps written for the agent (never ask Josh to press Retry), and an `autoAction` only if it is idempotent, uses only bindings the worker already has, touches no credential, never calls ESTOP and deletes nothing. Add a case to `test/playbooks.test.ts`.

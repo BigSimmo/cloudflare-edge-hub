@@ -373,6 +373,9 @@ export interface PublicRagSearchBinding {
 
 export interface Env {
   CLOUD_RULES_CANARY_HOST?: string;
+  /** Git commit and commit time of the checkout this worker was deployed from (set at deploy time; optional). */
+  HUB_BUILD_COMMIT?: string;
+  HUB_BUILD_COMMIT_AT?: string;
   HUB_STATE: DurableObjectNamespace & {
     idFromName(name: string): DurableObjectId;
     get(id: DurableObjectId): DurableObjectStub & EdgeHubStateRpc;
