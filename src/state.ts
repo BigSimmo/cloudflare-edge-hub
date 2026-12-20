@@ -637,6 +637,20 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     }));
   }
 
+  /**
+   * Health-only mode never bridges anything but cloud-health events (same filter as listPendingSourceHeads).
+   * Mark every other pending event "skipped" (terminal, row kept, no deletes) so it stops counting as stuck.
+   * last_error records the reason and the time. Returns how many rows were skipped.
+   */
+  async skipNonHealthPendingAlertEvents(nowIso = new Date().toISOString()): Promise<number> {
+    const notHealth = "status = 'pending' AND NOT (source_key GLOB 'cloud-health:*' AND kind = 'health' AND inbox_item_id IS NULL)";
+    return this.ctx.storage.transactionSync(() => {
+      const n = Number(this.ctx.storage.sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM alert_events WHERE ${notHealth}`).one().c ?? 0);
+      if (n > 0) this.ctx.storage.sql.exec(`UPDATE alert_events SET status = 'skipped', last_error = ? WHERE ${notHealth}`, `health_only_mode at ${nowIso}`);
+      return n;
+    });
+  }
+
   async finishAlertEvent(eventId: string, status: "done" | "unmatched"): Promise<void> {
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec("UPDATE alert_events SET status = ?, last_error = NULL WHERE event_id = ? AND status = 'pending'", status, eventId);

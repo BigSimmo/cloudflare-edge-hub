@@ -249,6 +249,8 @@ export interface BridgeRunResult {
   failed: number;
   deferred: number;
   unmatched: number;
+  /** Pending non-health events marked "skipped" this cycle (health-only mode only). */
+  skipped: number;
   /** Queued pre-cutover GitHub alert rows with no trusted provenance, kept for manual reconciliation (never drained). */
   legacyUnreconciled: number;
   sources: string[];
@@ -265,10 +267,11 @@ export async function bridgeInboxAlerts(env: Env, options: { dryRun?: boolean; l
   const state = getHubState(env);
   const out: BridgeRunResult = {
     enabled, dryRun, pending: 0, created: 0, repeats: 0, closed: 0,
-    acked: 0, failed: 0, deferred: 0, unmatched: 0, legacyUnreconciled: 0, sources: [],
+    acked: 0, failed: 0, deferred: 0, unmatched: 0, skipped: 0, legacyUnreconciled: 0, sources: [],
   };
   const healthOnly = isHealthOnly(env);
   if (!healthOnly) await state.ackConfirmedAlertInbox().catch(() => {});
+  if (healthOnly && !dryRun) out.skipped = await state.skipNonHealthPendingAlertEvents().catch(() => 0);
   const counts = await state.alertEventCounts();
   out.pending = counts.pending;
   out.unmatched = counts.unmatched;
