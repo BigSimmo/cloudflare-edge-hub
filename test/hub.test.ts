@@ -405,6 +405,27 @@ describe("rules source check-ins", () => {
     assert.equal((await request(e, "manifest")).status, 503);
   });
 
+  for (const status of [401, 403, 404]) {
+    it(`drops the cached manifest when upstream rejects the credential (${status})`, async (t) => {
+      const { e } = fixture();
+      t.mock.timers.enable({ apis: ["Date"], now: Date.parse(session.reported_utc) });
+      let reject = false;
+      const upstream = mock.method(globalThis, "fetch", async () => {
+        if (reject) return new Response("denied", { status });
+        return Response.json([{ context: "cloud-rules/manifest", state: "success", creator: { login: "github-actions[bot]" },
+          description: "manifest " + session.manifest_sha256 }]);
+      });
+      t.after(() => upstream.mock.restore());
+      assert.equal((await request(e, "manifest")).status, 200);
+      reject = true;
+      tick(t, 10 * MIN);
+      assert.equal((await request(e, "manifest")).status, 503);
+      reject = false;
+      tick(t, 5 * MIN);
+      assert.equal((await request(e, "manifest")).status, 503, "rejection result is cached for the ten-minute window, never the old manifest");
+    });
+  }
+
   it("never serves a stale manifest once upstream reports a non-success status", async (t) => {
     const { e } = fixture();
     t.mock.timers.enable({ apis: ["Date"], now: Date.parse(session.reported_utc) });
