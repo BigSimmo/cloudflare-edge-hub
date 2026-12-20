@@ -270,6 +270,7 @@ button.pc:hover{border-color:var(--ink)}
 .more-t:hover{background:var(--s3)}
 .more-t:focus-visible,.lnk:focus-visible{outline:2px solid var(--info);outline-offset:2px}
 .list>[hidden]{display:none!important}
+#view:not(.q) .list>.mhide{display:none!important}
 .lnk{display:inline-flex;align-items:center;min-height:44px;padding:0 8px;margin:-4px 0;color:var(--info);font-weight:500}
 .map,.tier,.homes,.home,.cloud{min-width:0;max-width:100%}
 .node{max-width:100%;min-width:0}
@@ -553,7 +554,7 @@ nodes.forEach(n=>{if(!n||!n.querySelectorAll)return;n.querySelectorAll('.card .l
 if(l.classList.contains('mini'))return;
 const key=((card.querySelector('h2')||{}).textContent||'')+'|'+[...card.querySelectorAll('.list')].indexOf(l),extra=[...l.children].slice(MORE_KEEP).filter(x=>!x.querySelector('.sg.bad,.sg.warn,.sg.need,.need-n')&&!x.matches('.sg.bad,.sg.warn,.sg.need')),open=MORE_OPEN.has(key),
 b=h('button',{c:'more-t',type:'button','aria-expanded':String(open)});
-const paint=o=>{extra.forEach(x=>{x.hidden=!o});b.setAttribute('aria-expanded',String(o));b.textContent=o?'Show fewer':'Show '+extra.length+' more'};
+const paint=o=>{extra.forEach(x=>{x.classList.toggle('mhide',!o)});b.setAttribute('aria-expanded',String(o));b.textContent=o?'Show fewer':'Show '+extra.length+' more'};
 b.addEventListener('click',()=>{const o=b.getAttribute('aria-expanded')!=='true';o?MORE_OPEN.add(key):MORE_OPEN.delete(key);paint(o)});
 if(extra.length<2)return;paint(open);l.after(b)})});return nodes}
 const changesCard=()=>{const c=D.changes||{items:[]};const it=arr(c.items);return card('What changed (24 h)',0,listOf(it.map(i=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:i.title}),h('small',{t:(i.kind==='merge'?'Merged · ':'Deployed · ')+i.repo+(i.ref?' · '+i.ref:'')+' · '+perthStamp(i.at)})),h('span',{c:'rt'},h('span',{c:'sg '+(i.kind==='merge'?'ok':'warn')},h('i',{'aria-hidden':'true'}),i.kind==='merge'?'Merge':'Deploy')))),c.error?'Change feed unavailable: '+c.error:'No merges or deploys in the last 24 h'))};
@@ -768,7 +769,7 @@ const AT=['data-d','data-go','data-tf','data-lane','data-pal','data-emerg','data
 function render(){const ae=document.activeElement,fk=ae&&ae.closest&&ae.closest('['+AT.join('],[')+']'),at=fk&&AT.find(a=>fk.hasAttribute(a)),sel=at&&ov.hidden?'['+at+'="'+fk.getAttribute(at)+'"]':'',y=scrollY;
 chrome();$('#view').replaceChildren(h('div',{c:'vh'},h('h1',{t:TT(S.view),style:'font-size:26px;font-weight:600;letter-spacing:-.02em'}),h('p',{t:sub1[S.view]})),laneBar(),...VIEWS[S.view]());applyFilter();
 document.title=TT(S.view)+' · Josh’s hub';if(sel){const e=document.querySelector(sel);e&&e.focus({preventScroll:true})}scrollTo(0,y)}
-function applyFilter(){const q=(S.q||'').trim(),v=$('#view'),n=$('#qn'),old=v.querySelector('#nm');if(old)old.remove();
+function applyFilter(){const q=(S.q||'').trim(),v=$('#view'),n=$('#qn'),old=v.querySelector('#nm');if(old)old.remove();v.classList.toggle('q',!!q);
 const it='.row,.node,.stat,.more-i,.pc,.mx tbody tr,details li',all=[...v.querySelectorAll(it+',.card')];all.forEach(e=>{e.hidden=false});
 if(!q){if(n)n.textContent='';return}
 let shown=0;

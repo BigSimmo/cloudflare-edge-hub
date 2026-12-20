@@ -11,6 +11,10 @@ describe("hub phone polish", () => {
     // problem rows are never hidden
     assert.match(HUB_JS, /\.sg\.bad,\.sg\.warn,\.sg\.need/);
     assert.match(HUB_CSS, /\.list>\[hidden\]\{display:none!important\}/);
+    // collapse uses its own class so the search filter (which resets hidden) can't undo it
+    assert.match(HUB_CSS, /#view:not\(\.q\) \.list>\.mhide\{display:none!important\}/);
+    assert.match(HUB_JS, /x\.classList\.toggle\('mhide',!o\)/);
+    assert.match(HUB_JS, /v\.classList\.toggle\('q',!!q\)/);
   });
   it("Agent talk link has a 44px tap target", () => {
     assert.match(HUB_JS, /h\('a',\{c:'lnk',href:'#talk'/);
