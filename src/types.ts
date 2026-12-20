@@ -256,6 +256,7 @@ export interface EdgeHubStateRpc {
   retireStuckInboxItems(options?: { ttlHours?: number; nowMs?: number; dryRun?: boolean }): Promise<{ retired: number; eventsClosed: number; dryRun: boolean; cutoffIso: string; ids: string[] }>;
   countStalledInbox(cutoffIso: string): Promise<number>;
   drainHealthOnlyGithubInbox(): Promise<number | null>;
+  skipNonHealthPendingAlertEvents(nowIso?: string): Promise<number>;
   recordAlertEvent(ev: import("./alertEvents").AlertEventInput, opts?: { suppressRepeatOpen?: boolean }): Promise<{ inserted: boolean }>;
   pruneAlertEvents(olderThanIso: string): Promise<void>;
   listPendingAlertEvents(afterSeq?: number, limit?: number): Promise<Array<import("./alertEvents").AlertEventInput & { seq: number; attempts: number }>>;

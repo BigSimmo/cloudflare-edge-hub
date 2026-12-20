@@ -894,7 +894,9 @@ describe("JOSA-779 cloud health", () => {
     const writes = calls.filter(c => c.method !== "GET");
     assert.equal(writes.filter(c => c.body?.title === "Cloudflare intake recovery required").length, 1);
     assert.ok(writes.every(c => c.method === "POST" && c.body.assigneeAgentId === "agent-hc"));
-    assert.equal((await f.state.listPendingSourceHeads()).length, 1);
+    // Health-only never bridges the historic CI failure, so it is recorded as skipped rather than left pending.
+    assert.equal((await f.state.listPendingSourceHeads()).length, 0);
+    assert.equal((f.db.prepare("SELECT COUNT(*) AS c FROM alert_events WHERE status = 'skipped'").get() as { c: number }).c, 1);
   });
 
   it("blocks reused credentials and never repeats an ambiguous POST", async () => {
@@ -989,7 +991,8 @@ describe("JOSA-877 inbox and PC health", () => {
       assert.equal(inboxPosts.length, 1);
       assert.match(inboxPosts[0].body.description, /2 items have been queued for more than 30 minutes with zero delivery attempts/);
       assert.ok(posts.every((call) => !/CI failing|inbox text is never trusted/.test(JSON.stringify(call.body))));
-      assert.ok((await f.state.listPendingSourceHeads()).some((row) => row.sourceKey.startsWith("ci-legacy:")));
+      // The legacy CI event is kept (never deleted) but recorded as skipped: health-only will never bridge it.
+      assert.ok((f.db.prepare("SELECT source_key FROM alert_events WHERE status = 'skipped'").all() as Array<{ source_key: string }>).some((row) => row.source_key.startsWith("ci-legacy:")));
       f.env.OPS_DB = { prepare() { throw new Error("audit unavailable"); } } as unknown as D1Database;
       assert.equal(await f.state.drainHealthOnlyGithubInbox(), null);
     } finally {
@@ -1008,5 +1011,73 @@ describe("JOSA-877 inbox and PC health", () => {
     assert.equal((await collectHealth(f.env, { nowMs: now + 16 * 60_000 })).pc.status, "stale");
     assert.equal((await collectHealth(f.env, { nowMs: now - 3 * 60_000 })).pc.status, "unknown");
     f.db.close();
+  });
+});
+
+describe("health-only skips alerts it will never bridge", () => {
+  const HOUR = 3600_000;
+  function seedEvents(f: ReturnType<typeof createRealStateFixture>, now: number) {
+    const ins = f.db.prepare("INSERT INTO alert_events (event_id, source_key, op, kind, title, detail, priority, created_at, status) VALUES (?, ?, 'open', ?, 't', 'd', 'high', ?, 'pending')");
+    const old = new Date(now - 5 * HOUR).toISOString();
+    ins.run("ci1", "ci:BigSimmo/repo:wf1", "ci_failure", old);
+    ins.run("mon1", "monitor:x", "monitor_down", old);
+    ins.run("ch1", "cloud-health:inbox-stalled", "health", old);
+  }
+  const status = (f: ReturnType<typeof createRealStateFixture>, id: string) =>
+    f.db.prepare("SELECT status, last_error FROM alert_events WHERE event_id = ?").get(id) as { status: string; last_error: string | null };
+
+  it("marks non-health pending events skipped, keeps cloud-health pending, and the stuck count drops", async () => {
+    const f = createRealStateFixture();
+    try {
+      (f.env as any).ALERTS_TO_PAPERCLIP = "health-only";
+      (f.env as any).PAPERCLIP_SERVICE = paperclipStub([], []);
+      const now = Date.now();
+      seedEvents(f, now);
+      assert.equal((await f.state.getInboxStuck(now)).breakdown.alert_events_pending, 3);
+      const r = await bridgeInboxAlerts(f.env);
+      assert.equal(r.skipped, 2);
+      assert.equal(status(f, "ci1").status, "skipped");
+      assert.match(status(f, "ci1").last_error ?? "", /^health_only_mode at \d{4}-/);
+      assert.equal(status(f, "mon1").status, "skipped");
+      assert.notEqual(status(f, "ch1").status, "skipped");
+      assert.equal((f.db.prepare("SELECT COUNT(*) AS c FROM alert_events").get() as { c: number }).c, 3, "rows are kept");
+      const stuck = await f.state.getInboxStuck(now);
+      const chStillPending = status(f, "ch1").status === "pending" ? 1 : 0;
+      assert.equal(stuck.breakdown.alert_events_pending, chStillPending, "only genuinely pending rows count; skipped rows do not");
+      assert.ok(stuck.breakdown.alert_sources.every((g) => g.source === "cloud-health"));
+      assert.equal((await bridgeInboxAlerts(f.env)).skipped, 0, "second cycle skips nothing more");
+    } finally { f.db.close(); }
+  });
+
+  it("leaves a cloud-health event pending when it cannot be sent, still counted as stuck", async () => {
+    const f = createRealStateFixture();
+    try {
+      (f.env as any).ALERTS_TO_PAPERCLIP = "health-only";
+      delete (f.env as any).PAPERCLIP_SERVICE; // cloud route unavailable: health event fails and stays pending
+      const now = Date.now();
+      seedEvents(f, now);
+      await bridgeInboxAlerts(f.env);
+      assert.equal(status(f, "ch1").status, "pending");
+      const stuck = await f.state.getInboxStuck(now);
+      assert.equal(stuck.breakdown.alert_events_pending, 1);
+      assert.deepEqual(stuck.breakdown.alert_sources.map((g) => g.source), ["cloud-health"]);
+    } finally { f.db.close(); }
+  });
+
+  it("true mode and unset mode skip nothing", async () => {
+    for (const mode of ["true", undefined]) {
+      const f = createRealStateFixture();
+      try {
+        if (mode) (f.env as any).ALERTS_TO_PAPERCLIP = mode;
+        (f.env as any).PAPERCLIP_SERVICE = paperclipStub([], []);
+        const now = Date.now();
+        seedEvents(f, now);
+        const r = await bridgeInboxAlerts(f.env);
+        assert.equal(r.skipped, 0);
+        const rows = f.db.prepare("SELECT COUNT(*) AS c FROM alert_events WHERE status = 'skipped'").get() as { c: number };
+        assert.equal(rows.c, 0);
+        if (!mode) assert.equal((await f.state.getInboxStuck(now)).breakdown.alert_events_pending, 3);
+      } finally { f.db.close(); }
+    }
   });
 });
