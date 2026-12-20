@@ -1,6 +1,6 @@
 import { getAgentBrief } from "./agentBrief";
 import { authorizeAskKey, authorizeCheckinKey } from "./checkinKeys";
-import { askResponse } from "./hubAsk";
+import { askResponse, cachedAskSummary } from "./hubAsk";
 import { handleAdminAuditGet } from "./adminAudit";
 import { approvalKeyStatus, handleApprovals, purgeExpiredApprovals } from "./approvals";
 import { HUB_HOST, buildHubSummary, handleCheckinGet, handleCheckinPost, handleDocPost, handleHubRoute, handleRuleManualPost, handleRuleResultsPost, handleRulesRefreshPost, hubHostRouteAllowed, hubV3Cycle, listCheckins } from "./hub";
@@ -163,7 +163,7 @@ export default {
       const asker = authError.status === 401 ? await authorizeAskKey(request, env, path) : null;
       if (asker) {
         console.log(JSON.stringify({ event: "ask_key_used", agent: asker.agent }));
-        return askResponse((await buildHubSummary(env)) as Record<string, any>, url.searchParams.get("q"));
+        return askResponse(await cachedAskSummary(asker.agent, async () => (await buildHubSummary(env)) as Record<string, any>), url.searchParams.get("q"));
       }
       const keyed = authError.status === 401 ? await authorizeCheckinKey(request, env, path) : null;
       if (!keyed) return authError;

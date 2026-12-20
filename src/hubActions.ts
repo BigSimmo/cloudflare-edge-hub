@@ -69,7 +69,14 @@ export function findActionItem(summary: Record<string, any>, id: string): Action
   return null;
 }
 
-async function createPaperclipTask(env: Env, task: { title: string; description: string }): Promise<{ ok: boolean; ref?: string; error?: string }> {
+export interface CreateResult { ok: boolean; ref?: string; error?: string; /** The create may have happened (response lost, 5xx or unparseable): the claim must be kept. */ ambiguous?: boolean }
+
+/** Stable Paperclip idempotency key: item id + verb + hour bucket, so a retry replays the original issue. */
+export async function actionIdempotencyKey(id: string, verb: string, nowMs: number): Promise<string> {
+  return `hub-action-${(await sha256Hex(`${id}|${verb}|${Math.floor(nowMs / 3600000)}`)).slice(0, 40)}`;
+}
+
+async function createPaperclipTask(env: Env, task: { title: string; description: string }, idempotencyKey: string): Promise<CreateResult> {
   const apiKey = await resolveSecret(env.PAPERCLIP_API_KEY, env.SS_PAPERCLIP_API_KEY);
   const companyId = (env.PAPERCLIP_COMPANY_ID || "").trim();
   if (!apiKey || !companyId) return { ok: false, error: "paperclip_not_configured" };
@@ -78,13 +85,17 @@ async function createPaperclipTask(env: Env, task: { title: string; description:
     const resp = await fetchTarget("paperclip-hub", `${base}/api/companies/${encodeURIComponent(companyId)}/issues`, {
       method: "POST",
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json; charset=utf-8" },
-      body: JSON.stringify({ ...task, priority: "medium", status: "todo" }),
+      body: JSON.stringify({ ...task, priority: "medium", status: "todo", idempotencyKey }),
     }, env);
-    if (!resp.ok) return { ok: false, error: `paperclip_http_${resp.status}` };
-    const created = (await resp.json()) as { id?: string; identifier?: string };
-    return { ok: true, ref: clean(created.identifier || created.id || "created", 40) };
+    if (!resp.ok) return { ok: false, error: `paperclip_http_${resp.status}`, ambiguous: resp.status >= 500 };
+    try {
+      const created = (await resp.json()) as { id?: string; identifier?: string };
+      return { ok: true, ref: clean(created.identifier || created.id || "created", 40) };
+    } catch {
+      return { ok: false, error: "paperclip_response_unreadable", ambiguous: true };
+    }
   } catch {
-    return { ok: false, error: "paperclip_unreachable" };
+    return { ok: false, error: "paperclip_unreachable", ambiguous: true };
   }
 }
 
@@ -122,14 +133,16 @@ export async function handleHubAction(request: Request, env: Env, summaryFn: (en
   const used = Number((await kv.get(rateKey)) || 0);
   if (used >= RATE_MAX_PER_HOUR) return jsonResponse({ ok: false, error: "rate_limited" }, 429, { ...headers, "retry-after": "3600" });
 
-  // Claim first so a double click cannot create two tasks; release the claim if creation fails so a retry works.
+  // Claim first so a double click cannot create two tasks. Every attempt (including failures) counts toward the hourly cap.
+  // A definite failure releases the claim so a retry works; an ambiguous one (response lost or unreadable) keeps it until it
+  // expires, and the stable idempotencyKey makes Paperclip replay the original issue if the create had in fact happened.
   // KV is not atomic, so a near-simultaneous double submit could still race; the claim narrows that to a few ms.
   await kv.put(dedupeKey, "1", { expirationTtl: DEDUPE_TTL_S });
-  const made = await createPaperclipTask(env, buildActionTask(verb as ActionVerb, item));
-  if (!made.ok) {
-    await kv.delete(dedupeKey).catch(() => undefined);
-    return jsonResponse({ ok: false, error: made.error ?? "create_failed" }, 502, headers);
-  }
   await kv.put(rateKey, String(used + 1), { expirationTtl: 7200 });
+  const made = await createPaperclipTask(env, buildActionTask(verb as ActionVerb, item), await actionIdempotencyKey(id, verb, Date.now()));
+  if (!made.ok) {
+    if (!made.ambiguous) await kv.delete(dedupeKey).catch(() => undefined);
+    return jsonResponse({ ok: false, error: made.error ?? "create_failed", ...(made.ambiguous ? { may_have_been_created: true } : {}) }, 502, headers);
+  }
   return jsonResponse({ ok: true, created: true, task: made.ref }, 200, headers);
 }

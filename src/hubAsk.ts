@@ -1,4 +1,4 @@
-import { redactSecrets, jsonResponse } from "./security";
+import { redactSecrets, jsonResponse, checkStoreSendPatientData } from "./security";
 
 /**
  * F66: "Ask the hub". Read-only keyword search over records the hub already holds (the same summary the page
@@ -11,6 +11,26 @@ export interface AskRecord { source: string; type: string; id: string; name: str
 
 const clean = (v: unknown, n: number): string => redactSecrets(String(v ?? "")).replace(/\s+/g, " ").trim().slice(0, n);
 const list = (v: unknown): Array<Record<string, unknown>> => (Array.isArray(v) ? v.filter((x) => x && typeof x === "object") as Array<Record<string, unknown>> : []);
+
+/** Free-text check-in notes: secret-redacted, and withheld entirely if the patient filter flags possible patient detail. */
+export function safeNote(v: unknown, n: number): string {
+  const text = clean(v, n);
+  if (!text) return "";
+  return checkStoreSendPatientData(text).blocked ? "[note withheld: possible patient detail]" : text;
+}
+
+export const ASK_CACHE_TTL_MS = 30_000;
+const askCache = new Map<string, { at: number; summary: Record<string, any> }>();
+/** Per-agent short cache so a polling asker cannot rebuild the whole hub summary on every request. */
+export async function cachedAskSummary(agent: string, build: () => Promise<Record<string, any>>, now = Date.now()): Promise<Record<string, any>> {
+  const hit = askCache.get(agent);
+  if (hit && now - hit.at < ASK_CACHE_TTL_MS && now >= hit.at) return hit.summary;
+  const summary = await build();
+  if (askCache.size >= 50) askCache.clear();
+  askCache.set(agent, { at: now, summary });
+  return summary;
+}
+export function resetAskCache(): void { askCache.clear(); }
 
 export function normaliseAskQuery(raw: unknown): string {
   return clean(raw, Q_MAX).toLowerCase();
@@ -26,7 +46,7 @@ export function askRecords(summary: Record<string, any>): AskRecord[] {
     }
   }
   for (const c of list(summary.tiles?.agents?.items)) {
-    out.push({ source: "check-ins", type: "agent", id: clean(c.agent, 60), name: clean(c.agent, 60), status: clean(c.observed, 12), detail: `${clean(c.host, 40) || "host not reported"}${c.note ? ` · ${clean(c.note, 120)}` : ""}` });
+    out.push({ source: "check-ins", type: "agent", id: clean(c.agent, 60), name: clean(c.agent, 60), status: clean(c.observed, 12), detail: `${clean(c.host, 40) || "host not reported"}${c.note ? ` · ${safeNote(c.note, 120)}` : ""}` });
   }
   for (const c of list(summary.tiles?.connections?.items)) {
     out.push({ source: "check-ins", type: "connection", id: clean(c.name, 60), name: clean(c.name, 60), status: clean(c.status, 12), detail: clean(c.via, 60) });

@@ -2,9 +2,9 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { authorizeAskKey, authorizeCheckinKey } from "../src/checkinKeys.ts";
-import { askHub, askResponse, ASK_MAX } from "../src/hubAsk.ts";
+import { askHub, askRecords, askResponse, cachedAskSummary, resetAskCache, safeNote, ASK_MAX } from "../src/hubAsk.ts";
 import { buildCapabilityMap } from "../src/hubCapabilities.ts";
-import { ACTION_HEADER, buildActionTask, csrfProblem, findActionItem, handleHubAction } from "../src/hubActions.ts";
+import { ACTION_HEADER, actionIdempotencyKey, buildActionTask, csrfProblem, findActionItem, handleHubAction } from "../src/hubActions.ts";
 import { HUB_JS } from "../src/hubPage.ts";
 import type { Env } from "../src/types.ts";
 
@@ -122,5 +122,31 @@ describe("F72 acting buttons", () => {
     const start = HUB_JS.indexOf("const ACTED=");
     const block = HUB_JS.slice(start, HUB_JS.indexOf("function hostmap(", start));
     assert.doesNotMatch(block, /innerHTML|insertAdjacentHTML/);
+  });
+});
+
+describe("batch2 review fixes", () => {
+  it("action idempotency key is stable within an hour and differs by item, verb and hour", async () => {
+    const t = 1_800_000_000_000;
+    const a = await actionIdempotencyKey("backups", "retry", t);
+    assert.equal(a, await actionIdempotencyKey("backups", "retry", t + 1000));
+    assert.notEqual(a, await actionIdempotencyKey("backups", "investigate", t));
+    assert.notEqual(a, await actionIdempotencyKey("other", "retry", t));
+    assert.notEqual(a, await actionIdempotencyKey("backups", "retry", t + 3600000));
+  });
+  it("ask summary is reused for 30 s per agent, then rebuilt", async () => {
+    resetAskCache();
+    let n = 0;
+    const build = async () => ({ n: ++n });
+    assert.equal((await cachedAskSummary("codex", build, 1000)).n, 1);
+    assert.equal((await cachedAskSummary("codex", build, 20000)).n, 1);
+    assert.equal((await cachedAskSummary("other", build, 20000)).n, 2);
+    assert.equal((await cachedAskSummary("codex", build, 31001)).n, 3);
+  });
+  it("check-in notes are withheld when the patient filter flags them, and secrets stay redacted", () => {
+    assert.equal(safeNote("Patient: Jane Citizen admitted", 120), "[note withheld: possible patient detail]");
+    assert.equal(safeNote("rebooting nightly", 120), "rebooting nightly");
+    const recs = askRecords({ tiles: { agents: { items: [{ agent: "codex", observed: "ok", host: "h", note: "Patient: Jane Citizen admitted" }] } } });
+    assert.doesNotMatch(JSON.stringify(recs), /Jane/);
   });
 });
