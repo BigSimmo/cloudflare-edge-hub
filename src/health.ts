@@ -167,8 +167,14 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
 
   const pcRow = summary.monitors.find((m) => /^pc[-_]/i.test(m.target));
   const pcObservation = pcRow ? observedMonitorStatus(pcRow, nowMs) : null;
-  // A PC agent is only "asleep" when the PC is not seen awake: if the PC monitor reports it up, a quiet PC agent is red.
-  const pcSeenAwake = pcObservation === "up";
+  // A PC agent is only "asleep" when the PC is not seen awake: if the PC monitor reports it up, or hermes-local
+  // (the PC's own heartbeat, the same fallback the PC row below uses) beat in the last 15 minutes, a quiet PC agent is red.
+  const localBeat = agentRes.ok
+    ? agentRes.agents.find((a, i) => safeAgentName(a.name, i).toLowerCase() === "hermes-local")?.lastHeartbeatAt
+    : undefined;
+  const localBeatIso = toIso(localBeat);
+  const localBeatAge = localBeatIso ? nowMs - Date.parse(localBeatIso) : NaN;
+  const pcSeenAwake = pcObservation === "up" || (Number.isFinite(localBeatAge) && localBeatAge >= -60_000 && localBeatAge <= PC_HEARTBEAT_MAX_AGE_MS);
 
   const items: AgentHealth[] = [];
   if (agentRes.ok) {
@@ -206,7 +212,9 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       const heartbeatStale = !error && !interactiveExempt && !onDemandOnly && !parked && !asleep && statusHealthy && !PARKED_STATUSES.has(status)
         && (heartbeatAgeMs === null || heartbeatAgeMs > HEALTH_AGENT_HEARTBEAT_MAX_HOURS * 3_600_000);
       // A healthy-looking status with an old or missing heartbeat is not confirmed healthy.
-      const confirmedHealthy = statusHealthy && !silent && !heartbeatStale;
+      // Asleep is a grey display state, not proof of health: it never counts toward recovery, so sleeping alone
+      // cannot close an error or silence incident.
+      const confirmedHealthy = statusHealthy && !silent && !heartbeatStale && !asleep;
       if (heartbeatStale) {
         problems.push(heartbeatAgeMs !== null
           ? `agent ${name} no heartbeat for ${Math.floor(heartbeatAgeMs / 3_600_000)}h`

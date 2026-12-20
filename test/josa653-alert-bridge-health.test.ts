@@ -1140,7 +1140,15 @@ describe("Q44 silent agent tiers", () => {
     const r = await run([mk("openclaw-local", 30)]);
     assert.deepEqual(r.agents.asleep, ["openclaw-local"]);
     assert.equal(r.agents.items[0].heartbeatStale, false);
+    assert.equal(r.agents.items[0].confirmedHealthy, false, "asleep never counts toward recovery");
     assert.ok(!r.problems.some((p) => /openclaw-local/.test(p)));
+  });
+
+  it("a fresh hermes-local heartbeat shows the PC awake, so a quiet PC agent is red (Codex review)", async () => {
+    const now = Date.now();
+    const r = await run([mk("hermes-local", 0.1, now, "running"), mk("openclaw-local", 8, now)]);
+    assert.deepEqual(r.agents.asleep, []);
+    assert.deepEqual(r.agents.silent, ["openclaw-local"]);
   });
 
   it("when the PC monitor shows the PC awake, a quiet PC agent is red, not asleep (review JOSA-1434)", async () => {
