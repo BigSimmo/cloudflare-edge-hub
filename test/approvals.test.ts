@@ -191,6 +191,23 @@ it("stores a refusal and raises one real alert across retries using only the all
   assert.equal(db.prepare("SELECT count(*) AS n FROM alert_events").get()?.n, 0);
 });
 
+it("records an approval-refusal alert that the health-only bridge will forward", async ({ mock }) => {
+  const { db, env, request, state } = setup(mock);
+  env.ALERTS_TO_PAPERCLIP = "health-only";
+  const report = { agent: "codex", reason: "guard-refused" };
+  assert.equal((await request(route, fixture)).status, 201);
+  assert.equal((await request(refusalRoute, report)).status, 200);
+  const alerts = db.prepare("SELECT kind, priority, title, detail, source_key, inbox_item_id, status FROM alert_events").all();
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].kind, "health");
+  assert.equal(alerts[0].title, "Agent refused a valid approval");
+  // Must pass the health-only bridge filter (source_key GLOB 'cloud-health:*', kind health, no inbox item).
+  assert.match(String(alerts[0].source_key), /^cloud-health:/);
+  assert.equal(alerts[0].inbox_item_id, null);
+  assert.equal(await state.skipNonHealthPendingAlertEvents(), 0);
+  assert.equal(db.prepare("SELECT status FROM alert_events").get()?.status, "pending");
+});
+
 it("creates the approval schema at runtime on an empty database", async ({ mock }) => {
   const { db, request } = setup(mock);
   const tables = () => db.prepare("SELECT name FROM sqlite_master WHERE name IN ('approvals','approval_refusals','approvals_expiry')").all();
