@@ -41,15 +41,17 @@ import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSou
 import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubDocs";
 import { IMPACTS, impactFor } from "./impacts";
 import { moneyForHub } from "./hubMoney";
+import { dependencyWatchForHub } from "./dependencyWatch";
 import { NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
 import { listChanges, listChangeFeedWindow } from "./hubChanges";
 import { computeDeployGap, DEPLOY_TARGETS } from "./hubDeployGap";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
 import { buildDocsRegisterView, isDocsRegisterCheckin } from "./docsRegister";
-import { readBackupsOpen } from "./backupGate";
+import { readBackupsOpen, readRealDrill } from "./backupGate";
 import { readRegistryStatus } from "./registryStatus";
 import { decisionBatch, pcHealth, systemMap, withReasons } from "./hubInsights";
 import { backupKinds, buildOpenWork, collectNeedsYou, truncateNeedsYou, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds } from "./hubPanels";
+import { parseMetrics, storeMetrics, validateMetrics, type PcMetrics } from "./pcMetrics";
 import { isRulesFingerprint, listRulesFingerprints, readCanaryReceipt, RULES_SOURCE_ID, storeRulesFingerprint, validateRulesFingerprint } from "./rulesCheckin";
 import { outsideWatchState } from "./outsideWatch";
 
@@ -80,6 +82,7 @@ export const CHECKIN_SCHEMA = `CREATE TABLE IF NOT EXISTS agent_checkins (
     interval_min INTEGER NOT NULL,
     lane TEXT NOT NULL DEFAULT 'system',
     rules_json TEXT,
+    metrics_json TEXT,
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL
   )`;
@@ -96,6 +99,8 @@ export interface CheckinInput {
   lane: string;
   /** File name -> short content hash, e.g. {"global-rules.md":"a1b2c3d","SOUL.md":"..."}. JSON text in D1. */
   rules_json: string | null;
+  /** F175: validated PC metrics as JSON (no receive time yet; recordCheckin adds it). Optional so older callers are unaffected. */
+  metrics_json?: string | null;
 }
 
 export interface CheckinRow extends CheckinInput {
@@ -109,6 +114,8 @@ export interface CheckinView extends CheckinRow {
   observed: "ok" | "warn" | "fail" | "stale";
   age_min: number | null;
   heartbeat_expires_at: number | null;
+  /** F175: newest metrics this check-in carried, or null. */
+  metrics: PcMetrics | null;
 }
 
 function optShort(body: Record<string, unknown>, key: string): string | null {
@@ -151,7 +158,11 @@ export function validateCheckin(body: Record<string, unknown>): CheckinInput {
     }
     rules_json = JSON.stringify(clean);
   }
+  // Bad metrics never cost the heartbeat: drop them and still record the check-in.
+  let metrics: ReturnType<typeof validateMetrics> = null;
+  try { metrics = validateMetrics(body.metrics); } catch { metrics = null; }
   return {
+    metrics_json: metrics ? JSON.stringify(metrics) : null,
     agent,
     kind,
     lane,
@@ -172,6 +183,12 @@ async function checkinDb(env: Env): Promise<D1Database | null> {
   if (!db) return null;
   if (checkinReadyDb !== db) {
     await db.prepare(CHECKIN_SCHEMA).run();
+    // Tables created before F175 lack metrics_json. D1 has no ADD COLUMN IF NOT EXISTS, so tolerate "duplicate column".
+    try {
+      await db.prepare("ALTER TABLE agent_checkins ADD COLUMN metrics_json TEXT").run();
+    } catch (err) {
+      if (!/duplicate column/i.test(err instanceof Error ? err.message : String(err))) throw err;
+    }
     checkinReadyDb = db;
   }
   return db;
@@ -187,18 +204,20 @@ export async function recordCheckin(env: Env, input: CheckinInput, nowMs = Date.
   }
   const now = new Date(nowMs).toISOString();
   const first = existing?.first_seen_at ?? now;
+  const metrics_json = storeMetrics(parseMetrics(input.metrics_json), nowMs);
   await db
     .prepare(
-      `INSERT INTO agent_checkins (agent, kind, host, version, rules_version, status, note, interval_min, lane, rules_json, first_seen_at, last_seen_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO agent_checkins (agent, kind, host, version, rules_version, status, note, interval_min, lane, rules_json, metrics_json, first_seen_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(agent) DO UPDATE SET kind = excluded.kind, host = excluded.host, version = excluded.version,
          rules_version = excluded.rules_version, status = excluded.status, note = excluded.note,
          interval_min = excluded.interval_min, lane = excluded.lane, rules_json = excluded.rules_json,
+         metrics_json = COALESCE(excluded.metrics_json, agent_checkins.metrics_json),
          last_seen_at = excluded.last_seen_at`,
     )
-    .bind(input.agent, input.kind, input.host, input.version, input.rules_version, input.status, input.note, input.interval_min, input.lane, input.rules_json, first, now)
+    .bind(input.agent, input.kind, input.host, input.version, input.rules_version, input.status, input.note, input.interval_min, input.lane, input.rules_json, metrics_json, first, now)
     .run();
-  return { ...input, first_seen_at: first, last_seen_at: now };
+  return { ...input, metrics_json, first_seen_at: first, last_seen_at: now };
 }
 
 /** A check-in is stale once twice its expected interval has passed with no new heartbeat. */
@@ -209,7 +228,7 @@ export function observeCheckin(row: CheckinRow, nowMs: number): CheckinView {
   const expiresAt = seen + row.interval_min * 2 * 60_000;
   const valid = Number.isFinite(expiresAt) && ageMs >= 0;
   const stale = !valid || nowMs > expiresAt;
-  return { ...row, observed: stale ? "stale" : row.status, age_min, heartbeat_expires_at: valid ? expiresAt : null };
+  return { ...row, observed: stale ? "stale" : row.status, age_min, heartbeat_expires_at: valid ? expiresAt : null, metrics: parseMetrics(row.metrics_json) };
 }
 
 export async function listCheckins(env: Env, nowMs = Date.now(), { includeRetiredProof = false } = {}): Promise<CheckinView[] | null> {
@@ -219,7 +238,7 @@ export async function listCheckins(env: Env, nowMs = Date.now(), { includeRetire
     .bind(Number(includeRetiredProof), CHECKIN_MAX_AGENTS).all<StoredCheckin>();
   return (res.results || []).map(({ status, ...row }) => status === "retired"
     // Let the incident cycle close the synthetic incident through its normal recovery path.
-    ? { ...row, status: "ok", observed: "ok", age_min: null, heartbeat_expires_at: null }
+    ? { ...row, status: "ok", observed: "ok", age_min: null, heartbeat_expires_at: null, metrics: null }
     : observeCheckin({ ...row, status }, nowMs));
 }
 
@@ -312,7 +331,7 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [stuckRes, checkins, summary, estop, backups, cache, changes, changeWindow, incidentList, backupsOpen, registryStatus, daily, money, taskAuth] = await Promise.all([
+  const [stuckRes, checkins, summary, estop, backups, cache, changes, changeWindow, incidentList, backupsOpen, realDrill, registryStatus, daily, money, taskAuth, dependencyWatch] = await Promise.all([
     safe(() => getHubState(env).getInboxStuck(nowMs)),
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
@@ -323,10 +342,12 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     safe(() => listChangeFeedWindow(env, nowMs, DEPLOY_TARGETS)),
     safe(() => listOpenIncidents(env)),
     readBackupsOpen(env, nowMs),
+    readRealDrill(env, nowMs),
     readRegistryStatus(env, nowMs),
     safe(() => readHubDailyReport(env)),
     safe(() => moneyForHub(env, nowMs)),
     safe(() => getHubState(env).paperclipKeyRejected("tasks")),
+    safe(() => dependencyWatchForHub(env)),
   ]);
 
   const allCheckins = checkins.value ?? [];
@@ -441,11 +462,12 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     tiles,
     docs_register,
     backups_open: backupsOpen,
+    real_restore_drill: realDrill,
     registry_status: registryStatus,
     registry,
     needs_you: { ...needs_you, items: withReasons(needs_you.items) },
     decisions: decisionBatch(needs_full.items),
-    pc_health: pcHealth(allCheckins),
+    pc_health: pcHealth(allCheckins, nowMs),
     system_map: systemMap(registry as unknown as Record<string, unknown>, allCheckins, monitorItems),
     open_work: buildOpenWork(cache.value, nowMs),
     prompts,
@@ -463,6 +485,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     money: money.value,
     // Display only: whether the outside watch (Healthchecks.io dead-man ping) secret is set. Never its value.
     outside_watch: { state: outsideWatchState(env) },
+    dependency_watch: dependencyWatch.value,
     capabilities: buildCapabilityMap(allCheckins, nowIso),
     actions_enabled: actionsEnabled(env),
   };

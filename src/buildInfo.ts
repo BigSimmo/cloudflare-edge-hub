@@ -5,7 +5,7 @@
  * Trust rules (the card must never say "up to date" for a build that is not on the release branch):
  * - HUB_BUILD_COMMIT / HUB_BUILD_COMMIT_AT from the environment are taken as given (a CI job set them on purpose).
  * - Otherwise git is asked (the injected runner, which THROWS on any failure). The commit is bound clean only when the
- *   checkout is on `branch` (or HEAD equals origin/<branch>) AND `git status --porcelain` is empty. A feature-branch
+ *   checkout is on `branch` (or HEAD equals, or is an ancestor of, origin/<branch>) AND `git status --porcelain` is empty. A feature-branch
  *   build gets a "-branch" marker, a dirty tree a "-dirty" marker; the hub shows both as unknown. If git cannot say,
  *   nothing is bound. Never throws.
  */
@@ -43,7 +43,12 @@ export function resolveBuildInfo(
   if (status === null) return {}; // cannot prove the tree is clean
   const current = run("rev-parse --abbrev-ref HEAD");
   const originHead = (run(`rev-parse origin/${branch}`) ?? "").toLowerCase();
-  const onBranch = current === branch || (originHead !== "" && originHead === head);
+  let onBranch = current === branch || (originHead !== "" && originHead === head);
+  if (!onBranch && originHead !== "") {
+    // A detached HEAD (CI, worktree) is trusted when its commit is already on the published branch.
+    // `merge-base --is-ancestor` prints nothing and exits non-zero when it is not, which the runner turns into a throw.
+    onBranch = run(`merge-base --is-ancestor ${head} origin/${branch}`) !== null;
+  }
   const marker = status !== "" ? "-dirty" : !onBranch ? "-branch" : "";
   return { commit: head + marker, ...(at ? { at } : {}) };
 }

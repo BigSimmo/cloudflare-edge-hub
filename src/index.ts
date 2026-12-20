@@ -49,7 +49,7 @@ import {
 import { handleWebhook } from "./webhooks";
 import { getAiGatewayInfo, handleMcp } from "./mcp";
 import { EdgeJobWorkflow } from "./workflow";
-import { handleDashboardRoute, verifyDashboardAuth, verifyHubAuth, verifyOwnerHubAuth } from "./dashboard";
+import { handleDashboardRoute, handleGlobalStopPost, verifyDashboardAuth, verifyHubAuth, verifyOwnerHubAuth } from "./dashboard";
 import { getEncryptedBackup, listBackups, putEncryptedBackup } from "./backups";
 import { handleIncomingEmail, ingestStructuredEmail } from "./email";
 import { handleVoiceNote } from "./voice";
@@ -58,10 +58,11 @@ import { pruneOpsDb } from "./opsDb";
 import { checkHubSnapshotFreshness, checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { refreshPaperclipIssueCacheIfDue } from "./paperclipIssueCache";
 import { refreshMoneyIfDue } from "./hubMoney";
+import { runDependencyWatchIfDue } from "./dependencyWatch";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
 import { handleBackupGatePost } from "./backupGate";
 import { handleRegistryStatusPost } from "./registryStatus";
-import { checkEstopReminderAndExpiry, readEstopState, setGlobalEstop } from "./estop";
+import { checkEstopReminderAndExpiry, readAgentStops, readEstopState, setGlobalEstop } from "./estop";
 import { pingOutsideWatch } from "./outsideWatch";
 
 export { EdgeHubState, EdgeJobWorkflow };
@@ -106,6 +107,12 @@ export default {
         if (auth instanceof Response) return auth;
         return await handleAdminAuditGet(url, env);
       }
+      // One stop-only write, for the "Stop everything" button: owner sign-in required, can only add protection.
+      if (method === "POST" && path === "/dashboard-api/estop/stop") {
+        const auth = await verifyHubAuth(request, env);
+        if (auth instanceof Response) return auth;
+        return await handleGlobalStopPost(request, env, auth);
+      }
       if (!hubHostRouteAllowed(method, path)) return jsonResponse({ error: "not_found" }, 404);
       // Manifest and icons hold no data and are fetched by iOS without cookies, so they skip auth.
       if (HUB_PUBLIC_ASSET_PATHS.has(path)) return servePwaAsset(path, url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
@@ -119,6 +126,18 @@ export default {
     if (method === "GET" && path === "/health") {
       const inboxDrainCompletedAt = await env.OAUTH_KV?.get(INBOX_DRAIN_PULSE_KEY).catch(() => null);
       return jsonResponse({ ok: true, service: "josh-edge-hub", inboxDrainCompletedAt: inboxDrainCompletedAt ?? null });
+    }
+
+    // Public, read-only ESTOP state for the Paperclip VM relay. Edge host only (the hub host never reaches here except /health).
+    // Exposes only the four fields below: no reason, state record or actor. Fails closed (stopped + corrupt) if the read throws.
+    if (path === "/api/estop/state" && url.hostname !== HUB_HOST) {
+      if (method !== "GET") return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "GET" });
+      try {
+        const ev = await readEstopState(env);
+        return jsonResponse({ stopped: ev.stopped, corrupt: ev.corrupt, effective_expiry: ev.effective_expiry ?? null, server_time: new Date().toISOString() });
+      } catch {
+        return jsonResponse({ stopped: true, corrupt: true, effective_expiry: null, server_time: new Date().toISOString() });
+      }
     }
 
     const sharePublicMatch = /^\/s\/([^/]+)$/.exec(path);
@@ -218,6 +237,7 @@ export default {
         effective_expiry: ev.effective_expiry,
         state: ev.state,
         server_time: new Date().toISOString(),
+        agent_stops: await readAgentStops(env),
       });
     }
 
@@ -901,6 +921,10 @@ export default {
         // Money tiles (spend meter and per-agent cost), at most every 30 min. A failed read keeps the last good tile per tile, marked with the failure reason and its own as_of.
         refreshMoneyIfDue(env).catch((err) => {
           console.log(`[hub-money] refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+        }),
+        // Dependency watch (F96): outside service status and tool versions, at most hourly. Never throws.
+        runDependencyWatchIfDue(env, controller.scheduledTime).catch((err) => {
+          console.log(`[dependency-watch] failed: ${err instanceof Error ? err.message : String(err)}`);
         }),
       ]).then((results) => pingOutsideWatch(env, results.every((r) => r.status === "fulfilled"))),
     );

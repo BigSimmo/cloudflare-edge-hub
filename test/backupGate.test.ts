@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import worker from "../src/index.ts";
 import { buildHubSummary } from "../src/hub.ts";
 import { HUB_JS } from "../src/hubPage.ts";
-import { BACKUP_GATE_KEY, BACKUP_GATE_STALE_DAYS, backupsOpenFrom, validateBackupGate } from "../src/backupGate.ts";
+import { BACKUP_GATE_KEY, BACKUP_GATE_STALE_DAYS, REAL_DRILL_KEY, REAL_DRILL_STALE_DAYS, backupsOpenFrom, isRealDrill, realDrillFrom, validateBackupGate } from "../src/backupGate.ts";
 import type { Env } from "../src/types.ts";
 
 const NOW = Date.parse("2026-12-19T00:00:00Z");
@@ -204,5 +204,92 @@ describe("backup gate review fixes", () => {
     const r = validateBackupGate({ ...base, failed: 3, kinds: [] }, NOW);
     assert.equal(backupsOpenFrom(r, NOW).state, "red");
     assert.equal(backupsOpenFrom(validateBackupGate(base, NOW), NOW).state, "green");
+  });
+});
+
+describe("real restore drill result", () => {
+  const real = (over: Record<string, unknown> = {}) => good({ source: "real-drill", kinds: [{ kind: "real-notes", ok: true, files: 5, msElapsed: 20 }], passed: 1, ...over });
+
+  it("source real-drill is stored under the second key and leaves the synthetic key alone", async () => {
+    const s = setup();
+    assert.equal((await post(s, good())).status, 200);
+    const synthetic = s.kv.store.get(BACKUP_GATE_KEY);
+    assert.equal((await post(s, real())).status, 200);
+    assert.equal(s.kv.store.get(BACKUP_GATE_KEY), synthetic);
+    assert.equal(JSON.parse(s.kv.store.get(REAL_DRILL_KEY)!).source, "real-drill");
+    // and a later synthetic post does not overwrite the real one
+    const realRaw = s.kv.store.get(REAL_DRILL_KEY);
+    assert.equal((await post(s, good())).status, 200);
+    assert.equal(s.kv.store.get(REAL_DRILL_KEY), realRaw);
+  });
+
+  it("all kinds starting real- also routes to the real key, even without source", async () => {
+    const s = setup();
+    assert.equal((await post(s, real({ source: undefined }))).status, 200);
+    assert.ok(s.kv.store.has(REAL_DRILL_KEY));
+    assert.ok(!s.kv.store.has(BACKUP_GATE_KEY));
+  });
+
+  it("mixed kinds without source, and empty kinds, stay on the synthetic key", async () => {
+    const s = setup();
+    assert.equal((await post(s, good({ kinds: [{ kind: "real-notes", ok: true, files: 1, msElapsed: 1 }, { kind: "notes", ok: true, files: 1, msElapsed: 1 }] }))).status, 200);
+    assert.equal((await post(s, good({ kinds: [] }))).status, 200);
+    assert.ok(s.kv.store.has(BACKUP_GATE_KEY));
+    assert.ok(!s.kv.store.has(REAL_DRILL_KEY));
+    assert.equal(isRealDrill(validateBackupGate(good({ kinds: [] }), NOW)), false);
+  });
+
+  it("rejects an unknown or non-string source with 400 and stores nothing", async () => {
+    const s = setup();
+    for (const src of ["other", "REAL-DRILL", 5, {}, "x".repeat(500)]) assert.equal((await post(s, good({ source: src }))).status, 400);
+    assert.equal(s.kv.store.size, 0);
+  });
+
+  it("keeps source in the stored record; synthetic posts without source are unchanged", async () => {
+    const s = setup();
+    await post(s, good());
+    assert.ok(!("source" in JSON.parse(s.kv.store.get(BACKUP_GATE_KEY)!)));
+  });
+
+  it("summary shows never run as neutral (not red) when the key is absent", async () => {
+    const s = setup();
+    const d = (await buildHubSummary(s.env, NOW)).real_restore_drill;
+    assert.equal(d.state, "never");
+    assert.equal(d.known, false);
+    assert.equal(d.ok, null);
+  });
+
+  it("is green when fresh, green at 34 d, red at 36 d, red when failed", async () => {
+    assert.equal(REAL_DRILL_STALE_DAYS, 35);
+    const st = async (body: unknown) => {
+      const s = setup();
+      await post(s, body);
+      return (await buildHubSummary(s.env, NOW)).real_restore_drill.state;
+    };
+    assert.equal(await st(real()), "green");
+    assert.equal(await st(real({ checkedAt: iso(NOW - 34 * DAY) })), "green");
+    assert.equal(await st(real({ checkedAt: iso(NOW - 36 * DAY) })), "red");
+    assert.equal(await st(real({ ok: false, failed: 1 })), "red");
+  });
+
+  it("does not change the synthetic tile when only a real drill is stored", async () => {
+    const s = setup();
+    await post(s, real());
+    const sum = await buildHubSummary(s.env, NOW);
+    assert.equal(sum.backups_open.state, "unknown");
+    assert.equal(sum.real_restore_drill.state, "green");
+  });
+
+  it("corrupt stored real result is never-run (not red), and realDrillFrom(null) is never", async () => {
+    const s = setup();
+    s.kv.store.set(REAL_DRILL_KEY, "{nope");
+    assert.equal((await buildHubSummary(s.env, NOW)).real_restore_drill.state, "never");
+    assert.equal(realDrillFrom(null, NOW).state, "never");
+  });
+
+  it("hub page renders a Real restore drill row with a never-run state", () => {
+    assert.doesNotThrow(() => new Function(HUB_JS));
+    assert.match(HUB_JS, /real-restore-drill/);
+    assert.match(HUB_JS, /Never run/);
   });
 });

@@ -2,12 +2,17 @@
  * Monthly PC backup gate result ("Backups open" tile, B5/B11 F9).
  * The PC posts one small result after its monthly backup-open gate. Only the validated fields of the
  * latest result are kept (KV key `backup-gate:latest`, overwritten each time, so no growth).
+ * Real restore drills (`source: "real-drill"` or all kinds `real-*`) go to `backup-gate:real-latest` instead.
  */
 import type { Env } from "./types";
 import { checkStoreSendPatientData, jsonResponse, parseBoundedJsonObject, redactSecrets } from "./security";
 
 export const BACKUP_GATE_KEY = "backup-gate:latest";
+/** Real restore drills (monthly run) are stored apart so they never overwrite the synthetic gate result. */
+export const REAL_DRILL_KEY = "backup-gate:real-latest";
 export const BACKUP_GATE_STALE_DAYS = 35;
+export const REAL_DRILL_STALE_DAYS = 35;
+export const BACKUP_GATE_SOURCES = ["real-drill"] as const;
 export const BACKUP_GATE_MAX_BYTES = 16384;
 export const BACKUP_GATE_MAX_KINDS = 20;
 export const BACKUP_GATE_REASON_MAX = 160;
@@ -24,6 +29,7 @@ export type BackupGateResult = {
   failed: number;
   skipped: number;
   reason?: string;
+  source?: string;
   kinds: BackupGateKind[];
 };
 
@@ -67,6 +73,11 @@ export function validateBackupGate(body: unknown, nowMs = Date.now()): BackupGat
     };
   });
   const reason = cleanReason(body.reason, "reason");
+  let source: string | undefined;
+  if (body.source !== undefined && body.source !== null) {
+    if (typeof body.source !== "string" || !(BACKUP_GATE_SOURCES as readonly string[]).includes(body.source)) throw new Error("invalid_source");
+    source = body.source;
+  }
   return {
     checkedAt: new Date(at).toISOString(),
     ok: bool(body.ok, "ok"),
@@ -74,8 +85,14 @@ export function validateBackupGate(body: unknown, nowMs = Date.now()): BackupGat
     failed: count(body.failed, "failed"),
     skipped: count(body.skipped, "skipped"),
     ...(reason ? { reason } : {}),
+    ...(source ? { source } : {}),
     kinds,
   };
+}
+
+/** A real restore drill is flagged by `source: "real-drill"` or by every kind name starting with `real-`. */
+export function isRealDrill(result: BackupGateResult): boolean {
+  return result.source === "real-drill" || (result.kinds.length > 0 && result.kinds.every((k) => k.kind.startsWith("real-")));
 }
 
 /**
@@ -98,7 +115,7 @@ export async function handleBackupGatePost(request: Request, env: Env): Promise<
   }
   if (!env.OAUTH_KV) return jsonResponse({ error: "storage_unavailable" }, 503);
   try {
-    await env.OAUTH_KV.put(BACKUP_GATE_KEY, JSON.stringify(result));
+    await env.OAUTH_KV.put(isRealDrill(result) ? REAL_DRILL_KEY : BACKUP_GATE_KEY, JSON.stringify(result));
   } catch {
     return jsonResponse({ error: "storage_unavailable" }, 503);
   }
@@ -146,5 +163,49 @@ export async function readBackupsOpen(env: Env, nowMs = Date.now()): Promise<Bac
     return backupsOpenFrom(validateBackupGate(JSON.parse(raw), Number.MAX_SAFE_INTEGER / 2), nowMs);
   } catch {
     return backupsOpenFrom(null, nowMs, "stored_result_unreadable");
+  }
+}
+
+export type RealDrill = {
+  known: boolean;
+  ok: boolean | null;
+  /** `never` = no real drill stored yet: neutral/amber, not an alarm. */
+  state: "green" | "red" | "never";
+  checked_at: string | null;
+  age_days: number | null;
+  kinds: BackupsOpen["kinds"];
+  reason?: string | null;
+  error?: string;
+};
+
+/** Pure: stored real-drill result (or null). Absent is "never", never red; older than 35 days is red. */
+export function realDrillFrom(result: BackupGateResult | null, nowMs: number, error?: string): RealDrill {
+  if (!result) return { known: false, ok: null, state: "never", checked_at: null, age_days: null, kinds: [], ...(error ? { error } : {}) };
+  const ageDays = Math.max(0, Math.round(((nowMs - Date.parse(result.checkedAt)) / DAY_MS) * 100) / 100);
+  const bad = !result.ok || result.failed > 0 || result.kinds.some((k) => !k.ok) || ageDays > REAL_DRILL_STALE_DAYS;
+  return {
+    known: true,
+    ok: result.ok,
+    state: bad ? "red" : "green",
+    checked_at: result.checkedAt,
+    age_days: ageDays,
+    reason: result.reason ?? null,
+    kinds: result.kinds.map((k) => ({ kind: k.kind, ok: k.ok, files: k.files, skipped: k.skipped, reason: k.reason ?? null })),
+  };
+}
+
+export async function readRealDrill(env: Env, nowMs = Date.now()): Promise<RealDrill> {
+  if (!env.OAUTH_KV) return realDrillFrom(null, nowMs, "storage_unavailable");
+  let raw: string | null;
+  try {
+    raw = await env.OAUTH_KV.get(REAL_DRILL_KEY);
+  } catch {
+    return realDrillFrom(null, nowMs, "storage_unavailable");
+  }
+  if (!raw) return realDrillFrom(null, nowMs);
+  try {
+    return realDrillFrom(validateBackupGate(JSON.parse(raw), Number.MAX_SAFE_INTEGER / 2), nowMs);
+  } catch {
+    return realDrillFrom(null, nowMs, "stored_result_unreadable");
   }
 }
