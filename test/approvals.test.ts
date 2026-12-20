@@ -244,9 +244,12 @@ it("raises one deduplicated health alert for a refused record claiming to be an 
   assert.equal((await request(route, forged)).status, 403);
   assert.equal((await request(route, { ...fixture, key_id: "unknown" })).status, 403);
   assert.equal((await request(route, { ...fixture, scope: { ...fixture.scope, steps: ["other"] } })).status, 403);
-  const alerts = db.prepare("SELECT kind, priority, title, detail FROM alert_events").all();
+  const alerts = db.prepare("SELECT kind, priority, title, detail, source_key, inbox_item_id FROM alert_events").all();
   assert.equal(alerts.length, 1);
   assert.equal(alerts[0].kind, "health");
+  // Must pass the health-only bridge filter (source_key GLOB 'cloud-health:*', kind health, no inbox item).
+  assert.match(String(alerts[0].source_key), /^cloud-health:/);
+  assert.equal(alerts[0].inbox_item_id, null);
   assert.equal(alerts[0].title, "Refused a forged owner approval");
   const dump = JSON.stringify(alerts);
   for (const secret of [forged.sig, fixture.sig, fixture.words, fixture.key_id, fixture.id]) assert.ok(!dump.includes(secret));

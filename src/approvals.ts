@@ -172,7 +172,8 @@ function claimsToBeApproval(body: Record<string, unknown>): boolean {
 async function alertForgedApproval(env: Env): Promise<void> {
   try {
     const day = new Date().toISOString().slice(0, 10);
-    const sourceKey = `approval-forgery:${day}`;
+    // cloud-health: prefix so the health-only bridge (ALERTS_TO_PAPERCLIP=health-only) delivers it instead of skipping it.
+    const sourceKey = `cloud-health:approval-forgery:${day}`;
     await getHubState(env).recordAlertEvent({
       eventId: `${sourceKey}:open`, sourceKey, op: "open", kind: "health", priority: "high",
       title: "Refused a forged owner approval",
