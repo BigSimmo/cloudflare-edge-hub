@@ -11,7 +11,7 @@ import {
   validateWorkflowPayload,
 } from "./security";
 import { getHubState } from "./state";
-import { readEstopState, setGlobalEstop } from "./estop";
+import { readAgentStops, readEstopState, resumeAgent, setGlobalEstop, stopAgent } from "./estop";
 import { observedMonitorStatus } from "./monitorStatus";
 import { flushPaperclipInbox, runMonitorCycle } from "./monitor";
 import { renderMarkdownText } from "./browser";
@@ -326,6 +326,7 @@ label{display:block;margin:14px 0 4px;font-weight:600}
 input{width:100%;box-sizing:border-box;padding:10px;font:inherit;border:1px solid #94a3b8;border-radius:8px}
 button{min-height:44px;padding:10px 18px;font:inherit;font-weight:700;border-radius:8px;border:2px solid #991b1b;background:#b91c1c;color:#fff;cursor:pointer;margin-top:14px}
 button:disabled{opacity:.5;cursor:not-allowed}
+h2{font-size:1.05rem;margin:22px 0 0}ul{list-style:none;padding:0;margin:10px 0}li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 0;border-top:1px solid #dbe3ee}li button{margin-top:0;background:transparent;color:inherit;border-color:#64748b}
 button:focus-visible,input:focus-visible{outline:3px solid #0f62fe;outline-offset:2px}
 a{color:inherit}
 </style>
@@ -341,6 +342,14 @@ a{color:inherit}
 <input id="reason" maxlength="300" autocomplete="off">
 <button type="submit" id="stop">STOP all agents</button>
 </form>
+<h2>Stop one agent</h2>
+<form id="af">
+<label for="aid">Agent name</label>
+<input id="aid" maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false" pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,63}" required>
+<button type="submit" id="astop">Stop this agent</button>
+</form>
+<ul id="alist" aria-label="Stopped agents"></ul>
+<p id="amsg" class="meta" role="status" aria-live="polite"></p>
 <p class="meta">To clear a stop, send /go to the Telegram bot. This page cannot clear a stop.</p>
 <p class="meta"><a href="https://hub.joshsimpson.me">Back to the hub</a></p>
 </main>
@@ -356,7 +365,22 @@ function show(d){
   st.className=stopped?"bad":"ok";
   dt.textContent=stopped?("Reason: "+(d.reason||"none")+(d.effective_expiry?" | expires "+d.effective_expiry:"")):"";
 }
-function load(){fetch("/dashboard-api/estop",{credentials:"same-origin",headers:{accept:"application/json"}}).then(function(r){return r.json().then(function(d){if(d&&typeof d==="object"){d.httpOk=r.ok}return d})}).then(show).catch(function(){st.textContent="State unavailable";st.className="bad";dt.textContent="Could not reach the hub. Treat as stopped until confirmed."})}
+function agents(d){
+  var ul=document.getElementById("alist");ul.replaceChildren();
+  var a=(d&&d.agent_stops&&d.agent_stops.agents)||[];
+  if(d&&d.agent_stops&&d.agent_stops.corrupt){document.getElementById("amsg").textContent="Per-agent stop list is unreadable: treat all agents as stopped."}
+  a.forEach(function(x){var li=document.createElement("li"),sp=document.createElement("span"),b=document.createElement("button");
+    sp.textContent=x.agent+" (stopped)";b.type="button";b.textContent="Resume "+x.agent;
+    b.addEventListener("click",function(){agentCall("resume",x.agent)});li.append(sp,b);ul.append(li)});
+}
+function agentCall(kind,id){
+  var m=document.getElementById("amsg");m.textContent="Working...";
+  fetch("/dashboard-api/estop/agents/"+kind,{method:"POST",credentials:"same-origin",headers:{"content-type":"application/json"},body:JSON.stringify({agent:id})})
+   .then(function(r){return r.json()}).then(function(d){m.textContent=d&&d.ok?(kind==="stop"?"Stopped ":"Resumed ")+id:"Failed: "+((d&&(d.detail||d.error))||"unknown");load()})
+   .catch(function(){m.textContent="Failed: network error"});
+}
+document.getElementById("af").addEventListener("submit",function(e){e.preventDefault();agentCall("stop",document.getElementById("aid").value.trim())});
+function load(){fetch("/dashboard-api/estop",{credentials:"same-origin",headers:{accept:"application/json"}}).then(function(r){return r.json().then(function(d){if(d&&typeof d==="object"){d.httpOk=r.ok}return d})}).then(function(d){agents(d);show(d)}).catch(function(){st.textContent="State unavailable";st.className="bad";dt.textContent="Could not reach the hub. Treat as stopped until confirmed."})}
 document.getElementById("f").addEventListener("submit",function(e){
   e.preventDefault();btn.disabled=true;
   fetch("/dashboard-api/estop/stop",{method:"POST",credentials:"same-origin",headers:{"content-type":"application/json"},body:JSON.stringify({reason:document.getElementById("reason").value||undefined})})
@@ -379,6 +403,22 @@ load();
       "referrer-policy": "no-referrer",
     },
   });
+}
+
+/** POST global STOP (Access JWT or Bearer, content-type application/json). Also reused by the hub host's stop-only route. */
+export async function handleGlobalStopPost(request: Request, env: Env, auth: DashboardAuthResult): Promise<Response> {
+  if (!(request.headers.get("content-type") || "").toLowerCase().includes("application/json")) {
+    return jsonResponse({ error: "invalid_request", detail: "content-type application/json required" }, 415);
+  }
+  const body = (await parseJsonObject(request)) || {};
+  const reason = typeof body.reason === "string" ? body.reason : undefined;
+  const res = await setGlobalEstop(env, {
+    reason,
+    setBy: auth.via === "access" ? `dashboard:${auth.user}` : "dashboard:token",
+    source: "edge-api",
+  });
+  if (!res.ok) return jsonResponse({ ok: false, error: "estop_set_failed", detail: res.error }, 500);
+  return jsonResponse({ ok: true, stopped: true, state: res.state });
 }
 
 /**
@@ -411,23 +451,27 @@ export async function handleDashboardRoute(request: Request, env: Env, url: URL)
       effective_expiry: ev.effective_expiry,
       state: ev.state,
       server_time: new Date().toISOString(),
+      agent_stops: await readAgentStops(env),
     });
   }
 
   // STOP only. Release stays Telegram DM /go; the dashboard never clears a stop.
   if (method === "POST" && path === "/dashboard-api/estop/stop") {
+    return await handleGlobalStopPost(request, env, auth);
+  }
+
+  // Per-agent stop/resume (F42). Same auth as the global stop. These never touch the global stop record.
+  if (method === "POST" && (path === "/dashboard-api/estop/agents/stop" || path === "/dashboard-api/estop/agents/resume")) {
     if (!(request.headers.get("content-type") || "").toLowerCase().includes("application/json")) {
       return jsonResponse({ error: "invalid_request", detail: "content-type application/json required" }, 415);
     }
     const body = (await parseJsonObject(request)) || {};
-    const reason = typeof body.reason === "string" ? body.reason : undefined;
-    const res = await setGlobalEstop(env, {
-      reason,
-      setBy: auth.via === "access" ? `dashboard:${auth.user}` : "dashboard:token",
-      source: "edge-api",
-    });
-    if (!res.ok) return jsonResponse({ ok: false, error: "estop_set_failed", detail: res.error }, 500);
-    return jsonResponse({ ok: true, stopped: true, state: res.state });
+    const who = auth.via === "access" ? `dashboard:${auth.user}` : "dashboard:token";
+    const res = path.endsWith("/stop")
+      ? await stopAgent(env, { agent: body.agent, reason: typeof body.reason === "string" ? body.reason : undefined, setBy: who })
+      : await resumeAgent(env, { agent: body.agent, resumedBy: who });
+    if (!res.ok) return jsonResponse({ ok: false, error: res.error }, res.status);
+    return jsonResponse({ ok: true, agent: res.agent, stopped: res.stopped, changed: res.changed, agent_stops: { ok: true, corrupt: false, agents: res.agents } });
   }
 
   if (method === "GET" && (path === "/dashboard/health" || path === "/dashboard-api/health")) {

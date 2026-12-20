@@ -487,3 +487,162 @@ export async function checkEstopReminderAndExpiry(
 
   return { action: "clear", notified: false };
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Per-agent stop list (F42). Stops/resumes ONE named agent without touching the global stop.
+// - Stored in OAUTH_KV beside `estop:global`, with its own SHA-256 digest (tamper => fail-closed `corrupt`).
+// - Never auto-clears: there is no expiry and no cron touches it. Only an authenticated resume removes an entry.
+// - The global stop always wins: `isAgentStopped` is true whenever the global stop is active or corrupt.
+// - Read-only exposure: GET /api/estop adds an `agent_stops` field. Existing fields are unchanged.
+// ---------------------------------------------------------------------------------------------------------------
+
+export const AGENT_STOPS_KV_KEY = "estop:agents";
+export const AGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+export const MAX_STOPPED_AGENTS = 100;
+
+export interface AgentStopEntry {
+  agent: string;
+  reason: string;
+  set_by: string;
+  created_at: string;
+}
+
+interface AgentStopsRecord {
+  schema_version: 1;
+  agents: AgentStopEntry[];
+  integrity: { alg: "sha256"; value: string };
+}
+
+export interface AgentStopsView {
+  ok: boolean;
+  corrupt: boolean;
+  agents: AgentStopEntry[];
+}
+
+export function isValidAgentId(value: unknown): value is string {
+  return typeof value === "string" && AGENT_ID_PATTERN.test(value);
+}
+
+async function agentStopsDigest(agents: AgentStopEntry[]): Promise<string> {
+  const tuple = [1, agents.map((a) => [a.agent, a.reason, a.set_by, a.created_at])];
+  const hashBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(tuple)));
+  return Array.from(new Uint8Array(hashBuf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function parseAgentEntries(raw: unknown): AgentStopEntry[] | null {
+  if (!Array.isArray(raw) || raw.length > MAX_STOPPED_AGENTS) return null;
+  const seen = new Set<string>();
+  const out: AgentStopEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const o = item as Record<string, unknown>;
+    if (!isValidAgentId(o.agent) || seen.has(o.agent)) return null;
+    if (typeof o.reason !== "string" || typeof o.set_by !== "string" || !isValidIsoTimestamp(o.created_at)) return null;
+    seen.add(o.agent);
+    out.push({ agent: o.agent, reason: o.reason, set_by: o.set_by, created_at: o.created_at });
+  }
+  return out;
+}
+
+/** Reads the per-agent stop list. Missing key = empty list. Unreadable/tampered = corrupt (callers fail closed). */
+export async function readAgentStops(env: Env): Promise<AgentStopsView> {
+  const bad: AgentStopsView = { ok: false, corrupt: true, agents: [] };
+  if (!env.OAUTH_KV) return bad;
+  let raw: string | null;
+  try {
+    raw = await env.OAUTH_KV.get(AGENT_STOPS_KV_KEY);
+  } catch {
+    return bad;
+  }
+  if (raw === null) return { ok: true, corrupt: false, agents: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return bad;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return bad;
+  const obj = parsed as Record<string, unknown>;
+  if (obj.schema_version !== 1) return bad;
+  const agents = parseAgentEntries(obj.agents);
+  const integrity = obj.integrity as Record<string, unknown> | null;
+  if (!agents || !integrity || typeof integrity !== "object" || integrity.alg !== "sha256" || typeof integrity.value !== "string") {
+    return bad;
+  }
+  if (!timingSafeEqualStr(integrity.value, await agentStopsDigest(agents))) return bad;
+  return { ok: true, corrupt: false, agents };
+}
+
+async function writeAgentStops(env: Env, agents: AgentStopEntry[]): Promise<void> {
+  const record: AgentStopsRecord = {
+    schema_version: 1,
+    agents,
+    integrity: { alg: "sha256", value: await agentStopsDigest(agents) },
+  };
+  await env.OAUTH_KV?.put(AGENT_STOPS_KV_KEY, JSON.stringify(record));
+}
+
+/**
+ * True when `agent` must not act: the global stop is active or corrupt (global wins), the per-agent list is
+ * unreadable (fail-closed), or the agent is on the list.
+ */
+export async function isAgentStopped(env: Env, agent: string, nowMs = Date.now()): Promise<boolean> {
+  const global = await readEstopState(env, nowMs);
+  if (global.stopped || global.corrupt) return true;
+  const list = await readAgentStops(env);
+  if (list.corrupt) return true;
+  return list.agents.some((a) => a.agent === agent);
+}
+
+export type AgentStopResult =
+  | { ok: true; agent: string; stopped: boolean; changed: boolean; agents: AgentStopEntry[] }
+  | { ok: false; status: 400 | 409 | 500; error: string };
+
+/** Adds `agent` to the stop list. Idempotent. Refuses bad ids and a corrupt list (never rewrites over tampering). */
+export async function stopAgent(
+  env: Env,
+  opts: { agent: unknown; reason?: string; setBy: string; nowMs?: number },
+): Promise<AgentStopResult> {
+  if (!env.OAUTH_KV) return { ok: false, status: 500, error: "OAUTH_KV binding is not configured" };
+  if (!isValidAgentId(opts.agent)) return { ok: false, status: 400, error: "invalid_agent_id" };
+  const t0 = Date.now();
+  const nowIso = new Date(opts.nowMs ?? t0).toISOString();
+  const list = await readAgentStops(env);
+  if (list.corrupt) return { ok: false, status: 409, error: "agent_stop_state_corrupt" };
+  if (list.agents.some((a) => a.agent === opts.agent)) {
+    return { ok: true, agent: opts.agent, stopped: true, changed: false, agents: list.agents };
+  }
+  if (list.agents.length >= MAX_STOPPED_AGENTS) return { ok: false, status: 409, error: "too_many_stopped_agents" };
+  const entry: AgentStopEntry = {
+    agent: opts.agent,
+    reason: redactSecrets((opts.reason || "").trim() || "Manual agent stop").slice(0, 300),
+    set_by: opts.setBy,
+    created_at: nowIso,
+  };
+  const agents = [...list.agents, entry];
+  await writeAgentStops(env, agents);
+  await writeAdminAudit(env.OAUTH_KV, "estop_agent_stop", opts.agent, t0, nowIso);
+  return { ok: true, agent: opts.agent, stopped: true, changed: true, agents };
+}
+
+/** Removes `agent` from the stop list. Does NOT lift the global stop (global still wins). Refuses a corrupt list. */
+export async function resumeAgent(
+  env: Env,
+  opts: { agent: unknown; resumedBy: string; nowMs?: number },
+): Promise<AgentStopResult> {
+  if (!env.OAUTH_KV) return { ok: false, status: 500, error: "OAUTH_KV binding is not configured" };
+  if (!isValidAgentId(opts.agent)) return { ok: false, status: 400, error: "invalid_agent_id" };
+  const t0 = Date.now();
+  const nowIso = new Date(opts.nowMs ?? t0).toISOString();
+  const list = await readAgentStops(env);
+  if (list.corrupt) return { ok: false, status: 409, error: "agent_stop_state_corrupt" };
+  if (!list.agents.some((a) => a.agent === opts.agent)) {
+    return { ok: true, agent: opts.agent, stopped: false, changed: false, agents: list.agents };
+  }
+  const agents = list.agents.filter((a) => a.agent !== opts.agent);
+  await writeAgentStops(env, agents);
+  await writeAdminAudit(env.OAUTH_KV, "estop_agent_resume", `${opts.agent} by ${opts.resumedBy}`.slice(0, 120), t0, nowIso);
+  return { ok: true, agent: opts.agent, stopped: false, changed: true, agents };
+}
