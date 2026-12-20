@@ -41,6 +41,7 @@ import { loadRulesReport, recordRuleResults, reconcileRuleDrift, refreshRulesSou
 import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubDocs";
 import { IMPACTS, impactFor } from "./impacts";
 import { moneyForHub } from "./hubMoney";
+import { dependencyWatchForHub } from "./dependencyWatch";
 import { NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
 import { listChanges, listChangeFeedWindow } from "./hubChanges";
 import { computeDeployGap, DEPLOY_TARGETS } from "./hubDeployGap";
@@ -311,7 +312,7 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [stuckRes, checkins, summary, estop, backups, cache, changes, changeWindow, incidentList, backupsOpen, registryStatus, daily, money, taskAuth] = await Promise.all([
+  const [stuckRes, checkins, summary, estop, backups, cache, changes, changeWindow, incidentList, backupsOpen, registryStatus, daily, money, taskAuth, dependencyWatch] = await Promise.all([
     safe(() => getHubState(env).getInboxStuck(nowMs)),
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
@@ -326,6 +327,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     safe(() => readHubDailyReport(env)),
     safe(() => moneyForHub(env, nowMs)),
     safe(() => getHubState(env).paperclipKeyRejected("tasks")),
+    safe(() => dependencyWatchForHub(env)),
   ]);
 
   const allCheckins = checkins.value ?? [];
@@ -460,6 +462,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
       : { as_of: nowIso, items: [], error: changeWindow.error ?? "unavailable" },
     daily_checks: daily.value,
     money: money.value,
+    dependency_watch: dependencyWatch.value,
     capabilities: buildCapabilityMap(allCheckins, nowIso),
     actions_enabled: actionsEnabled(env),
   };
