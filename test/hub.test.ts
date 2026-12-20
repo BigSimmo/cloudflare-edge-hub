@@ -166,7 +166,7 @@ describe("rules source check-ins", () => {
       get: async (key: string) => values.get(key),
       put: async (key: string, value: unknown) => { values.set(key, value); },
     };
-    const e = { ...env(), EDGE_HUB_TOKEN: token, CLOUD_RULES_CANARY_HOST: "fixture-" + crypto.randomUUID() };
+    const e = { ...env(), EDGE_HUB_TOKEN: token, GITHUB_RULES_READ_TOKEN: "fixture-read-token", CLOUD_RULES_CANARY_HOST: "fixture-" + crypto.randomUUID() };
     const restart = () => {
       const state = new EdgeHubState({ storage, blockConcurrencyWhile: (fn: Function) => fn() }, e);
       e.HUB_STATE = { idFromName: () => "primary", get: () => state } as unknown as Env["HUB_STATE"];

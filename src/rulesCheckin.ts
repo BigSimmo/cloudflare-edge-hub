@@ -10,7 +10,8 @@ const STATUSES = new Set([...HEALTHY, "refused", "fetch-failed", "held", "undone
 const MAX_FUTURE_MS = 5 * 60_000;
 const STREAK_GAP_MIN = 45;
 const FINGERPRINT_FIELDS = ["source", "manifest_sha256", "commit", "reported_utc", "hold"];
-const REPORT_FIELDS = new Set(["agent", "kind", "host", "status", ...FINGERPRINT_FIELDS]);
+// session_started_utc is optional: sent only by the ai-rules --hook mode.
+const REPORT_FIELDS = new Set(["agent", "kind", "host", "status", "session_started_utc", ...FINGERPRINT_FIELDS]);
 
 interface RulesFingerprint {
   host: string;
@@ -20,11 +21,22 @@ interface RulesFingerprint {
   reported_utc: string;
   status: string;
   hold: boolean;
+  session_started_utc?: string;
 }
 
 export function isRulesFingerprint(body: Record<string, unknown>): boolean {
   const norm = (value: unknown) => String(value).trim().toLowerCase();
   return norm(body.agent) === RULES_SOURCE_ID && norm(body.kind) === "source" && FINGERPRINT_FIELDS.some((field) => Object.hasOwn(body, field));
+}
+
+/** Strict ISO-8601 UTC timestamp ("...Z", real calendar date); returns epoch ms or null. */
+function parseUtcStamp(value: unknown): number | null {
+  if (typeof value !== "string" || value.length > 40) return null;
+  const stamp = TIMESTAMP.exec(value);
+  if (!stamp || stamp[0] !== value) return null;
+  const date = new Date(stamp[1] + "Z");
+  if (!Number.isFinite(date.getTime()) || date.toISOString() !== stamp[1] + ".000Z" || stamp[1].startsWith("0000")) return null;
+  return date.getTime();
 }
 
 export function validateRulesFingerprint(body: Record<string, unknown>, nowMs = Date.now()) {
@@ -33,14 +45,19 @@ export function validateRulesFingerprint(body: Record<string, unknown>, nowMs = 
   if (typeof host !== "string" || !HOST.test(host) || (source !== "session" && source !== "file")) return null;
   if (typeof manifest_sha256 !== "string" || !SHA256.test(manifest_sha256) || typeof commit !== "string" || !COMMIT.test(commit)) return null;
   if (typeof status !== "string" || !STATUSES.has(status) || typeof hold !== "boolean" || typeof reported_utc !== "string") return null;
-  const stamp = TIMESTAMP.exec(reported_utc);
-  if (!stamp || stamp[0] !== reported_utc) return null;
-  const date = new Date(stamp[1] + "Z");
-  if (!Number.isFinite(date.getTime()) || date.toISOString() !== stamp[1] + ".000Z" || stamp[1].startsWith("0000")) return null;
+  const reportedMs = parseUtcStamp(reported_utc);
+  if (reportedMs === null) return null;
   // Sender clocks never drive state; a report dated well ahead of the server is refused.
-  if (date.getTime() > nowMs + MAX_FUTURE_MS) return null;
+  if (reportedMs > nowMs + MAX_FUTURE_MS) return null;
+  let sessionStarted: string | undefined;
+  if (Object.hasOwn(body, "session_started_utc")) {
+    const startedMs = parseUtcStamp(body.session_started_utc);
+    if (startedMs === null || startedMs > nowMs + MAX_FUTURE_MS) return null;
+    sessionStarted = body.session_started_utc as string;
+  }
   const report: RulesFingerprint = {
     host: host.toLowerCase(), source, manifest_sha256: manifest_sha256.toLowerCase(), commit: commit.toLowerCase(), reported_utc, status, hold,
+    ...(sessionStarted ? { session_started_utc: sessionStarted } : {}),
   };
   return { report };
 }
@@ -92,10 +109,11 @@ export async function readCanaryReceipt(db: D1Database, host: string, nowMs = Da
 }
 
 /** Returns null when the status is definitively absent or unsuccessful; throws on transient upstream errors. */
-export async function fetchExpectedRulesManifest(): Promise<string | null> {
+export async function fetchExpectedRulesManifest(token = "", fetchImpl: typeof fetch = fetch): Promise<string | null> {
   // The combined status endpoint omits the creator. The list supplies it in the same request.
-  const response = await fetch("https://api.github.com/repos/BigSimmo/ai-rules/commits/main/statuses?per_page=100", {
-    headers: { Accept: "application/vnd.github+json", "User-Agent": "josh-edge-hub" },
+  // ai-rules is private: an unauthenticated read gets 404, so the read-only rules token is required.
+  const response = await fetchImpl("https://api.github.com/repos/BigSimmo/ai-rules/commits/main/statuses?per_page=100", {
+    headers: { Accept: "application/vnd.github+json", "User-Agent": "josh-edge-hub", ...(token ? { Authorization: "Bearer " + token } : {}) },
     redirect: "error",
     signal: AbortSignal.timeout(5000),
   });
