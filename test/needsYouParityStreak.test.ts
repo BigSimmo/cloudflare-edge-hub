@@ -41,7 +41,18 @@ describe("B11 gate: needs-you parity streak (JOSA-1285)", () => {
     assert.equal(parityStreak([m("2027-02-28"), m("2027-03-01")], "2027-03-01"), 2);
   });
 
-  it("readLedger ignores malformed lines and unknown results (they can only shorten a streak)", () => {
+  it("a malformed ledger record breaks the streak instead of resurrecting an earlier MATCH", () => {
+    const text = [
+      JSON.stringify({ day: "2026-12-18", result: "MATCH" }),
+      JSON.stringify({ day: "2026-12-19", result: "MATCH" }),
+      '{"day":"2026-12-19","result":"MISMA',
+      JSON.stringify({ day: "2026-12-20", result: "MATCH" }),
+    ].join("\n");
+    assert.equal(parityStreak(readLedger(text), "2026-12-20"), 1);
+    assert.ok(!streakLine(parityStreak(readLedger(text), "2026-12-20")).includes("GATE PASS"));
+  });
+
+  it("readLedger flags malformed lines and unknown results as breaks (they can only shorten a streak)", () => {
     const text = [
       JSON.stringify({ day: "2026-12-18", result: "MATCH" }),
       "not json",
@@ -50,7 +61,7 @@ describe("B11 gate: needs-you parity streak (JOSA-1285)", () => {
       JSON.stringify({ day: "2026-12-20", result: "MATCH", count: 4 }),
       "",
     ].join("\n");
-    assert.deepEqual(readLedger(text), [m("2026-12-18"), m("2026-12-20")]);
+    assert.deepEqual(readLedger(text), [m("2026-12-18"), { malformed: true }, { malformed: true }, { malformed: true }, m("2026-12-20")]);
     assert.equal(parityStreak(readLedger(text), "2026-12-20"), 1);
   });
 

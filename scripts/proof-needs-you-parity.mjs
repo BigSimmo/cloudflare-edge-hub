@@ -21,7 +21,10 @@ export function perthDay(ms) {
   return new Date(ms).toLocaleDateString("en-CA", { timeZone: "Australia/Perth" });
 }
 
-/** Parse a JSON-lines ledger; malformed lines are ignored (they can only shorten a streak, never lengthen it). */
+/**
+ * Parse a JSON-lines ledger. A malformed record is kept as a `{ malformed: true }` marker in file order: its day is
+ * unknown, so parityStreak treats it as a break in the usable history (earlier entries stop counting).
+ */
 export function readLedger(text) {
   const out = [];
   for (const line of String(text || "").split(/\r?\n/)) {
@@ -29,8 +32,9 @@ export function readLedger(text) {
     try {
       const e = JSON.parse(line);
       if (e && DAY_RE.test(e.day) && RESULTS.has(e.result)) out.push({ day: e.day, result: e.result });
+      else out.push({ malformed: true });
     } catch {
-      // ignore
+      out.push({ malformed: true });
     }
   }
   return out;
@@ -44,11 +48,15 @@ function prevDay(day) {
 
 /**
  * Pure: consecutive MATCH days ending on `today` (entries in file order; each day's last entry decides it).
+ * A `{ malformed: true }` entry discards everything before it.
  * Returns 0 when today has no entry or today's last entry is not MATCH.
  */
 export function parityStreak(entries, today) {
   const last = new Map();
-  for (const e of entries) last.set(e.day, e.result);
+  for (const e of entries) {
+    if (e.malformed) last.clear(); // unreadable record: earlier history can no longer be trusted
+    else last.set(e.day, e.result);
+  }
   let n = 0;
   for (let day = today; last.get(day) === "MATCH"; day = prevDay(day)) n++;
   return n;
