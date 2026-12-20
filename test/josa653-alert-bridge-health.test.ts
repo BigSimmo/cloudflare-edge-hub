@@ -684,6 +684,27 @@ describe("JOSA-873 silent agents, PC feed, stuck inbox, auto-close", () => {
     assert.ok(r.problems.some((p) => p.startsWith("agent legacy-bot silent")));
   });
 
+  it("an agent with its scheduled heartbeat switched off is not silent or stale; a missing setting still is", async () => {
+    const f = createRealStateFixture();
+    const now = Date.now();
+    const agents = [
+      { id: "1", name: "claude-duet", status: "idle", lastHeartbeatAt: null, runtimeConfig: { heartbeat: { enabled: false } } },
+      { id: "2", name: "openclaw-local", status: "idle", lastHeartbeatAt: new Date(now - 30 * H).toISOString(), runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } },
+      { id: "3", name: "legacy-bot-a", status: "idle", lastHeartbeatAt: new Date(now - 20 * H).toISOString(), runtimeConfig: {} },
+      { id: "4", name: "legacy-bot-b", status: "idle", lastHeartbeatAt: null, runtimeConfig: { heartbeat: { enabled: "false" } } },
+    ];
+    (f.env as any).PAPERCLIP_SERVICE = { fetch: async () => Response.json(agents) } as unknown as Fetcher;
+    const r = await collectHealth(f.env, { nowMs: now });
+    const by = (n: string) => r.agents.items.find((a) => a.name === n)!;
+    assert.deepEqual(r.agents.silent.sort(), ["legacy-bot-a", "legacy-bot-b"]);
+    for (const n of ["claude-duet", "openclaw-local"]) {
+      assert.equal(by(n).silent, false);
+      assert.equal(by(n).heartbeatStale, false);
+      assert.equal(by(n).confirmedHealthy, true);
+      assert.ok(!r.problems.some((p) => p.includes(`agent ${n} `)));
+    }
+  });
+
   it("PC is up (from the hermes-local heartbeat) when no PC row exists, and stale when that heartbeat is old", async () => {
     const f = createRealStateFixture();
     const now = Date.now();

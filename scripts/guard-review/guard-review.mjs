@@ -141,16 +141,24 @@ async function paged(path, token) {
   return out;
 }
 
-// Evaluates one PR and posts the status. Posts `pending` first (as soon as the head sha is known) so a stale
-// success cannot survive a failed re-evaluation; on any later API error it tries to post `failure` and rethrows.
-export async function processPr({ repo, number, token, config, api }) {
+// Evaluates one PR and posts the status. Event runs post `pending` first (as soon as the head sha is known) so a
+// stale success cannot survive a failed re-evaluation; on any later API error it tries to post `failure` and rethrows.
+// Scheduled scans (onlyIfChanged) skip `pending` and post only when the result differs from the current status:
+// GitHub caps statuses at 1,000 per sha and context, which two posts every 15 minutes would exhaust in ~5 days.
+export async function processPr({ repo, number, token, config, api, onlyIfChanged = false }) {
   const post = (sha, state, description) =>
     api.call('POST', `/repos/${repo}/statuses/${sha}`, token, { state, context: CONTEXT, description });
   const pr = await api.call('GET', `/repos/${repo}/pulls/${number}`, token);
   const head = pr.head?.sha;
   if (!head) throw new Error(`PR #${number} has no head sha`);
   try {
-    await post(head, 'pending', 'evaluating');
+    let current = null;
+    if (onlyIfChanged) {
+      const combined = await api.call('GET', `/repos/${repo}/commits/${head}/status`, token);
+      current = (combined.statuses || []).find((st) => st.context === CONTEXT) || null;
+    } else {
+      await post(head, 'pending', 'evaluating');
+    }
     const files = [];
     for (const f of await api.paged(`/repos/${repo}/pulls/${number}/files`, token)) {
       files.push(f.filename);
@@ -160,6 +168,7 @@ export async function processPr({ repo, number, token, config, api }) {
     const reviews = await api.paged(`/repos/${repo}/pulls/${number}/reviews`, token);
     const result = evaluate({ pr, files, comments, reviews, config });
     console.log(`PR #${number} head ${head}: ${result.state} (${result.description})`);
+    if (current && current.state === result.state && current.description === result.description) return result;
     await post(head, result.state, result.description);
     return result;
   } catch (e) {
@@ -181,7 +190,7 @@ export async function main(env = process.env, argv = process.argv.slice(2), api 
   const open = await api.paged(`/repos/${repo}/pulls?state=open`, token);
   let failed = 0;
   for (const p of open) {
-    try { await processPr({ repo, number: p.number, token, config, api }); }
+    try { await processPr({ repo, number: p.number, token, config, api, onlyIfChanged: true }); }
     catch (e) { failed++; console.error(`PR #${p.number}: fail closed: ${e.message}`); }
   }
   return failed ? 1 : 0;

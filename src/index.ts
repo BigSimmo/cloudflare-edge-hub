@@ -1,8 +1,9 @@
 import { getAgentBrief } from "./agentBrief";
-import { authorizeCheckinKey } from "./checkinKeys";
+import { authorizeAskKey, authorizeCheckinKey } from "./checkinKeys";
+import { askResponse, cachedAskSummary } from "./hubAsk";
 import { handleAdminAuditGet } from "./adminAudit";
 import { approvalKeyStatus, handleApprovals, purgeExpiredApprovals } from "./approvals";
-import { HUB_HOST, handleCheckinGet, handleCheckinPost, handleDocPost, handleHubRoute, handleRuleManualPost, handleRuleResultsPost, handleRulesRefreshPost, hubHostRouteAllowed, hubV3Cycle, listCheckins } from "./hub";
+import { HUB_HOST, buildHubSummary, handleCheckinGet, handleCheckinPost, handleDocPost, handleHubRoute, handleRuleManualPost, handleRuleResultsPost, handleRulesRefreshPost, hubHostRouteAllowed, hubV3Cycle, listCheckins } from "./hub";
 import { runHubDailyChecks } from "./hubDaily";
 import { HUB_PUBLIC_ASSET_PATHS, servePwaAsset } from "./hubPwa";
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
@@ -48,7 +49,7 @@ import {
 import { handleWebhook } from "./webhooks";
 import { getAiGatewayInfo, handleMcp } from "./mcp";
 import { EdgeJobWorkflow } from "./workflow";
-import { handleDashboardRoute, verifyDashboardAuth, verifyHubAuth, verifyOwnerHubAuth } from "./dashboard";
+import { handleDashboardRoute, handleGlobalStopPost, verifyDashboardAuth, verifyHubAuth, verifyOwnerHubAuth } from "./dashboard";
 import { getEncryptedBackup, listBackups, putEncryptedBackup } from "./backups";
 import { handleIncomingEmail, ingestStructuredEmail } from "./email";
 import { handleVoiceNote } from "./voice";
@@ -57,10 +58,11 @@ import { pruneOpsDb } from "./opsDb";
 import { checkHubSnapshotFreshness, checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { refreshPaperclipIssueCacheIfDue } from "./paperclipIssueCache";
 import { refreshMoneyIfDue } from "./hubMoney";
+import { runDependencyWatchIfDue } from "./dependencyWatch";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
 import { handleBackupGatePost } from "./backupGate";
 import { handleRegistryStatusPost } from "./registryStatus";
-import { checkEstopReminderAndExpiry, readEstopState, setGlobalEstop } from "./estop";
+import { checkEstopReminderAndExpiry, readAgentStops, readEstopState, setGlobalEstop } from "./estop";
 import { pingOutsideWatch } from "./outsideWatch";
 
 export { EdgeHubState, EdgeJobWorkflow };
@@ -105,6 +107,12 @@ export default {
         if (auth instanceof Response) return auth;
         return await handleAdminAuditGet(url, env);
       }
+      // One stop-only write, for the "Stop everything" button: owner sign-in required, can only add protection.
+      if (method === "POST" && path === "/dashboard-api/estop/stop") {
+        const auth = await verifyHubAuth(request, env);
+        if (auth instanceof Response) return auth;
+        return await handleGlobalStopPost(request, env, auth);
+      }
       if (!hubHostRouteAllowed(method, path)) return jsonResponse({ error: "not_found" }, 404);
       // Manifest and icons hold no data and are fetched by iOS without cookies, so they skip auth.
       if (HUB_PUBLIC_ASSET_PATHS.has(path)) return servePwaAsset(path, url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
@@ -142,7 +150,7 @@ export default {
       return servePwaAsset(path, url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
     }
 
-    if (path === "/hub" || path === "/hub-api/summary" || path === "/hub-api/agent-talk" || path === "/hub-api/v3" || path === "/sw.js") {
+    if (path === "/hub" || path === "/hub-api/summary" || path === "/hub-api/agent-talk" || path === "/hub-api/v3" || path === "/hub-api/ask" || path === "/sw.js") {
       const auth = await verifyDashboardAuth(request, env);
       if (auth instanceof Response) return auth;
       return await handleHubRoute(request, env, url, auth);
@@ -159,6 +167,11 @@ export default {
     const authError = await requireResolvedBearerAuth(request, env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN, env.EDGE_HUB_TOKEN_NEXT);
     if (authError) {
       // A per-consumer check-in key is honoured only for POST /api/checkin; every other outcome is the original failure.
+      const asker = authError.status === 401 ? await authorizeAskKey(request, env, path) : null;
+      if (asker) {
+        console.log(JSON.stringify({ event: "ask_key_used", agent: asker.agent }));
+        return askResponse(await cachedAskSummary(asker.agent, async () => (await buildHubSummary(env)) as Record<string, any>), url.searchParams.get("q"));
+      }
       const keyed = authError.status === 401 ? await authorizeCheckinKey(request, env, path) : null;
       if (!keyed) return authError;
       console.log(JSON.stringify({ event: "checkin_key_used", agent: keyed.agent }));
@@ -212,6 +225,7 @@ export default {
         effective_expiry: ev.effective_expiry,
         state: ev.state,
         server_time: new Date().toISOString(),
+        agent_stops: await readAgentStops(env),
       });
     }
 
@@ -895,6 +909,10 @@ export default {
         // Money tiles (spend meter and per-agent cost), at most every 30 min. A failed read keeps the last good tile per tile, marked with the failure reason and its own as_of.
         refreshMoneyIfDue(env).catch((err) => {
           console.log(`[hub-money] refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+        }),
+        // Dependency watch (F96): outside service status and tool versions, at most hourly. Never throws.
+        runDependencyWatchIfDue(env, controller.scheduledTime).catch((err) => {
+          console.log(`[dependency-watch] failed: ${err instanceof Error ? err.message : String(err)}`);
         }),
       ]).then((results) => pingOutsideWatch(env, results.every((r) => r.status === "fulfilled"))),
     );

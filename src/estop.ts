@@ -487,3 +487,281 @@ export async function checkEstopReminderAndExpiry(
 
   return { action: "clear", notified: false };
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Per-agent stop list (F42). Stops/resumes ONE named agent without touching the global stop.
+// - One KV key per agent (`estop:agent:<id>`), each with its own SHA-256 digest. Writes for different agents never
+//   touch the same key, so concurrent stop/resume of different agents cannot overwrite each other (the earlier single
+//   `estop:agents` record could silently drop a stop).
+// - Legacy: the old single `estop:agents` record is still READ and every entry in it still counts as stopped. Resume
+//   removes the agent from both places. The legacy record is never deleted wholesale and never gains new entries.
+// - Fail-closed rules:
+//     * a tampered/corrupt SINGLE entry => that agent is treated as stopped and is reported in `agents` with reason
+//       "corrupt_entry" (other agents are unaffected); a stop write never overwrites it, a resume repairs it by deleting it.
+//     * the listing itself failing (KV error, missing binding, unreadable legacy record, unexpected key name) => `corrupt`
+//       is true and callers treat EVERYONE as stopped.
+// - Manual repair of a corrupt entry: it shows on the stop page as that agent with "corrupt entry" - press Resume (Access
+//   sign-in) to delete it, then Stop again if the agent should stay stopped. Or delete the key `estop:agent:<id>` in KV.
+// - Never auto-clears: there is no expiry and no cron touches it. Only an authenticated resume removes an entry.
+// - The global stop always wins: `isAgentStopped` is true whenever the global stop is active or corrupt.
+// - Read-only exposure: GET /api/estop adds an `agent_stops` field. Existing fields are unchanged.
+// ---------------------------------------------------------------------------------------------------------------
+
+/** Legacy single-record key (read-only now; see above). */
+export const AGENT_STOPS_KV_KEY = "estop:agents";
+export const AGENT_STOP_KEY_PREFIX = "estop:agent:";
+export const AGENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+export const MAX_STOPPED_AGENTS = 100;
+const CORRUPT_ENTRY_REASON = "corrupt_entry";
+const MAX_LIST_PAGES = 20;
+
+export interface AgentStopEntry {
+  agent: string;
+  reason: string;
+  set_by: string;
+  created_at: string;
+}
+
+interface AgentStopsRecord {
+  schema_version: 1;
+  agents: AgentStopEntry[];
+  integrity: { alg: "sha256"; value: string };
+}
+
+interface AgentStopEntryRecord {
+  schema_version: 1;
+  entry: AgentStopEntry;
+  integrity: { alg: "sha256"; value: string };
+}
+
+export interface AgentStopsView {
+  ok: boolean;
+  corrupt: boolean;
+  agents: AgentStopEntry[];
+}
+
+export function isValidAgentId(value: unknown): value is string {
+  return typeof value === "string" && AGENT_ID_PATTERN.test(value);
+}
+
+const agentKey = (agent: string) => AGENT_STOP_KEY_PREFIX + agent;
+
+async function sha256Hex(text: string): Promise<string> {
+  const hashBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(hashBuf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function agentStopsDigest(agents: AgentStopEntry[]): Promise<string> {
+  return sha256Hex(JSON.stringify([1, agents.map((a) => [a.agent, a.reason, a.set_by, a.created_at])]));
+}
+
+async function entryDigest(e: AgentStopEntry): Promise<string> {
+  return sha256Hex(JSON.stringify(["entry", 1, e.agent, e.reason, e.set_by, e.created_at]));
+}
+
+function parseOneEntry(item: unknown): AgentStopEntry | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+  const o = item as Record<string, unknown>;
+  if (!isValidAgentId(o.agent)) return null;
+  if (typeof o.reason !== "string" || typeof o.set_by !== "string" || !isValidIsoTimestamp(o.created_at)) return null;
+  return { agent: o.agent, reason: o.reason, set_by: o.set_by, created_at: o.created_at };
+}
+
+function parseAgentEntries(raw: unknown): AgentStopEntry[] | null {
+  if (!Array.isArray(raw) || raw.length > MAX_STOPPED_AGENTS) return null;
+  const seen = new Set<string>();
+  const out: AgentStopEntry[] = [];
+  for (const item of raw) {
+    const e = parseOneEntry(item);
+    if (!e || seen.has(e.agent)) return null;
+    seen.add(e.agent);
+    out.push(e);
+  }
+  return out;
+}
+
+/** Parses and verifies one per-agent record. Null = corrupt/tampered. */
+async function parseEntryRecord(raw: string, agent: string): Promise<AgentStopEntry | null> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (obj.schema_version !== 1) return null;
+  const entry = parseOneEntry(obj.entry);
+  const integrity = obj.integrity as Record<string, unknown> | null;
+  if (!entry || entry.agent !== agent || !integrity || typeof integrity !== "object" || integrity.alg !== "sha256" || typeof integrity.value !== "string") {
+    return null;
+  }
+  if (!timingSafeEqualStr(integrity.value, await entryDigest(entry))) return null;
+  return entry;
+}
+
+function corruptEntryPlaceholder(agent: string): AgentStopEntry {
+  return { agent, reason: CORRUPT_ENTRY_REASON, set_by: "system", created_at: new Date(0).toISOString() };
+}
+
+/** Reads the legacy single record. Missing = []. Unreadable/tampered = null (callers fail closed for everyone). */
+async function readLegacyAgentStops(env: Env): Promise<AgentStopEntry[] | null> {
+  let raw: string | null;
+  try {
+    raw = await env.OAUTH_KV!.get(AGENT_STOPS_KV_KEY);
+  } catch {
+    return null;
+  }
+  if (raw === null) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  if (obj.schema_version !== 1) return null;
+  const agents = parseAgentEntries(obj.agents);
+  const integrity = obj.integrity as Record<string, unknown> | null;
+  if (!agents || !integrity || typeof integrity !== "object" || integrity.alg !== "sha256" || typeof integrity.value !== "string") return null;
+  if (!timingSafeEqualStr(integrity.value, await agentStopsDigest(agents))) return null;
+  return agents;
+}
+
+/**
+ * Reads the per-agent stop set: every `estop:agent:*` key (all KV list pages) plus the legacy record.
+ * `corrupt` is true only when the listing as a whole cannot be trusted (callers then treat everyone as stopped).
+ */
+export async function readAgentStops(env: Env): Promise<AgentStopsView> {
+  const bad: AgentStopsView = { ok: false, corrupt: true, agents: [] };
+  const kv = env.OAUTH_KV;
+  if (!kv) return bad;
+  const names: string[] = [];
+  try {
+    let cursor: string | undefined;
+    for (let page = 0; ; page++) {
+      if (page >= MAX_LIST_PAGES) return bad;
+      const res = await kv.list({ prefix: AGENT_STOP_KEY_PREFIX, cursor });
+      for (const k of res.keys) names.push(k.name);
+      if (res.list_complete) break;
+      cursor = (res as { cursor?: string }).cursor;
+      if (!cursor) return bad;
+    }
+  } catch {
+    return bad;
+  }
+  const byAgent = new Map<string, AgentStopEntry>();
+  for (const name of names) {
+    const agent = name.slice(AGENT_STOP_KEY_PREFIX.length);
+    if (!isValidAgentId(agent)) return bad; // an unexpected key under our prefix: do not guess
+    let raw: string | null;
+    try {
+      raw = await kv.get(name);
+    } catch {
+      return bad;
+    }
+    if (raw === null) continue; // deleted between list and get
+    byAgent.set(agent, (await parseEntryRecord(raw, agent)) ?? corruptEntryPlaceholder(agent));
+  }
+  const legacy = await readLegacyAgentStops(env);
+  if (legacy === null) return bad;
+  for (const e of legacy) if (!byAgent.has(e.agent)) byAgent.set(e.agent, e);
+  return { ok: true, corrupt: false, agents: [...byAgent.values()] };
+}
+
+/**
+ * True when `agent` must not act: the global stop is active or corrupt (global wins), the per-agent listing is
+ * unreadable (fail-closed), or the agent is on the list (a corrupt entry for it counts as stopped).
+ */
+export async function isAgentStopped(env: Env, agent: string, nowMs = Date.now()): Promise<boolean> {
+  const global = await readEstopState(env, nowMs);
+  if (global.stopped || global.corrupt) return true;
+  const list = await readAgentStops(env);
+  if (list.corrupt) return true;
+  return list.agents.some((a) => a.agent === agent);
+}
+
+export type AgentStopResult =
+  | { ok: true; agent: string; stopped: boolean; changed: boolean; agents: AgentStopEntry[] }
+  | { ok: false; status: 400 | 409 | 500; error: string };
+
+/** Verify-after-write for the same agent: re-read its own key and confirm it holds exactly what we wrote. */
+async function entryLanded(env: Env, agent: string, digestWanted: string): Promise<boolean> {
+  try {
+    const raw = await env.OAUTH_KV!.get(agentKey(agent));
+    if (raw === null) return false;
+    const e = await parseEntryRecord(raw, agent);
+    return !!e && (await entryDigest(e)) === digestWanted;
+  } catch {
+    return false;
+  }
+}
+
+/** Adds `agent` to the stop list. Idempotent. Refuses bad ids; never overwrites a corrupt entry or a corrupt listing. */
+export async function stopAgent(
+  env: Env,
+  opts: { agent: unknown; reason?: string; setBy: string; nowMs?: number },
+): Promise<AgentStopResult> {
+  if (!env.OAUTH_KV) return { ok: false, status: 500, error: "OAUTH_KV binding is not configured" };
+  if (!isValidAgentId(opts.agent)) return { ok: false, status: 400, error: "invalid_agent_id" };
+  const t0 = Date.now();
+  const nowIso = new Date(opts.nowMs ?? t0).toISOString();
+  const agent = opts.agent;
+  const reason = redactSecrets((opts.reason || "").trim() || "Manual agent stop").slice(0, 300);
+  const list = await readAgentStops(env);
+  if (list.corrupt) return { ok: false, status: 409, error: "agent_stop_state_corrupt" };
+  const existing = list.agents.find((a) => a.agent === agent);
+  if (existing) {
+    if (existing.reason === CORRUPT_ENTRY_REASON && existing.set_by === "system") {
+      return { ok: false, status: 409, error: "agent_stop_entry_corrupt" }; // already stopped (fail-closed); repair via resume
+    }
+    return { ok: true, agent, stopped: true, changed: false, agents: list.agents };
+  }
+  if (list.agents.length >= MAX_STOPPED_AGENTS) return { ok: false, status: 409, error: "too_many_stopped_agents" };
+  const entry: AgentStopEntry = { agent, reason, set_by: opts.setBy, created_at: nowIso };
+  const record: AgentStopEntryRecord = { schema_version: 1, entry, integrity: { alg: "sha256", value: await entryDigest(entry) } };
+  const wanted = record.integrity.value;
+  let landed = false;
+  for (let attempt = 0; attempt < 2 && !landed; attempt++) {
+    await env.OAUTH_KV.put(agentKey(agent), JSON.stringify(record));
+    landed = await entryLanded(env, agent, wanted);
+  }
+  if (!landed) return { ok: false, status: 409, error: "agent_stop_write_conflict" };
+  await writeAdminAudit(env.OAUTH_KV, "estop_agent_stop", agent, t0, nowIso);
+  const after = await readAgentStops(env);
+  return { ok: true, agent, stopped: true, changed: true, agents: after.corrupt ? [...list.agents, entry] : after.agents };
+}
+
+/**
+ * Removes `agent` from the stop list (its own key, and its entry in the legacy record if any). Does NOT lift the
+ * global stop (global still wins). Refuses when the whole listing is unreadable. Also the repair path for a corrupt entry.
+ */
+export async function resumeAgent(
+  env: Env,
+  opts: { agent: unknown; resumedBy: string; nowMs?: number },
+): Promise<AgentStopResult> {
+  if (!env.OAUTH_KV) return { ok: false, status: 500, error: "OAUTH_KV binding is not configured" };
+  if (!isValidAgentId(opts.agent)) return { ok: false, status: 400, error: "invalid_agent_id" };
+  const t0 = Date.now();
+  const nowIso = new Date(opts.nowMs ?? t0).toISOString();
+  const agent = opts.agent;
+  const kv = env.OAUTH_KV;
+  const list = await readAgentStops(env);
+  if (list.corrupt) return { ok: false, status: 409, error: "agent_stop_state_corrupt" };
+  if (!list.agents.some((a) => a.agent === agent)) return { ok: true, agent, stopped: false, changed: false, agents: list.agents };
+  await kv.delete(agentKey(agent));
+  const legacy = await readLegacyAgentStops(env);
+  if (legacy === null) return { ok: false, status: 409, error: "agent_stop_state_corrupt" };
+  if (legacy.some((a) => a.agent === agent)) {
+    const rest = legacy.filter((a) => a.agent !== agent);
+    const record: AgentStopsRecord = { schema_version: 1, agents: rest, integrity: { alg: "sha256", value: await agentStopsDigest(rest) } };
+    await kv.put(AGENT_STOPS_KV_KEY, JSON.stringify(record));
+  }
+  const after = await readAgentStops(env);
+  if (after.corrupt || after.agents.some((a) => a.agent === agent)) return { ok: false, status: 409, error: "agent_stop_write_conflict" };
+  await writeAdminAudit(kv, "estop_agent_resume", `${agent} by ${opts.resumedBy}`.slice(0, 120), t0, nowIso);
+  return { ok: true, agent, stopped: false, changed: true, agents: after.agents };
+}
