@@ -15,6 +15,9 @@
  *  - WA Health mail NEVER appears on the dashboard.
  *  - No secrets and no patient details, ever.
  */
+import { buildCapabilityMap } from "./hubCapabilities";
+import { actionsEnabled, handleHubAction } from "./hubActions";
+import { askResponse } from "./hubAsk";
 import type { Env, InboxStuckBreakdown } from "./types";
 import { handleAdminAuditCheckin } from "./adminAudit";
 import { checkStoreSendPatientData, jsonResponse, parseBoundedJsonObject, redactSecrets } from "./security";
@@ -460,6 +463,8 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     daily_checks: daily.value,
     money: money.value,
     dependency_watch: dependencyWatch.value,
+    capabilities: buildCapabilityMap(allCheckins, nowIso),
+    actions_enabled: actionsEnabled(env),
   };
 }
 
@@ -676,7 +681,7 @@ export async function handleRulesRefreshPost(env: Env): Promise<Response> {
 
 /** On the hub hostname only the hub page, its read-only JSON routes, the PWA assets and /health are served. */
 export function hubHostRouteAllowed(method: string, path: string): boolean {
-  if (path === "/hub-api/search") return method === "POST";
+  if (path === "/hub-api/search" || path === "/hub-api/action") return method === "POST";
   if (method !== "GET" && method !== "HEAD") return false;
   return (
     path === "/" ||
@@ -684,6 +689,7 @@ export function hubHostRouteAllowed(method: string, path: string): boolean {
     path === "/hub-api/summary" ||
     path === "/hub-api/v3" ||
     path === "/hub-api/agent-talk" ||
+    path === "/hub-api/ask" ||
     path === "/health" ||
     path === "/manifest.webmanifest" ||
     path === "/sw.js" ||
@@ -697,6 +703,10 @@ export function hubHostRouteAllowed(method: string, path: string): boolean {
 
 export async function handleHubRoute(request: Request, env: Env, url: URL, auth: DashboardAuthResult): Promise<Response> {
   if (url.pathname === "/hub-api/search") return handleHubSearch(request, env);
+  if (url.pathname === "/hub-api/action") return handleHubAction(request, env, (e) => buildHubSummary(e) as Promise<Record<string, any>>);
+  if (url.pathname === "/hub-api/ask" && (request.method === "GET" || request.method === "HEAD")) {
+    return request.method === "HEAD" ? new Response(null, { headers: { "cache-control": "no-store" } }) : askResponse((await buildHubSummary(env)) as Record<string, any>, url.searchParams.get("q"));
+  }
   const method = request.method;
   if (method !== "GET" && method !== "HEAD") return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "GET, HEAD" });
   if (url.pathname === "/hub-api/agent-talk") {
