@@ -265,10 +265,20 @@ button.pc:hover{border-color:var(--ink)}
 .row.blk{grid-template-columns:auto minmax(0,1fr) 16px}.row.blk .rt{display:none}
 .row.blk time{min-width:84px}
 }
+/* phone polish: shorter Today, tap targets, no overflow */
+.more-t{display:flex;align-items:center;justify-content:center;width:100%;min-height:44px;margin-top:6px;padding:0 16px;border:1px solid var(--ln);border-radius:10px;background:var(--s1);color:var(--ink);font:inherit;font-weight:500;cursor:pointer}
+.more-t:hover{background:var(--s3)}
+.more-t:focus-visible,.lnk:focus-visible{outline:2px solid var(--info);outline-offset:2px}
+.list>[hidden]{display:none!important}
+#view:not(.q) .list>.mhide{display:none!important}
+.lnk{display:inline-flex;align-items:center;min-height:44px;padding:0 8px;margin:-4px 0;color:var(--info);font-weight:500}
+.map,.tier,.homes,.home,.cloud{min-width:0;max-width:100%}
+.node{max-width:100%;min-width:0}
+.node .sg{white-space:normal}
 @media(max-width:380px){.tr{gap:4px}.pill{padding:0 8px;gap:5px}.pill .hx,.pill.need span:last-child{display:none}.ib{padding:0 6px}.tabs a{font-size:12px}}
 body::before{content:"";position:fixed;top:0;left:0;right:0;height:env(safe-area-inset-top);background:#0e1217;z-index:70}
 .err{color:var(--bad)}
-.nc{opacity:.85}
+.nc{opacity:1}
 /* ===== v4 design system: tokens, elevation, type scale, chips, skeletons, sheets and panels ===== */
 :root{--sp1:4px;--sp2:8px;--sp3:12px;--sp4:16px;--sp5:24px;--sp6:32px;--rs:10px;--r:14px;--fs-xs:12px;--fs-sm:13px;--fs-md:14px;--fs-lg:16px;--fs-xl:20px;--fs-2xl:26px;--e1:0 1px 2px rgba(20,32,50,.06);--e2:0 1px 2px rgba(20,32,50,.05),0 10px 26px -14px rgba(20,32,50,.18);--e3:0 2px 4px rgba(20,32,50,.06),0 22px 44px -18px rgba(20,32,50,.32);--sh:var(--e2);--tc:#eceff3}
 [data-theme=dark]{--e1:0 1px 2px rgba(0,0,0,.35);--e2:0 1px 2px rgba(0,0,0,.3),0 12px 30px -16px rgba(0,0,0,.7);--e3:0 2px 4px rgba(0,0,0,.4),0 26px 50px -18px rgba(0,0,0,.85);--tc:#0e1217}
@@ -307,8 +317,8 @@ h1,h2,h3{text-wrap:balance}
 /* needs-you */
 .need-strip{border-width:1px;box-shadow:var(--e3)}
 .need-strip h2{color:var(--brassT)}
-.need-n{font:600 var(--fs-xs) var(--m);padding:1px 8px;border-radius:999px;background:var(--brass);color:#fff}
-[data-theme=dark] .need-n{color:#0e1217}
+.need-n{font:600 var(--fs-xs) var(--m);padding:1px 8px;border-radius:999px;background:var(--brassT);color:#fff}
+[data-theme=dark] .need-n{background:var(--brass);color:#0e1217}
 .row .rm small{display:block}
 .row:hover{background:var(--s1)}
 .list>.row.nr{cursor:default}
@@ -381,6 +391,7 @@ body::before{background:#0e1217}
 @media(prefers-contrast:more){:root{--mu:#3a4454}[data-theme=dark]{--mu:#c3ccd8}}
 @media(display-mode:standalone){html{overscroll-behavior-y:contain}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+@media(max-width:600px){#view{gap:10px}.card{padding:12px 12px 8px}.card>.hd{margin-bottom:var(--sp1)}}
 `;
 
 export const HUB_JS = String.raw`(()=>{'use strict';
@@ -514,15 +525,15 @@ const ncCard=(id,title)=>{const o=R[id];return card(title||o.title,'nc',h('div',
 const skel=c=>h('div',{c:'card '+c,'aria-hidden':'true'},h('div',{c:'skc'},h('span',{c:'sk t'}),h('span',{c:'sk w3'}),h('span',{c:'sk w2'}),h('span',{c:'sk b'}),h('span',{c:'sk w1'})));
 const loading=()=>ERR?[h('div',{c:'card'},h('p',{c:'empty',t:'Unavailable: could not load status ('+ERR+'). Retrying every minute.',role:'alert'}))]:[h('div',{c:'g12','aria-busy':'true','aria-label':'Loading status'},skel('c8'),skel('c4'),skel('c5'),skel('c7'),skel('c4'),skel('c4'),skel('c4'))];
 /* ===== views ===== */
-const V=[['today','Today','cal'],['plan','Plan','route'],['tasks','Tasks','check'],['agents','Agents','bot'],['connections','Connections','plug'],['rules','Rules','list'],['rulescheck','Rules check','list'],['docs','Docs','file'],['threads','Open threads','check'],['review','Weekly review','shield'],['money','Money & keys','key'],['backups','Backups & safety','shield'],['structure','Structure','share'],['mail','Mail','mail'],['talk','Agent talk','share']];
-const sub1={today:'What needs you, and how the system is doing',plan:'Phases 1 to 7 and the one test that closes each',tasks:'Agent task counts, suggestions, deferred work and your to-dos',agents:'Where each agent runs and when it last checked in',connections:'Every service and monitor, and how it is doing',rules:'Are all agents running the same rules?',rulescheck:'Every rule, guard, agent and tool file: present, current, working, consistent',docs:'The six documentation shelves, owners and review dates',threads:'What is in progress or blocked, and who owns it',review:'One page for the week',money:'Subscriptions, the monthly cap and anything expiring',backups:'Backups, expiry radar, ESTOP and privacy rules',structure:'The live map of how the whole system fits together',mail:'Shown live, never stored',talk:'Recent Paperclip comments',more:'Everything else'};
+const V=[['today','Today','cal'],['plan','Plan','route'],['tasks','Tasks','check'],['agents','Agents','bot'],['connections','Connections','plug'],['rules','Rules','list'],['rulescheck','Rules check','list'],['docs','Docs','file'],['threads','Open threads','check'],['review','Weekly review','shield'],['money','Money & keys','key'],['backups','Backups & safety','shield'],['structure','Structure','share'],['mail','Mail','mail'],['talk','Agent talk','share'],['decide','Decide','check'],['pctile','PC health','bot'],['hostmap','Host map','share']];
+const sub1={today:'What needs you, and how the system is doing',plan:'Phases 1 to 7 and the one test that closes each',tasks:'Agent task counts, suggestions, deferred work and your to-dos',agents:'Where each agent runs and when it last checked in',connections:'Every service and monitor, and how it is doing',rules:'Are all agents running the same rules?',rulescheck:'Every rule, guard, agent and tool file: present, current, working, consistent',docs:'The six documentation shelves, owners and review dates',threads:'What is in progress or blocked, and who owns it',review:'One page for the week',money:'Subscriptions, the monthly cap and anything expiring',backups:'Backups, expiry radar, ESTOP and privacy rules',structure:'The live map of how the whole system fits together',mail:'Shown live, never stored',talk:'Recent Paperclip comments',decide:'Open questions for you in one sitting, oldest first',pctile:'Disk, CPU, sleep and helper versions',hostmap:'Every registered agent and service by host',more:'Everything else'};
 const pchip=p=>{const st=p.status==='done'?'ok':p.gate_state==='failing'?'bad':p.status==='in_progress'?'info':'off',w=p.status==='done'?'Done':p.gate_state==='failing'?'Gate failing':p.status==='in_progress'?'In progress':'Not started';return h('span',{c:'sg '+st},h('i',{'aria-hidden':'true'}),w)};
 const planRows=()=>(D.plan||[]).map(p=>h('button',{c:'row ph',type:'button','data-d':'phase-'+p.n},h('span',{c:'pn '+p.status,'aria-hidden':'true',t:p.n}),h('span',{c:'rm'},h('b',{t:p.name}),h('small',{t:p.gate_label||'gate: not yet passed'})),h('span',{c:'rt'},pchip(p)),ico('chev')));
 const planCard=compact=>{const pl=D.plan||[];if(!pl.length)return card('Plan progress','nc',h('div',{c:'note'},ico('lock'),h('span',{t:'Not connected yet: the plan is not in this summary.'})));
 const done=pl.filter(p=>p.status==='done').length;
 return card('Plan progress',0,[h('div',{c:'prog'},h('div',{c:'meter',role:'img','aria-label':done+' of '+pl.length+' phase gates passed'},h('i',{style:'width:'+Math.round(done/pl.length*100)+'%'})),h('span',{c:'sm',t:done+' of '+pl.length+' gates passed'})),listOf(planRows()),compact?goRow('plan','Open the full plan','Goals, builds and gate tests',ico('route')):null])};
 const agentRowsCompact=()=>agentIds().filter(i=>LF(R[i].lane)).slice(0,7).map(i=>{const o=R[i];return row(i,o.title,subLabel(o.lane,(o.facts.find(x=>x[0]==='Version')||[0,''])[1]),G(i))});
-const needRow=i=>{const o=R[i.id],chipEl=i.kind==='waiting_you'?sg('need','you'):G(i.id);return h('button',{c:'row'+(isStale(o)&&i.kind!=='waiting_you'&&i.kind!=='estop'?' stale':''),type:'button','data-d':i.id},h('span',{c:'rm'},h('b',{t:i.title}),h('small',{t:subLabel(i.detail,i.since&&R[i.id].heartbeat?'last seen '+hm(i.since):'')}),i.action?h('small',{c:'need-act',t:'Do this: '+i.action}):null),h('span',{c:'rt'},chipEl),ico('chev'))};
+const needRow=i=>{const o=R[i.id],chipEl=i.kind==='waiting_you'?sg('need','you'):G(i.id);return h('button',{c:'row'+(isStale(o)&&i.kind!=='waiting_you'&&i.kind!=='estop'?' stale':''),type:'button','data-d':i.id},h('span',{c:'rm'},h('b',{t:i.title}),h('small',{t:subLabel(i.detail,i.since&&R[i.id].heartbeat?'last seen '+hm(i.since):'')}),i.action?h('small',{c:'need-act',t:'Do this: '+i.action}):null,whyLine(i)),h('span',{c:'rt'},chipEl),ico('chev'))};
 const needsCard=()=>{const n=needsList().filter(x=>LF(x.lane)),hid=D.needs_you&&D.needs_you.hidden||0;
 return card(h('span',{},'Needs you ',n.length?h('span',{c:'need-n',t:n.length}):null),0,[n.length?listOf(n.slice(0,12).map(needRow)):h('div',{c:'note'},ico('ok'),h('span',{t:'Nothing needs you right now.'})),n.length>12||hid?h('p',{c:'sm',t:'+'+(Math.max(0,n.length-12)+hid)+' more not shown. Open the sections for the full lists.',style:'margin-top:8px'}):null],'need-strip')};
 const backupRows=()=>{const ks=(D.tiles.backups.kinds||[]);if(ks.length)return ks.map(b=>{const id='bk-'+slug(b.kind);return row(id,b.kind,'as of '+perthStamp(b.newest_at)+' · '+b.age_hours+' h old',G(id))});
@@ -539,7 +550,19 @@ const openWorkCard=()=>{
     h('div',{c:'hd'},h('h2',{t:'Open work'}),h('span',{c:'asof',t:'as of '+(p.as_of?perthStamp(p.as_of):'unknown')})),
     listOf(groups,known?'No open work.':'Unknown: no current Paperclip issue cache.'));
 };
+const MORE_OPEN=new Set(),MORE_KEEP=3,NARROW='(max-width:600px)';
+function shortenLists(nodes){if(!window.matchMedia||!matchMedia(NARROW).matches)return nodes;
+nodes.forEach(n=>{if(!n||!n.querySelectorAll)return;n.querySelectorAll('.card .list').forEach(l=>{const card=l.closest('.card');
+if(l.classList.contains('mini'))return;
+const key=((card.querySelector('h2')||{}).textContent||'')+'|'+[...card.querySelectorAll('.list')].indexOf(l),extra=[...l.children].slice(MORE_KEEP).filter(x=>!x.querySelector('.sg.bad,.sg.warn,.sg.need,.need-n')&&!x.matches('.sg.bad,.sg.warn,.sg.need')),open=MORE_OPEN.has(key),
+b=h('button',{c:'more-t',type:'button','aria-expanded':String(open)});
+const paint=o=>{extra.forEach(x=>{x.classList.toggle('mhide',!o)});b.setAttribute('aria-expanded',String(o));b.textContent=o?'Show fewer':'Show '+extra.length+' more'};
+b.addEventListener('click',()=>{const o=b.getAttribute('aria-expanded')!=='true';o?MORE_OPEN.add(key):MORE_OPEN.delete(key);paint(o)});
+if(extra.length<2)return;paint(open);l.after(b)})});return nodes}
 const changesCard=()=>{const c=D.changes||{items:[]};const it=arr(c.items);return card('What changed (24 h)',0,[listOf(it.map(i=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:i.title}),h('small',{t:(i.kind==='merge'?'Merged · ':'Deployed · ')+i.repo+(i.ref?' · '+i.ref:'')+' · '+perthStamp(i.at)})),h('span',{c:'rt'},h('span',{c:'sg '+(i.kind==='merge'?'ok':'warn')},h('i',{'aria-hidden':'true'}),i.kind==='merge'?'Merge':'Deploy')))),c.error?'Change feed unavailable: '+c.error:'No merges or deploys in the last 24 h'),arr(c.events_missing).length&&!c.error?h('p',{c:'sm',t:'Webhook events not received in 7 days: '+arr(c.events_missing).join(', ')+'. If a repo should send these, add them to its GitHub webhook.'}):null])};
+const deployGapCard=()=>{const g=D.deployGap||{items:[]};const it=arr(g.items);return card('Merged vs live',0,listOf(it.map(i=>{const st=i.status==='behind'?'warn':i.status==='up_to_date'?'ok':'off';const lbl=i.status==='behind'?'Behind':i.status==='up_to_date'?'Up to date':'Unknown';
+const sub=i.status==='behind'?i.count+' merged since the last deploy'+(i.live_at?' · deploy start '+perthStamp(i.live_at):''):i.status==='up_to_date'?'Matches latest merge · live '+(i.live_commit||'')+(i.live_at?' · '+perthStamp(i.live_at):''):'Not proven live · '+(i.live_source||'');
+return h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:i.target+(i.note?' ('+i.note+')':'')}),h('small',{t:sub}),i.status==='behind'?arr(i.merges).slice(0,3).map(m=>h('small',{t:'• '+m.title})):null),h('span',{c:'rt'},h('span',{c:'sg '+st},h('i',{'aria-hidden':'true'}),lbl)))}),g.error?'Merged vs live unavailable: '+g.error:'No deploy targets'))};
 const backupsOpenRow=()=>{const bo=D.backups_open||{},o=R['backups-open'],kinds=Array.isArray(bo.kinds)?bo.kinds:[];
 const r=row('backups-open','Backups open',bo.known?'gate '+perthStamp(bo.checked_at)+' · '+Math.floor(bo.age_days)+' d ago':'No backup gate result yet',G('backups-open'));
 r.setAttribute('title',bo.known?kinds.map(k=>k.kind+': '+(k.skipped?'skipped':k.ok?'ok':'FAILED')+(k.reason?' ('+k.reason+')':'')).join('\n')||'No kinds reported':'No backup gate result yet');return r};
@@ -560,12 +583,12 @@ const hc=h('div',{},ring,h('div',{c:'mini list'},goRow('agents','Agents',on+' of
 const pcs=D.tiles.paperclip,pcRows=Object.keys(pcs.by_status||{}).map(k=>row('pc-'+k,pcs.by_status[k]+(pcs.by_status[k]===1?' task':' tasks'),null,G('pc-'+k)));
 const w=(c,n)=>{n.className+=' '+c;return n};
 const agentsCard=card('Agents',minAge(agentIds()),[listOf(agentRowsCompact(),S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'),goRow('agents','All agents','Last seen, lane, version, parked',ico('bot'))]);
-return[h('nav',{c:'qa','aria-label':'Quick actions'},h('a',{c:'qb',href:L.pc[1],target:'_blank',rel:'noopener noreferrer'},ico('check'),h('span',{},h('b',{t:'Open Paperclip'}),h('small',{t:'Tasks and approvals'}))),h('a',{c:'qb warn',href:L.edge[1],target:'_blank',rel:'noopener noreferrer'},ico('shield'),h('span',{},h('b',{t:'ESTOP backup switch'}),h('small',{t:'Stop agents if the hub is down'})))),h('div',{c:'g12'},w('c8',needsCard()),w('c4',card('System health',minAge(agentIds().concat(connIds())),hc)),
+return shortenLists([h('nav',{c:'qa','aria-label':'Quick actions'},h('a',{c:'qb',href:L.pc[1],target:'_blank',rel:'noopener noreferrer'},ico('check'),h('span',{},h('b',{t:'Open Paperclip'}),h('small',{t:'Tasks and approvals'}))),h('a',{c:'qb warn',href:L.edge[1],target:'_blank',rel:'noopener noreferrer'},ico('shield'),h('span',{},h('b',{t:'ESTOP backup switch'}),h('small',{t:'Stop agents if the hub is down'})))),h('div',{c:'g12'},w('c8',needsCard()),w('c4',card('System health',minAge(agentIds().concat(connIds())),hc)),
 w('c5',planCard(true)),w('c7',agentsCard),
-w('c4',backupsCard()),w('c4',expiryCard()),w('c4',changesCard()),w('c4',card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(pcs.total==null?'unknown':pcs.total)+' total',G('paperclip'))].concat(pcRows)),R.paperclip.label?'paperclip-rejected':undefined)),
+w('c4',backupsCard()),w('c4',expiryCard()),w('c4',changesCard()),w('c4',deployGapCard()),w('c4',card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(pcs.total==null?'unknown':pcs.total)+' total',G('paperclip'))].concat(pcRows)),R.paperclip.label?'paperclip-rejected':undefined)),
 w('c4',card('Edge inbox',R.inbox.age,listOf([row('inbox','Queued items',R.inbox.facts[0][1]+' queued',G('inbox'))]))),w('c4',promptsCard()),w('c4',ncCard('board')),w('c4',linksCard()),
 w('c6',openWorkCard()),
-w('c6',ncCard('cal','Next calendar blocks')),w('c6',ncCard('todoist','Today’s to-dos')))]}
+w('c6',ncCard('cal','Next calendar blocks')),w('c6',ncCard('todoist','Today’s to-dos')))])}
 function plan(){if(!D)return loading();return[planCard(false),h('div',{c:'g'},...(D.plan||[]).map(p=>card('Phase '+p.n+' · '+p.name,0,h('div',{c:'stack'},h('p',{t:p.goal}),h('dl',{c:'kv'},h('dt',{t:'Builds'}),h('dd',{c:'mono',t:(p.builds||[]).join(', ')}),h('dt',{t:'Gate test'}),h('dd',{t:p.gate}),h('dt',{t:'Gate'}),h('dd',{t:p.gate_label}),h('dt',{t:'Last report'}),h('dd',{t:p.gate_as_of?perthStamp(p.gate_as_of):'none yet'})),pchip(p)))))]}
 function tasks(){if(!D)return loading();const bs=D.tiles.paperclip.by_status||{},ks=Object.keys(bs),tot=ks.reduce((a,k)=>a+bs[k],0),st=h('div',{c:'stat-row'});
 [['all','All',tot]].concat(ks.map(k=>[k,statusWord(k),bs[k]])).forEach(([k,l,n])=>st.append(h('button',{c:'stat',type:'button','data-tf':k,'aria-pressed':String(S.tf===k)},h('span',{c:'n',t:n}),h('span',{c:'sm',t:l}))));
@@ -579,7 +602,7 @@ h('dl',{c:'kv'},h('dt',{t:'Check-in'}),h('dd',{t:heartbeatFault(o)?'No recent he
 const reg=Object.keys(R).filter(i=>/^regagent-/.test(i)).sort((a,b)=>(R[a].parked?1:0)-(R[b].parked?1:0)||R[a].title.localeCompare(R[b].title));
 const out=[g.children.length?g:h('p',{c:'empty',t:S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'})];
 if(reg.length&&S.lane==='all')out.push(card('In the registry, not checking in',0,listOf(reg.map(i=>row(i,R[i].title,R[i].parked?'Parked on purpose':'No check-in on record',R[i].parked?h('span',{c:'tag park',t:'Parked'}):sg('off','agent'))))));
-out.push(dailyVersions(),ncCard('board'),h('a',{href:'#talk',t:'Agent talk'}));return out}
+out.push(dailyVersions(),ncCard('board'),h('a',{c:'lnk',href:'#talk',t:'Agent talk'}));return out}
 function dailyVersions(){const daily=D.daily_checks;
 return h('section',{c:'card'},h('h2',{t:'Daily version check'}),h('p',{c:'sm',t:daily?'Perth date '+daily.day:'Waiting for the first configured daily check.'}),
 daily&&daily.versions.map(v=>h('div',{c:'row'},h('b',{t:v.id}),h('span',{t:(v.reported||'No fresh report')+' / '+v.expectedVersion}),sg(v.state==='drift'?'warn':v.state==='current'?'ok':'off',CAP(v.state)))))}
@@ -672,8 +695,30 @@ const hs=h('div',{c:'homes'}),hb=(t,k)=>hs.append(h('div',{c:'home'},h('small',{
 hb('Rules',nd('home-rules','ai-rules','file'));hb('Files',nd('drive','Google Drive','folder'));hb('Docs',nd('notion','Notion','file'));hb('Library',nd('library','Library search','db'));hb('To-dos',nd('todoist','Todoist','check'));hb('Calendar',nd('cal','Calendars','cal'));hb('Agent talk',nd('board','Agent board','share'));
 m.append(hs);return[card('System map',minAge(agentIds().concat(connIds())),m),...estateInventory(),h('p',{c:'sm',t:'Every node opens its detail. Nodes outside the selected lane are dimmed. A dashed circle shows a source that is waiting for a connection.'})]}
 function mail(){if(!D)return loading();return[ncCard('mail'),h('div',{c:'card'},h('div',{c:'note'},ico('lock'),h('span',{t:'Personal and project mail are shown live and never stored. WA Health mail never appears on this dashboard.'})))]}
-function more(){const ds={plan:'Phases 1 to 7 and their gates',rules:'Agents vs canonical rules',rulescheck:'Four checks per file per agent',docs:'Six shelves, owners, review dates',threads:'Open work and owners',review:'One page for the week',money:'Subscriptions and keys',backups:'ESTOP, backups, privacy',structure:'Live system map',mail:'Shown live, never stored',talk:'Recent Paperclip comments'};
-return[h('div',{c:'list',style:'gap:10px'},['plan','rules','rulescheck','docs','threads','review','money','backups','structure','mail','talk'].map(k=>{const v=V.find(x=>x[0]===k);return h('button',{c:'more-i',type:'button','data-go':k},ico(v[2]),h('span',{c:'t'},v[1],h('small',{t:ds[k],style:'display:block'})),ico('chev'))}))]}
+function more(){const ds={plan:'Phases 1 to 7 and their gates',rules:'Agents vs canonical rules',rulescheck:'Four checks per file per agent',docs:'Six shelves, owners, review dates',threads:'Open work and owners',review:'One page for the week',money:'Subscriptions and keys',backups:'ESTOP, backups, privacy',structure:'Live system map',mail:'Shown live, never stored',talk:'Recent Paperclip comments',decide:'Open questions, oldest first',pctile:'Disk, CPU, sleep, helper versions',hostmap:'Registry by host'};
+return[h('div',{c:'list',style:'gap:10px'},['plan','rules','rulescheck','docs','threads','review','money','backups','structure','mail','talk','decide','pctile','hostmap'].map(k=>{const v=V.find(x=>x[0]===k);return h('button',{c:'more-i',type:'button','data-go':k},ico(v[2]),h('span',{c:'t'},v[1],h('small',{t:ds[k],style:'display:block'})),ico('chev'))}))]}
+/* ===== F206 / F204 / F175 / F58: reasons, decisions, PC health, host map (text only, built with h()) ===== */
+const whyOf=i=>{if(i&&typeof i.reason==='string'&&i.reason)return i.reason;const s=D&&D.needs_you&&arr(D.needs_you.items).find(x=>x.id===(i&&i.id));if(s&&s.reason)return s.reason;
+const o=i&&R[i.id];if(o&&o.heartbeat)return heartbeatFault(o)?'Heartbeat rule: no recent check-in from '+o.title:es(o)==='bad'?'Check-in rule: '+o.title+' reported a failure':'Check-in rule: '+o.title+' needs a look';
+return 'source: '+((i&&(i.kind||i.lane||i.id))||'unknown')};
+const whyLine=i=>h('small',{c:'need-why',t:'Why: '+whyOf(i)});
+const stDot=(st,w)=>h('span',{c:'sg '+st},h('i',{'aria-hidden':'true'}),w);
+function decide(){if(!D)return loading();const b=D.decisions&&typeof D.decisions==='object'?D.decisions:null;
+if(!b)return[h('div',{c:'card'},h('p',{c:'empty',t:'Decisions unavailable: this summary has no decision list.'}))];
+const it=arr(b.items);
+return[card('Decide in one sitting · '+it.length,0,[h('p',{c:'sm',t:'Open questions for you, oldest first. Answer them in Paperclip, then refresh.'}),listOf(it.map((i,n)=>h('button',{c:'row',type:'button','data-d':i.id},h('span',{c:'rm'},h('b',{t:(n+1)+'. '+i.title}),h('small',{t:i.since?'waiting since '+perthStamp(i.since):'waiting since unknown'}),whyLine(i),i.action?h('small',{c:'need-act',t:'Do this: '+i.action}):null),h('span',{c:'rt'},sg('need','you')),ico('chev'))),'No open questions for you.')])]}
+function pcTile(){if(!D)return loading();const p=D.pc_health&&typeof D.pc_health==='object'?D.pc_health:null;
+if(!p||!p.known)return[h('div',{c:'card'},h('p',{c:'empty',t:'PC not reported: no check-in names a PC host yet.'}))];
+const st=p.observed==='ok'?'ok':p.observed==='fail'?'bad':'warn',nr=arr(p.not_reported);
+const kv=h('dl',{c:'kv'});arr(p.fields).forEach(f=>{kv.append(h('dt',{t:f.label}),h('dd',{t:f.value==null?'not reported':f.key==='heartbeat'?perthStamp(f.value):String(f.value)}))});
+const hv=arr(p.helpers).map(x=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:humanName(x.agent)}),h('small',{c:'mono',t:x.version||'version not reported'})),h('span',{c:'rt'},stDot(x.observed==='ok'?'ok':x.observed==='fail'?'bad':'warn',x.observed==='ok'?'OK':x.observed==='fail'?'Failed':'Check'))));
+return[card('PC health',minAgeIso(p.last_seen_at),[h('div',{c:'ah'},h('b',{t:arr(p.hosts).join(', ')||'PC'}),stDot(st,st==='ok'?'Checking in':st==='bad'?'Reported a failure':'Needs a look')),kv,h('h3',{t:'Helper versions',style:'margin:12px 0 6px'}),listOf(hv,'No helpers report a version.'),nr.length?h('p',{c:'sm',t:'Not reported yet: '+nr.join(', ')+'. The PC check-in does not send these fields.',style:'margin-top:8px'}):null])]}
+const minAgeIso=iso=>iso?ageOf(iso,serverTime):9999;
+function hostmap(){if(!D)return loading();const m=D.system_map&&typeof D.system_map==='object'?D.system_map:null;
+if(!m)return[h('div',{c:'card'},h('p',{c:'empty',t:'System map unavailable: this summary has no registry map.'}))];
+const cls={ok:['ok','OK'],warn:['warn','Attention'],bad:['bad','Fault'],off:['off','No data']};
+const out=['Cloud','PC','VM','Unplaced'].map(g=>{const es2=arr(m[g]);return card(g+' · '+es2.length,0,listOf(es2.map(e=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:e.name}),h('small',{t:e.kind+' · '+e.detail})),h('span',{c:'rt'},stDot((cls[e.status]||cls.off)[0],(cls[e.status]||cls.off)[1])))),g==='Unplaced'?'Everything registered has a host.':'Nothing registered here.'))});
+return[h('p',{c:'sm',t:'Every registered agent and service, placed by the host its check-in reports. Unplaced means no host is reported yet.'}),...out]}
 /* ===== hub v3 (JOSA-942): rules check, docs, threads, weekly review ===== */
 let X=null;
 const CK={pass:['ok','OK'],fail:['bad','Fails'],stale:['stale','Stale'],none:['off','No result'],na:['off','n/a']};
@@ -735,7 +780,7 @@ function talk(){
       h('p',{t:c.text})))):h('p',{c:'empty',t:'No recent comments to show.'})
   ])];
 }
-const VIEWS={today,plan,tasks,agents,connections:conns,rules,rulescheck,docs,threads,review,money,backups,structure,mail,talk,more};
+const VIEWS={today,plan,tasks,agents,connections:conns,rules,rulescheck,docs,threads,review,money,backups,structure,mail,talk,decide,pctile:pcTile,hostmap,more};
 const TT=v=>(V.find(x=>x[0]===v)||['','More'])[1];
 /* ===== chrome ===== */
 function chrome(){const n=D?needsList().length:0,hl=D?health():{c:{bad:0,warn:0,stale:0},p:0},cur=S.view,dk=document.documentElement.dataset.theme==='dark';
@@ -754,7 +799,7 @@ const AT=['data-d','data-go','data-tf','data-lane','data-pal','data-emerg','data
 function render(){const ae=document.activeElement,fk=ae&&ae.closest&&ae.closest('['+AT.join('],[')+']'),at=fk&&AT.find(a=>fk.hasAttribute(a)),sel=at&&ov.hidden?'['+at+'="'+fk.getAttribute(at)+'"]':'',y=scrollY;
 chrome();$('#view').replaceChildren(h('div',{c:'vh'},h('h1',{t:TT(S.view),style:'font-size:26px;font-weight:600;letter-spacing:-.02em'}),h('p',{t:sub1[S.view]})),laneBar(),...VIEWS[S.view]());applyFilter();
 document.title=TT(S.view)+' · Josh’s hub';if(sel){const e=document.querySelector(sel);e&&e.focus({preventScroll:true})}scrollTo(0,y)}
-function applyFilter(){const q=(S.q||'').trim(),v=$('#view'),n=$('#qn'),old=v.querySelector('#nm');if(old)old.remove();
+function applyFilter(){const q=(S.q||'').trim(),v=$('#view'),n=$('#qn'),old=v.querySelector('#nm');if(old)old.remove();v.classList.toggle('q',!!q);
 const it='.row,.node,.stat,.more-i,.pc,.mx tbody tr,details li',all=[...v.querySelectorAll(it+',.card')];all.forEach(e=>{e.hidden=false});
 if(!q){if(n)n.textContent='';return}
 let shown=0;

@@ -39,12 +39,14 @@ import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubD
 import { IMPACTS, impactFor } from "./impacts";
 import { moneyForHub } from "./hubMoney";
 import { NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
-import { listChanges } from "./hubChanges";
+import { listChanges, listChangeFeedWindow } from "./hubChanges";
+import { computeDeployGap, DEPLOY_TARGETS } from "./hubDeployGap";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
 import { buildDocsRegisterView, isDocsRegisterCheckin } from "./docsRegister";
 import { readBackupsOpen, readRealDrill } from "./backupGate";
 import { readRegistryStatus } from "./registryStatus";
-import { backupKinds, buildNeedsYou, buildOpenWork, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds } from "./hubPanels";
+import { decisionBatch, pcHealth, systemMap, withReasons } from "./hubInsights";
+import { backupKinds, buildOpenWork, collectNeedsYou, truncateNeedsYou, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds } from "./hubPanels";
 import { isRulesFingerprint, listRulesFingerprints, readCanaryReceipt, RULES_SOURCE_ID, storeRulesFingerprint, validateRulesFingerprint } from "./rulesCheckin";
 
 export { RULES_SOURCE_ID } from "./rulesCheckin";
@@ -306,7 +308,7 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [stuckRes, checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, realDrill, registryStatus, daily, money, taskAuth] = await Promise.all([
+  const [stuckRes, checkins, summary, estop, backups, cache, changes, changeWindow, incidentList, backupsOpen, realDrill, registryStatus, daily, money, taskAuth] = await Promise.all([
     safe(() => getHubState(env).getInboxStuck(nowMs)),
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
@@ -314,6 +316,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     safe(() => listBackups(env, 30)),
     safe(() => readPaperclipIssueCache(env)),
     safe(() => listChanges(env, nowMs)),
+    safe(() => listChangeFeedWindow(env, nowMs, DEPLOY_TARGETS)),
     safe(() => listOpenIncidents(env)),
     readBackupsOpen(env, nowMs),
     readRealDrill(env, nowMs),
@@ -419,7 +422,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     .filter(([, t]) => !t.ok)
     .map(([k]) => k);
   const prompts = pendingPrompts(cache.value?.approvals, nowMs);
-  const needs_you = buildNeedsYou({
+  const needs_full = collectNeedsYou({
     checkins: allCheckins,
     issues: [...(cache.value?.issues ?? []), ...(cache.value?.owner_withheld ?? []).map((w) => ({ ...w, title: "", snippet: "", text: "" }))],
     issuesKnown: cache.value !== null && cache.value.truncated !== true,
@@ -427,6 +430,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     backupAgeHours: backupAgeH === null ? null : Math.round(backupAgeH * 10) / 10,
     estopStopped: estop.value ? Boolean(estop.value.stopped || estop.value.corrupt) : null,
   });
+  const needs_you = truncateNeedsYou(needs_full);
   return {
     ok: problems.length === 0,
     generated_at: nowIso,
@@ -437,7 +441,10 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     real_restore_drill: realDrill,
     registry_status: registryStatus,
     registry,
-    needs_you,
+    needs_you: { ...needs_you, items: withReasons(needs_you.items) },
+    decisions: decisionBatch(needs_full.items),
+    pc_health: pcHealth(allCheckins),
+    system_map: systemMap(registry as unknown as Record<string, unknown>, allCheckins, monitorItems),
     open_work: buildOpenWork(cache.value, nowMs),
     prompts,
     incidents: incidentList.value ?? { open: [], ...(incidentList.error ? { error: incidentList.error } : {}) },
@@ -447,6 +454,9 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     changes: changes.value
       ? { ...changes.value, ...(changes.error ? { error: changes.error } : {}) }
       : { as_of: nowIso, items: [], error: changes.error ?? "unavailable" },
+    deployGap: changeWindow.value
+      ? { as_of: nowIso, items: computeDeployGap(changeWindow.value.items, { commit: env.HUB_BUILD_COMMIT, at: env.HUB_BUILD_COMMIT_AT }, changeWindow.value.since, DEPLOY_TARGETS, changeWindow.value.truncated), ...(changeWindow.value.error ? { error: changeWindow.value.error } : {}) }
+      : { as_of: nowIso, items: [], error: changeWindow.error ?? "unavailable" },
     daily_checks: daily.value,
     money: money.value,
   };
