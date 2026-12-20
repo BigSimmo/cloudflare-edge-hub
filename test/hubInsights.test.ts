@@ -21,10 +21,12 @@ describe("F206 reasons", () => {
 describe("F204 decision batch", () => {
   it("keeps only questions, oldest first, undated last", () => {
     const b = decisionBatch([
-      need({ id: "b", kind: "waiting_you", since: "2026-12-19T00:00:00Z" }),
-      need({ id: "a", kind: "prompt", since: "2026-12-10T00:00:00Z" }),
-      need({ id: "u", kind: "waiting_you", since: null }),
+      need({ id: "b", kind: "waiting_you", sev: "need", since: "2026-12-19T00:00:00Z" }),
+      need({ id: "a", kind: "prompt", sev: "need", since: "2026-12-10T00:00:00Z" }),
+      need({ id: "u", kind: "waiting_you", sev: "need", since: null }),
       need({ id: "f", kind: "fault" }),
+      need({ id: "waiting-unknown", kind: "waiting_you", sev: "warn" }),
+      need({ id: "prompts-unknown", kind: "prompt", sev: "warn" }),
     ]);
     assert.equal(b.count, 3);
     assert.deepEqual(b.items.map((i) => i.id), ["a", "b", "u"]);

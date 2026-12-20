@@ -38,7 +38,7 @@ export interface DecisionBatch { count: number; items: NeedWithReason[] }
 /** F204: open questions for josh (waiting_you and prompt items), oldest first; undated items last. */
 export function decisionBatch(items: readonly NeedItem[]): DecisionBatch {
   const t = (i: NeedItem): number => { const n = i.since ? Date.parse(i.since) : NaN; return Number.isFinite(n) ? n : Number.POSITIVE_INFINITY; };
-  const list = withReasons(items.filter((i) => i.kind === "waiting_you" || i.kind === "prompt"))
+  const list = withReasons(items.filter((i) => (i.kind === "waiting_you" || i.kind === "prompt") && i.sev === "need"))
     .sort((a, b) => t(a) - t(b) || a.id.localeCompare(b.id));
   return { count: list.length, items: list };
 }
