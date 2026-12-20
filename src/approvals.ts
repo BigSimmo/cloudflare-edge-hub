@@ -74,12 +74,23 @@ function decodeBase64(value: unknown, size: number): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(decoded, (char) => char.charCodeAt(0));
 }
 
-function publicKeys(env: Env): Record<string, unknown> {
+function parsePublicKeys(env: Env): { keys: Record<string, unknown>; parseError: boolean } {
   try {
-    return object(JSON.parse(env.APPROVAL_PUBLIC_KEYS || "{}")) ?? {};
+    const keys = object(JSON.parse(env.APPROVAL_PUBLIC_KEYS || "{}"));
+    return keys ? { keys, parseError: false } : { keys: {}, parseError: true };
   } catch {
-    return {};
+    return { keys: {}, parseError: true };
   }
+}
+
+function publicKeys(env: Env): Record<string, unknown> {
+  return parsePublicKeys(env).keys;
+}
+
+/** Read-only diagnostic for /api/status: loaded key ids only, never key material. */
+export function approvalKeyStatus(env: Env): { ids: string[]; parseError: boolean } {
+  const { keys, parseError } = parsePublicKeys(env);
+  return { ids: Object.keys(keys).sort(), parseError };
 }
 
 async function parseRecord(request: Request): Promise<Record<string, unknown> | null> {
