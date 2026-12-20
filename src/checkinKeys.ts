@@ -75,3 +75,22 @@ export async function authorizeCheckinKey(request: Request, env: Env, path: stri
   headers.delete("content-length");
   return { request: new Request(request.url, { method: "POST", headers, body: text }), agent };
 }
+
+/**
+ * F66: per-agent read key for GET /api/agent/ask. The agent names itself in the x-hub-agent header and presents its
+ * key as a Bearer token; sha256(key) must equal that agent's hash in HUB_ASK_KEYS (same shape as HUB_CHECKIN_KEYS,
+ * a separate secret so a check-in key never gains read access). Honoured for that one GET route and nothing else.
+ */
+export async function authorizeAskKey(request: Request, env: Env, path: string): Promise<{ agent: string } | null> {
+  if (request.method !== "GET" || path !== "/api/agent/ask") return null;
+  const keys = parseCheckinKeys(env.HUB_ASK_KEYS);
+  if (!keys) return null;
+  const match = /^Bearer\s+(.+)$/i.exec((request.headers.get("authorization") || "").trim());
+  const supplied = match ? match[1].trim() : "";
+  if (!supplied) return null;
+  const agent = (request.headers.get("x-hub-agent") || "").trim().slice(0, 64);
+  const expected = agent ? keys.get(agent) : undefined;
+  const suppliedHash = await sha256Hex(supplied);
+  const ok = timingSafeEqualStr(suppliedHash, expected ?? "0".repeat(64)) && expected !== undefined;
+  return ok ? { agent } : null;
+}
