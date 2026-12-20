@@ -20,6 +20,12 @@ const MUST_BLOCK: Array<[string, string]> = [
   ["json-pin-nested", join('{"a":1,"b":{"p', 'in":"48', '21","c":2}}')],
   ["json-pin-escaped-quotes", join('{\\"p', 'in\\":\\"48', '21\\"}')],
   ["json-pin-number", join('{"p', 'in":48', '21}')],
+  ["json-password-plain", join('{"pass', 'word":"Made-Up-', 'Value-1"}')],
+  ["json-password-escaped", join('{\\"pass', 'word\\":\\"Made-Up-', 'Value-1\\"}')],
+  ["json-password-escaped-spaced", join('{\\"pass', 'word\\": \\"Made-Up-', 'Value-1\\", \\"x\\":1}')],
+  ["json-prefixed-password-escaped", join('{\\"db_pass', 'word\\":\\"Made-Up-', 'Value-1\\"}')],
+  ["json-api-key-escaped", join('{\\"api_', 'key\\":\\"Made-Up-', 'Value-1\\"}')],
+  ["json-token-escaped", join('{\\"to', 'ken\\":\\"Made-Up-', 'Value-1\\"}')],
   ["auth-bearer-header", join("Authori", "zation: Bear", "er ", "m7KpQ2vX9", "rL4wN8zB3cF")],
 ];
 
@@ -31,6 +37,14 @@ const MUST_PASS: Array<[string, string]> = [
   ["json-spin-key", '{"spin":"x"}'],
   ["json-pinned-digits", '{"pinned":"1234"}'],
   ["json-pin-null", '{"pin":null}'],
+  ["json-password-hint-escaped", join('{\\"pass', 'word_hint\\":\\"Made-Up-', 'Value-1\\"}')],
+  ["json-password-hint-plain", join('{"pass', 'word_hint":"Made-Up-', 'Value-1"}')],
+  ["json-password-short-escaped", join('{\\"pass', 'word\\":\\"short\\"}')],
+  ["json-password-placeholder-escaped", join('{\\"pass', 'word\\":\\"changeme\\"}')],
+  ["json-password-redacted-escaped", join('{\\"pass', 'word\\":\\"<redacted>\\"}')],
+  ["json-password-null-escaped", join('{\\"pass', 'word\\":null}')],
+  ["json-password-empty-escaped", join('{\\"pass', 'word\\":\\"\\"}')],
+  ["json-page-token-escaped", join('{\\"next_page_to', 'ken\\":\\"Made-Up-', 'Value-1\\"}')],
 ];
 
 describe("vendored canonical filter: prose secrets (ai-rules JOSA-1138)", () => {

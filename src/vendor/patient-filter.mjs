@@ -1,5 +1,5 @@
 // Vendored from BigSimmo/ai-rules main @ f8cacca30c1ffc8f71165d6f023498dfc6fde312
-// LOCAL PATCH (pending upstream BigSimmo/ai-rules): PIN/passcode keys in serialised JSON (plain or escaped quotes) are detected in CORE_PASSCODE_PIN_RE and passcodePinSpans. Re-apply or drop when re-vendoring.
+// LOCAL PATCH (pending upstream BigSimmo/ai-rules): PIN/passcode keys in serialised JSON (plain or escaped quotes) are detected in CORE_PASSCODE_PIN_RE and passcodePinSpans. Password and other secret keys (CORE_ASSIGN_TAIL_RE) also accept escaped-quote JSON. Re-apply or drop when re-vendoring.
 // Companion policy file: ./sensitive-patterns.json (same source sha)
 // Do not edit locally; sync from BigSimmo/ai-rules.
 // Shared zero-dependency two-tier patient data filter (Phase A4, S1a-calibrated).
@@ -347,7 +347,7 @@ const CORE_URL_PASSWORD_TAIL_RE = /:\/\/[^\s/@:<>"'`]*:([^\s/@<>"'`]+)@/g;
 const CORE_ASSIGN_WORD_RE = /^(?:api[_-]?key|access[_-]?key[_-]?id|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|password|pass[_-]?phrase|passwd|pwd|secret|client[_-]?secret|private[_-]?key)$/i;
 const CORE_ASSIGN_WORD_MAX = 17; // the longest secret word ("secret_access_key")
 const CORE_ASSIGN_NAME_RUN_RE = /[A-Za-z0-9_-]+/g;
-const CORE_ASSIGN_TAIL_RE = /["']?\s*[:=]\s*("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>]+)/y;
+const CORE_ASSIGN_TAIL_RE = /(?:\\?["'])?\s*[:=]\s*(\\"[^"\\\n]*\\"|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>]+)/y;
 const CORE_PROSE_PASSWORD_RE = /\b(?:password|pass[ _-]?phrase|passwd|pwd)[ \t]+is\b(?:[ \t]*([:=])[ \t]*|[ \t]+)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|(?!password\b|pass[ _-]?phrase\b|passwd\b|pwd\b)[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>]+)/gi;
 const CORE_PASSCODE_PIN_RE = /(?<![A-Za-z0-9])(passcode|pin(?:[ \t]+(?:code|number|no\.?))?)(?:[ \t]+is\b(?:[ \t]*([:=])[ \t]*|[ \t]+)|(?:\\?["'])?[ \t]*([:=])[ \t]*|[ \t]*#[ \t]*(?:([:=])[ \t]*)?)(\\"[^"\\\n]*\\"|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|(?!passcode\b|pin\b)[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>}]+)/gi;
 const CORE_PASSCODE_PIN_PREFIX_RE = /\b(?:[A-Za-z][A-Za-z0-9]{0,31}[_-]){1,4}$/;
@@ -373,6 +373,11 @@ function unquote(raw) {
 const CORE_STORE_REF_RE = /^(?:op:\/\/.+|[A-Za-z][\w.-]*(?:\/[A-Za-z][\w.-]*)*\/[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)$/;
 function isSecretValue(val, minLen) {
   return val.length >= minLen && !CORE_PLACEHOLDER_RE.test(val) && !CORE_REFERENCE_VALUE_RE.test(val) && !CORE_STORE_REF_RE.test(val);
+}
+
+// A value inside escaped JSON text (\"Value\") is read as the plain quoted value ("Value").
+function unescapeJsonQuoted(raw) {
+  return raw.startsWith('\\"') ? `"${raw.slice(2, -2)}"` : raw;
 }
 
 function stripTrailingProsePunct(val, quoted) {
@@ -559,7 +564,7 @@ export function findCoreSpans(text) {
     ...matchAllSpans(CORE_BEARER_RE, text, m => isSecretValue(m[1], 16)),
     ...matchAllSpans(CORE_AUTH_BEARER_RE, text, m => isSecretValue(m[1], 8)),
     ...matchSpans(urlPasswordMatches(text), m => isSecretValue(m[1], 3)),
-    ...matchSpans(assignMatches(text), m => !CORE_NOT_SECRET_NAME_RE.test(m[1]) && isSecretValue(unquote(m[2]), 8)),
+    ...matchSpans(assignMatches(text), m => !CORE_NOT_SECRET_NAME_RE.test(m[1]) && isSecretValue(unquote(unescapeJsonQuoted(m[2])), 8)),
     ...matchAllSpans(CORE_PROSE_PASSWORD_RE, text, m => isProsePasswordValue(Boolean(m[1]), m[2])),
     ...passcodePinSpans(text),
     ...matchAllSpans(CORE_CLI_SECRET_RE, text, m => { const v = unquote(m[1]); return !v.startsWith('-') && isSecretValue(v, 6); }),
