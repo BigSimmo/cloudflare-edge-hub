@@ -18,7 +18,7 @@ describe("hub quick links", () => {
   });
   it("renders a Quick links card on Today that opens links safely in a new tab", () => {
     assert.match(HUB_JS, /const LINKS=\{"items":/);
-    assert.match(HUB_JS, /w\('c4',linksCard\(\)\)/);
+    assert.match(HUB_JS, /\['s',linksCard\(\)\]/);
     assert.match(HUB_JS, /rel:'noopener noreferrer'\},h\('span',\{c:'rm'\},h\('b',\{t\}\)/);
   });
 });
