@@ -10,17 +10,26 @@ const SHA_BUILD = "abcdef1234567890abcdef1234567890abcdef12";
 const SHA_NEW = "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const merge = (repo: string, ref: string, at: string, title = "fix", n = at, sha?: string): ChangeRow => ({ id: `merge:${repo}#${n}`, kind: "merge", repo, ref, title, at, ...(sha ? { sha } : {}) });
 const deploy = (repo: string, started_at: string, over: Partial<ChangeRow> = {}): ChangeRow => ({ id: `deploy:${repo}:${started_at}`, kind: "deploy", repo, ref: "main", title: "production", env: "production", at: started_at, started_at, ...over });
-const EDGE = "BigSimmo/cloudflare-edge-hub";
+const EDGE = "BigSimmo/edge-platform";
+const EDGE_OLD = "BigSimmo/cloudflare-edge-hub";
 const EB = "phaseA-estop";
 const build = { commit: SHA_BUILD, at: "2026-12-20T00:00:00.000Z" };
 const buildMerge = merge(EDGE, EB, "2026-12-20T00:00:00.000Z", "build", "b", SHA_BUILD);
 const edge = (rows: ChangeRow[], b = build, since?: string, truncated: string[] = []) =>
-  computeDeployGap(rows, b, since, undefined, truncated).find((r) => r.target === "cloudflare-edge-hub")!;
+  computeDeployGap(rows, b, since, undefined, truncated).find((r) => r.target === "edge-platform")!;
 const AE = "BigSimmo/agent-estate";
 const ae = (rows: ChangeRow[], since?: string, truncated: string[] = []) =>
   computeDeployGap(rows, build, since, undefined, truncated).find((r) => r.target === "agent-estate")!;
 
 describe("computeDeployGap: hub (sha-proven)", () => {
+  it("rows recorded under the repo's former name (cloudflare-edge-hub) still count", () => {
+    const oldBuild = merge(EDGE_OLD, EB, "2026-12-20T00:00:00.000Z", "build", "b", SHA_BUILD);
+    assert.equal(edge([oldBuild]).status, "up_to_date");
+    const r = edge([oldBuild, merge(EDGE, EB, "2026-12-20T01:00:00.000Z", "after rename", "n", SHA_NEW)]);
+    assert.equal(r.status, "behind");
+    assert.equal(r.count, 1);
+    assert.equal(r.repo, EDGE);
+  });
   it("behind: merges strictly after the build commit time, newest first, capped list", () => {
     const rows = [1, 2, 3, 4, 5, 6].map((i) => merge(EDGE, EB, `2026-12-20T0${i}:00:00.000Z`, `PR ${i}`, String(i), SHA_NEW));
     const r = edge([buildMerge, ...rows]);
@@ -114,14 +123,14 @@ describe("computeDeployGap: deploy-event targets (time-based, never up to date)"
     assert.equal(ae(rows, "2026-12-21T00:00:00.000Z").status, "unknown");
   });
   it("no deploy-event target is ever up to date", () => {
-    const out = computeDeployGap([], build).filter((r) => r.target !== "cloudflare-edge-hub");
+    const out = computeDeployGap([], build).filter((r) => r.target !== "edge-platform");
     assert.ok(out.length === 4 && out.every((r) => r.status !== "up_to_date"));
   });
 });
 
 describe("computeDeployGap: targets", () => {
   it("covers every target in the constant", () => {
-    assert.deepEqual(computeDeployGap([], build).map((r) => r.target), ["cloudflare-edge-hub", "agent-estate", "clinical-rag-mcp", "josh-mcp-gateway", "ai-rules"]);
+    assert.deepEqual(computeDeployGap([], build).map((r) => r.target), ["edge-platform", "agent-estate", "clinical-rag-mcp", "josh-mcp-gateway", "ai-rules"]);
   });
 });
 

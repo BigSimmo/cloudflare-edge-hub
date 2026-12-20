@@ -213,7 +213,7 @@ export const GAP_ROW_LIMIT = 100;
 export async function listChangeFeedWindow(
   env: Env,
   nowMs = Date.now(),
-  targets: ReadonlyArray<{ repo: string; branch: string }> = [],
+  targets: ReadonlyArray<{ repo: string; aliases?: string[]; branch: string }> = [],
 ): Promise<{ since: string; items: ChangeRow[]; truncated: string[]; error?: string }> {
   const since = new Date(nowMs - RETAIN_MS).toISOString();
   const db = await changeDb(env);
@@ -227,9 +227,11 @@ export async function listChangeFeedWindow(
       const key = `${kind}|${t.repo.toLowerCase()}|${t.branch}`;
       if (seen.has(key)) continue;
       seen.add(key);
+      // Current name plus former names (repo renames), so history recorded before a rename still counts.
+      const names = [...new Set([t.repo, ...(t.aliases ?? [])].map((n) => n.trim().toLowerCase()).filter(Boolean))];
       const res = await db
-        .prepare(`SELECT ${COLS} FROM change_feed WHERE kind = ? AND lower(repo) = lower(?) AND ref = ? AND at >= ? AND at <= ? ORDER BY at DESC LIMIT ?`)
-        .bind(kind, t.repo, t.branch, since, until, GAP_ROW_LIMIT + 1)
+        .prepare(`SELECT ${COLS} FROM change_feed WHERE kind = ? AND lower(repo) IN (${names.map(() => "?").join(", ")}) AND ref = ? AND at >= ? AND at <= ? ORDER BY at DESC LIMIT ?`)
+        .bind(kind, ...names, t.branch, since, until, GAP_ROW_LIMIT + 1)
         .all<ChangeRow>();
       const rows = res.results ?? [];
       if (rows.length > GAP_ROW_LIMIT) truncated.add(t.repo.toLowerCase());
