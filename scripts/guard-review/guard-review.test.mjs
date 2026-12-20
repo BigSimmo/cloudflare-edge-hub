@@ -113,11 +113,13 @@ test('main replaces a stale success with failure when a read fails', async () =>
 });
 
 // ---- I/O paths with a fake GitHub API (synthetic) ----
-const fakeApi = ({ prs = { 7: pr() }, files = GUARD, comments = [], reviews = [], failOn = null } = {}) => {
+const fakeApi = ({ prs = { 7: pr() }, files = GUARD, comments = [], reviews = [], failOn = null, current = {} } = {}) => {
   const posts = [];
   const api = {
     async call(method, path, _t, body) {
       if (method === 'POST') { posts.push({ path, ...body }); return {}; }
+      const st = /\/commits\/([0-9a-f]+)\/status$/.exec(path);
+      if (st) return { statuses: current[st[1]] ? [{ context: 'guard-review', ...current[st[1]] }] : [] };
       const m = /\/pulls\/(\d+)$/.exec(path);
       if (m) return prs[m[1]];
       throw new Error(`unexpected ${method} ${path}`);
@@ -167,11 +169,23 @@ test('scan mode evaluates every open PR and fails the run if one errors', quiet(
   const prs = { 7: pr(), 8: { ...pr(), head: { sha: OLD } } };
   const ok = fakeApi({ prs });
   assert.equal(await main(env, ['--scan'], ok.api), 0);
-  assert.equal(ok.posts.filter((p) => p.state === 'pending').length, 2);
+  assert.equal(ok.posts.filter((p) => p.state === 'pending').length, 0);
+  assert.equal(ok.posts.length, 2);
   const bad = fakeApi({ prs, failOn: '/reviews' });
   assert.equal(await main(env, ['--scan'], bad.api), 1);
   assert.equal(bad.posts.filter((p) => p.state === 'failure').length, 2);
 }));
 test('main refuses without PR_NUMBER and without --scan', quiet(async () => {
   assert.equal(await main(env, [], fakeApi().api), 1);
+}));
+test('scan posts nothing when the current status already matches (status cap)', quiet(async () => {
+  const first = fakeApi();
+  await processPr({ repo: 'o/r', number: 7, token: 't', config, api: first.api });
+  const final = first.posts.at(-1);
+  const same = fakeApi({ current: { [HEAD]: { state: final.state, description: final.description } } });
+  assert.equal(await main(env, ['--scan'], same.api), 0);
+  assert.equal(same.posts.length, 0);
+  const changed = fakeApi({ current: { [HEAD]: { state: 'success', description: 'old approval' } } });
+  assert.equal(await main(env, ['--scan'], changed.api), 0);
+  assert.deepEqual(changed.posts.map((p) => p.state), ['failure']);
 }));
