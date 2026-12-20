@@ -349,13 +349,14 @@ a{color:inherit}
 var who=${whoJson};document.getElementById("who").textContent=who;
 var st=document.getElementById("state"),dt=document.getElementById("detail"),btn=document.getElementById("stop");
 function show(d){
-  var stopped=d&&(d.stopped||d.corrupt);
-  if(!d||d.ok===false&&!d.corrupt&&!d.stopped){st.textContent="State unavailable";st.className="bad";dt.textContent="Treat as stopped until confirmed.";return}
+  var stopped=!!(d&&(d.stopped===true||d.corrupt===true));
+  var known=!!(d&&d.httpOk===true&&(stopped||(d.ok===true&&d.stopped===false)));
+  if(!known){st.textContent="State unavailable";st.className="bad";dt.textContent="Treat as stopped until confirmed.";return}
   st.textContent=d.corrupt?"STOPPED (state corrupt, fail-closed)":stopped?"STOPPED":"Clear: agents may run";
   st.className=stopped?"bad":"ok";
   dt.textContent=stopped?("Reason: "+(d.reason||"none")+(d.effective_expiry?" | expires "+d.effective_expiry:"")):"";
 }
-function load(){fetch("/dashboard-api/estop",{credentials:"same-origin",headers:{accept:"application/json"}}).then(function(r){return r.json()}).then(show).catch(function(){st.textContent="State unavailable";st.className="bad";dt.textContent="Could not reach the hub. Treat as stopped until confirmed."})}
+function load(){fetch("/dashboard-api/estop",{credentials:"same-origin",headers:{accept:"application/json"}}).then(function(r){return r.json().then(function(d){if(d&&typeof d==="object"){d.httpOk=r.ok}return d})}).then(show).catch(function(){st.textContent="State unavailable";st.className="bad";dt.textContent="Could not reach the hub. Treat as stopped until confirmed."})}
 document.getElementById("f").addEventListener("submit",function(e){
   e.preventDefault();btn.disabled=true;
   fetch("/dashboard-api/estop/stop",{method:"POST",credentials:"same-origin",headers:{"content-type":"application/json"},body:JSON.stringify({reason:document.getElementById("reason").value||undefined})})

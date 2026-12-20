@@ -1424,6 +1424,9 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
     assert.match(html, /\/dashboard-api\/estop\/stop/);
     assert.match(html, /cannot clear a stop/);
     assert.doesNotMatch(html, /estop\/(go|release)/);
+    // Fail closed: "clear" only after an HTTP-OK response with ok === true and stopped === false.
+    assert.match(html, /d\.httpOk=r\.ok/);
+    assert.match(html, /d\.httpOk===true&&\(stopped\|\|\(d\.ok===true&&d\.stopped===false\)\)/);
 
     const before = await (await worker.fetch(new Request("https://edge.joshsimpson.me/dashboard-api/estop", { headers: auth }), env, ctx)).json() as { stopped: boolean };
     assert.equal(before.stopped, false);
