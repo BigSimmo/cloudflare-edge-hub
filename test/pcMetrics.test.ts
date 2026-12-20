@@ -79,9 +79,9 @@ describe("F175 metrics validation", () => {
     const helpers = Object.fromEntries(Array.from({ length: 20 }, (_, i) => ["h" + i, "1." + i]));
     assert.equal(Object.keys(validateMetrics({ helpers })!.helpers!).length, 20);
   });
-  it("validateCheckin carries metrics and refuses bad ones with invalid_metrics", () => {
+  it("validateCheckin carries metrics and drops bad ones but keeps the heartbeat", () => {
     assert.equal(JSON.parse(validateCheckin({ agent: "a", metrics: { cpu_pct: 3 } }).metrics_json!).cpu_pct, 3);
-    assert.throws(() => validateCheckin({ agent: "a", metrics: { cpu_pct: "x" } }), /invalid_metrics/);
+    assert.equal(validateCheckin({ agent: "a", metrics: { cpu_pct: "x" } }).metrics_json, null);
     assert.equal(validateCheckin({ agent: "a" }).metrics_json, null);
   });
   it("parseMetrics survives garbage", () => {

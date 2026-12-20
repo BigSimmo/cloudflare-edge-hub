@@ -153,7 +153,9 @@ export function validateCheckin(body: Record<string, unknown>): CheckinInput {
     }
     rules_json = JSON.stringify(clean);
   }
-  const metrics = validateMetrics(body.metrics);
+  // Bad metrics never cost the heartbeat: drop them and still record the check-in.
+  let metrics: ReturnType<typeof validateMetrics> = null;
+  try { metrics = validateMetrics(body.metrics); } catch { metrics = null; }
   return {
     metrics_json: metrics ? JSON.stringify(metrics) : null,
     agent,
