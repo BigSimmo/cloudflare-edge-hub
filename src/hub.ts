@@ -43,6 +43,7 @@ import { IMPACTS, impactFor } from "./impacts";
 import { moneyForHub } from "./hubMoney";
 import { dependencyWatchForHub } from "./dependencyWatch";
 import { NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
+import { loadLedger } from "./hubLedger";
 import { listChanges, listChangeFeedWindow } from "./hubChanges";
 import { computeDeployGap, DEPLOY_TARGETS } from "./hubDeployGap";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
@@ -713,6 +714,7 @@ export function hubHostRouteAllowed(method: string, path: string): boolean {
     path === "/hub" ||
     path === "/hub-api/summary" ||
     path === "/hub-api/v3" ||
+    path === "/hub-api/ledger" ||
     path === "/hub-api/agent-talk" ||
     path === "/hub-api/ask" ||
     path === "/health" ||
@@ -747,6 +749,7 @@ export async function handleHubRoute(request: Request, env: Env, url: URL, auth:
   }
   if (url.pathname === "/hub-api/summary") return jsonResponse(await buildHubSummary(env));
   if (url.pathname === "/hub-api/v3") return jsonResponse(await buildHubV3(env));
+  if (url.pathname === "/hub-api/ledger") return jsonResponse(await loadLedger(env), 200, { "cache-control": "no-store" });
   if (url.pathname === "/sw.js") return servePwaAsset("/sw.js", url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
   const nonce = crypto.randomUUID().replace(/-/g, "");
   const resp = renderHubHtml(nonce, auth);

@@ -455,6 +455,9 @@ export interface Env {
    */
   GITHUB_RULES_READ_TOKEN?: string;
   SS_GITHUB_RULES_READ_TOKEN?: SecretsStoreSecret;
+  /** Optional read-only GitHub token for the hub Ledger view (agent-estate `ledger` branch). Falls back to the rules read token; none = unauthenticated. */
+  GITHUB_LEDGER_READ_TOKEN?: string;
+  SS_GITHUB_LEDGER_READ_TOKEN?: SecretsStoreSecret;
   OPENCLAW_PUBLIC_URL: string;
   MAIL_MCP_URL?: string;
   HUB_REGISTRY_CHECKS?: string;
