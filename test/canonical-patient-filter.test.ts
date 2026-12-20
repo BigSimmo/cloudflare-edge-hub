@@ -103,6 +103,29 @@ describe("B3 shared case parity: hub core check and stricter store_send egress",
     }
   });
 
+  it("blocks spelled-out medical record numbers across case and spacing variants", () => {
+    for (const input of [
+      "Medical record number: 1234567",
+      "MEDICAL RECORD NUMBER:1234567",
+      "medical  record\tnumber :  1234567",
+      "mEdIcAl record NUMBER 1234567",
+    ]) {
+      const result = checkStoreSendPatientData(input);
+      assert.equal(result.blocked, true, input);
+      assert.ok(result.reasons.includes("labelled_umrn_mrn"), input);
+    }
+  });
+
+  it("screens a spelled-out medical record label on a structured string field", () => {
+    const result = checkObjectStoreSendPatientData({ "Medical record number": "1234567" });
+    assert.equal(result.blocked, true);
+    assert.ok(result.reasons.includes("labelled_umrn_mrn"));
+  });
+
+  it("allows the spelled-out label in prose without a record number", () => {
+    assert.equal(checkStoreSendPatientData("Medical record number: see the guide").blocked, false);
+  });
+
   it("keeps every stricter hub rule on top of the vendored filter (no loosening)", () => {
     const uuid = "9f3e2a10-18e1-40d4-8f1f-0cc9a6d479d2";
     const mustBlock: Array<[string, string]> = [
