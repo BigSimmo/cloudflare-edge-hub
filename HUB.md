@@ -262,3 +262,13 @@ Perth check date and unconfirmed task writes. The daily job observes ESTOP.
 - `stale` and `snap` are added at runtime by `ensureOpsSchema` (`ALTER TABLE ADD COLUMN`, "duplicate column" tolerated on existing D1 tables).
 - The incident collector also watches the `ai-rules` source check-in (not the one-off `phase-N` gate check-ins, which are also kind `source`), so a stale `checkin:ai-rules` gets one no-op repair then exactly one alert. No repair exists for check-in keys.
 - Proof: `node scripts/proof-rules-refresh-nodelete.mjs`.
+
+## PAPERCLIP_API_KEY source order (JOSA-1301)
+
+The hub resolves the Paperclip API key in this fixed order (`resolvePaperclipKeySource` in `src/paperclipKey.ts`, same order as `resolveSecret`):
+
+1. Secrets Store binding `SS_PAPERCLIP_API_KEY`, if it reads a non-empty value.
+2. Worker secret `PAPERCLIP_API_KEY`, if non-empty.
+3. Neither: `none`.
+
+An empty or unreadable store entry falls through to the Worker secret. A stale (non-empty but dead) store key still wins, so check the source first when Paperclip returns 401. The authenticated `GET /api/status` (Bearer) reports `paperclipKeySource`: `"secrets_store" | "worker_secret" | "none"`. It is the source NAME only, never the key.
