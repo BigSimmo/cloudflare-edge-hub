@@ -145,6 +145,19 @@ export function needAction(i: NeedItem, ref?: string, type?: string): string {
 
 /** Pure: the one list at the top of the page. Worst first; "waiting on you" before plain stale items. */
 export function buildNeedsYou(input: NeedsInput): NeedsYou {
+  return truncateNeedsYou(collectNeedsYou(input));
+}
+
+/** The full, sorted, untruncated list. Decide builds from this so the display limit never drops decisions. */
+export type NeedsYouFull = { items: NeedItem[]; waiting: NeedsYou["waiting"] };
+
+/** Display truncation only (MAX_ITEMS). */
+export function truncateNeedsYou(full: NeedsYouFull): NeedsYou {
+  const { items, waiting } = full;
+  return { items: items.slice(0, MAX_ITEMS), total: items.length, hidden: Math.max(0, items.length - MAX_ITEMS), waiting };
+}
+
+export function collectNeedsYou(input: NeedsInput): NeedsYouFull {
   const items: NeedItem[] = [];
   if (input.estopStopped !== false) {
     items.push({ id: "estop", kind: "estop", sev: "bad", title: input.estopStopped === null ? "ESTOP state unavailable" : "ESTOP is on", detail: "Agents may not act until it is cleared.", since: null });
@@ -177,7 +190,7 @@ export function buildNeedsYou(input: NeedsInput): NeedsYou {
   }
   for (const it of items) if (!it.action) it.action = needAction(it);
   items.sort((a, b) => SEV_RANK[a.sev] - SEV_RANK[b.sev] || (a.kind === b.kind ? 0 : a.kind < b.kind ? -1 : 1));
-  return { items: items.slice(0, MAX_ITEMS), total: items.length, hidden: Math.max(0, items.length - MAX_ITEMS), waiting: { known, count: waiting.length, ids } };
+  return { items, waiting: { known, count: waiting.length, ids } };
 }
 
 export interface BackupKindView { kind: string; label: string; newest_at: string; age_hours: number; stale: boolean; size_bytes: number }

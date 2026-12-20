@@ -100,12 +100,12 @@ Fields: `generated_at`, `ok`, `problems` (from the health report), `agents` (cou
 
 The Today view shows a read-only "What changed (24 h)" panel (also `changes` in the hub summary): merged pull requests and successful deploys, newest first, max 50. Source is the GitHub webhooks the worker already receives (no outbound GitHub calls, no new secret); rows live in the `change_feed` D1 table, are de-duplicated by id and pruned after 7 days. PR titles pass through secret redaction and the patient-data check (a blocked title is stored as `PR #n`).
 
-Setup step: each repo's edge hub webhook must send the `pull_request`, `deployment_status` and `workflow_run` events. Deploys are `deployment_status` success or a successful `workflow_run` whose name contains "deploy".
+Setup step: each repo's edge hub webhook must send the `pull_request`, `deployment_status` and `workflow_run` events. Deploys are `deployment_status` success or a successful `workflow_run` whose name contains "deploy". To show whether that step is done, the worker notes the time each of these three event names last arrived (any action; name and time only, in the `change_feed_events` D1 table, after webhook auth). The summary carries `changes.events_seen` and `changes.events_missing` (not received in 7 days or never), and the panel shows "Webhook events not received in 7 days: ..." so an empty feed is not mistaken for "nothing changed".
 ## Needs-you parity (B11 gate, JOSA-1020)
 - A Paperclip task is "waiting on you" exactly when Paperclip assigns it to josh (`assigneeUserId` set) and its status is not `done` or `cancelled`. Tasks assigned to agents (even `in_review`) are not listed.
 - Titles are generic ("Paperclip task JOSA-n is waiting on you"); task text never reaches the page or the agent brief. The user id is reduced to a yes/no flag in the cache.
 - `/hub-api/summary` `needs_you.waiting` = `{known, count, ids}` with the full id list (the visible list is capped at 24). An old cache or no cache shows "Tasks waiting on you: unknown", never "nothing needs you".
-- Gate check: `node scripts/proof-needs-you-parity.mjs` (env in the file header) prints `[PROOF] needs-you-parity <date>: MATCH n tasks`. The gate passes after 3 days in a row.
+- Gate check: `node scripts/proof-needs-you-parity.mjs` (env in the file header) prints `[PROOF] needs-you-parity <date>: MATCH n tasks`. The gate passes after 3 days in a row. Add `--ledger <file>` to keep a JSON-lines record (Perth day, result, count; no ids or titles) and print `[PROOF] needs-you-parity streak: N consecutive MATCH days`, with `GATE PASS` at 3. Each day counts by its last run; a missing day or a non-MATCH last run breaks the streak.
 
 ## Pending prompts (B11 F3, JOSA-1020)
 - Source: Paperclip approvals with status `pending`, read with the issue cache (every 10 min). Stored: id, type, requesting agent's name and time only; never the payload, never emails.

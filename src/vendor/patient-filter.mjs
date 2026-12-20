@@ -1,4 +1,4 @@
-// Vendored from BigSimmo/ai-rules main @ f4582b50f0f3878842b2a35510fa160b4fc0bf84
+// Vendored from BigSimmo/ai-rules main @ f8cacca30c1ffc8f71165d6f023498dfc6fde312
 // Companion policy file: ./sensitive-patterns.json (same source sha)
 // Do not edit locally; sync from BigSimmo/ai-rules.
 // Shared zero-dependency two-tier patient data filter (Phase A4, S1a-calibrated).
@@ -128,7 +128,8 @@ const SYNTHETIC_FIXTURE_PATH = String.raw`(?:\.test\.[^/.\s]+$|(?:^|/)(?:tests|f
 
 function formatClinicalLeaf(keyPath, key, value) {
   // A secret held under a secret-named key ({ password: "..." }) is read as an assignment so the core filter sees it.
-  if (typeof key === 'string' && SECRET_KEY_RE.test(key)) return `${key}=${JSON.stringify(String(value))}`;
+  // The raw value follows on its own line so the other checks (tokens, cards, IDs) still see it unescaped.
+  if (typeof key === 'string' && SECRET_KEY_RE.test(key)) return `${key}=${JSON.stringify(String(value))}\n${value}`;
   const patientScope = keyPath.slice(0, -1).some(part => /^(?:patients?|client|pt)$/i.test(part));
   if (patientScope && PATIENT_SCOPED_NAME_RE.test(key)) return `patient name: ${value}`;
   if (!EXPLICIT_CLINICAL_KEY_RE.test(key)) return value;
@@ -322,7 +323,7 @@ export function coreFilterStrict(env = (typeof process !== 'undefined' ? process
   return String(env?.HARDSTOPS_STRICT ?? '').trim() === '1';
 }
 
-const CORE_PLACEHOLDER_RE = /^(?:\[REDACTED(?::[^\]]+)?\]|\[[^\]]*removed\]|<[^>]+>|\$\{[^}]+\}|\{\{[^}]+\}\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|(?:your|example|placeholder|replace|insert|changeme|redacted|dummy|sample|fake|test)(?:[-_ ].*)?|password|passwd|token|api[-_]?key|secret|xxx+|\*+|\.+|•+)$/i;
+const CORE_PLACEHOLDER_RE = /^(?:\[REDACTED(?::[^\]]+)?\]|\[[^\]]*removed\]|<[^>]+>|\$\{[^}]+\}|\{\{[^}]+\}\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|(?:your|example|placeholder|replace|insert|changeme|redacted|dummy|sample|fake|test)(?:[-_ ].*)?|password|passphrase|passwd|passcode|pin|token|api[-_]?key|secret|xxx+|\*+|\.+|•+)$/i;
 // A value that names where the secret comes from (process.env.X, secrets.X, os.environ["X"], getSecret(...)) is not a secret.
 const CORE_REFERENCE_VALUE_RE = /^(?:(?:process\.env|import\.meta\.env|os\.environ|os\.getenv|env|secrets|vars|config|settings|self|this|ctx|context|req|request|args|options|opts|params)\b[.[(]|[A-Za-z_$][\w$.]*\()|^(?:loaded|stored|read|fetched|managed|configured|resolved|sourced|injected|retrieved|pulled|kept|held|saved|defined|set|provided)_(?:from|in|by|via|at|into|on)_/i;
 // A private key block. pemSpans below gives the same matches as
@@ -333,6 +334,7 @@ const CORE_PEM_END_RE = /-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----/g;
 const CORE_PROVIDER_TOKEN_RE = /(?<![A-Za-z0-9_])(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|sm_[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[0-9A-Za-z_-]{35}|ops_[A-Za-z0-9_+/=-]{40,}|sb_secret_[A-Za-z0-9_-]{16,}|(?:pk|sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{30,}|pypi-[A-Za-z0-9_-]{30,}|ntn_[A-Za-z0-9_-]{20,}|pcp_[A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])/g;
 const CORE_JWT_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])/g;
 const CORE_BEARER_RE = /\bBearer\s+([A-Za-z0-9._~+/=-]{16,})(?![A-Za-z0-9._~+/=-])/gi;
+const CORE_AUTH_BEARER_RE = /\bAuthorization["']?[ \t]*[:=][ \t]*["']?Bearer[ \t]+["']?([A-Za-z0-9._~+/=-]{8,})(?![A-Za-z0-9._~+/=-])["']?/gi;
 // A password inside a URL ("scheme://user:password@host"). The scheme is found by looking back from "://" (B3 ReDoS fix:
 // the old single pattern re-read a long run of scheme characters from every start, which took seconds on 100 KB).
 // urlPasswordMatches below gives the same matches as /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@:<>"'`]*:([^\s/@<>"'`]+)@/gi.
@@ -341,11 +343,16 @@ const CORE_URL_PASSWORD_TAIL_RE = /:\/\/[^\s/@:<>"'`]*:([^\s/@<>"'`]+)@/g;
 // name characters and checked once (B3 ReDoS fix: the old single pattern re-read long "a-b-c-..." runs from every
 // start). assignMatches below gives the same matches as the old pattern:
 // /\b((?:[A-Za-z][A-Za-z0-9]*[_-])*(?:<secret word>))["']?\s*[:=]\s*(<value>)/gi
-const CORE_ASSIGN_WORD_RE = /^(?:api[_-]?key|access[_-]?key[_-]?id|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|password|passwd|pwd|secret|client[_-]?secret|private[_-]?key)$/i;
+const CORE_ASSIGN_WORD_RE = /^(?:api[_-]?key|access[_-]?key[_-]?id|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|password|pass[_-]?phrase|passwd|pwd|secret|client[_-]?secret|private[_-]?key)$/i;
 const CORE_ASSIGN_WORD_MAX = 17; // the longest secret word ("secret_access_key")
 const CORE_ASSIGN_NAME_RUN_RE = /[A-Za-z0-9_-]+/g;
-const CORE_ASSIGN_TAIL_RE = /["']?\s*[:=]\s*("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;"'`<>]+)/y;
-const CORE_CLI_SECRET_RE = /--(?:password|passwd|token|api[-_]?key|access[-_]?token|auth[-_]?token|secret|client[-_]?secret|private[-_]?key)(?:\s*=\s*|\s+)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;"'`<>]+)/gi;
+const CORE_ASSIGN_TAIL_RE = /["']?\s*[:=]\s*("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>]+)/y;
+const CORE_PROSE_PASSWORD_RE = /\b(?:password|pass[ _-]?phrase|passwd|pwd)[ \t]+is\b(?:[ \t]*([:=])[ \t]*|[ \t]+)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|(?!password\b|pass[ _-]?phrase\b|passwd\b|pwd\b)[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>]+)/gi;
+const CORE_PASSCODE_PIN_RE = /(?<![A-Za-z0-9])(passcode|pin(?:[ \t]+(?:code|number|no\.?))?)(?:[ \t]+is\b(?:[ \t]*([:=])[ \t]*|[ \t]+)|[ \t]*([:=])[ \t]*|[ \t]*#[ \t]*(?:([:=])[ \t]*)?)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|(?!passcode\b|pin\b)[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>]+)/gi;
+const CORE_PASSCODE_PIN_PREFIX_RE = /\b(?:[A-Za-z][A-Za-z0-9]{0,31}[_-]){1,4}$/;
+const CORE_CLI_SECRET_RE = /--(?:password|pass[-_]?phrase|passwd|token|api[-_]?key|access[-_]?token|auth[-_]?token|secret|client[-_]?secret|private[-_]?key)(?:\s*=\s*|\s+)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>]+)/gi;
+// Common English predicate words that follow "password is ..." in ordinary prose without disclosing a secret.
+const CORE_PROSE_NOT_SECRET_RE = /^(?:required|optional|mandatory|incorrect|correct|invalid|valid|expired|expiring|missing|empty|blank|hidden|masked|redacted|encrypted|decrypted|hashed|salted|stored|saved|cached|loaded|changed|unchanged|updated|rotated|reset|deleted|removed|cleared|created|checked|verified|validated|accepted|rejected|blocked|allowed|disabled|enabled|locked|unlocked|active|inactive|forgotten|compromised|deprecated|supported|unsupported|configured|unconfigured|generated|protected|unprotected|provided|supplied|specified|expected|received|returned|selected|attached|included|excluded|replaced|restored|remembered|recognized|recognised|documented|restricted|recommended|established|maintained|accessible|acceptable|available|unavailable|different|identical|forbidden|permitted|submitted|confirmed|completed|cancelled|canceled|processed|displayed|preserved|overridden|inherited|associated|registered|provisioned|authorized|authorised|authenticated|automatically|currently|previously|temporary|permanent|sensitive|confidential|plaintext|cleartext|something|everything|anything|nothing|neither|another|already|default|present|visible|readable|writable|undefined|unknown|hardcoded|working|failing|running|waiting|loading|pending|passing|testing|checking|matching|blocking|masking|sending|storing|reading|writing|leaking|sharing|keeping|holding|setting|getting|broken|failed|leaked|copied|pasted|public|private|static|manual|normal|simple|unique|custom|global|remote|secure|unsafe|strong|medium|always|before|behind|within|inside|without|through|between|against|because|instead|needed|wanted|shared|synced|logged|passed|1password|case-sensitive|read-only|one-time|non-empty|auto-generated|user-defined|pre-shared|hard-coded|two-factor|multi-factor|client-side|server-side|short-lived|long-lived|single-use|self-service|well-formed|\d+-(?:bit|char|character|digit|word|byte|day|hour|min|minute|month|year)s?)$/i;
 // Cursor and page tokens are not secrets.
 const CORE_NOT_SECRET_NAME_RE = /(?:^|[_-])(?:page|next|prev|previous|cursor|continuation|sync|resume|csrf|xsrf|max|min|num|count)[_-]?token$/i;
 const CORE_CARD_RE = /(?<![\w.-])(?:(?:4\d{3}|5[1-5]\d{2}|2[2-7]\d{2}|6011)(?:[ -]?\d{4}){3}|3[47]\d{2}[ -]?\d{6}[ -]?\d{5})(?![\w-]|\.\d)/g;
@@ -365,6 +372,31 @@ function unquote(raw) {
 const CORE_STORE_REF_RE = /^(?:op:\/\/.+|[A-Za-z][\w.-]*(?:\/[A-Za-z][\w.-]*)*\/[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)$/;
 function isSecretValue(val, minLen) {
   return val.length >= minLen && !CORE_PLACEHOLDER_RE.test(val) && !CORE_REFERENCE_VALUE_RE.test(val) && !CORE_STORE_REF_RE.test(val);
+}
+
+function stripTrailingProsePunct(val, quoted) {
+  if (quoted || CORE_PLACEHOLDER_RE.exec(val)) return val;
+  let clean = val.replace(/[.,;:?]+$/, '');
+  if (clean.startsWith('(') && clean.endsWith(')')) clean = clean.slice(1, -1);
+  else if (!clean.includes('(')) clean = clean.replace(/\)+$/, '');
+  return clean;
+}
+
+function isProsePasswordValue(hasDelim, rawVal) {
+  const quoted = (rawVal.startsWith('"') && rawVal.endsWith('"')) || (rawVal.startsWith("'") && rawVal.endsWith("'"));
+  const clean = stripTrailingProsePunct(unquote(rawVal), quoted);
+  if (!isSecretValue(clean, 6) || CORE_PROSE_NOT_SECRET_RE.exec(clean)) return false;
+  if (hasDelim || quoted) return true;
+  return /[^A-Za-z]/.test(clean) || /[a-z][A-Z]/.test(clean);
+}
+
+function isPasscodePinValue(label, hasDelim, rawVal) {
+  const quoted = (rawVal.startsWith('"') && rawVal.endsWith('"')) || (rawVal.startsWith("'") && rawVal.endsWith("'"));
+  const clean = stripTrailingProsePunct(unquote(rawVal), quoted);
+  if (!isSecretValue(clean, 4)) return false;
+  if (/^(?:\d{4,}|\d{3,4}-\d{3,4})$/.test(clean)) return true;
+  if (label.toLowerCase() === 'passcode') return isProsePasswordValue(hasDelim, rawVal);
+  return false;
 }
 
 function luhnOk(digits) {
@@ -496,6 +528,22 @@ function matchSpans(matches, keep) {
   return out;
 }
 
+function passcodePinSpans(text) {
+  const out = [];
+  CORE_PASSCODE_PIN_RE.lastIndex = 0;
+  for (const m of text.matchAll(CORE_PASSCODE_PIN_RE)) {
+    if (!isPasscodePinValue(m[1], Boolean(m[2] || m[3] || m[4]), m[5])) continue;
+    let start = m.index;
+    if (start > 0 && (text[start - 1] === '_' || text[start - 1] === '-')) {
+      const windowStart = Math.max(0, start - 132);
+      const pm = CORE_PASSCODE_PIN_PREFIX_RE.exec(text.slice(windowStart, start));
+      if (pm) start = windowStart + pm.index;
+    }
+    out.push([start, m.index + m[0].length]);
+  }
+  return out;
+}
+
 /** Spans of core (non-patient) content: { reason: [[start, end], ...] }. Patient names and numbers are handled by the tiers. */
 export function findCoreSpans(text) {
   const out = {};
@@ -506,8 +554,11 @@ export function findCoreSpans(text) {
     ...matchAllSpans(CORE_PROVIDER_TOKEN_RE, text),
     ...matchAllSpans(CORE_JWT_RE, text),
     ...matchAllSpans(CORE_BEARER_RE, text, m => isSecretValue(m[1], 16)),
+    ...matchAllSpans(CORE_AUTH_BEARER_RE, text, m => isSecretValue(m[1], 8)),
     ...matchSpans(urlPasswordMatches(text), m => isSecretValue(m[1], 3)),
     ...matchSpans(assignMatches(text), m => !CORE_NOT_SECRET_NAME_RE.test(m[1]) && isSecretValue(unquote(m[2]), 8)),
+    ...matchAllSpans(CORE_PROSE_PASSWORD_RE, text, m => isProsePasswordValue(Boolean(m[1]), m[2])),
+    ...passcodePinSpans(text),
     ...matchAllSpans(CORE_CLI_SECRET_RE, text, m => { const v = unquote(m[1]); return !v.startsWith('-') && isSecretValue(v, 6); }),
   ]);
   add(CORE_REASONS.card, matchAllSpans(CORE_CARD_RE, text, m => luhnOk(m[0].replace(/\D/g, ''))));
@@ -519,7 +570,7 @@ export function findCoreSpans(text) {
 }
 
 // Object keys whose string value is itself a secret ({ password: "..." }, { api_key: "..." }).
-const SECRET_KEY_RE = /^(?:[A-Za-z0-9]+[_-])*(?:password|passwd|secret|client[_-]?secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|bearer)$/i;
+const SECRET_KEY_RE = /^(?:[A-Za-z0-9]+[_-])*(?:password|pass[_-]?phrase|passcode|pin|passwd|secret|client[_-]?secret|api[_-]?key|apikey|access[_-]?token|auth[_-]?token|refresh[_-]?token|private[_-]?key|bearer|authorization)$/i;
 
 /** Plain words for a list of filter reasons, for refusal messages. */
 export function describeFilterReasons(reasons = []) {
