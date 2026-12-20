@@ -132,3 +132,15 @@ export async function recordGithubChange(env: Env, event: string, body: Record<s
     console.log(`[change-feed] record failed: ${redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 120)}`);
   }
 }
+
+/** Raw feed rows for the deploy-gap panel: the whole retention window (7 days), newest first. */
+export async function listChangeFeedWindow(env: Env, nowMs = Date.now()): Promise<{ since: string; items: ChangeRow[]; error?: string }> {
+  const since = new Date(nowMs - RETAIN_MS).toISOString();
+  const db = await changeDb(env);
+  if (!db) return { since, items: [], error: "no_db" };
+  const res = await db
+    .prepare("SELECT id, kind, repo, ref, title, at FROM change_feed WHERE at >= ? AND at <= ? ORDER BY at DESC LIMIT ?")
+    .bind(since, new Date(nowMs).toISOString(), 300)
+    .all<ChangeRow>();
+  return { since, items: res.results ?? [] };
+}

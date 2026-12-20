@@ -1,10 +1,30 @@
 import { defineConfig, bindings, exports, triggers } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
+import { resolveBuildInfo } from "./src/buildInfo.ts";
+
+/** Runs one git command at deploy time. Returns "" when git (or Node's builtin loader) is unavailable. */
+function gitRun(args: string): string {
+  try {
+    const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
+    const cp = proc?.getBuiltinModule?.("node:child_process") as
+      | { execSync(cmd: string, opts: Record<string, unknown>): unknown }
+      | undefined;
+    if (!cp) return "";
+    return String(cp.execSync("git " + args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 })).trim();
+  } catch {
+    return "";
+  }
+}
 
 // CLOUD_RULES_CANARY_HOST must be set in the environment at deploy time. If it is
 // missing, /api/checkin?id=ai-rules&view=canary returns 503 (fail-closed).
 const canaryHost = (globalThis as { process?: { env: Record<string, string | undefined> } })
   .process?.env.CLOUD_RULES_CANARY_HOST;
+
+const buildInfo = resolveBuildInfo(
+  (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {},
+  gitRun,
+);
 
 export default defineConfig({
   accountId: "3595a7fd319d3f70688957006273406a",
@@ -16,6 +36,9 @@ export default defineConfig({
     workersDev: false,
     observability: { enabled: true, redactQueryString: true, logs: { enabled: true } },
     env: {
+      // Live build of this worker, so the hub can show "merged vs live". Bound only when known; never fails a deploy.
+      ...(buildInfo.commit ? { HUB_BUILD_COMMIT: bindings.text(buildInfo.commit) } : {}),
+      ...(buildInfo.at ? { HUB_BUILD_COMMIT_AT: bindings.text(buildInfo.at) } : {}),
       ...(canaryHost ? { CLOUD_RULES_CANARY_HOST: bindings.text(canaryHost) } : {}),
       HUB_STATE: bindings.durableObject({ worker: "josh-edge-hub", exportName: "EdgeHubState" }),
       EDGE_WORKFLOW: {

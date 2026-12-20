@@ -39,7 +39,8 @@ import { checkDocsOverdue, loadDocsReport, upsertDoc, validateDoc } from "./hubD
 import { IMPACTS, impactFor } from "./impacts";
 import { moneyForHub } from "./hubMoney";
 import { NOT_CONNECTED, openThreads, weeklyReview } from "./hubExtras";
-import { listChanges } from "./hubChanges";
+import { listChanges, listChangeFeedWindow } from "./hubChanges";
+import { computeDeployGap } from "./hubDeployGap";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
 import { buildDocsRegisterView, isDocsRegisterCheckin } from "./docsRegister";
 import { readBackupsOpen } from "./backupGate";
@@ -306,7 +307,7 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [stuckRes, checkins, summary, estop, backups, cache, changes, incidentList, backupsOpen, registryStatus, daily, money, taskAuth] = await Promise.all([
+  const [stuckRes, checkins, summary, estop, backups, cache, changes, changeWindow, incidentList, backupsOpen, registryStatus, daily, money, taskAuth] = await Promise.all([
     safe(() => getHubState(env).getInboxStuck(nowMs)),
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
@@ -314,6 +315,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     safe(() => listBackups(env, 30)),
     safe(() => readPaperclipIssueCache(env)),
     safe(() => listChanges(env, nowMs)),
+    safe(() => listChangeFeedWindow(env, nowMs)),
     safe(() => listOpenIncidents(env)),
     readBackupsOpen(env, nowMs),
     readRegistryStatus(env, nowMs),
@@ -445,6 +447,9 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     changes: changes.value
       ? { ...changes.value, ...(changes.error ? { error: changes.error } : {}) }
       : { as_of: nowIso, items: [], error: changes.error ?? "unavailable" },
+    deployGap: changeWindow.value
+      ? { as_of: nowIso, items: computeDeployGap(changeWindow.value.items, { commit: env.HUB_BUILD_COMMIT, at: env.HUB_BUILD_COMMIT_AT }, changeWindow.value.since), ...(changeWindow.value.error ? { error: changeWindow.value.error } : {}) }
+      : { as_of: nowIso, items: [], error: changeWindow.error ?? "unavailable" },
     daily_checks: daily.value,
     money: money.value,
   };

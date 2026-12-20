@@ -538,6 +538,9 @@ const openWorkCard=()=>{
     listOf(groups,known?'No open work.':'Unknown: no current Paperclip issue cache.'));
 };
 const changesCard=()=>{const c=D.changes||{items:[]};const it=arr(c.items);return card('What changed (24 h)',0,listOf(it.map(i=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:i.title}),h('small',{t:(i.kind==='merge'?'Merged · ':'Deployed · ')+i.repo+(i.ref?' · '+i.ref:'')+' · '+perthStamp(i.at)})),h('span',{c:'rt'},h('span',{c:'sg '+(i.kind==='merge'?'ok':'warn')},h('i',{'aria-hidden':'true'}),i.kind==='merge'?'Merge':'Deploy')))),c.error?'Change feed unavailable: '+c.error:'No merges or deploys in the last 24 h'))};
+const deployGapCard=()=>{const g=D.deployGap||{items:[]};const it=arr(g.items);return card('Merged vs live',0,listOf(it.map(i=>{const st=i.status==='behind'?'warn':i.status==='up_to_date'?'ok':'off';const lbl=i.status==='behind'?'Behind':i.status==='up_to_date'?'Up to date':'Unknown';
+const sub=i.status==='behind'?i.count+' merged, not live':i.status==='up_to_date'?'Nothing waiting · live '+(i.live_commit||'')+(i.live_at?' · '+perthStamp(i.live_at):''):'Live state not reported · '+(i.live_source||'');
+return h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:i.target+(i.note?' ('+i.note+')':'')}),h('small',{t:sub}),i.status==='behind'?arr(i.merges).slice(0,3).map(m=>h('small',{t:'• '+m.title})):null),h('span',{c:'rt'},h('span',{c:'sg '+st},h('i',{'aria-hidden':'true'}),lbl)))}),g.error?'Merged vs live unavailable: '+g.error:'No deploy targets'))};
 const backupsOpenRow=()=>{const bo=D.backups_open||{},o=R['backups-open'],kinds=Array.isArray(bo.kinds)?bo.kinds:[];
 const r=row('backups-open','Backups open',bo.known?'gate '+perthStamp(bo.checked_at)+' · '+Math.floor(bo.age_days)+' d ago':'No backup gate result yet',G('backups-open'));
 r.setAttribute('title',bo.known?kinds.map(k=>k.kind+': '+(k.skipped?'skipped':k.ok?'ok':'FAILED')+(k.reason?' ('+k.reason+')':'')).join('\n')||'No kinds reported':'No backup gate result yet');return r};
@@ -557,7 +560,7 @@ const w=(c,n)=>{n.className+=' '+c;return n};
 const agentsCard=card('Agents',minAge(agentIds()),[listOf(agentRowsCompact(),S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'),goRow('agents','All agents','Last seen, lane, version, parked',ico('bot'))]);
 return[h('nav',{c:'qa','aria-label':'Quick actions'},h('a',{c:'qb',href:L.pc[1],target:'_blank',rel:'noopener noreferrer'},ico('check'),h('span',{},h('b',{t:'Open Paperclip'}),h('small',{t:'Tasks and approvals'}))),h('a',{c:'qb warn',href:L.edge[1],target:'_blank',rel:'noopener noreferrer'},ico('shield'),h('span',{},h('b',{t:'ESTOP backup switch'}),h('small',{t:'Stop agents if the hub is down'})))),h('div',{c:'g12'},w('c8',needsCard()),w('c4',card('System health',minAge(agentIds().concat(connIds())),hc)),
 w('c5',planCard(true)),w('c7',agentsCard),
-w('c4',backupsCard()),w('c4',expiryCard()),w('c4',changesCard()),w('c4',card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(pcs.total==null?'unknown':pcs.total)+' total',G('paperclip'))].concat(pcRows)),R.paperclip.label?'paperclip-rejected':undefined)),
+w('c4',backupsCard()),w('c4',expiryCard()),w('c4',changesCard()),w('c4',deployGapCard()),w('c4',card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(pcs.total==null?'unknown':pcs.total)+' total',G('paperclip'))].concat(pcRows)),R.paperclip.label?'paperclip-rejected':undefined)),
 w('c4',card('Edge inbox',R.inbox.age,listOf([row('inbox','Queued items',R.inbox.facts[0][1]+' queued',G('inbox'))]))),w('c4',promptsCard()),w('c4',ncCard('board')),w('c4',linksCard()),
 w('c6',openWorkCard()),
 w('c6',ncCard('cal','Next calendar blocks')),w('c6',ncCard('todoist','Today’s to-dos')))]}
