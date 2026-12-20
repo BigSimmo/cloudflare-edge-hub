@@ -400,6 +400,10 @@ export interface Env {
   EDGE_HUB_TOKEN_NEXT?: string;
   /** Optional secret: JSON {"<agent>":"<lowercase hex sha256 of that consumer's key>"}. Keys work only for POST /api/checkin for their own agent. Never set in cloudflare.config.ts. */
   HUB_CHECKIN_KEYS?: string;
+  /** Optional secret, same shape as HUB_CHECKIN_KEYS. Keys work only for GET /api/agent/ask (read-only "ask the hub"). Never set in cloudflare.config.ts. */
+  HUB_ASK_KEYS?: string;
+  /** Switch: exactly "true" enables the dashboard buttons that create a Paperclip task (POST /hub-api/action). Default off. */
+  HUB_ACTIONS_ENABLED?: string;
   WEBHOOK_SECRET: string;
   CF_WEBHOOK_AUTH_SECRET?: string;
   EDGE_WEBHOOK_SECRET?: string;

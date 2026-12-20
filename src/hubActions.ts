@@ -1,0 +1,135 @@
+import { verifyOwnerHubAuth } from "./dashboard";
+import { readEstopState } from "./estop";
+import { fetchTarget } from "./monitor";
+import { jsonResponse, parseBoundedJsonObject, redactSecrets, resolveSecret } from "./security";
+import type { Env } from "./types";
+
+/**
+ * F72: dashboard acting buttons. The ONLY effect is creating one Paperclip task. No system is mutated directly.
+ *
+ * - Off unless HUB_ACTIONS_ENABLED is exactly "true" (default off).
+ * - Owner Cloudflare Access only (verifyOwnerHubAuth), POST, JSON, plus CSRF guards: a custom header that a
+ *   cross-site form cannot send, and a same-origin check on Origin / Sec-Fetch-Site.
+ * - The client sends only an item id and a verb. The task text is built here from the hub's own redacted
+ *   title and reason, never from client text.
+ * - Dedupe: the same item + verb creates at most one task per hour (KV claim). Global cap per hour as a rate limit.
+ */
+export const ACTION_HEADER = "x-hub-action";
+export const DEDUPE_TTL_S = 3600;
+export const RATE_MAX_PER_HOUR = 20;
+
+export const ACTION_VERBS = {
+  retry: { label: "Ask an agent to retry", prefix: "Retry" },
+  investigate: { label: "Ask an agent to investigate", prefix: "Investigate" },
+} as const;
+export type ActionVerb = keyof typeof ACTION_VERBS;
+
+export interface ActionItem { id: string; title: string; reason: string }
+
+export function actionsEnabled(env: Env): boolean {
+  return (env.HUB_ACTIONS_ENABLED || "").trim() === "true";
+}
+
+const clean = (v: unknown, n: number): string => redactSecrets(String(v ?? "")).replace(/\s+/g, " ").trim().slice(0, n);
+
+/** Pure: the task text from the item's redacted title and reason only. */
+export function buildActionTask(verb: ActionVerb, item: ActionItem): { title: string; description: string } {
+  const title = clean(`${ACTION_VERBS[verb].prefix}: ${item.title}`, 140);
+  const reason = clean(item.reason, 300);
+  return { title, description: `${reason || "No further detail."}\n\n_Created from a hub button (${verb}). Do not change any system without the owner's approval._` };
+}
+
+/** Pure: CSRF checks that need no secrets. Returns an error code or null. */
+export function csrfProblem(request: Request): string | null {
+  if (request.headers.get(ACTION_HEADER) !== "1") return "missing_action_header";
+  if (request.headers.get("content-type")?.split(";")[0].trim() !== "application/json") return "json_required";
+  const site = request.headers.get("sec-fetch-site");
+  if (site && site !== "same-origin") return "cross_site";
+  const origin = request.headers.get("origin");
+  if (origin && origin !== new URL(request.url).origin) return "cross_site";
+  return null;
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(d)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Finds the item on the hub's own data: server-side needs-you rows, then capabilities. Unknown id -> null. */
+export function findActionItem(summary: Record<string, any>, id: string): ActionItem | null {
+  for (const n of Array.isArray(summary.needs_you?.items) ? summary.needs_you.items : []) {
+    if (n?.id === id) return { id, title: clean(n.title, 120), reason: clean(n.detail, 300) };
+  }
+  for (const c of Array.isArray(summary.capabilities?.items) ? summary.capabilities.items : []) {
+    if (`cap-${c?.id}` === id) {
+      const why = (Array.isArray(c.agents) ? c.agents : []).filter((a: any) => !a.available).map((a: any) => `${clean(a.agent, 40)}: ${clean(a.reason, 40)}`).slice(0, 5).join("; ");
+      return { id, title: clean(c.label, 120), reason: c.available ? `Currently routed to ${clean(c.route_to, 40)}.` : `No agent is available now. ${why}` };
+    }
+  }
+  return null;
+}
+
+async function createPaperclipTask(env: Env, task: { title: string; description: string }): Promise<{ ok: boolean; ref?: string; error?: string }> {
+  const apiKey = await resolveSecret(env.PAPERCLIP_API_KEY, env.SS_PAPERCLIP_API_KEY);
+  const companyId = (env.PAPERCLIP_COMPANY_ID || "").trim();
+  if (!apiKey || !companyId) return { ok: false, error: "paperclip_not_configured" };
+  const base = env.PAPERCLIP_PUBLIC_URL.replace(/\/+$/, "");
+  try {
+    const resp = await fetchTarget("paperclip-hub", `${base}/api/companies/${encodeURIComponent(companyId)}/issues`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ ...task, priority: "medium", status: "todo" }),
+    }, env);
+    if (!resp.ok) return { ok: false, error: `paperclip_http_${resp.status}` };
+    const created = (await resp.json()) as { id?: string; identifier?: string };
+    return { ok: true, ref: clean(created.identifier || created.id || "created", 40) };
+  } catch {
+    return { ok: false, error: "paperclip_unreachable" };
+  }
+}
+
+export async function handleHubAction(request: Request, env: Env, summaryFn: (env: Env) => Promise<Record<string, any>>): Promise<Response> {
+  const headers = { "cache-control": "no-store" };
+  if (request.method !== "POST") return jsonResponse({ error: "method_not_allowed" }, 405, { ...headers, allow: "POST" });
+  if (!actionsEnabled(env)) return jsonResponse({ ok: false, error: "actions_disabled" }, 403, headers);
+  const owner = await verifyOwnerHubAuth(request, env);
+  if (owner instanceof Response) return owner;
+  const bad = csrfProblem(request);
+  if (bad) return jsonResponse({ ok: false, error: bad }, bad === "json_required" ? 415 : 403, headers);
+
+  let id = "";
+  let verb: string = "";
+  try {
+    const body = await parseBoundedJsonObject(request, 1024);
+    id = typeof body?.item_id === "string" ? body.item_id.slice(0, 80) : "";
+    verb = typeof body?.verb === "string" ? body.verb : "";
+  } catch {
+    return jsonResponse({ ok: false, error: "invalid_body" }, 400, headers);
+  }
+  if (!id || !Object.hasOwn(ACTION_VERBS, verb)) return jsonResponse({ ok: false, error: "invalid_body" }, 400, headers);
+
+  const estop = await readEstopState(env, Date.now()).catch(() => null);
+  if (!estop || estop.stopped || estop.corrupt) return jsonResponse({ ok: false, error: "estop_active" }, 423, headers);
+  const kv = env.OAUTH_KV;
+  if (!kv) return jsonResponse({ ok: false, error: "dedupe_store_unavailable" }, 503, headers);
+
+  const item = findActionItem(await summaryFn(env), id);
+  if (!item) return jsonResponse({ ok: false, error: "unknown_item" }, 404, headers);
+
+  const dedupeKey = `hub-action:${await sha256Hex(`${id}|${verb}`)}`;
+  if (await kv.get(dedupeKey)) return jsonResponse({ ok: true, duplicate: true, created: false }, 200, headers);
+  const rateKey = `hub-action-rate:${Math.floor(Date.now() / 3600000)}`;
+  const used = Number((await kv.get(rateKey)) || 0);
+  if (used >= RATE_MAX_PER_HOUR) return jsonResponse({ ok: false, error: "rate_limited" }, 429, { ...headers, "retry-after": "3600" });
+
+  // Claim first so a double click cannot create two tasks; release the claim if creation fails so a retry works.
+  // KV is not atomic, so a near-simultaneous double submit could still race; the claim narrows that to a few ms.
+  await kv.put(dedupeKey, "1", { expirationTtl: DEDUPE_TTL_S });
+  const made = await createPaperclipTask(env, buildActionTask(verb as ActionVerb, item));
+  if (!made.ok) {
+    await kv.delete(dedupeKey).catch(() => undefined);
+    return jsonResponse({ ok: false, error: made.error ?? "create_failed" }, 502, headers);
+  }
+  await kv.put(rateKey, String(used + 1), { expirationTtl: 7200 });
+  return jsonResponse({ ok: true, created: true, task: made.ref }, 200, headers);
+}

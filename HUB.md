@@ -294,3 +294,17 @@ The dashboard card "Merged vs live" (beside "What changed (24 h)") shows, per de
 - Not wired on purpose: `redeliverFailedGithubWebhooks` needs a repo and hook id that an incident key does not carry, so the webhook playbooks stay steps-only.
 
 To add a playbook: append an entry to `PLAYBOOKS` in `src/playbooks.ts` (specific matches first, first match wins) with a stable `id`, 2 to 4 short steps written for the agent (never ask Josh to press Retry), and an `autoAction` only if it is idempotent, uses only bindings the worker already has, touches no credential, never calls ESTOP and deletes nothing. Add a case to `test/playbooks.test.ts`.
+
+## Ask the hub, capability map, acting buttons (F66, F67, F72)
+
+**Ask the hub (F66, read-only).** `GET /api/agent/ask?q=<words>` (or `/hub-api/ask?q=` when signed in through Access) returns up to 20 records from data the hub already holds: registry agents, servers, connections and browser routes, check-ins, rules alignment, the expiry radar, needs-you and the capability map. Every word in `q` must appear in a record. Each record has `source`, `type`, `id`, `name`, `status` and `detail`, redacted. An agent calls it with its own key:
+
+```
+curl -H "Authorization: Bearer $MY_ASK_KEY" -H "x-hub-agent: <agent id>" "https://<hub worker host>/api/agent/ask?q=paperclip"
+```
+
+Keys live in the Worker secret `HUB_ASK_KEYS`, JSON `{"<agent>":"<lowercase hex sha256 of that agent's key>"}`, the same shape as `HUB_CHECKIN_KEYS` but a separate secret: a check-in key cannot read, and an ask key cannot check in. A key works for this one GET route only. Never share `EDGE_HUB_TOKEN` for this.
+
+**Capability map (F67).** `capabilities` in `/hub-api/summary` and the Capabilities view list what each agent can do (repo write, browser, PC files, mail read, clinical search), whether it is available now, and the first available agent to "route to". The registry carries no capability field, so the mapping is the static table in `src/hubCapabilities.ts`. An agent is available when its check-in is ok or warn; agents marked as running on the PC are unavailable when no PC check-in is fresh (PC asleep or off).
+
+**Acting buttons (F72).** On server-side needs-you rows and capability cards, "Ask an agent to retry" and "Ask an agent to investigate" call `POST /hub-api/action` with `{item_id, verb}`. The only effect is one Paperclip task whose text is the item's redacted title and reason, built on the server. It needs: Worker var `HUB_ACTIONS_ENABLED=true` (default off, so the buttons are hidden and the route answers 403), owner Cloudflare Access sign-in, the `x-hub-action: 1` header, a JSON body, same-origin, ESTOP clear, the existing Paperclip write key and company id, no duplicate task for the same item and verb within one hour, and at most 20 tasks per hour.
