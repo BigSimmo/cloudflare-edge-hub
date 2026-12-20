@@ -373,6 +373,9 @@ export interface PublicRagSearchBinding {
 
 export interface Env {
   CLOUD_RULES_CANARY_HOST?: string;
+  /** Git commit and commit time of the checkout this worker was deployed from (set at deploy time; optional). */
+  HUB_BUILD_COMMIT?: string;
+  HUB_BUILD_COMMIT_AT?: string;
   HUB_STATE: DurableObjectNamespace & {
     idFromName(name: string): DurableObjectId;
     get(id: DurableObjectId): DurableObjectStub & EdgeHubStateRpc;
@@ -408,6 +411,8 @@ export interface Env {
   PAPERCLIP_SPEND_HUB_ISSUE_ID?: string;
   /** Non-secret JSON of weekly warning budgets per agent, e.g. {"default":{"tokens":10000000,"usd":5}}. */
   AGENT_WEEKLY_WARN?: string;
+  /** Optional ISO time: per-agent cost reports before it are left out of the hub's 7-day tile (bad-data floor). */
+  AGENT_USAGE_SINCE?: string;
   PAPERCLIP_FEED_READ_KEY?: string;
   CF_ACCESS_CLIENT_ID?: string;
   CF_ACCESS_CLIENT_SECRET?: string;

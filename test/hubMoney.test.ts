@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildMoney, parseAgentCosts, parseSpendDoc, parseWeeklyWarn, perthDate, refreshMoneyIfDue, readMoneyCache, moneyForHub, MONEY_MAX_BODY_BYTES, DEFAULT_WARN } from "../src/hubMoney.ts";
+import { agentWindow, buildMoney, parseAgentCosts, parseSpendDoc, parseWeeklyWarn, perthDate, refreshMoneyIfDue, readMoneyCache, moneyForHub, MONEY_MAX_BODY_BYTES, DEFAULT_WARN } from "../src/hubMoney.ts";
 import type { Env } from "../src/types.ts";
 
 const D = "2026-12-19";
@@ -71,6 +71,12 @@ describe("per-agent cost parsing", () => {
   it("accepts a wrapped array and an empty list", () => {
     assert.ok(parseAgentCosts({ rows: [{ agentName: "a", inputTokens: 1 }] }, undefined, W).connected);
     const e = parseAgentCosts([], undefined, W); assert.ok(e.connected); assert.equal(e.rows.length, 0);
+  });
+  it("note says Antigravity reports no tokens yet, so its zero is not read as idle (JOSA-1286)", () => {
+    const t = parseAgentCosts([{ agentName: "antigravity", inputTokens: 0 }], undefined, { from: "a", to: "b" });
+    assert.ok(t.connected);
+    assert.match(t.note, /Antigravity does not report tokens yet/);
+    assert.match(t.note, /subscription runs show tokens with no dollar cost/);
   });
   it("unknown shape is not connected", () => {
     for (const bad of [{}, "x", 5, null, { rows: "no" }, [1, 2], { totalCents: 5 }]) assert.equal(parseAgentCosts(bad, undefined, W).connected, false);
@@ -194,5 +200,38 @@ describe("money refresh keeps good data (review fixes)", () => {
     const m = await buildMoney(env(), T0);
     assert.ok(!m.spend.connected && /too large/.test(m.spend.reason));
     assert.ok(!m.agents.connected && /too large/.test(m.agents.reason));
+  });
+});
+
+describe("per-agent window floor (AGENT_USAGE_SINCE, JOSA-1286)", () => {
+  const NOW = Date.parse("2026-12-21T00:00:00Z");
+  const WEEK_AGO = "2026-12-14T00:00:00.000Z";
+  it("no floor, a bad value, a future time or one older than 7 days keeps the plain 7-day window", () => {
+    for (const v of [undefined, "", "  ", "not a date", "2026-12-22T00:00:00Z", "2026-12-01T00:00:00Z"]) {
+      const w = agentWindow(NOW, v);
+      assert.equal(w.from, WEEK_AGO, String(v)); assert.equal(w.to, "2026-12-21T00:00:00.000Z"); assert.equal(w.floored, false);
+    }
+  });
+  it("a floor inside the window moves its start", () => {
+    const w = agentWindow(NOW, " 2026-12-20T01:44:00Z ");
+    assert.deepEqual(w, { from: "2026-12-20T01:44:00.000Z", to: "2026-12-21T00:00:00.000Z", floored: true });
+  });
+  it("buildMoney asks Paperclip for costs from the floor and says so in the tile note", async (t) => {
+    const urls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (input: unknown) => {
+      const u = String(input); urls.push(u);
+      if (u.includes("by-agent")) return Response.json([{ agentName: "codex", inputTokens: 5 }]);
+      return new Response("{}", { status: 404 });
+    });
+    const m = await buildMoney(env({ AGENT_USAGE_SINCE: "2026-12-20T01:44:00Z" }), NOW);
+    const costs = urls.find((u) => u.includes("by-agent"))!;
+    assert.equal(new URL(costs).searchParams.get("from"), "2026-12-20T01:44:00.000Z");
+    assert.ok(m.agents.connected);
+    assert.equal(m.agents.from, "2026-12-20T01:44:00.000Z");
+    assert.match(m.agents.note, /Reports before 2026-12-20 01:44 UTC are left out\.$/);
+    const plain = await buildMoney(env(), NOW);
+    assert.ok(plain.agents.connected);
+    assert.equal(plain.agents.from, WEEK_AGO);
+    assert.doesNotMatch(plain.agents.note, /left out/);
   });
 });

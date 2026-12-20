@@ -20,7 +20,7 @@ const MAX_AGENTS = 60;
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_WARN: WeeklyBudget = { tokens: 10_000_000, usd: 5 };
 export const SPEND_NOTE = "Alert only: nothing stops automatically. Going over the cap needs Josh's typed OK.";
-export const AGENT_NOTE = "Token counts come from agent run reports; subscription runs show tokens with no dollar cost.";
+export const AGENT_NOTE = "Token counts come from agent run reports; subscription runs show tokens with no dollar cost. Antigravity does not report tokens yet, so a missing or zero Antigravity row does not mean it did no work.";
 
 export interface WeeklyBudget { tokens: number; usd: number }
 /** Per tile freshness: as_of is the time of the last successful read; last_error is the latest failed refresh since. */
@@ -81,6 +81,18 @@ export function parseSpendDoc(raw: unknown, date: string): SpendTile {
     level: spendLevel(exact),
     note: SPEND_NOTE,
   };
+}
+
+/**
+ * AGENT_USAGE_SINCE: an ISO time before which per-agent cost reports are left out of the 7-day window, for example
+ * when reports from a known-bad adapter version would skew the tile until they age out. Unset, unparseable or in the
+ * future means no floor; a floor older than the 7-day window changes nothing.
+ */
+export function agentWindow(now: number, sinceRaw: string | undefined): { from: string; to: string; floored: boolean } {
+  const weekAgo = now - 7 * DAY_MS;
+  const since = typeof sinceRaw === "string" && sinceRaw.trim() ? Date.parse(sinceRaw.trim()) : NaN;
+  const floored = Number.isFinite(since) && since > weekAgo && since < now;
+  return { from: new Date(floored ? since : weekAgo).toISOString(), to: new Date(now).toISOString(), floored };
 }
 
 /** AGENT_WEEKLY_WARN: JSON like {"default":{"tokens":1e7,"usd":5},"codex":{...}}. Invalid or missing parts use the default. */
@@ -174,14 +186,16 @@ export async function buildMoney(env: Env, now = Date.now()): Promise<MoneyCache
   };
   const agentTask = async (): Promise<AgentTile> => {
     if (!company) return { connected: false, reason: "Paperclip company not configured" };
-    const window = { from: new Date(now - 7 * DAY_MS).toISOString(), to: new Date(now).toISOString() };
+    const { floored, ...window } = agentWindow(now, env.AGENT_USAGE_SINCE);
     try {
       const r = await getJson(env, apiKey, `${base}/api/companies/${encodeURIComponent(company)}/costs/by-agent?from=${encodeURIComponent(window.from)}&to=${encodeURIComponent(window.to)}`);
       if (isPaperclipRejection(r.status)) return { connected: false, reason: PAPERCLIP_KEY_REJECTED };
       if (r.tooLarge) return { connected: false, reason: "costs response too large" };
       if (r.json === undefined) return { connected: false, reason: `costs read failed (HTTP ${r.status})` };
       const tile = parseAgentCosts(r.json, env.AGENT_WEEKLY_WARN, window);
-      return tile.connected ? { ...tile, as_of: now } : tile;
+      if (!tile.connected) return tile;
+      const note = floored ? `${tile.note} Reports before ${window.from.slice(0, 16).replace("T", " ")} UTC are left out.` : tile.note;
+      return { ...tile, note, as_of: now };
     } catch { return { connected: false, reason: "costs read failed" }; }
   };
   const [spend, agents] = await Promise.all([spendTask(), agentTask()]);

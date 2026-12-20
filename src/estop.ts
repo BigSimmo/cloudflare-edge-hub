@@ -94,14 +94,16 @@ function validateEstopSchema(raw: unknown): EstopRecordV2 | null {
   return obj as unknown as EstopRecordV2;
 }
 
-export function computeEffectiveExpiryMs(rec: EstopRecordV2): number {
+/**
+ * "The emergency stop holds until josh lifts it." A stop with no explicit timer (`until_cleared`) NEVER expires:
+ * it returns null and only the owner's /go releases it. Only a timed stop the owner explicitly asked for may expire,
+ * and never later than the (<= 7 day) cap that was validated when it was set.
+ */
+export function computeEffectiveExpiryMs(rec: EstopRecordV2): number | null {
+  if (rec.mode !== "timed" || rec.expires_at === null) return null;
   const createdMs = Date.parse(rec.created_at);
   const hardMaxCapMs = Math.min(Date.parse(rec.hard_max_at), createdMs + ESTOP_MAX_HOLD_MS);
-  if (rec.expires_at !== null) {
-    const expiresMs = Date.parse(rec.expires_at);
-    return Math.min(expiresMs, hardMaxCapMs);
-  }
-  return hardMaxCapMs;
+  return Math.min(Date.parse(rec.expires_at), hardMaxCapMs);
 }
 
 /**
@@ -190,7 +192,7 @@ export async function readEstopState(env: Env, nowMs = Date.now()): Promise<Esto
   }
 
   const effectiveExpiryMs = computeEffectiveExpiryMs(rec);
-  const effectiveExpiryIso = new Date(effectiveExpiryMs).toISOString();
+  const effectiveExpiryIso = effectiveExpiryMs === null ? null : new Date(effectiveExpiryMs).toISOString();
 
   if (!rec.active) {
     return {
@@ -204,13 +206,13 @@ export async function readEstopState(env: Env, nowMs = Date.now()): Promise<Esto
     };
   }
 
-  if (nowMs >= effectiveExpiryMs) {
+  if (effectiveExpiryMs !== null && nowMs >= effectiveExpiryMs) {
     return {
       ok: true,
       stopped: false,
       corrupt: false,
       expired: true,
-      reason: rec.mode === "timed" ? "timed_expiry_reached" : "hard_max_7d_reached",
+      reason: "timed_expiry_reached",
       effective_expiry: effectiveExpiryIso,
       state: rec,
     };
@@ -322,7 +324,7 @@ export async function setGlobalEstop(
 
 /**
  * Releases `estop:global`.
- * Human-only gate: must ONLY be invoked from Josh's DM-locked Telegram `/go` handler or 7d hard-max expiry cron — never from `EDGE_HUB_TOKEN` APIs.
+ * Human-only gate: must ONLY be invoked from Josh's DM-locked Telegram `/go` handler or the expiry cron for an explicitly timed stop — never from `EDGE_HUB_TOKEN` APIs, and never for an `until_cleared` stop.
  */
 export async function releaseGlobalEstop(
   env: Env,
@@ -405,7 +407,7 @@ export interface EstopCronResult {
 /**
  * Runs on every 5-minute cron tick:
  * - Alerts Josh (max 1/hr) if `estop:global` KV is corrupt/tampered.
- * - Auto-releases when 7-day hard max (or explicit timed expiry) is reached and notifies Josh.
+ * - Auto-releases ONLY an explicitly timed stop whose expiry has been reached, and notifies Josh. A stop with no timer holds until Josh lifts it.
  * - Sends a 12-hour Telegram DM reminder with a `[Resume (/go)]` button while active.
  */
 export async function checkEstopReminderAndExpiry(
@@ -442,13 +444,13 @@ export async function checkEstopReminderAndExpiry(
   }
 
   if (ev.expired && ev.state?.active) {
-    const releasedBy = ev.state.mode === "timed" ? "system:timed_expiry" : "system:hard_max_7d";
+    const releasedBy = "system:timed_expiry";
     await releaseGlobalEstop(env, {
       releasedBy,
       source: "edge-api",
       nowMs,
     });
-    const label = ev.state.mode === "timed" ? "timed expiry" : "7-day hard maximum";
+    const label = "timed expiry";
     await sendApprovalTelegramMessage(
       env,
       `ℹ️ Global ESTOP (${ev.state.stop_id}) reached its ${label} (${ev.effective_expiry}) and has been automatically cleared. Send /stop if you want to re-engage.`,
@@ -471,7 +473,7 @@ export async function checkEstopReminderAndExpiry(
       }
       await sendApprovalTelegramMessage(
         env,
-        `⏰ Global ESTOP Reminder (${ev.state.stop_id})\nReason: ${ev.state.reason}\nActive since: ${ev.state.created_at}\nHard max: ${ev.effective_expiry}\nTap below or send /go when ready to resume.`,
+        `⏰ Global ESTOP Reminder (${ev.state.stop_id})\nReason: ${ev.state.reason}\nActive since: ${ev.state.created_at}\n${ev.effective_expiry ? `Timed expiry: ${ev.effective_expiry}` : "Holds until you lift it"}\nTap below or send /go when ready to resume.`,
         {
           replyMarkup: {
             inline_keyboard: [[{ text: "✅ Resume (/go)", callback_data: "bot:estop:go:confirm" }]],

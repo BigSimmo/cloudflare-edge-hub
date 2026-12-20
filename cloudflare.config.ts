@@ -1,10 +1,32 @@
 import { defineConfig, bindings, exports, triggers } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
+import { resolveBuildInfo } from "./src/buildInfo.ts";
+
+/**
+ * Runs one git command at deploy time, in this config file's own directory (not whatever directory `cf` was started
+ * from). THROWS on any failure (git missing, not a repo, timeout) so resolveBuildInfo can tell "failed" from "empty".
+ */
+function gitRun(args: string): string {
+  const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
+  const cp = proc?.getBuiltinModule?.("node:child_process") as
+    | { execSync(cmd: string, opts: Record<string, unknown>): unknown }
+    | undefined;
+  const url = proc?.getBuiltinModule?.("node:url") as { fileURLToPath(u: string | URL): string } | undefined;
+  const path = proc?.getBuiltinModule?.("node:path") as { dirname(p: string): string } | undefined;
+  if (!cp || !url || !path) throw new Error("node builtins unavailable");
+  const cwd = path.dirname(url.fileURLToPath((import.meta as unknown as { url: string }).url));
+  return String(cp.execSync("git " + args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 })).trim();
+}
 
 // CLOUD_RULES_CANARY_HOST must be set in the environment at deploy time. If it is
 // missing, /api/checkin?id=ai-rules&view=canary returns 503 (fail-closed).
 const canaryHost = (globalThis as { process?: { env: Record<string, string | undefined> } })
   .process?.env.CLOUD_RULES_CANARY_HOST;
+
+const buildInfo = resolveBuildInfo(
+  (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {},
+  gitRun,
+);
 
 export default defineConfig({
   accountId: "3595a7fd319d3f70688957006273406a",
@@ -16,6 +38,9 @@ export default defineConfig({
     workersDev: false,
     observability: { enabled: true, redactQueryString: true, logs: { enabled: true } },
     env: {
+      // Live build of this worker, so the hub can show "merged vs live". Bound only when known; never fails a deploy.
+      ...(buildInfo.commit ? { HUB_BUILD_COMMIT: bindings.text(buildInfo.commit) } : {}),
+      ...(buildInfo.at ? { HUB_BUILD_COMMIT_AT: bindings.text(buildInfo.at) } : {}),
       ...(canaryHost ? { CLOUD_RULES_CANARY_HOST: bindings.text(canaryHost) } : {}),
       HUB_STATE: bindings.durableObject({ worker: "josh-edge-hub", exportName: "EdgeHubState" }),
       EDGE_WORKFLOW: {

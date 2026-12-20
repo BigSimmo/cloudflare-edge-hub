@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { changeFromGithubEvent, recordChange, listChanges } from "../src/hubChanges.ts";
+import { changeFromGithubEvent, recordChange, listChanges, listChangeFeedWindow, GAP_ROW_LIMIT, noteFeedEvent, missingFeedEvents, recordGithubChange, FEED_EVENTS } from "../src/hubChanges.ts";
 import { buildHubSummary } from "../src/hub.ts";
 import { HUB_JS } from "../src/hubPage.ts";
 import type { Env } from "../src/types.ts";
@@ -65,6 +65,21 @@ describe("changeFromGithubEvent", () => {
     const r = changeFromGithubEvent("pull_request", mergedPr())!;
     assert.deepEqual(r, { id: "merge:BigSimmo/agent-estate#7", kind: "merge", repo: "BigSimmo/agent-estate", ref: "review-base", title: "Add change feed", at: "2026-12-19T11:00:00.000Z" });
   });
+  it("stores the merge commit sha, lowercased, only when valid", () => {
+    assert.equal(changeFromGithubEvent("pull_request", mergedPr({ merge_commit_sha: "ABCDEF1234567890abcdef1234567890ABCDEF12" }))!.sha, "abcdef1234567890abcdef1234567890abcdef12");
+    assert.equal("sha" in changeFromGithubEvent("pull_request", mergedPr({ merge_commit_sha: "not-a-sha" }))!, false);
+  });
+  it("records deploy environment, start time and sha", () => {
+    const ds = { repository, deployment_status: { state: "success", created_at: "2026-12-19T09:05:00Z" }, deployment: { id: 5, environment: "staging", ref: "main", created_at: "2026-12-19T09:00:00Z", sha: "a".repeat(40) } };
+    const r = changeFromGithubEvent("deployment_status", ds)!;
+    assert.equal(r.env, "staging");
+    assert.equal(r.started_at, "2026-12-19T09:00:00.000Z");
+    assert.equal(r.at, "2026-12-19T09:05:00.000Z");
+    assert.equal(r.sha, "a".repeat(40));
+    const wf = changeFromGithubEvent("workflow_run", { repository, workflow_run: { id: 9, name: "Deploy", conclusion: "success", updated_at: "2026-12-19T10:10:00Z", run_started_at: "2026-12-19T10:00:00Z", head_sha: "b".repeat(40), head_branch: "main" } })!;
+    assert.equal(wf.started_at, "2026-12-19T10:00:00.000Z");
+    assert.equal(wf.sha, "b".repeat(40));
+  });
   it("ignores closed-not-merged and other actions", () => {
     assert.equal(changeFromGithubEvent("pull_request", mergedPr({ merged: false })), null);
     assert.equal(changeFromGithubEvent("pull_request", { ...mergedPr(), action: "opened" }), null);
@@ -125,6 +140,27 @@ describe("change feed storage", () => {
   });
 });
 
+describe("deploy-gap feed window", () => {
+  it("round-trips sha/env/started_at and migrates an old table by ALTER", async () => {
+    const env = mkEnv();
+    await env.OPS_DB!.prepare("CREATE TABLE change_feed (id TEXT PRIMARY KEY, kind TEXT, repo TEXT, ref TEXT, title TEXT, at TEXT)").run();
+    await recordChange(env, { id: "merge:R/r#1", kind: "merge", repo: "R/r", ref: "main", title: "t", at: "2026-12-19T10:00:00.000Z", sha: "c".repeat(40) }, NOW);
+    const w = await listChangeFeedWindow(env, NOW, [{ repo: "r/R", branch: "main" }]);
+    assert.equal(w.items.length, 1);
+    assert.equal(w.items[0].sha, "c".repeat(40));
+    assert.deepEqual(w.truncated, []);
+  });
+  it("flags a repo as truncated when it exceeds the per-repo bound", async () => {
+    const env = mkEnv();
+    for (let i = 0; i < GAP_ROW_LIMIT + 1; i++) {
+      await recordChange(env, { id: `merge:R/r#${i}`, kind: "merge", repo: "R/r", ref: "main", title: "t", at: new Date(NOW - 60000 - i * 1000).toISOString() }, NOW);
+    }
+    const w = await listChangeFeedWindow(env, NOW, [{ repo: "R/r", branch: "main" }]);
+    assert.equal(w.items.length, GAP_ROW_LIMIT);
+    assert.deepEqual(w.truncated, ["r/r"]);
+  });
+});
+
 describe("summary integration", () => {
   it("includes changes and still builds when D1 throws", async () => {
     const env = mkEnv();
@@ -138,5 +174,64 @@ describe("summary integration", () => {
   });
   it("page script has the change panel", () => {
     assert.ok(HUB_JS.includes("What changed (24 h)") && HUB_JS.includes("No merges or deploys in the last 24 h"));
+  });
+});
+
+describe("change feed: webhook events seen (F55 setup check, JOSA-1285)", () => {
+  it("a fresh hub reports every feed event as missing", async () => {
+    const out = await listChanges(mkEnv(), NOW);
+    assert.deepEqual(out.events_seen, { pull_request: null, deployment_status: null, workflow_run: null });
+    assert.deepEqual(out.events_missing, [...FEED_EVENTS]);
+  });
+  it("any pull_request delivery (even one that is not a merge) marks pull_request as seen", async () => {
+    const env = mkEnv();
+    await noteFeedEvent(env, "pull_request", NOW - 3600_000);
+    const out = await listChanges(env, NOW);
+    assert.equal(out.items.length, 0);
+    assert.equal(out.events_seen!.pull_request, new Date(NOW - 3600_000).toISOString());
+    assert.deepEqual(out.events_missing, ["deployment_status", "workflow_run"]);
+  });
+  it("only the three feed event names are stored; others (push, issues, junk) are ignored", async () => {
+    const env = mkEnv();
+    for (const ev of ["push", "issues", "", "pull_request; DROP TABLE x", "check_run"]) await noteFeedEvent(env, ev, NOW);
+    await noteFeedEvent(env, " Workflow_Run ", NOW);
+    const n = await env.OPS_DB!.prepare("SELECT COUNT(*) AS n FROM change_feed_events").first<{ n: number }>();
+    assert.equal(n!.n, 1);
+    assert.deepEqual((await listChanges(env, NOW)).events_missing, ["pull_request", "deployment_status"]);
+  });
+  it("a redelivery updates the time instead of adding a row", async () => {
+    const env = mkEnv();
+    await noteFeedEvent(env, "deployment_status", NOW - 10 * 86400_000);
+    await noteFeedEvent(env, "deployment_status", NOW - 60_000);
+    const n = await env.OPS_DB!.prepare("SELECT COUNT(*) AS n FROM change_feed_events").first<{ n: number }>();
+    assert.equal(n!.n, 1);
+    assert.equal((await listChanges(env, NOW)).events_seen!.deployment_status, new Date(NOW - 60_000).toISOString());
+  });
+  it("missingFeedEvents: older than 7 days, unparsable or absent counts as missing", () => {
+    const fresh = new Date(NOW - 6 * 86400_000).toISOString();
+    const old = new Date(NOW - 8 * 86400_000).toISOString();
+    assert.deepEqual(missingFeedEvents({ pull_request: fresh, deployment_status: old, workflow_run: "nope" }, NOW), ["deployment_status", "workflow_run"]);
+    assert.deepEqual(missingFeedEvents({ pull_request: fresh, deployment_status: fresh, workflow_run: fresh }, NOW), []);
+    assert.deepEqual(missingFeedEvents({}, NOW), [...FEED_EVENTS]);
+  });
+  it("recordGithubChange notes the event and still records a merge", async () => {
+    const env = mkEnv();
+    await recordGithubChange(env, "pull_request", mergedPr());
+    await recordGithubChange(env, "pull_request", { ...mergedPr(), action: "opened" });
+    const out = await listChanges(env, Date.now());
+    assert.ok(out.events_seen!.pull_request);
+    assert.ok(!out.events_missing!.includes("pull_request"));
+  });
+  it("recordGithubChange never throws when D1 is down", async () => {
+    const bad = { OPS_DB: { prepare() { throw new Error("d1 down"); }, async exec() { throw new Error("d1 down"); } } } as unknown as Env;
+    await recordGithubChange(bad, "pull_request", mergedPr());
+  });
+  it("summary carries events_missing and the page shows the setup line", async () => {
+    const env = mkEnv();
+    await noteFeedEvent(env, "pull_request", NOW);
+    const s = await buildHubSummary(env, NOW);
+    assert.deepEqual((s as any).changes.events_missing, ["deployment_status", "workflow_run"]);
+    assert.ok(HUB_JS.includes("Webhook events not received in 7 days: "));
+    assert.ok(HUB_JS.includes("c.events_missing"));
   });
 });

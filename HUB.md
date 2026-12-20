@@ -100,12 +100,12 @@ Fields: `generated_at`, `ok`, `problems` (from the health report), `agents` (cou
 
 The Today view shows a read-only "What changed (24 h)" panel (also `changes` in the hub summary): merged pull requests and successful deploys, newest first, max 50. Source is the GitHub webhooks the worker already receives (no outbound GitHub calls, no new secret); rows live in the `change_feed` D1 table, are de-duplicated by id and pruned after 7 days. PR titles pass through secret redaction and the patient-data check (a blocked title is stored as `PR #n`).
 
-Setup step: each repo's edge hub webhook must send the `pull_request`, `deployment_status` and `workflow_run` events. Deploys are `deployment_status` success or a successful `workflow_run` whose name contains "deploy".
+Setup step: each repo's edge hub webhook must send the `pull_request`, `deployment_status` and `workflow_run` events. Deploys are `deployment_status` success or a successful `workflow_run` whose name contains "deploy". To show whether that step is done, the worker notes the time each of these three event names last arrived (any action; name and time only, in the `change_feed_events` D1 table, after webhook auth). The summary carries `changes.events_seen` and `changes.events_missing` (not received in 7 days or never), and the panel shows "Webhook events not received in 7 days: ..." so an empty feed is not mistaken for "nothing changed".
 ## Needs-you parity (B11 gate, JOSA-1020)
 - A Paperclip task is "waiting on you" exactly when Paperclip assigns it to josh (`assigneeUserId` set) and its status is not `done` or `cancelled`. Tasks assigned to agents (even `in_review`) are not listed.
 - Titles are generic ("Paperclip task JOSA-n is waiting on you"); task text never reaches the page or the agent brief. The user id is reduced to a yes/no flag in the cache.
 - `/hub-api/summary` `needs_you.waiting` = `{known, count, ids}` with the full id list (the visible list is capped at 24). An old cache or no cache shows "Tasks waiting on you: unknown", never "nothing needs you".
-- Gate check: `node scripts/proof-needs-you-parity.mjs` (env in the file header) prints `[PROOF] needs-you-parity <date>: MATCH n tasks`. The gate passes after 3 days in a row.
+- Gate check: `node scripts/proof-needs-you-parity.mjs` (env in the file header) prints `[PROOF] needs-you-parity <date>: MATCH n tasks`. The gate passes after 3 days in a row. Add `--ledger <file>` to keep a JSON-lines record (Perth day, result, count; no ids or titles) and print `[PROOF] needs-you-parity streak: N consecutive MATCH days`, with `GATE PASS` at 3. Each day counts by its last run; a missing day or a non-MATCH last run breaks the streak.
 
 ## Pending prompts (B11 F3, JOSA-1020)
 - Source: Paperclip approvals with status `pending`, read with the issue cache (every 10 min). Stored: id, type, requesting agent's name and time only; never the payload, never emails.
@@ -272,3 +272,25 @@ The hub resolves the Paperclip API key in this fixed order (`resolvePaperclipKey
 3. Neither: `none`.
 
 An empty or unreadable store entry falls through to the Worker secret. A stale (non-empty but dead) store key still wins, so check the source first when Paperclip returns 401. The authenticated `GET /api/status` (Bearer) reports `paperclipKeySource`: `"secrets_store" | "worker_secret" | "none"`. It is the source NAME only, never the key.
+
+## Merged vs live (plan gap item 16)
+
+The dashboard card "Merged vs live" (beside "What changed (24 h)") shows, per deploy target, how many merges into the default branch are not live yet, with the newest three titles. It reads the `change_feed` rows the GitHub webhooks already record (kept 7 days) and is returned as `deployGap` next to `changes` in `/hub-api/summary`.
+
+- Targets are the small `DEPLOY_TARGETS` constant in `src/hubDeployGap.ts` (repo names are GitHub `owner/name`, as `change_feed` stores them). Add a line to track another.
+- **Rule: "Up to date" is shown only when proven by commit sha.** Everything else is Behind or Unknown (grey, "Not proven live").
+- `cloudflare-edge-hub` is the only sha-proven target. `cloudflare.config.ts` binds `HUB_BUILD_COMMIT` and `HUB_BUILD_COMMIT_AT` as text at deploy time: from the same names in the environment if set, else git run in the config file's own directory. The commit is bound clean only when the checkout is on `phaseA-estop` (or HEAD equals `origin/phaseA-estop`) AND `git status --porcelain` is empty. A feature-branch build is bound as `<sha>-branch`, a dirty tree as `<sha>-dirty`, and git failures bind nothing; the card shows all of these as Unknown. Deploy from a clean, up-to-date `phaseA-estop` checkout (or export the two variables first).
+- Merge commit shas are stored in `change_feed` (`sha` column, added by a safe ALTER). Hub status: **Up to date** only when no merge into `phaseA-estop` has `merged_at` after the build commit time (the build's own merge excluded) AND a recorded merge has the build's sha. **Behind** when any merge into `phaseA-estop` has `merged_at` strictly after the build commit time (no grace window). Anything else is Unknown.
+- The other targets are time-based and can only be **Behind** or **Unknown**, never Up to date. Only deploy rows for the target's default branch with a production-like environment (not staging/preview) count, measured from the deploy START time (deployment `created_at`, workflow `run_started_at`), not completion. Behind = a merge into the default branch after that start. Otherwise Unknown: "no newer merge seen since last deploy (not proven live)". No such deploy row, or a deploy older than the 7-day feed, is Unknown.
+- The panel reads each tracked repo's merges and deploys separately, at most 100 rows per repo and kind. If that bound is hit the feed is truncated and the target shows Unknown (Behind is still shown, since newer merges were seen).
+
+## Repair playbooks (plan F78)
+
+`src/playbooks.ts` maps an incident key (`monitor:<target>` or `checkin:<agent>`) to a playbook: an optional safe in-worker `autoAction` plus short manual `steps`. The incident engine rules in "Repair then alert" are unchanged (one repair, one alert, 3 per 24 h then one flapping alert). The repair now runs the playbook's action, and the alert detail (limit raised from 400 to 700 characters; the "If this is down" impact line is truncated first so the playbook id and steps always survive) ends with `Playbook <id>: tried <repair result>. Next: 1) ... 2) ...` so the Paperclip task carries the evidence and the next steps. Under ESTOP nothing runs.
+
+- Monitor targets: re-probe once (as before). `monitor-github-webhook` adds webhook steps.
+- `checkin:ai-rules`: forces the same rules-source pull as `POST /api/rules-refresh` (read-only on GitHub, upserts, never deletes).
+- Other check-ins: recorded no-op, steps only. Unknown key shapes get the generic steps.
+- Not wired on purpose: `redeliverFailedGithubWebhooks` needs a repo and hook id that an incident key does not carry, so the webhook playbooks stay steps-only.
+
+To add a playbook: append an entry to `PLAYBOOKS` in `src/playbooks.ts` (specific matches first, first match wins) with a stable `id`, 2 to 4 short steps written for the agent (never ask Josh to press Retry), and an `autoAction` only if it is idempotent, uses only bindings the worker already has, touches no credential, never calls ESTOP and deletes nothing. Add a case to `test/playbooks.test.ts`.

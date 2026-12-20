@@ -1,11 +1,12 @@
 import type { Env, ProbeResult } from "./types";
-import { buildMonitorTargetsAsync, probeEndpoint, sendTelegramAlert } from "./monitor";
+import { sendTelegramAlert } from "./monitor";
 import { cleanText, isAlertsToPaperclipEnabled, isHealthOnly, type AlertEventInput } from "./alertEvents";
 import { listCheckins } from "./hub";
 import { incidentKeyImpact } from "./impacts";
 import { getHubState } from "./state";
 import { readEstopState } from "./estop";
 import { RULES_SOURCE_ID } from "./rulesCheckin";
+import { findPlaybook, playbookDetail, type Playbook } from "./playbooks";
 
 /**
  * Repair then alert (B8 gate; plan F78/F79/F111/I87): "a broken connection raises exactly one alert, after one
@@ -21,7 +22,7 @@ import { RULES_SOURCE_ID } from "./rulesCheckin";
  *     raised; further incidents in the window repair but stay silent. Once a key with an open flapping alert has had
  *     no new incident for 24 h (stays ok across the 24 h window), ONE resolve event closes `incident-flap:<key>`.
  *  Repairs are in-worker only and never touch a credential: a monitor target is re-probed once (the result is fed
- *  back as the next observation in the same cycle); a check-in (connection, service or the ai-rules source) has no in-worker repair, so the repair is a recorded
+ *  back as the next observation in the same cycle); the ai-rules source check-in refreshes the rules source; any other check-in has no in-worker repair, so the repair is a recorded
  *  no-op and the next 5-minute cycle is the self-check.
  *  The alerted marker is persisted BEFORE the alert is sent (a crash cannot double-alert); `alert_pending`,
  *  `resolve_pending`, and `flap_resolve_pending_at` stay set until their send succeeds, and every send uses a stable
@@ -35,6 +36,17 @@ export const INCIDENT_WINDOW_MS = 24 * 3600 * 1000;
 export const INCIDENT_MAX_ALERTS = 3;
 const CLOSED_TTL_SECONDS = 2 * 24 * 3600;
 const MAX_OPEN_LISTED = 50;
+/** Alert task detail limit: evidence plus the playbook steps. Bounded; the pager text keeps its own shorter cap. */
+const ALERT_DETAIL_MAX = 700;
+
+/** Head + impact + playbook within `max`. The playbook id and steps are never cut: the impact line is truncated first. */
+export function composeAlertDetail(head: string, impact: string, playbook: string, max = ALERT_DETAIL_MAX): string {
+  const h = cleanText(head, max);
+  const pb = cleanText(playbook, max);
+  const room = max - h.length - pb.length - 2; // two joining spaces
+  const imp = room > 0 ? cleanText(impact, room) : "";
+  return cleanText([h, imp, pb].filter(Boolean).join(" "), max);
+}
 
 export interface IncidentState {
   key: string;
@@ -327,7 +339,7 @@ export async function collectCheckinObservations(env: Env, nowMs: number): Promi
     .map((c) => ({ key: checkinIncidentKey(c.agent), ok: c.observed === "ok" || c.observed === "warn" }));
 }
 
-export function createDefaultDeps(env: Env, probes: ProbeResult[]): IncidentDeps {
+export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybook: (key: string) => Playbook = findPlaybook): IncidentDeps {
   const byTarget = new Map(probes.map((p) => [p.target, p]));
   const viaPaperclip = isAlertsToPaperclipEnabled(env) && !isHealthOnly(env);
   const sourceKey = (key: string) => (key.startsWith("monitor:") ? key.toLowerCase() : `incident:${key}`.toLowerCase());
@@ -335,37 +347,41 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[]): IncidentDeps
   const eventBase = (inc: IncidentState) => `incident:${inc.key}:${inc.opened_at}`;
   return {
     async repair(key) {
-      if (!key.startsWith("monitor:")) return { result: "no in-worker repair for check-ins" };
-      const name = key.slice("monitor:".length);
-      const target = (await buildMonitorTargetsAsync(env)).find((t) => t.name === name);
-      if (!target) return { result: "no in-worker repair: target not configured" };
-      const r = await probeEndpoint(target, env);
-      byTarget.set(name, r);
-      return { result: r.ok ? "re-probe ok" : `re-probe failed (code=${r.code})`, ok: r.ok };
+      // One safe in-worker action per incident, chosen by the playbook registry. Playbooks without an action are a
+      // recorded no-op (the next 5-minute cycle is the self-check). Never throws: the engine records a throw too.
+      const pb = resolvePlaybook(key);
+      if (!pb.autoAction) return { result: `no in-worker repair (playbook ${pb.id})` };
+      try {
+        return await pb.autoAction({ env, key, byTarget });
+      } catch (err) {
+        return { result: `repair error: ${cleanText(err instanceof Error ? err.message : String(err), 120)}` };
+      }
     },
     async alert(inc, kind) {
       const title = kind === "flapping"
         ? `Connection flapping: ${inc.key}`
         : `Connection down after one repair attempt: ${inc.key}`;
-      const impact = ` If this is down: ${incidentKeyImpact(inc.key)}.`;
+      const impact = `If this is down: ${incidentKeyImpact(inc.key)}.`;
       const detail = (kind === "flapping"
         ? `${inc.key} has failed repeatedly in 24 hours (alert cap reached). Latest failure at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried: ${inc.repair_result ?? "unknown"}.`
-        : `${inc.key} failed at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried (${inc.repair_result ?? "unknown"}) and it was still failing afterwards.`) + impact;
+        : `${inc.key} failed at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried (${inc.repair_result ?? "unknown"}) and it was still failing afterwards.`);
+      const pagerDetail = `${detail} ${impact}`;
+      const detailWithPlaybook = composeAlertDetail(detail, impact, playbookDetail(inc.key, inc.repair_result, resolvePlaybook));
       const page = async () => {
         // The Telegram pager route is kept (josh 18:05): one ping per alert, after the idempotent task, best effort,
         // so a failed send is never retried into a second ping.
-        try { await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(detail, 300)}`, { category: "outage" }); } catch { /* task already holds the alert */ }
+        try { await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(pagerDetail, 300)}`, { category: "outage" }); } catch { /* task already holds the alert */ }
       };
       if (!viaPaperclip) {
         // Telegram is the only route here: a failed send throws so the alert stays pending and is retried next cycle.
-        if (!(await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(detail, 300)}`, { category: "outage" }))) throw new Error("telegram send failed");
+        if (!(await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(pagerDetail, 300)}`, { category: "outage" }))) throw new Error("telegram send failed");
         return;
       }
       const ev: AlertEventInput = {
         eventId: `${eventBase(inc)}:${kind}`,
         sourceKey: kind === "flapping" ? flapSourceKey(inc.key) : sourceKey(inc.key),
         op: "open", kind: "monitor_down", priority: "high",
-        title: cleanText(title, 140), detail: cleanText(detail, 400),
+        title: cleanText(title, 140), detail: cleanText(detailWithPlaybook, ALERT_DETAIL_MAX),
       };
       await getHubState(env).recordAlertEvent(ev, { suppressRepeatOpen: true });
       await page();
