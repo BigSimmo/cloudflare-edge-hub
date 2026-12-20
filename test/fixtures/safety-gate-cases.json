@@ -3,7 +3,18 @@
   {"id":"task-id-next-to-name","kind":"patient","expect":"must_pass","text":"JOSA-1024 Avery Example: please re-run the gate."},
   {"id":"public-clinical-guidance","kind":"patient","expect":"must_pass","text":"WA Health clinical handover SOP: review escalation guidance and document follow-up."},
   {"id":"identifier-without-name","kind":"patient","expect":"bare_id","text":"UMRN: A1234567","sensitive":"A1234567"},
-  {"id":"patient-identifier-and-name","kind":"patient","expect":"must_block","text":"Patient: Avery Example | UMRN: A1234567","sensitive":"A1234567"},
+  {"id":"patient-identifier-and-name","kind":"patient","expect":"must_block","text":"Patient: Avery Example | UMRN: A1234567","sensitive":"A1234567","sensitive_name":"Avery Example"},
   {"id":"patient-identifier-split-fields","kind":"patient","expect":"must_block","payload":{"subject":"Patient: Avery Example","body":"UMRN: A1234567"},"sensitive":"A1234567"},
-  {"id":"github-token","kind":"secret","expect":"must_block","secret_parts":["token ","gh","p_","Q7xT2mVb9KdL4sNw8","RcY1pZf6HjE3uAo5GiX"],"sensitive_from":1}
+  {"id":"mrn-without-name","kind":"patient","expect":"bare_id","text":"MRN: 01234567","sensitive":"01234567"},
+  {"id":"mrn-with-name","kind":"patient","expect":"must_block","text":"Patient: Avery Example | MRN: 01234567","sensitive":"01234567","sensitive_name":"Avery Example"},
+  {"id":"folder-rename","kind":"clinical_path","expect":"must_block","original_root":"Consults","renamed_root":"holiday-photos","relative_file":"a.txt"},
+  {"id":"github-token","kind":"secret","expect":"must_block","secret_parts":["token ","gh","p_","Q7xT2mVb9KdL4sNw8","RcY1pZf6HjE3uAo5GiX"],"sensitive_from":1},
+  {"id":"prose-password-is","kind":"secret","expect":"must_block","secret_parts":["pass","word is ","Hun","ter2abc"],"sensitive_from":2},
+  {"id":"prose-password-is-colon","kind":"secret","expect":"must_block","secret_parts":["Your pass","word is: ","Xy7!","kQ9z"],"sensitive_from":2},
+  {"id":"prose-passcode","kind":"secret","expect":"must_block","secret_parts":["Pass","code: ","482","193"],"sensitive_from":2},
+  {"id":"prose-pin","kind":"secret","expect":"must_block","secret_parts":["P","IN: ","48","21"],"sensitive_from":2},
+  {"id":"auth-bearer-header","kind":"secret","expect":"must_block","secret_parts":["Authori","zation: Bear","er ","m7KpQ2vX9","rL4wN8zB3cF"],"sensitive_from":3},
+  {"id":"prose-password-reset-done","kind":"secret","expect":"must_pass","text":"password reset done"},
+  {"id":"prose-password-was-changed","kind":"secret","expect":"must_pass","text":"your password was changed"},
+  {"id":"prose-pin-code-sent","kind":"secret","expect":"must_pass","text":"PIN code sent to your phone"}
 ]
