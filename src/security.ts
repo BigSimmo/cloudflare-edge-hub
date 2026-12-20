@@ -340,7 +340,9 @@ const WEBPAS_UMRN_SRC = `(?=[A-Z])${ID_START_SRC}(?:[G-Z]\\d{7}${ID_END_SRC}|[A-
 // The label may also sit glued straight after a complete UUID (`<uuid>MRN 1234567`). The `(?=[MU])` guard
 // keeps the UUID lookbehind to label starts only. Each whitespace run is followed by a required token, so the
 // optional parts cannot share whitespace and the match stays linear (no `\s*` runs back to back).
-const LABELLED_UMRN_MRN_SRC = `(?=[MU])${ID_START_SRC}(?:UMRN|MRN|URN)\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?[A-Z]?\\d{5,10}${ID_END_SRC}`;
+const LABELLED_UMRN_MRN_SRC =
+  `(?=[MU])${ID_START_SRC}(?:(?:UMRN|MRN|URN)\\s*(?:(?:no\\.?|number|#)\\s*)?|medical\\s+record\\s+number\\b\\s*)` +
+  `(?:[:#-]\\s*)?[A-Z]?\\d{5,10}${ID_END_SRC}`;
 const ANY_UMRN_FOR_PROXIMITY_RE = new RegExp(`(?:${LABELLED_UMRN_MRN_SRC}|${WEBPAS_UMRN_SRC})`, "gi");
 // Hub stricter rule: separate a UMRN glued directly onto a complete UUID so the canonical filter sees it too.
 // Works even when underscores/zero-width chars were normalised to spaces or two UUIDs sit back to back.
