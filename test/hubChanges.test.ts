@@ -150,6 +150,15 @@ describe("deploy-gap feed window", () => {
     assert.equal(w.items[0].sha, "c".repeat(40));
     assert.deepEqual(w.truncated, []);
   });
+  it("includes rows recorded under a former repo name (alias), truncation keyed by the current name", async () => {
+    const env = mkEnv();
+    await recordChange(env, { id: "merge:Old/o#1", kind: "merge", repo: "Old/o", ref: "main", title: "before", at: new Date(NOW - 120000).toISOString() }, NOW);
+    await recordChange(env, { id: "merge:New/n#2", kind: "merge", repo: "New/n", ref: "main", title: "after", at: new Date(NOW - 60000).toISOString() }, NOW);
+    await recordChange(env, { id: "merge:Other/x#3", kind: "merge", repo: "Other/x", ref: "main", title: "other", at: new Date(NOW - 60000).toISOString() }, NOW);
+    const w = await listChangeFeedWindow(env, NOW, [{ repo: "New/n", aliases: ["Old/o"], branch: "main" }]);
+    assert.deepEqual(w.items.map((r) => r.title), ["after", "before"]);
+    assert.deepEqual(w.truncated, []);
+  });
   it("flags a repo as truncated when it exceeds the per-repo bound", async () => {
     const env = mkEnv();
     for (let i = 0; i < GAP_ROW_LIMIT + 1; i++) {
