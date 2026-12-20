@@ -1,0 +1,75 @@
+import { isRulesFingerprint } from "./rulesCheckin";
+import { parseBoundedJsonObject, timingSafeEqualStr } from "./security";
+import type { Env } from "./types";
+
+/**
+ * Per-consumer check-in keys (HUB_CHECKIN_KEYS).
+ *
+ * HUB_CHECKIN_KEYS is a JSON object mapping agent name -> lowercase hex SHA-256 of that consumer's key.
+ * A key is honoured ONLY for POST /api/checkin, and only when sha256(key) equals the stored hash for body.agent.
+ * Anything else (other routes, other agents, malformed config) falls through to the normal auth failure,
+ * so a check-in key can never reach ESTOP, admin, inbox or any other route.
+ */
+
+const MAX_BODY = 16384;
+const HEX64 = /^[0-9a-f]{64}$/;
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Parse the secret. Any problem returns null: the feature is off. Invalid entries are dropped. */
+export function parseCheckinKeys(raw: string | undefined): Map<string, string> | null {
+  const text = (raw || "").trim();
+  if (!text) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const out = new Map<string, string>();
+  for (const [agent, hash] of Object.entries(parsed as Record<string, unknown>)) {
+    if (agent && typeof hash === "string" && HEX64.test(hash.trim().toLowerCase())) out.set(agent, hash.trim().toLowerCase());
+  }
+  return out.size ? out : null;
+}
+
+/**
+ * If `request` is POST /api/checkin carrying a valid per-consumer key for its body.agent, returns a replayable
+ * request (body re-supplied) plus the consumer name. Otherwise null (caller keeps its original auth failure).
+ */
+export async function authorizeCheckinKey(request: Request, env: Env, path: string): Promise<{ request: Request; agent: string } | null> {
+  if (request.method !== "POST" || path !== "/api/checkin") return null;
+  const keys = parseCheckinKeys(env.HUB_CHECKIN_KEYS);
+  if (!keys) return null;
+  const match = /^Bearer\s+(.+)$/i.exec((request.headers.get("authorization") || "").trim());
+  if (!match) return null;
+  const supplied = match[1].trim();
+  if (!supplied) return null;
+
+  let text: string;
+  let body: Record<string, unknown>;
+  try {
+    const clone = request.clone();
+    body = (await parseBoundedJsonObject(clone, MAX_BODY)) as Record<string, unknown>;
+    text = JSON.stringify(body);
+  } catch {
+    return null;
+  }
+  const agent = typeof body.agent === "string" ? body.agent : "";
+  const expected = agent ? keys.get(agent) : undefined;
+  // Always hash and compare, so timing does not reveal whether the agent has a key.
+  const suppliedHash = await sha256Hex(supplied);
+  const ok = timingSafeEqualStr(suppliedHash, expected ?? "0".repeat(64)) && expected !== undefined;
+  if (!ok) return null;
+  // Plain heartbeats only: no admin audit, rules fingerprints or proof retirement through a consumer key.
+  if (body.kind === "admin-audit" || isRulesFingerprint(body) || body.status === "retired") return null;
+
+  const headers = new Headers(request.headers);
+  headers.set("content-type", "application/json");
+  headers.delete("content-length");
+  return { request: new Request(request.url, { method: "POST", headers, body: text }), agent };
+}

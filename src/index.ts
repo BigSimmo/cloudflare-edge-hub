@@ -1,4 +1,5 @@
 import { getAgentBrief } from "./agentBrief";
+import { authorizeCheckinKey } from "./checkinKeys";
 import { handleAdminAuditGet } from "./adminAudit";
 import { approvalKeyStatus, handleApprovals, purgeExpiredApprovals } from "./approvals";
 import { HUB_HOST, handleCheckinGet, handleCheckinPost, handleDocPost, handleHubRoute, handleRuleManualPost, handleRuleResultsPost, handleRulesRefreshPost, hubHostRouteAllowed, hubV3Cycle, listCheckins } from "./hub";
@@ -156,7 +157,13 @@ export default {
     }
 
     const authError = await requireResolvedBearerAuth(request, env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN, env.EDGE_HUB_TOKEN_NEXT);
-    if (authError) return authError;
+    if (authError) {
+      // A per-consumer check-in key is honoured only for POST /api/checkin; every other outcome is the original failure.
+      const keyed = authError.status === 401 ? await authorizeCheckinKey(request, env, path) : null;
+      if (!keyed) return authError;
+      console.log(JSON.stringify({ event: "checkin_key_used", agent: keyed.agent }));
+      return await handleCheckinPost(keyed.request, env);
+    }
 
     if (path === "/mcp") {
       return await handleMcp(request, env);
