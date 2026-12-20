@@ -44,7 +44,8 @@ import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
 import { buildDocsRegisterView, isDocsRegisterCheckin } from "./docsRegister";
 import { readBackupsOpen } from "./backupGate";
 import { readRegistryStatus } from "./registryStatus";
-import { backupKinds, buildNeedsYou, buildOpenWork, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds } from "./hubPanels";
+import { decisionBatch, pcHealth, systemMap, withReasons } from "./hubInsights";
+import { backupKinds, buildOpenWork, collectNeedsYou, truncateNeedsYou, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds } from "./hubPanels";
 import { isRulesFingerprint, listRulesFingerprints, readCanaryReceipt, RULES_SOURCE_ID, storeRulesFingerprint, validateRulesFingerprint } from "./rulesCheckin";
 
 export { RULES_SOURCE_ID } from "./rulesCheckin";
@@ -418,7 +419,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     .filter(([, t]) => !t.ok)
     .map(([k]) => k);
   const prompts = pendingPrompts(cache.value?.approvals, nowMs);
-  const needs_you = buildNeedsYou({
+  const needs_full = collectNeedsYou({
     checkins: allCheckins,
     issues: [...(cache.value?.issues ?? []), ...(cache.value?.owner_withheld ?? []).map((w) => ({ ...w, title: "", snippet: "", text: "" }))],
     issuesKnown: cache.value !== null && cache.value.truncated !== true,
@@ -426,6 +427,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     backupAgeHours: backupAgeH === null ? null : Math.round(backupAgeH * 10) / 10,
     estopStopped: estop.value ? Boolean(estop.value.stopped || estop.value.corrupt) : null,
   });
+  const needs_you = truncateNeedsYou(needs_full);
   return {
     ok: problems.length === 0,
     generated_at: nowIso,
@@ -435,7 +437,10 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     backups_open: backupsOpen,
     registry_status: registryStatus,
     registry,
-    needs_you,
+    needs_you: { ...needs_you, items: withReasons(needs_you.items) },
+    decisions: decisionBatch(needs_full.items),
+    pc_health: pcHealth(allCheckins),
+    system_map: systemMap(registry as unknown as Record<string, unknown>, allCheckins, monitorItems),
     open_work: buildOpenWork(cache.value, nowMs),
     prompts,
     incidents: incidentList.value ?? { open: [], ...(incidentList.error ? { error: incidentList.error } : {}) },
