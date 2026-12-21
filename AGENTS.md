@@ -7,6 +7,7 @@ This is the `BigSimmo/edge-platform` repository (renamed from `cloudflare-edge-h
 - **Default branch:** `phaseA-estop`. Open pull requests against `phaseA-estop`.
 - **Canonical domain & config:** `cloudflare.config.ts` binds `josh-edge-hub` to `edge.joshsimpson.me` with `workersDev: false` and `PAPERCLIP_PUBLIC_URL` set to `https://paperclip-mcp.joshsimpson.me`. Do not re-enable `workersDev: true` or point production URLs back to retired `*.workers.dev` subdomains without owner approval.
 - **Host hierarchy:** Shared working rules, ESTOP, and owner hard lines load from the host's global adapter (`ai-rules`). Never weaken or bypass them here.
+- **Colab for heavy compute:** OCR, embeddings, index rebuilds, and big batch jobs go to Colab when meaningfully faster. How to run it and the cloud-agent route are in `skills/colab-operator/SKILL.md` in https://github.com/BigSimmo/ai-rules (pointer only; the rules live there).
 - **Project isolation:** Keep `edge-platform` separate from `PsychSift`, `Ward-Flow`, `Caring-contacts`, and `Communication`. Do not add Supabase connectors, clinical databases, or real patient data to this worker.
 
 ## Hard safety boundaries
