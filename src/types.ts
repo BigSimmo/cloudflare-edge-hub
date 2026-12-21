@@ -400,6 +400,8 @@ export interface Env {
   APPROVAL_PUBLIC_KEYS?: string;
   /** Optional second accepted bearer during a token rotation grace window. Unset = current behaviour. */
   EDGE_HUB_TOKEN_NEXT?: string;
+  /** Optional secret: JSON {"<search profile>":"<bearer>"}. Only hermes-cloud-search, openclaw-search, dot-search and grok-search; each bearer works only for search_everywhere on /mcp. Never set in cloudflare.config.ts. */
+  EDGE_CLIENT_TOKENS?: string;
   /** Optional secret: JSON {"<agent>":"<lowercase hex sha256 of that consumer's key>"}. Keys work only for POST /api/checkin for their own agent. Never set in cloudflare.config.ts. */
   HUB_CHECKIN_KEYS?: string;
   /** Optional secret, same shape as HUB_CHECKIN_KEYS. Keys work only for GET /api/agent/ask (read-only "ask the hub"). Never set in cloudflare.config.ts. */
