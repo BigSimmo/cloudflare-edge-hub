@@ -3,6 +3,8 @@ import {
   assertSafePublicUrl,
   checkStoreSendPatientData,
   redactSecrets,
+  resolveSecret,
+  timingSafeEqualStr,
 } from "./security";
 import { readEstopState } from "./estop";
 import { resolveAccessAndBridgeAuth } from "./monitor";
@@ -142,7 +144,61 @@ const CLIENT_ALIASES: Record<string, ClientProfileId> = {
   "codex-local": "codex-local",
 };
 
+/** Profiles a per-agent search bearer (EDGE_CLIENT_TOKENS) may hold. Nothing else can be keyed this way. */
+const SEARCH_TOKEN_PROFILES = new Set<ClientProfileId>([
+  "hermes-cloud-search",
+  "openclaw-search",
+  "dot-search",
+  "grok-search",
+]);
+/** Tools a search bearer may list or call. The bearer alone decides the profile; headers are ignored. */
+export const SEARCH_TOKEN_TOOLS: ReadonlySet<string> = new Set<string>(["search_everywhere"]);
+const searchTokenProfiles = new WeakMap<Request, ClientProfileId>();
+
+/**
+ * F10: authenticate a per-agent search bearer from EDGE_CLIENT_TOKENS. Returns the bound search profile, or null.
+ * Fails closed: any malformed entry (unknown profile, non-printable or short value, a value equal to the shared hub
+ * token or to another entry) disables every search bearer.
+ */
+export async function authenticateSearchToken(
+  request: Request,
+  env: Pick<Env, "EDGE_CLIENT_TOKENS" | "EDGE_HUB_TOKEN" | "SS_EDGE_HUB_TOKEN" | "EDGE_HUB_TOKEN_NEXT">,
+): Promise<ClientProfileId | null> {
+  const raw = (env.EDGE_CLIENT_TOKENS || "").trim();
+  if (!raw) return null;
+  const bearer = /^Bearer\s+(.+)$/i.exec((request.headers.get("authorization") || "").trim())?.[1].trim() ?? "";
+  if (!bearer) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const shared = await resolveSecret(env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN);
+  const next = (env.EDGE_HUB_TOKEN_NEXT || "").trim();
+  const seen = new Set<string>([shared, next].filter(Boolean));
+  let matched: ClientProfileId | null = null;
+  for (const [id, token] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!SEARCH_TOKEN_PROFILES.has(id as ClientProfileId) || typeof token !== "string" ||
+        !/^[!-~]{32,}$/.test(token) || seen.has(token)) {
+      return null;
+    }
+    seen.add(token);
+    if (timingSafeEqualStr(bearer, token)) matched = id as ClientProfileId;
+  }
+  if (matched) searchTokenProfiles.set(request, matched);
+  return matched;
+}
+
+/** True when this request was authenticated by a per-agent search bearer (not the shared hub token). */
+export function isSearchTokenRequest(request: Request): boolean {
+  return searchTokenProfiles.has(request);
+}
+
 export function resolveClientProfile(request: Request): ClientProfileId {
+  const bound = searchTokenProfiles.get(request);
+  if (bound) return bound;
   const raw = (
     request.headers.get("x-edge-client-id") ||
     request.headers.get("x-client-id") ||

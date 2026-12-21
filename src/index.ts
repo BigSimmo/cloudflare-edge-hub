@@ -44,6 +44,7 @@ import {
   isReadonlyPcCmdEnabled,
   isToolAllowedForClient,
   resolveClientProfile,
+  authenticateSearchToken,
   validateReadonlyPcCommand,
 } from "./clientPolicy";
 import { handleWebhook } from "./webhooks";
@@ -178,6 +179,10 @@ export default {
 
     const authError = await requireResolvedBearerAuth(request, env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN, env.EDGE_HUB_TOKEN_NEXT);
     if (authError) {
+      // F10: a per-agent search bearer reaches only /mcp, where handleMcp re-checks it and allows only search_everywhere.
+      if (authError.status === 401 && path === "/mcp" && (await authenticateSearchToken(request, env))) {
+        return await handleMcp(request, env);
+      }
       // A per-consumer check-in key is honoured only for POST /api/checkin; every other outcome is the original failure.
       const asker = authError.status === 401 ? await authorizeAskKey(request, env, path) : null;
       if (asker) {

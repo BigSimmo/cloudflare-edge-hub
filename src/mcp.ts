@@ -27,6 +27,9 @@ import {
   isReadonlyPcCmdEnabled,
   isToolAllowedForClient,
   resolveClientProfile,
+  authenticateSearchToken,
+  isSearchTokenRequest,
+  SEARCH_TOKEN_TOOLS,
   validateReadonlyPcCommand,
 } from "./clientPolicy";
 import { resolveAccessAndBridgeAuth } from "./monitor";
@@ -719,7 +722,8 @@ async function executeTool(
 
 export async function handleMcp(request: Request, env: Env): Promise<Response> {
   const authError = await requireResolvedBearerAuth(request, env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN, env.EDGE_HUB_TOKEN_NEXT);
-  if (authError) return authError;
+  if (authError && (authError.status !== 401 || !(await authenticateSearchToken(request, env)))) return authError;
+  const searchOnly = Boolean(authError) && isSearchTokenRequest(request);
 
   if (request.method !== "POST") {
     return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "POST" });
@@ -761,7 +765,8 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
   const clientProfile = resolveClientProfile(request);
 
   if (body.method === "tools/list") {
-    const allowedTools = MCP_TOOLS.filter((t) => isToolAllowedForClient(clientProfile, t.name, env));
+    const allowedTools = MCP_TOOLS.filter((t) =>
+      isToolAllowedForClient(clientProfile, t.name, env) && (!searchOnly || SEARCH_TOKEN_TOOLS.has(t.name)));
     return jsonResponse({
       jsonrpc: "2.0",
       id,
@@ -793,7 +798,7 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
       });
     }
 
-    if (!isToolAllowedForClient(clientProfile, toolName, env)) {
+    if (!isToolAllowedForClient(clientProfile, toolName, env) || (searchOnly && !SEARCH_TOKEN_TOOLS.has(toolName))) {
       const reason =
         toolName === "edge_pc_readonly_cmd" && !isReadonlyPcCmdEnabled(env)
           ? "readonly_pc_cmd_disabled_pending_s3_access"
