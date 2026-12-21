@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { main, processPr, evaluate, guardPaths, loadConfig, parseApproval, paged } from './guard-review.mjs';
+import { main, processPr, evaluate, guardPaths, loadConfig, parseApproval, paged, topPaths } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -13,7 +13,7 @@ const run = (o) => evaluate({ pr: pr(), files: GUARD, comments: [], reviews: [],
 
 test('no guard files -> success', () => {
   const r = run({ files: ['HUB.md', 'src/dashboard.ts'] });
-  assert.deepEqual(r, { state: 'success', description: 'no guard files changed' });
+  assert.deepEqual(r, { state: 'success', description: 'low risk; no high-risk path or RISK line' });
 });
 test('guard file, no approval -> failure', () => assert.equal(run({}).state, 'failure'));
 test('approval for an older sha -> failure', () => {
@@ -239,3 +239,25 @@ test('scan posts nothing when the current status already matches (status cap)', 
   assert.equal(await main(env, ['--scan'], changed.api), 0);
   assert.deepEqual(changed.posts.map((p) => p.state), ['failure']);
 }));
+
+// Ported from agent-estate (owner override, two levels, carry-over), 21 Dec 2026.
+const WORDS = 'JOSH-WORDS: "override review on edge-platform 159" (21 Dec 2026 23:04 AWST)';
+test('owner override + self-review replaces the agent review; CHANGES still blocks', () => {
+  const ok = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one\nOWNER-OVERRIDE: ${HEAD}\n${WORDS}`);
+  assert.equal(run({ comments: [ok] }).state, 'success');
+  assert.equal(run({ files: ['AGENTS.md'], comments: [ok] }).state, 'success');
+  const noWords = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one\nOWNER-OVERRIDE: ${HEAD}`);
+  assert.equal(run({ comments: [noWords] }).state, 'failure');
+  const oldSha = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one\nOWNER-OVERRIDE: ${OLD}\n${WORDS}`);
+  assert.equal(run({ comments: [oldSha] }).state, 'failure');
+  const stranger = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one\nOWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { user: { login: 'someone-else', type: 'User' } });
+  assert.equal(run({ comments: [stranger] }).state, 'failure');
+  const changes = comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-two`, { created_at: '2026-12-21T16:00:00Z' });
+  assert.equal(run({ comments: [{ ...ok, created_at: '2026-12-21T15:00:00Z' }, changes] }).state, 'failure');
+});
+test('top-level edge files never pass on a Codex review alone', () => {
+  for (const f of ['src/estop.ts', 'src/security.ts', 'src/clientPolicy.ts', 'src/paperclipAuth.ts', 'src/approvals.ts', 'src/vendor/patient-filter.mjs', 'cloudflare.config.ts']) {
+    assert.ok(topPaths([f], config).length, f);
+  }
+  assert.equal(topPaths(['AGENTS.md'], config).length, 0);
+});
