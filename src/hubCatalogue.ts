@@ -60,7 +60,8 @@ function classify(data: CatalogueData, nowMs: number): CatalogueView {
   if (data.sourceErrors > 0) return { status: "red", reason: "source_errors", data };
   if (age === null) return { status: "amber", reason: "incomplete", data };
   if (age >= FRESH_MS) return { status: "amber", reason: "stale", data };
-  if (data.exitCode === 0 && data.edition !== null && (data.stage === data.mode || data.stage === "exit")) {
+  if (data.exitCode === 0 && data.edition !== null && data.stage === data.mode &&
+      data.agents !== null && data.agents > 0 && data.suggestions !== null) {
     return { status: "green", reason: "fresh", data };
   }
   return { status: "amber", reason: "incomplete", data };

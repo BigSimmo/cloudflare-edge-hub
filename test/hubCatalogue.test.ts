@@ -48,6 +48,22 @@ it("reports failure, coverage loss and source errors then shows verified recover
   }
 });
 
+it("requires known coverage counts and a successful stage for the reported mode", async () => {
+  for (const patch of [
+    { agents: 0 }, { agents: null }, { suggestions: null }, { exitCode: null },
+    { stage: "exit" }, { stage: "check" }, { stage: "publish" },
+  ]) {
+    respond({ ...sample, ...patch });
+    const result = await loadCatalogue(env, now);
+    assert.equal(result.status, "amber");
+    assert.equal(result.reason, "incomplete");
+  }
+  respond({ ...sample, suggestions: 0 });
+  assert.equal((await loadCatalogue(env, now)).status, "green");
+  respond({ ...sample, agents: 0, suggestions: null, coverageLoss: true });
+  assert.equal((await loadCatalogue(env, now)).status, "red");
+});
+
 it("accepts only the capped status schema and does not echo invalid fields", async () => {
   for (const patch of [
     { edition: "fixture arbitrary text" }, { exitCode: 1.5 }, { suggestions: -1 }, { agents: 1_000_001 },
