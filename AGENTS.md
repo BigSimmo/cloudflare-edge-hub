@@ -1,6 +1,6 @@
 # Cloudflare Edge Hub project instructions
 
-This is the `BigSimmo/cloudflare-edge-hub` repository for the `josh-edge-hub` Cloudflare Worker (`edge.joshsimpson.me`), along with `a13-c115/` and `recovered-workers/`. `CLAUDE.md` and `GEMINI.md` import this file.
+This is the `BigSimmo/edge-platform` repository (renamed from `cloudflare-edge-hub` on 20 Dec 2026; the old name redirects) for the `josh-edge-hub` Cloudflare Worker (`edge.joshsimpson.me`), along with `a13-c115/` and `recovered-workers/`. `CLAUDE.md` and `GEMINI.md` import this file.
 
 ## Repository layout and authority
 
@@ -8,16 +8,16 @@ This is the `BigSimmo/cloudflare-edge-hub` repository for the `josh-edge-hub` Cl
 - **Canonical domain & config:** `cloudflare.config.ts` binds `josh-edge-hub` to `edge.joshsimpson.me` with `workersDev: false` and `PAPERCLIP_PUBLIC_URL` set to `https://paperclip-mcp.joshsimpson.me`. Do not re-enable `workersDev: true` or point production URLs back to retired `*.workers.dev` subdomains without owner approval.
 - **Host hierarchy:** Shared working rules, ESTOP, and owner hard lines load from the host's global adapter (`ai-rules`). Never weaken or bypass them here.
 - **Colab for heavy compute:** OCR, embeddings, index rebuilds, and big batch jobs go to Colab when meaningfully faster. How to run it and the cloud-agent route are in `skills/colab-operator/SKILL.md` in https://github.com/BigSimmo/ai-rules (pointer only; the rules live there).
-- **Project isolation:** Keep `cloudflare-edge-hub` separate from `PsychSift`, `Ward-Flow`, `Caring-contacts`, and `Communication`. Do not add Supabase connectors, clinical databases, or real patient data to this worker.
+- **Project isolation:** Keep `edge-platform` separate from `PsychSift`, `Ward-Flow`, `Caring-contacts`, and `Communication`. Do not add Supabase connectors, clinical databases, or real patient data to this worker.
 
 ## Hard safety boundaries
 
-- **No live deploys without explicit owner approval:** Never run `npm run deploy`, `cf deploy`, `wrangler deploy`, or mutate live Cloudflare Workers, KV, D1, R2, Queues, Access policies, or Secrets Store bindings without Josh's explicit approval in the acting chat.
+- **Live changes need a backup, a one-step undo and a check after, not Josh's approval:** before `npm run deploy`, `cf deploy`, `wrangler deploy`, or any change to live Cloudflare Workers, KV, D1, R2, Queues, Access policies or Secrets Store bindings, take a backup, note the one-step undo, make the change, then verify it works and undo if it fails (josh, 21 Dec 2026). Never weaken Access, auth, ESTOP or secret/PHI protection, and do not change billing or credentials without Josh.
 - **No secrets or PHI in Git:** Never commit API tokens, Cloudflare Access credentials, webhook secrets, private keys, or patient-identifiable data. Runtime secrets stay in Cloudflare Secrets / Secrets Store (`SS_*` bindings).
 - **Guard & ESTOP integrity:** Treat `src/estop.ts`, `src/security.ts`, `src/clientPolicy.ts`, and `.github/workflows/` as high-scrutiny safety surfaces; never weaken auth, fail-closed ESTOP checks, or secret/PHI redaction.
 
 ## Git and verification
 
-- Before writing, verify your checkout path, branch, and remote (`BigSimmo/cloudflare-edge-hub`). Use an isolated worktree under `D:\Worktrees` for feature work.
+- Before writing, verify your checkout path, branch, and remote (`BigSimmo/edge-platform`; a remote still named `cloudflare-edge-hub` is the same repo via redirect, not a reason to stop). Use an isolated worktree for feature work: `D:\Worktrees` on Josh's PC, or a separate branch/checkout of your own in a cloud session.
 - **Never push directly to `phaseA-estop` or `main`**, and **never force-push** or bypass hooks (`--no-verify`).
 - Before pushing code changes, run `npm run typecheck` and `npm test` (matching `.github/workflows/ci.yml`) and report exact fresh results.

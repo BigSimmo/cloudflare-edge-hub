@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { main, processPr, evaluate, guardPaths, loadConfig, parseApproval, paged } from './guard-review.mjs';
+import { main, processPr, evaluate, guardPaths, loadConfig, parseApproval, paged, topPaths, sameDiffHeads } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -13,11 +13,32 @@ const run = (o) => evaluate({ pr: pr(), files: GUARD, comments: [], reviews: [],
 
 test('no guard files -> success', () => {
   const r = run({ files: ['HUB.md', 'src/dashboard.ts'] });
-  assert.deepEqual(r, { state: 'success', description: 'no guard files changed' });
+  assert.deepEqual(r, { state: 'success', description: 'low risk; no high-risk path or RISK line' });
 });
 test('guard file, no approval -> failure', () => assert.equal(run({}).state, 'failure'));
 test('approval for an older sha -> failure', () => {
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`)] }).state, 'failure');
+});
+test('carry-over requires matching and readable Git modes', async () => {
+  const base = 'c'.repeat(40);
+  const comments = [comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`)];
+  const filename = 'scripts/guard-check.sh';
+  const file = { filename, status: 'modified', sha: 'd'.repeat(40), patch: '@@ -1 +1 @@\n-old\n+new' };
+  const options = { repo: 'owner/repo', token: 'test', pr: { ...pr(), base: { sha: base } }, comments };
+  const carryOver = (newMode) => sameDiffHeads({
+    ...options,
+    api: { call: async (_method, path) => {
+      if (path.includes('/compare/')) return { merge_base_commit: { sha: base }, files: [file] };
+      const commit = path.split('/').pop().split('?')[0];
+      const mode = commit === HEAD ? newMode : '100644';
+      const sha = commit === base ? 'e'.repeat(40) : file.sha;
+      return { truncated: false, tree: [{ path: filename, mode, sha }] };
+    } },
+  });
+  const verdict = (sameDiff) => run({ files: [filename], comments, sameDiff }).state;
+  assert.equal(verdict(await carryOver('100644')), 'success');
+  assert.equal(verdict(await carryOver('100755')), 'failure');
+  assert.equal(verdict(await carryOver(undefined)), 'failure');
 });
 test('REVIEWER equal to AUTHOR-AGENT -> failure', () => {
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: Agent-One`)] }).state, 'failure');
@@ -239,3 +260,25 @@ test('scan posts nothing when the current status already matches (status cap)', 
   assert.equal(await main(env, ['--scan'], changed.api), 0);
   assert.deepEqual(changed.posts.map((p) => p.state), ['failure']);
 }));
+
+// Ported from agent-estate (owner override, two levels, carry-over), 21 Dec 2026.
+const WORDS = 'JOSH-WORDS: "override review on edge-platform 159" (21 Dec 2026 23:04 AWST)';
+test('owner override + self-review replaces the agent review; CHANGES still blocks', () => {
+  const ok = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one\nOWNER-OVERRIDE: ${HEAD}\n${WORDS}`);
+  assert.equal(run({ comments: [ok] }).state, 'success');
+  assert.equal(run({ files: ['AGENTS.md'], comments: [ok] }).state, 'success');
+  const noWords = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one\nOWNER-OVERRIDE: ${HEAD}`);
+  assert.equal(run({ comments: [noWords] }).state, 'failure');
+  const oldSha = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one\nOWNER-OVERRIDE: ${OLD}\n${WORDS}`);
+  assert.equal(run({ comments: [oldSha] }).state, 'failure');
+  const stranger = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one\nOWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { user: { login: 'someone-else', type: 'User' } });
+  assert.equal(run({ comments: [stranger] }).state, 'failure');
+  const changes = comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-two`, { created_at: '2026-12-21T16:00:00Z' });
+  assert.equal(run({ comments: [{ ...ok, created_at: '2026-12-21T15:00:00Z' }, changes] }).state, 'failure');
+});
+test('top-level edge files never pass on a Codex review alone', () => {
+  for (const f of ['src/estop.ts', 'src/security.ts', 'src/clientPolicy.ts', 'src/paperclipAuth.ts', 'src/approvals.ts', 'src/vendor/patient-filter.mjs', 'cloudflare.config.ts']) {
+    assert.ok(topPaths([f], config).length, f);
+  }
+  assert.equal(topPaths(['AGENTS.md'], config).length, 0);
+});

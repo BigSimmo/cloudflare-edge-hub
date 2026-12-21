@@ -611,7 +611,7 @@ const pcs=D.tiles.paperclip,pcRows=Object.keys(pcs.by_status||{}).map(k=>row('pc
 const todayCols=items=>pinCols(items);
 const agentsCard=card('Agents',minAge(agentIds()),[listOf(agentRowsCompact(),S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'),goRow('agents','All agents','Last seen, lane, version, parked',ico('bot'))]);
 return shortenLists([h('nav',{c:'qa','aria-label':'Quick actions'},h('a',{c:'qb',href:L.pc[1],target:'_blank',rel:'noopener noreferrer'},ico('check'),h('span',{},h('b',{t:'Open Paperclip'}),h('small',{t:'Tasks and approvals'}))),h('a',{c:'qb warn',href:L.edge[1],target:'_blank',rel:'noopener noreferrer'},ico('shield'),h('span',{},h('b',{t:'ESTOP backup switch'}),h('small',{t:'Stop agents if the hub is down'}))),stopAll()),todayCols([['m',needsCard()],['s',card('System health',minAge(agentIds().concat(connIds())),hc)],
-['m',planCard(true)],['m',agentsCard],
+['m',planCard(true)],['m',agentsCard],['s',catalogueCard()],
 ['s',backupsCard()],['s',expiryCard()],['m',changesCard()],['m',deployGapCard()],['s',card('Paperclip tasks',R.paperclip.age,listOf([row('paperclip','Agent tasks',(pcs.total==null?'unknown':pcs.total)+' total',G('paperclip'))].concat(pcRows)),R.paperclip.label?'paperclip-rejected':undefined)],
 ['s',card('Edge inbox',R.inbox.age,listOf([row('inbox','Queued items',R.inbox.facts[0][1]+' queued',G('inbox'))]))],['m',promptsCard()],['m',ncCard('board')],['s',linksCard()],
 ['m',openWorkCard()],
@@ -890,7 +890,7 @@ const any=[...own].some(e=>!e.hidden);c.hidden=!any&&!(t&&matchesQuery(t.textCon
 else{const m=matchesQuery(c.textContent,q);c.hidden=!m;if(m)shown++}});
 if(n)n.textContent=shown?shown+(shown===1?' match':' matches'):'No matches';
 if(!shown)v.append(h('p',{c:'nomatch',id:'nm',t:'Nothing on this page matches “'+q+'”.'}))}
-function nav(v){if(!Object.hasOwn(VIEWS,v))v='today';S.view=v;if(v==='talk')refreshTalk();if(v==='ledger')refreshLedger();if(location.hash!=='#'+v)history.replaceState(null,'','#'+v);render();scrollTo(0,0)}
+function nav(v){if(!Object.hasOwn(VIEWS,v))v='today';S.view=v;if(v==='talk')refreshTalk();if(v==='ledger')refreshLedger();if(v==='today')refreshCatalogue();if(location.hash!=='#'+v)history.replaceState(null,'','#'+v);render();scrollTo(0,0)}
 /* ===== overlay ===== */
 let stack=[],last=null,refreshUnderOverlay=false;const ov=$('#ov'),dlg=ov.querySelector('.dlg');
 function show(nodes,cls){if(ov.hidden){last=document.activeElement;ov.hidden=false;$('#app').inert=true;$('#tabs').inert=true;document.body.classList.add('ovo');history.pushState({ov:1},'',location.href)}dlg.className='dlg'+(cls?' '+cls:'');dlg.replaceChildren(...nodes)}
@@ -965,7 +965,24 @@ const qf=$('#qf');if(qf)qf.addEventListener('input',()=>{S.q=qf.value;applyFilte
 addEventListener('popstate',()=>{if(!ov.hidden)closeOv(true)});
 const V3V=['rulescheck','docs','threads','review'];
 async function getJ(u,ms){const ac=new AbortController(),t=setTimeout(()=>ac.abort(),ms);try{const r=await fetch(u,{credentials:'same-origin',cache:'no-store',headers:{accept:'application/json'},signal:ac.signal});if(!r.ok)throw new Error('HTTP '+r.status);return await r.json()}finally{clearTimeout(t)}}
-async function refresh(){if(S.view==='talk')refreshTalk();if(S.view==='ledger')refreshLedger();if(BUSY)return;BUSY=true;Ttry=Date.now();metaBar();let n3=null;
+let catalogueFeed=null,catalogueFetched=0;
+async function refreshCatalogue(){
+  if(Date.now()-catalogueFetched<6e4)return;
+  catalogueFetched=Date.now();
+  catalogueFeed=await getJ('/hub-api/catalogue',10000).catch(()=>({status:'amber',reason:'unavailable',data:null}));
+  if(S.view==='today'&&ov.hidden)render();
+}
+function catalogueCard(){
+  const f=catalogueFeed,d=f&&f.data;
+  const labels={missing:'No status yet',unavailable:'Status unavailable',invalid:'Invalid status',stale:'Stale',incomplete:'Awaiting completion',failed:'Run failed',coverage_loss:'Coverage lost',source_errors:'Source errors'};
+  const level=f&&f.status==='green'?'ok':f&&f.status==='red'?'bad':'warn';
+  const label=!f?'Checking':f.status==='green'?'Healthy':labels[f.reason]||'Status unavailable';
+  const info=h('div',{c:'ah'},stDot(level,label),d?h('span',{c:'tag',t:d.mode==='publish'?'Live':'Pilot'}):null);
+  const facts=d?[['Edition',d.edition],['Last run',d.runAt&&perthStamp(d.runAt)],['Stage',d.stage+(d.exitCode===null?'':' · exit '+d.exitCode)],['Agents',d.agents],['Suggestions',d.suggestions],['Source errors',d.sourceErrors],['Coverage loss',d.coverageLoss?'Yes':'No']]:[];
+  return h('section',{c:'card'},h('div',{c:'hd'},h('h2',{t:'Catalogue'})),info,
+    facts.length?h('dl',{c:'kv'},facts.flatMap(([key,value])=>[h('dt',{t:key}),h('dd',{t:value==null?'Unknown':String(value)})])):null);
+}
+async function refresh(){if(S.view==='talk')refreshTalk();if(S.view==='ledger')refreshLedger();if(S.view==='today')refreshCatalogue();if(BUSY)return;BUSY=true;Ttry=Date.now();metaBar();let n3=null;
 try{const want3=!X||V3V.includes(S.view)||Date.now()-T3>3e5,p3=want3?getJ('/hub-api/v3',15000).catch(()=>null):Promise.resolve(null),d=await getJ('/hub-api/summary',15000),received=performance.now();n3=await p3;
 if(!d||typeof d!=='object'||!d.tiles)throw new Error('bad response');
 Tref=Date.now();D=build(d,received);ERR=null;if(n3){X=n3;T3=Date.now()}if(X)build3(X)}

@@ -231,6 +231,69 @@ function Get-FirstPropValue {
   return $null
 }
 
+function Test-EdgeHubRepoRoot {
+  param(
+    [string]$Root
+  )
+
+  if ([string]::IsNullOrWhiteSpace($Root)) {
+    return $false
+  }
+
+  try {
+    $config = Join-Path $Root 'cloudflare.config.ts'
+    $pkg = Join-Path $Root 'package.json'
+    return ((Test-Path -LiteralPath $config -PathType Leaf) -and (Test-Path -LiteralPath $pkg -PathType Leaf))
+  } catch {
+    return $false
+  }
+}
+
+function Resolve-EdgeHubRepoRoot {
+  # Zip entry names stay cloudflare-edge-hub/... for backup-gate. Source files may live
+  # in this script's checkout, or in Tools\edge-platform / Tools\cloudflare-edge-hub.
+  $candidates = New-Object System.Collections.Generic.List[string]
+
+  if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+    [void]$candidates.Add($PSScriptRoot)
+    $parent = Split-Path -Parent $PSScriptRoot
+    if (-not [string]::IsNullOrWhiteSpace($parent)) {
+      [void]$candidates.Add((Join-Path $parent 'edge-platform'))
+      [void]$candidates.Add((Join-Path $parent 'cloudflare-edge-hub'))
+    }
+  }
+
+  if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+    $tools = Join-Path $env:USERPROFILE 'Tools'
+    [void]$candidates.Add((Join-Path $tools 'edge-platform'))
+    [void]$candidates.Add((Join-Path $tools 'cloudflare-edge-hub'))
+  }
+
+  [void]$candidates.Add('C:\Users\joshs\Tools\edge-platform')
+  [void]$candidates.Add('C:\Users\joshs\Tools\cloudflare-edge-hub')
+
+  $tried = New-Object System.Collections.Generic.List[string]
+  $seen = @{}
+  foreach ($candidate in $candidates) {
+    if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+    try {
+      # Keep Windows drive paths intact if this helper is ever parsed on a non-Windows host.
+      $full = if ([IO.Path]::IsPathRooted($candidate)) { [IO.Path]::GetFullPath($candidate) } else { $candidate }
+    } catch {
+      $full = $candidate
+    }
+    $key = $full.ToLowerInvariant()
+    if ($seen.ContainsKey($key)) { continue }
+    $seen[$key] = $true
+    [void]$tried.Add($full)
+    if (Test-EdgeHubRepoRoot -Root $full) {
+      return $full
+    }
+  }
+
+  throw ("Could not find the Edge Hub repository after the cloudflare-edge-hub -> edge-platform rename. Looked for cloudflare.config.ts and package.json in: {0}. Run edge-backup.ps1 from the edge-platform checkout, or restore that folder (formerly cloudflare-edge-hub) under Tools." -f ($tried -join '; '))
+}
+
 $cleanBaseUrl = $BaseUrl.Trim().TrimEnd('/')
 if ([string]::IsNullOrWhiteSpace($cleanBaseUrl)) {
   throw 'Parameter -BaseUrl cannot be empty.'
@@ -249,16 +312,17 @@ switch ($Action) {
   }
 
   'backup' {
+    $repoRoot = Resolve-EdgeHubRepoRoot
     $snapshotFiles = @(
       @{ Source = 'C:\Users\joshs\ai-rules\global-rules.md'; Entry = 'ai-rules/global-rules.md' },
       @{ Source = 'C:\Users\joshs\ai-rules\working-rules.md'; Entry = 'ai-rules/working-rules.md' },
-      @{ Source = 'C:\Users\joshs\Tools\cloudflare-edge-hub\cloudflare.config.ts'; Entry = 'cloudflare-edge-hub/cloudflare.config.ts' },
-      @{ Source = 'C:\Users\joshs\Tools\cloudflare-edge-hub\package.json'; Entry = 'cloudflare-edge-hub/package.json' }
+      @{ Source = (Join-Path $repoRoot 'cloudflare.config.ts'); Entry = 'cloudflare-edge-hub/cloudflare.config.ts' },
+      @{ Source = (Join-Path $repoRoot 'package.json'); Entry = 'cloudflare-edge-hub/package.json' }
     )
 
     foreach ($item in $snapshotFiles) {
       if (-not (Test-Path -LiteralPath $item.Source -PathType Leaf)) {
-        throw "Required non-clinical snapshot file not found: $($item.Source)"
+        throw "Required non-clinical snapshot file not found: $($item.Source). Restore that file, then re-run backup. The zip entry name stays '$($item.Entry)'."
       }
     }
 
