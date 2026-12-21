@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { main, processPr, evaluate, guardPaths, loadConfig, parseApproval, paged, topPaths } from './guard-review.mjs';
+import { main, processPr, evaluate, guardPaths, loadConfig, parseApproval, paged, topPaths, sameDiffHeads } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -18,6 +18,27 @@ test('no guard files -> success', () => {
 test('guard file, no approval -> failure', () => assert.equal(run({}).state, 'failure'));
 test('approval for an older sha -> failure', () => {
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`)] }).state, 'failure');
+});
+test('carry-over requires matching and readable Git modes', async () => {
+  const base = 'c'.repeat(40);
+  const comments = [comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`)];
+  const filename = 'scripts/guard-check.sh';
+  const file = { filename, status: 'modified', sha: 'd'.repeat(40), patch: '@@ -1 +1 @@\n-old\n+new' };
+  const options = { repo: 'owner/repo', token: 'test', pr: { ...pr(), base: { sha: base } }, comments };
+  const carryOver = (newMode) => sameDiffHeads({
+    ...options,
+    api: { call: async (_method, path) => {
+      if (path.includes('/compare/')) return { merge_base_commit: { sha: base }, files: [file] };
+      const commit = path.split('/').pop().split('?')[0];
+      const mode = commit === HEAD ? newMode : '100644';
+      const sha = commit === base ? 'e'.repeat(40) : file.sha;
+      return { truncated: false, tree: [{ path: filename, mode, sha }] };
+    } },
+  });
+  const verdict = (sameDiff) => run({ files: [filename], comments, sameDiff }).state;
+  assert.equal(verdict(await carryOver('100644')), 'success');
+  assert.equal(verdict(await carryOver('100755')), 'failure');
+  assert.equal(verdict(await carryOver(undefined)), 'failure');
 });
 test('REVIEWER equal to AUTHOR-AGENT -> failure', () => {
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: Agent-One`)] }).state, 'failure');

@@ -106,15 +106,20 @@ export function shaMatches(approved, head) {
 
 // Carry-over (Josh, 21 Dec 2026 21:00 AWST: "fix the issue that means push needs a fresh approval... this is causing
 // repeated cycles"). A verdict for an earlier head S still counts at the current head H when the PR's diff against
-// the current base is identical at both: same files, same status, same resulting blob and the same patch text. An
-// identical patch plus an identical result means an identical starting text, so the reviewed change is exactly what
-// would merge. Any difference, a missing patch (binary or huge file), or 300+ files fails closed to exact-head only.
-export const diffSignature = (files) => {
+// the current base is identical at both, including the old and new Git modes and object IDs of each changed path.
+// Missing tree entries, missing patches for content edits, and 300+ files require an exact-head review.
+export const diffSignature = (files, before, after) => {
   if (!Array.isArray(files) || files.length >= 300) return null;
+  const validEntry = (entry) => /^(100644|100755|120000|160000)$/.test(entry?.[0])
+    && /^[0-9a-f]{40}$/i.test(entry?.[1] || '');
   const rows = [];
   for (const f of files) {
     if (typeof f.patch !== 'string' && f.status !== 'removed' && f.status !== 'renamed') return null;
-    rows.push([f.filename, f.previous_filename || '', f.status, f.sha || '', f.patch || ''].join('\u0000'));
+    const oldEntry = before.get(f.previous_filename || f.filename);
+    const newEntry = after.get(f.filename);
+    if (f.status === 'added' ? oldEntry : !validEntry(oldEntry)) return null;
+    if (f.status === 'removed' ? newEntry : !validEntry(newEntry)) return null;
+    rows.push(JSON.stringify([f.filename, f.previous_filename, f.status, oldEntry, newEntry, f.patch]));
   }
   return rows.sort().join('\u0001');
 };
@@ -400,10 +405,23 @@ export async function sameDiffHeads({ repo, token, api, pr, comments, reviews = 
   if (!head || !base) return [];
   const cited = citedShas(comments, reviews).filter((s) => s !== head).slice(-10);
   if (!cited.length) return [];
+  const trees = new Map();
+  const readTree = (sha) => {
+    if (!/^[0-9a-f]{40}$/i.test(sha || '')) throw new Error('missing tree commit');
+    if (!trees.has(sha)) {
+      trees.set(sha, api.call('GET', `/repos/${repo}/git/trees/${sha}?recursive=1`, token).then(({ tree, truncated }) => {
+        if (truncated !== false || !Array.isArray(tree)) throw new Error('incomplete Git tree');
+        return new Map(tree.map(({ path, mode, sha }) => [path, [mode, sha]]));
+      }));
+    }
+    return trees.get(sha);
+  };
   const sig = async (sha) => {
     try {
       const cmp = await api.call('GET', `/repos/${repo}/compare/${base}...${sha}`, token);
-      return diffSignature(cmp.files);
+      if (!Array.isArray(cmp.files) || !cmp.files.length || cmp.files.length >= 300) return null;
+      const [before, after] = await Promise.all([readTree(cmp.merge_base_commit?.sha), readTree(sha)]);
+      return diffSignature(cmp.files, before, after);
     } catch { return null; }
   };
   const want = await sig(head);
