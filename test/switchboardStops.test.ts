@@ -1,0 +1,74 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import * as hub from "../src/index.ts";
+import * as entry from "../src/entry.ts";
+import { AGENT_STOP_KEY_PREFIX, ESTOP_KV_KEY, setGlobalEstop, stopAgent } from "../src/estop.ts";
+import type { Env } from "../src/types.ts";
+
+const url = "https://switchboard.internal/status";
+
+function fixture() {
+  const values = new Map<string, string>();
+  const env = {
+    OAUTH_KV: {
+      get: async (k: string) => values.get(k) ?? null,
+      put: async (k: string, v: string) => values.set(k, v),
+      list: async ({prefix}: {prefix: string}) => ({
+        keys: [...values.keys()].filter(k => k.startsWith(prefix)).map(name => ({ name })),
+        list_complete: true,
+      }),
+    },
+  } as unknown as Env;
+  return { env, values };
+}
+
+async function status(env: Env) {
+  const before = Date.now();
+  const res = await new entry.SwitchboardStops({} as ExecutionContext, env).fetch(new Request(url));
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  const { at, ...flags } = await res.json() as Record<string, unknown>;
+  assert.ok(typeof at === "number" && at >= before && at <= Date.now());
+  assert.deepEqual(Object.keys(flags).sort(), ["global", "hermes", "openclaw"]);
+  return flags;
+}
+
+test("entry keeps existing public handler and classes, adds only a private stop reader", async () => {
+  const { SwitchboardStops, ...exports } = entry;
+  assert.deepEqual(exports, { ...hub });
+  const reader = new SwitchboardStops({} as ExecutionContext, {} as Env);
+  for (const req of [new Request(url + "?extra"), new Request("https://other.invalid/status"),
+    new Request(url + "/"), new Request(url, { method: "POST" })]) {
+    assert.ok((await reader.fetch(req)).status >= 400);
+  }
+});
+
+test("private stop response is read-only, scoped and free of agent metadata", async () => {
+  for (const agent of ["pc", "codex", "switchboard", "switchboard-pc", "OpenClaw", "openclaw-cloud",
+    "Hermes", "hermes-local", "hermes-cloud", "openclaw-local", "unrelated"]) {
+    const { env, values } = fixture();
+    assert.ok((await stopAgent(env, { agent, reason: "internal fixture", setBy: "test" })).ok, agent);
+    const original = new Map(values);
+    assert.deepEqual(await status(env), {
+      global: ["pc", "codex", "switchboard", "switchboard-pc"].includes(agent),
+      openclaw: ["OpenClaw", "openclaw-cloud"].includes(agent),
+      hermes: ["Hermes", "hermes-local"].includes(agent),
+    }, agent);
+    assert.deepEqual(values, original);
+  }
+});
+
+test("global stop, corrupt record, broken listing or unavailable storage all stop the pair", async () => {
+  const { env, values } = fixture();
+  assert.deepEqual(await status(env), { global: false, openclaw: false, hermes: false });
+  await setGlobalEstop(env, { reason: "internal fixture", setBy: "test", source: "edge-api" });
+  assert.equal((await status(env)).global, true);
+  values.set(ESTOP_KV_KEY, "{");
+  assert.equal((await status(env)).global, true);
+  const other = fixture();
+  other.values.set(AGENT_STOP_KEY_PREFIX + "hermes-local", "{");
+  assert.equal((await status(other.env)).global, true);
+  assert.equal((await status({} as Env)).global, true);
+  const broken = { OAUTH_KV: { get: async () => null, list: async () => { throw Error(); } } };
+  assert.equal((await status(broken as unknown as Env)).global, true);
+});
