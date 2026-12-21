@@ -36,7 +36,7 @@
     "oauth.ts",
     "policy.ts"
   ],
-  "_topLevel": "Two levels (Josh, 21 Dec 2026 18:02 AWST): files matching topWords/topSegments/topCodeWords (or RISK: top) always need an agent REVIEW: APPROVE; other guard files may pass on a clean automatic Codex review of the exact head plus the author self-review. Workflows and AGENTS.md stay high risk (not top). Owner override + carry-over ported from agent-estate 21 Dec 2026.",
+  "_topLevel": "Two levels (Josh, 21 Dec 2026 18:02 AWST): files matching topWords/topSegments/topCodeWords (or RISK: top) need an agent REVIEW: APPROVE, never a Codex review alone; other guard files may pass on a clean automatic Codex review of the exact head plus the author self-review. Josh's owner override (21 Dec 2026 20:39 AWST, OWNER-OVERRIDE + JOSH-WORDS + SELF-REVIEW from the author login) replaces the agent review at both levels, as in agent-estate and ai-rules; a standing REVIEW: CHANGES still blocks. Workflows and AGENTS.md stay high risk (not top).",
   "topWords": [
     "agentvault",
     "approvals",

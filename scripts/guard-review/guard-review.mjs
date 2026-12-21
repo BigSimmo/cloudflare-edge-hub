@@ -174,7 +174,7 @@ export function ownerOverride(comments, head, author) {
 }
 
 // Two levels (Josh, 21 Dec 2026 18:02 AWST card "Two levels"): top-level files (config topWords/topSegments, or a
-// PR marked `RISK: top`) always need an agent approval; other guard files may pass on a clean automatic Codex
+// PR marked `RISK: top`) need an agent approval (or Josh's owner override, see ownerOverride); other guard files may pass on a clean automatic Codex
 // review of the exact head plus the author's self-review.
 export function topPaths(files, config) {
   const words = (config.topWords || []).map((w) => w.toLowerCase());
