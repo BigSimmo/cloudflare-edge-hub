@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import {
@@ -7,6 +8,11 @@ import {
 } from "../src/clientPolicy.ts";
 import { handleMcp } from "../src/mcp.ts";
 import type { ClientProfileId, Env } from "../src/types.ts";
+
+const HERMES_CHECKIN_BEARER = "c".repeat(36);
+const DOT_CHECKIN_BEARER = "d".repeat(36);
+const SEARCH_CHECKIN_BEARER = "k".repeat(36);
+const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
 const HEARTBEAT_PROFILES: ClientProfileId[] = [
   "hermes-cloud",
@@ -74,6 +80,11 @@ function createCheckinEnv(): Env {
     EDGE_CLIENT_TOKENS: JSON.stringify({
       "hermes-cloud-search": "s".repeat(36),
     }),
+    HUB_CHECKIN_KEYS: JSON.stringify({
+      "hermes-cloud": sha256(HERMES_CHECKIN_BEARER),
+      dot: sha256(DOT_CHECKIN_BEARER),
+      "hermes-cloud-search": sha256(SEARCH_CHECKIN_BEARER),
+    }),
     OPS_DB: db,
   } as unknown as Env;
 }
@@ -131,31 +142,64 @@ describe("edge_checkin client allowlist", () => {
     }
   });
 
-  it("allows hermes-cloud via MCP and refuses anonymous, unknown/public header, and search-only profile", async () => {
+  it("binds edge_checkin strictly to verified per-agent HUB_CHECKIN_KEYS bearers and refuses shared hub header spoofing", async () => {
     const env = createCheckinEnv();
     const args = { name: "edge_checkin", arguments: { agent: "hermes-cloud", status: "ok", interval_min: 15 } };
 
-    const okList = await callMcp(env, "test-hub-token", "hermes-cloud", "tools/list");
-    assert.ok(okList.json.result?.tools?.some((t) => t.name === "edge_checkin"));
+    // Shared hub token cannot list or invoke edge_checkin even with a heartbeat x-edge-client-id header.
+    for (const hdr of [undefined, "hermes-cloud", "anonymous", "public-unlisted", "hermes-cloud-search"]) {
+      const list = await callMcp(env, "test-hub-token", hdr, "tools/list");
+      assert.equal(list.json.result?.tools?.some((t) => t.name === "edge_checkin"), false, String(hdr));
+      const call = await callMcp(env, "test-hub-token", hdr, "tools/call", args);
+      assert.equal(call.json.error?.code, -32003, String(hdr));
+      assert.match(call.json.error?.message ?? "", /checkin_verified_token_required|client_tool_denied/, String(hdr));
+    }
 
-    const okCall = await callMcp(env, "test-hub-token", "hermes-cloud", "tools/call", args);
+    // Search-only bearer spoofing heartbeat header is refused.
+    const spoofedSearch = await callMcp(env, "s".repeat(36), "hermes-cloud", "tools/call", args);
+    assert.equal(spoofedSearch.json.error?.code, -32003);
+    assert.match(spoofedSearch.json.error?.message ?? "", /client_tool_denied/);
+
+    // Non-heartbeat HUB_CHECKIN_KEYS entries (dot, search-only) cannot authenticate on /mcp.
+    for (const badToken of [DOT_CHECKIN_BEARER, SEARCH_CHECKIN_BEARER]) {
+      const res = await callMcp(env, badToken, "hermes-cloud", "tools/list");
+      assert.equal(res.status, 401);
+    }
+
+    // Verified per-agent HUB_CHECKIN_KEYS bearer sees ONLY edge_checkin regardless of spoofed header.
+    const okList = await callMcp(env, HERMES_CHECKIN_BEARER, "dot", "tools/list");
+    assert.deepEqual(okList.json.result?.tools?.map((t) => t.name), ["edge_checkin"]);
+
+    // Matching agent succeeds; omitted agent defaults to the verified bound agent.
+    const okCall = await callMcp(env, HERMES_CHECKIN_BEARER, undefined, "tools/call", args);
     assert.equal(okCall.json.error, undefined);
     assert.notEqual(okCall.json.result?.isError, true);
     const parsed = JSON.parse(okCall.json.result!.content![0].text) as { ok: boolean; agent: string };
     assert.equal(parsed.ok, true);
     assert.equal(parsed.agent, "hermes-cloud");
 
-    for (const denied of [undefined, "anonymous", "public-unlisted", "hermes-cloud-search"]) {
-      const list = await callMcp(env, "test-hub-token", denied, "tools/list");
-      assert.equal(list.json.result?.tools?.some((t) => t.name === "edge_checkin"), false, String(denied));
-      const call = await callMcp(env, "test-hub-token", denied, "tools/call", args);
-      assert.equal(call.json.error?.code, -32003, String(denied));
-      assert.match(call.json.error?.message ?? "", /client_tool_denied/, String(denied));
-    }
+    const omittedCall = await callMcp(env, HERMES_CHECKIN_BEARER, "openclaw", "tools/call", {
+      name: "edge_checkin",
+      arguments: { status: "ok", interval_min: 15 },
+    });
+    assert.equal(omittedCall.json.error, undefined);
+    const omittedParsed = JSON.parse(omittedCall.json.result!.content![0].text) as { ok: boolean; agent: string };
+    assert.equal(omittedParsed.agent, "hermes-cloud");
 
-    // Even if a search-only bearer supplies a spoofed heartbeat header, it is refused.
-    const spoofed = await callMcp(env, "s".repeat(36), "hermes-cloud", "tools/call", args);
-    assert.equal(spoofed.json.error?.code, -32003);
-    assert.match(spoofed.json.error?.message ?? "", /client_tool_denied/);
+    // Attempting to record a different agent name fails closed.
+    const mismatchCall = await callMcp(env, HERMES_CHECKIN_BEARER, "hermes-cloud", "tools/call", {
+      name: "edge_checkin",
+      arguments: { agent: "openclaw", status: "ok", interval_min: 15 },
+    });
+    assert.equal(mismatchCall.json.error?.code, -32003);
+    assert.match(mismatchCall.json.error?.message ?? "", /checkin_agent_mismatch/);
+
+    // Check-in bearer cannot call any other MCP tool.
+    const otherTool = await callMcp(env, HERMES_CHECKIN_BEARER, "hermes-cloud", "tools/call", {
+      name: "edge_status",
+      arguments: {},
+    });
+    assert.equal(otherTool.json.error?.code, -32003);
+    assert.match(otherTool.json.error?.message ?? "", /client_tool_denied/);
   });
 });

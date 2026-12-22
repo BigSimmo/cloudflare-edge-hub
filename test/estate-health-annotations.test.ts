@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { handleMcp } from "../src/mcp.ts";
@@ -21,6 +22,9 @@ type Summary = {
   problems: string[];
 };
 
+const TEST_CHECKIN_BEARER = "h".repeat(36);
+const TEST_CHECKIN_HASH = createHash("sha256").update(TEST_CHECKIN_BEARER).digest("hex");
+
 function createRealStateFixture() {
   const db = new DatabaseSync(":memory:");
   let state!: EdgeHubState;
@@ -30,6 +34,7 @@ function createRealStateFixture() {
       get: () => state as unknown as DurableObjectStub,
     },
     EDGE_HUB_TOKEN: "test-edge-hub-token",
+    HUB_CHECKIN_KEYS: JSON.stringify({ "hermes-cloud": TEST_CHECKIN_HASH }),
   } as unknown as Env;
   const ctx = {
     blockConcurrencyWhile(fn: () => Promise<void>) {
@@ -82,6 +87,19 @@ async function listAll(env: Env): Promise<Map<string, Tool>> {
     const out = await rpc(env, client, "tools/list");
     for (const t of out.result?.tools ?? []) all.set(t.name, t);
   }
+  const checkinResp = await handleMcp(
+    new Request("https://edge.joshsimpson.me/mcp", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${TEST_CHECKIN_BEARER}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    }),
+    env,
+  );
+  const checkinJson = (await checkinResp.json()) as { result?: { tools?: Tool[] } };
+  for (const t of checkinJson.result?.tools ?? []) all.set(t.name, t);
   return all;
 }
 
