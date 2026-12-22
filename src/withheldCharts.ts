@@ -6,7 +6,8 @@
  * The whole document is hidden, by what identifies it (key, file name, title, path, id) and never by its wording, so both
  * halves of a page the library cut in two are covered and other documents that cite these files are unaffected.
  *
- * Copied from josh-mcp-gateway src/withheldCharts.ts. Keep the two the same.
+ * Copied from josh-mcp-gateway src/withheldCharts.ts. Keep the two the same, except that a passage with no named source is
+ * hidden here as well.
  */
 const DOCUMENT_CODES = /(?<![0-9a-z])(?:fec425ba4140|0e2b1bbaa72f|d2dfc4b3|843248a0|4be81a79)(?![0-9a-z])/i;
 const STEMS: ReadonlySet<string> = new Set(["depression_algorithm", "mdd_episode_algorithm"]);
@@ -52,9 +53,10 @@ export function isWithheldChart(identifiers: readonly unknown[], metadata?: Reco
   return [...identifiers, ...fields].some((value) => typeof value === "string" && namesWithheldChart(value));
 }
 
-/** The same check for one AI Search result. */
+/** The same check for one AI Search result. A passage with no named source can't be checked, so it is hidden too. */
 export function isWithheldChunk(chunk: Record<string, unknown>): boolean {
   const item = (chunk.item && typeof chunk.item === "object" ? chunk.item : {}) as Record<string, unknown>;
   const metadata = item.metadata && typeof item.metadata === "object" ? (item.metadata as Record<string, unknown>) : undefined;
-  return isWithheldChart([item.key, chunk.filename, chunk.id], metadata);
+  const named = [item.key, chunk.filename, metadata?.title, metadata?.doc_id].some((name) => typeof name === "string" && name.trim() !== "");
+  return !named || isWithheldChart([item.key, chunk.filename, chunk.id], metadata);
 }

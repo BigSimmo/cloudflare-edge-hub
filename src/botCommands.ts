@@ -347,12 +347,6 @@ function withoutWithheldCharts(chunks: unknown): Array<Record<string, unknown>> 
   return Array.isArray(chunks) ? (chunks as Array<Record<string, unknown>>).filter((chunk) => !isWithheldChunk(chunk)) : [];
 }
 
-function isIdentified(chunk: Record<string, unknown>): boolean {
-  const item = asRecord(chunk.item);
-  const meta = asRecord(item?.metadata);
-  return [item?.key, chunk.filename, meta?.title, meta?.doc_id].some((name) => asString(name).trim() !== "");
-}
-
 async function handleRagCommand(env: Env, question: string): Promise<{ blocked?: boolean }> {
   const trimmed = question.trim();
   if (!trimmed) {
@@ -411,9 +405,9 @@ async function handleRagCommand(env: Env, question: string): Promise<{ blocked?:
           ai_search_options: { retrieval },
         })) as Record<string, unknown>);
     const allowed = withoutWithheldCharts(res.chunks);
-    // An answer written with a hidden flowchart in view may repeat its wrong steps. One with no sources, or a source that
-    // can't be identified, can't be checked for that. In all these cases only passages are shown.
-    if (allowed.length === 0 || allowed.length < (res.chunks as unknown[]).length || !allowed.every(isIdentified)) res = { chunks: allowed };
+    // An answer written with a hidden flowchart in view may repeat its wrong steps. One with no sources, or a source with
+    // no name, can't be checked for that. In all these cases only the passages from named sources are shown.
+    if (allowed.length === 0 || allowed.length < (res.chunks as unknown[]).length) res = { chunks: allowed };
     const choices = Array.isArray(res.choices) ? res.choices : [];
     const chunks = Array.isArray(res.chunks) ? res.chunks : [];
     const hasAnswer =
