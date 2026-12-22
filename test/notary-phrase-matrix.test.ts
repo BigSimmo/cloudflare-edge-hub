@@ -92,6 +92,10 @@ it("drives named-without-reply, unlinked refusal, and direct-reply target-mismat
     "refuse-two-pending-generic-step",
     "refuse-direct-reply-wrong-pr",
     "refuse-direct-reply-extra-pr",
+    "accept-direct-reply-matching-repo-pr",
+    "refuse-direct-reply-wrong-repo-same-pr",
+    "refuse-direct-reply-wrong-owner-same-repo-pr",
+    "refuse-direct-reply-repo-qualified-on-unqualified-req",
   ]);
   const realFetch = globalThis.fetch;
   try {
@@ -118,7 +122,7 @@ it("drives named-without-reply, unlinked refusal, and direct-reply target-mismat
         await res.text();
         await Promise.all(pending.splice(0));
       };
-      const target = c.target ?? base.target;
+      const target = String(c.target ?? base.target).replace(/#/g, "-pr-");
       const step = c.step ?? base.step;
       const question = c.question ?? base.question;
       const askMsg = {

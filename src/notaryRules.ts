@@ -50,6 +50,7 @@ const CONDITIONAL_RE = /\b(if|once|when|unless|assuming|provided|pending|after|u
 const QUESTION_LEAD_RE = /^(?:should|shall|could|would|can|may|is|are|do|does|did|will|what|which|when|where|why|how)\b/;
 const QUOTE_RE = /^\s*(?:>|"|\u201c|'|\u2018)|\b(?:josh|he|she|they|owner|agent|user)\s+(?:said|wrote|replied|approved|quoted)\b|"[^"]{2,}"|\u201c[^\u201d]{2,}\u201d/iu;
 const PR_NUM_RE = /\bpr[\s#-]*(\d+)\b/giu;
+const REPO_PR_RE = /(?<![A-Za-z0-9._/-])(?:([A-Za-z0-9._-]+)\/)?([A-Za-z0-9._-]+)#(\d+)\b/giu;
 
 function isQuestion(raw: string, n: string): boolean {
   if (raw.includes("?")) return true;
@@ -134,11 +135,36 @@ export function hardLineOf(ask: Pick<Ask, "hardLine" | "target" | "step" | "ques
   return null;
 }
 
+interface PrRef { owner: string | null; repo: string | null; num: string; }
+
+function prRefs(text: string): PrRef[] {
+  const out: PrRef[] = [];
+  for (const m of (text || "").matchAll(REPO_PR_RE)) {
+    const repo = m[2].toLowerCase();
+    if (repo === "pr" && !m[1]) continue;
+    out.push({ owner: m[1] ? m[1].toLowerCase() : null, repo, num: m[3] });
+  }
+  for (const m of (text || "").matchAll(PR_NUM_RE)) {
+    out.push({ owner: null, repo: null, num: m[1] });
+  }
+  return out;
+}
+
 function explicitTargetConflict(text: string, ask: Pick<Ask, "target" | "question">): boolean {
-  const saidPrs = prNums(text);
-  if (!saidPrs.size) return false;
-  const targetPrs = prNums(`${ask.target} ${ask.question}`);
-  return [...saidPrs].some((p) => !targetPrs.has(p));
+  const said = prRefs(text);
+  if (!said.length) return false;
+  const known = prRefs(`${ask.target} ${ask.question}`);
+  for (const s of said) {
+    const matched = known.some((k) => {
+      if (s.num !== k.num) return false;
+      if (s.repo === null) return true;
+      if (k.repo === null || s.repo !== k.repo) return false;
+      if (s.owner !== null && (k.owner === null || s.owner !== k.owner)) return false;
+      return true;
+    });
+    if (!matched) return true;
+  }
+  return false;
 }
 
 export function namesTheAction(text: string, ask: Pick<Ask, "target" | "step" | "question">, allowStepOnly = true): boolean {
