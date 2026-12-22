@@ -10,9 +10,25 @@ interface Heartbeat {
 
 const BACKUP_MAX_AGE_MS = 48 * 60 * 60_000;
 
-/** Written only after a day's backup was read back and matched. The backup object alone proves nothing. */
+export function switchboardBackupKey(timeMs: number): string {
+  return `switchboard/receipts/${new Date(timeMs).toISOString().slice(0, 10)}.json`;
+}
+
+/** Written only after a day's backup was read back and matched. It names that object's ETag. */
 export function switchboardBackupVerifiedKey(timeMs: number): string {
   return `switchboard/receipts/${new Date(timeMs).toISOString().slice(0, 10)}.verified`;
+}
+
+/**
+ * True only while the marker names the object that is stored now. A marker left behind by an
+ * overlapping write that replaced the object proves nothing, and neither does the object alone.
+ */
+export async function switchboardBackupVerified(bucket: R2Bucket, timeMs: number): Promise<boolean> {
+  const [marker, backup] = await Promise.all([
+    bucket.head(switchboardBackupVerifiedKey(timeMs)), bucket.head(switchboardBackupKey(timeMs)),
+  ]);
+  const etag = marker?.customMetadata?.etag;
+  return typeof etag === "string" && etag !== "" && backup?.etag === etag;
 }
 
 function isoTime(value: unknown): value is string {
@@ -53,8 +69,7 @@ export async function readSwitchboardWatch(env: Env, nowMs: number): Promise<{ h
   if (!state) return { heartbeat: null, backupOverdue: false };
   let backupOverdue = nowMs - Date.parse(state.firstHeartbeatAt) > BACKUP_MAX_AGE_MS;
   if (backupOverdue) {
-    const found = await Promise.all([0, 86_400_000].map(ago =>
-      bucket.head(switchboardBackupVerifiedKey(nowMs - ago))));
+    const found = await Promise.all([0, 86_400_000].map(ago => switchboardBackupVerified(bucket, nowMs - ago)));
     backupOverdue = !found.some(Boolean);
   }
   return { heartbeat: state.heartbeat, backupOverdue };

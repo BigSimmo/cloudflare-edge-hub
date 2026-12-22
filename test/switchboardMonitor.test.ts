@@ -91,7 +91,10 @@ function store() {
         const o = objects.get(key);
         return o ? { etag: o.etag, customMetadata: o.customMetadata, json: async () => JSON.parse(o.body) } : null;
       },
-      async head(key: string) { return objects.has(key) ? { key } : null; },
+      async head(key: string) {
+        const o = objects.get(key);
+        return o ? { key, etag: o.etag, customMetadata: o.customMetadata ?? {} } : null;
+      },
       async put(key: string, body: string, { onlyIf, customMetadata }: {
         onlyIf: { etagMatches?: string; etagDoesNotMatch?: string }; customMetadata?: Record<string, string>;
       }) {
@@ -130,9 +133,12 @@ test("a verified backup silences the warning until it is older than 48 hours", a
   const { env, objects } = store();
   await recordSwitchboardHeartbeat(env, START - 100 * HOUR);
   objects.set(receiptKey(START), { body: "{}", etag: "r" });
-  objects.set(verifiedKey(START), { body: "", etag: "v" });
+  objects.set(verifiedKey(START), { body: "", etag: "v", customMetadata: { etag: "r" } });
   assert.equal((await readSwitchboardWatch(env, START + 48 * HOUR - 1)).backupOverdue, false);
   assert.equal((await readSwitchboardWatch(env, START + 48 * HOUR)).backupOverdue, true);
+  // A marker that names a version no longer stored does not silence the warning.
+  objects.set(receiptKey(START), { body: "[]", etag: "r2" });
+  assert.equal((await readSwitchboardWatch(env, START + 48 * HOUR - 1)).backupOverdue, true);
 });
 
 test("a missing binding, read error or corrupt state is an error, and the next pulse repairs corruption", async () => {
