@@ -295,7 +295,7 @@ test('AUTHOR-AGENT, REVIEWER, RISK: high and SELF-REVIEW: PASS match case-insens
   const approveTrail = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two (independent cloud subagent)`);
   assert.equal(evaluate({ pr: lowerAuthor, files: GUARD, comments: [approveTrail], reviews: [], config }).state, 'success');
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD}\nreviewer: agent-two`)] }).state, 'success');
-  const mixedSelf = comment(`Self-Review: PASS ${HEAD} after local tests\nReviewer: Agent-One`);
+  const mixedSelf = comment(`Self-Review: PASS ${HEAD} - tests pass\nReviewer: Agent-One`);
   assert.equal(evaluate({ pr: lowerAuthor, files: MID, comments: [mixedSelf, codexState()], reviews: [], config }).state, 'success');
   const flagged = pr('AUTHOR-AGENT: agent-one\nrisk: HIGH because hooks\nsummary');
   assert.equal(evaluate({ pr: flagged, files: PLAIN, comments: [], reviews: [], config }).state, 'failure');
@@ -331,4 +331,33 @@ test('positive benign trailing grammar and case variants accepted; conditional, 
   assert.equal(run({ files: ['src/dashboard.ts'], comments: [changes, laterSelf] }).state, 'failure');
   const indented = comment(`REVIEW: APPROVE ${HEAD}\n    REVIEWER: agent-two`);
   assert.equal(run({ comments: [indented] }).state, 'failure');
+});
+
+test('agent names are compared whole; overlapping or self-referring reviewers are not independent', () => {
+  const approve = (author, reviewer) => evaluate({
+    pr: pr(`AUTHOR-AGENT: ${author}`), files: GUARD, reviews: [], config,
+    comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: ${reviewer}`)],
+  }).state;
+  for (const [author, reviewer] of [
+    ['Claude Code', 'claude-code'], ['Claude Code', 'Claude'], ['claudecode', 'claude code'], ['codex', 'self (codex)'],
+    ['codex', 'self'], ['codex', 'agent-two (codex)'], ['codex', 'codex-cli'], ['cloud (codex)', 'codex'],
+  ]) assert.equal(approve(author, reviewer), 'failure', `${author} / ${reviewer}`);
+  for (const [author, reviewer] of [['ag', 'agent-two'], ['Claude Code', 'codex'], ['agent-one', 'agent-two']]) {
+    assert.equal(approve(author, reviewer), 'success', `${author} / ${reviewer}`);
+  }
+  assert.equal(approve('agent-one\nAUTHOR-AGENT: agent-two', 'agent-two'), 'failure');
+  assert.equal(approve('agent-one', 'agent-two\nREVIEWER: agent-one'), 'failure');
+});
+
+test('a conditional self-review does not count, and RISK: top with a reason is top risk', () => {
+  const codex = {
+    user: { login: 'chatgpt-codex-connector[bot]', type: 'Bot' }, author_association: 'NONE',
+    body: `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: HEAD, status: 'completed', has_unresolved_findings: false } })} -->`,
+  };
+  const self = (tail) => comment(`SELF-REVIEW: PASS ${HEAD}${tail}\nREVIEWER: agent-one`);
+  const go = (tail, body) => evaluate({ pr: pr(body), files: ['AGENTS.md'], comments: [codex, self(tail)], reviews: [], config }).state;
+  assert.equal(go(''), 'success');
+  assert.equal(go(' once tests pass - currently failing'), 'failure');
+  assert.equal(go(' if CI is green'), 'failure');
+  assert.equal(go('', 'AUTHOR-AGENT: agent-one\nRISK: top (reason)'), 'failure');
 });

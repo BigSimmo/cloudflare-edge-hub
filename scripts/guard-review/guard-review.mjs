@@ -7,9 +7,10 @@
 // Mirrors BigSimmo/ai-rules scripts/agent_approved_merge.py (parse_approval, approved_for_head).
 // Every agent shares one GitHub login, so independence is honour-based: the PR body declares
 // `AUTHOR-AGENT: <name>`, the approval comment declares `REVIEWER: <name>` on its own line, and they must differ.
-// AUTHOR-AGENT, REVIEWER, RISK: high, SELF-REVIEW: PASS and REVIEW: APPROVE match case-insensitively and allow
-// unconditional benign trailing text on the marker line. Conditional approvals, full-SHA mismatches, quotes,
-// indentation and CHANGES still block.
+// AUTHOR-AGENT, REVIEWER, RISK: high/top, SELF-REVIEW: PASS and REVIEW: APPROVE match case-insensitively.
+// Trailing text on an approval or self-review line must be on the benign list, so conditional text does not count.
+// Agent names are compared whole, ignoring case and punctuation; overlapping or self-referring names are not
+// independent. Full-SHA mismatches, quotes, indentation and CHANGES still block.
 // A comment or review from a DIFFERENT GitHub login is accepted without the declarations.
 // Hardened 20 Dec 2026 (Antigravity review of PR 269): the approval line must be exactly
 // `REVIEW: APPROVE <full 40-char sha>` (no trailing text, no indentation); a later trusted
@@ -35,7 +36,7 @@ function isBenignApproveTail(tail) {
   if (!s) return false;
   return s.split(/[ \t]*[,;—–][ \t]*/).every((part) => APPROVE_BENIGN_CLAUSE_RE.test(part.trim()));
 }
-const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})(?![0-9a-fA-F])/i;
+const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})(?![0-9a-fA-F])(?:[ \t]+(.*))?$/i;
 // Owner override (Josh, 21 Dec 2026 20:39 AWST, card "Keep the review" as the default): when Josh says in chat that
 // he overrides the agent review on a named PR, the author agent posts a column-0 `OWNER-OVERRIDE: <full head sha>`
 // and `JOSH-WORDS: "<his words>" (<time> AWST)` in the same comment. It replaces only the agent review; the author's
@@ -45,9 +46,10 @@ const JOSH_WORDS_RE = /^JOSH-WORDS: "[^"]{3,}" \(.+AWST\)$/;
 // `REVIEW: CHANGES` with no sha, or with any sha (a reviewer flagging the head or an older head) cancels approvals posted before it.
 const CHANGES_RE = /^REVIEW(?:ER)?: (?:CHANGES|REQUEST[ _-]CHANGES|REJECT)\b/i;
 export const PAGE_LIMIT = 30;
-// Case-insensitive; trailing commentary on the marker line is ignored. The name is still a single token.
-const AUTHOR_AGENT_RE = /^AUTHOR-AGENT:[ \t]*([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])/im;
-const REVIEWER_RE = /^REVIEWER:[ \t]*([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])/im;
+// Case-insensitive. The whole rest of the line is the value; agentName() takes the name out of it.
+const AUTHOR_AGENT_RE = /^AUTHOR-AGENT:[ \t]*(\S.*?)[ \t]*$/gim;
+const REVIEWER_RE = /^REVIEWER:[ \t]*(\S.*?)[ \t]*$/gim;
+const SELF_WORDS = new Set(['self', 'myself', 'itself', 'same', 'author', 'me']);
 
 export function loadConfig(path = join(dirname(fileURLToPath(import.meta.url)), 'guard-review.config.json')) {
   return validateConfig(JSON.parse(readFileSync(path, 'utf8')));
@@ -160,9 +162,26 @@ export function citedShas(comments, reviews = []) {
   return [...out];
 }
 
+const nameTokens = (s) => String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+// The name is what comes before any commentary: "(...)", "[...]", ",", ";", "|" or a spaced dash.
+const agentName = (value) => String(value || '').split(/[([,;|]|[ \t][-\u2013\u2014]+[ \t]|[\u2013\u2014]/)[0].trim().toLowerCase();
+const agentKey = (value) => nameTokens(agentName(value)).join('');
+// True when a contiguous run of whole tokens spells the key ("claude code" holds "claudecode" and "claude").
+const holdsKey = (tokens, key) => tokens.some((_, i) => tokens.slice(i).some((__, j) => tokens.slice(i, i + j + 1).join('') === key));
+
+// The marker's value, or null when it is missing, has no readable name, or repeated lines name different agents.
 export function declared(text, re) {
-  const m = re.exec(String(text || '').replace(/\r/g, ''));
-  return m ? m[1].toLowerCase() : null;
+  const values = [...String(text || '').replace(/\r/g, '').matchAll(re)].map((m) => m[1].toLowerCase());
+  if (!values.length || !agentKey(values[0]) || values.some((v) => agentKey(v) !== agentKey(values[0]))) return null;
+  return values[0];
+}
+
+// Fails closed: a self-referring reviewer, or either name appearing within the other's line, is not independent.
+export function independentAgents(authorAgent, reviewer) {
+  if (!authorAgent || !reviewer) return false;
+  const all = nameTokens(reviewer);
+  if (all.some((t) => SELF_WORDS.has(t))) return false;
+  return !holdsKey(all, agentKey(authorAgent)) && !holdsKey(nameTokens(authorAgent), agentKey(reviewer));
 }
 
 export const authorAgentOf = (body) => declared(body, AUTHOR_AGENT_RE);
@@ -175,10 +194,11 @@ export function selfReviewed(comments, head, author, authorAgent) {
   return comments.some((c) => {
     if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) return false;
     if ((c.user?.login || '').toLowerCase() !== author.toLowerCase()) return false;
-    if (declared(c.body, REVIEWER_RE) !== authorAgent) return false;
+    const reviewer = declared(c.body, REVIEWER_RE);
+    if (!reviewer || agentKey(reviewer) !== agentKey(authorAgent)) return false;
     return lines(c.body).some((l) => {
       const m = SELF_REVIEW_RE.exec(l);
-      return Boolean(m) && shaMatches(m[1].toLowerCase(), head);
+      return Boolean(m) && isBenignApproveTail(m[2]) && shaMatches(m[1].toLowerCase(), head);
     });
   });
 }
@@ -213,7 +233,7 @@ export function topPaths(files, config) {
       || (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(low.split('/').pop()));
   }).sort();
 }
-const RISK_TOP_RE = /^RISK:[ \t]*top$/i;
+const RISK_TOP_RE = /^RISK:[ \t]*top\b/i;
 export function declaredTopRisk(body, comments = []) {
   if (lines(body).some((l) => RISK_TOP_RE.test(l))) return true;
   return comments.some((c) => TRUSTED_ASSOCIATIONS.has(c.author_association) && lines(c.body).some((l) => RISK_TOP_RE.test(l)));
@@ -282,8 +302,8 @@ export function commentApproval(comments, head, author, authorAgent, cutoff = ''
     const login = (user.login || '').toLowerCase();
     if (!author || !login || login === author.toLowerCase()) {
       const reviewer = declared(c.body, REVIEWER_RE);
-      if (!authorAgent || !reviewer || reviewer === authorAgent) continue;
-      approvedBy = reviewer;
+      if (!independentAgents(authorAgent, reviewer)) continue;
+      approvedBy = agentName(reviewer);
       continue;
     }
     approvedBy = user.login;
@@ -367,13 +387,13 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   }
   if (reviewer) return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) };
   const override = ownerOverride(comments, head, author) && selfReviewed(comments, head, author, authorAgent);
-  if (override && !cutoff) return { state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + SELF-REVIEW by ${authorAgent} for ${headSha.slice(0, 12)}`) };
+  if (override && !cutoff) return { state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + SELF-REVIEW by ${agentName(authorAgent)} for ${headSha.slice(0, 12)}`) };
   // A Codex state never carries over (its security review is per head): only the exact head's clean state counts.
   if (!topLevel && !all && !cutoff && codexClean(comments, headSha) && selfReviewed(comments, head, author, authorAgent)) {
-    return { state: 'success', description: clip(`clean automatic Codex review of ${headSha.slice(0, 12)} + SELF-REVIEW by ${authorAgent}`) };
+    return { state: 'success', description: clip(`clean automatic Codex review of ${headSha.slice(0, 12)} + SELF-REVIEW by ${agentName(authorAgent)}`) };
   }
   const why = authorAgent
-    ? `needs REVIEW: APPROVE <full 40-char head sha> + REVIEWER: <name != ${authorAgent}>`
+    ? `needs REVIEW: APPROVE <full 40-char head sha> + REVIEWER: <name != ${agentName(authorAgent)}>`
     : 'PR body needs AUTHOR-AGENT: <name>, then an independent REVIEW: APPROVE <head sha>';
   const what = guards.length ? `${guards.length} guard file(s) changed (${guards[0]})` : flagged ? (topLevel ? 'top level' : 'RISK: high declared') : 'every PR needs review';
   if (cutoff) return { state: 'failure', description: clip(`${what}; REVIEW: CHANGES holds it; ${why}`) };
