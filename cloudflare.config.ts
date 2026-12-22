@@ -107,6 +107,8 @@ export default defineConfig({
       ALERTS_TO_PAPERCLIP: bindings.text("health-only"),
       PAPERCLIP_SPEND_HUB_ISSUE_ID: bindings.text("1d8d34cd-3510-40ca-a6b7-622bcd6be3cf"),
       AGENT_WEEKLY_WARN: bindings.text(JSON.stringify({ default: { tokens: 10000000, usd: 5 } })),
+      // JOSA-1286: leave per-agent cost reports before this time out of the 7-day tile (inflated pre-29beda0 Codex events). Remove after 27 Dec 2026.
+      AGENT_USAGE_SINCE: bindings.text("2026-12-20T01:44:00Z"),
       PAPERCLIP_PUBLIC_URL: bindings.text("https://paperclip-mcp.joshsimpson.me"),
       OPENCLAW_PUBLIC_URL: bindings.text("https://joshsimpson.me"),
       MAIL_MCP_URL: bindings.text("https://mail-mcp.joshsimpson.me"),
