@@ -299,7 +299,7 @@ test('review rounds ignore the author and count one Codex review per head', () =
   assert.equal(reviewRounds(comments, [], pr()), 2);
   const marker = (sha) => ({
     user: { login: 'chatgpt-codex-connector[bot]', type: 'Bot' }, author_association: 'NONE',
-    body: `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: sha } })} -->`,
+    body: `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: sha, status: 'completed' } })} -->`,
   });
   assert.equal(reviewRounds([marker(HEAD), marker(HEAD)], [], pr()), 1);
   assert.equal(reviewRounds([marker(HEAD), marker(OLD)], [], pr()), 2);
@@ -473,9 +473,9 @@ test('the cap counts completed rounds, so a third verdict from the same reviewer
 });
 
 test('low risk: new code needs an exact-head approval as soon as two rounds are complete', () => {
-  const codexState = (sha) => ({
+  const codexState = (sha, status = 'completed') => ({
     user: { login: 'chatgpt-codex-connector[bot]', type: 'Bot' }, author_association: 'NONE',
-    body: `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: sha } })} -->`,
+    body: `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: sha, status } })} -->`,
   });
   const low = (comments, extra = {}) => run({ pr: capPr(), files: ['README.md'], comments, ...extra });
   const twoOnOld = [verdict('APPROVE', OLD, '2026-12-21T10:00:00Z'), verdict('APPROVE', OLD, '2026-12-21T11:00:00Z', 'agent-three')];
@@ -492,6 +492,14 @@ test('low risk: new code needs an exact-head approval as soon as two rounds are 
   assert.equal(low([twoOnOld[0], codexState(HEAD)]).state, 'success');
   assert.equal(low([twoOnOld[0]]).state, 'success');
   assert.equal(low(twoOnOld, { sameDiff: [OLD] }).state, 'success');
+  const threeOnOld = [...twoOnOld, verdict('APPROVE', OLD, '2026-12-21T12:00:00Z', 'agent-four')];
+  assert.equal(low(threeOnOld).state, 'failure');
+  assert.equal(low(threeOnOld, { sameDiff: [OLD] }).state, 'success');
+  // A Codex review that is still running is not a round, so it cannot start the waiver.
+  const twoRounds = [verdict('APPROVE', HEAD, '2026-12-21T10:00:00Z'), verdict('CHANGES', '', '2026-12-21T11:00:00Z')];
+  assert.equal(reviewRounds([codexState(OLD, 'running')], [], capPr()), 0);
+  assert.equal(capRun({ pr: capPr(), comments: [...twoRounds, codexState(OLD, 'running')] }).state, 'failure');
+  assert.equal(capRun({ pr: capPr(), comments: [...twoRounds, codexState(OLD)] }).state, 'success');
 });
 
 test('top-level files and RISK: top are never waived, so an earlier approval does not survive an objection', () => {

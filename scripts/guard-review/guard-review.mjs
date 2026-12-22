@@ -367,6 +367,7 @@ export function reviewRounds(comments, reviews, pr, skipHeads = []) {
     try {
       const st = JSON.parse(body.slice(from, end).trim());
       const sha = st && st.code_review && st.code_review.commit_sha;
+      if (st?.code_review?.status !== 'completed') continue; // a running review is not a round yet
       if (typeof sha === 'string' && /^[0-9a-f]{40}$/i.test(sha) && !skipped(sha)) codex.add(sha.toLowerCase());
     } catch { /* a broken marker is not a round */ }
   }
@@ -511,14 +512,10 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
     }
     return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${waived}; non-safety findings deferred to ${followUp}`) };
   }
-  // Once two rounds are complete on earlier code, new code requires an exact-head approval even on low-risk paths.
-  // It applies as soon as the new head arrives, not only once a third round has been counted.
-  if (lowRisk && (rounds > REVIEW_CAP_ROUNDS || reviewRounds(comments, reviews, pr, head) >= REVIEW_CAP_ROUNDS)) {
-    const exactReviewer = commentApproval(comments, headSha, author, authorAgent, cutoff)
-      || reviewApproval(reviews, headSha, author, cutoff);
-    if (!exactReviewer) {
-      return { state: 'failure', description: clip(`review cap: new code after round ${REVIEW_CAP_ROUNDS} needs REVIEW: APPROVE of exact head ${headSha.slice(0, 12)}`) };
-    }
+  // Once two rounds are complete on earlier code, new code requires an approval even on low-risk paths. It applies
+  // as soon as the new head arrives. Rounds and approvals on an identical diff (`head`) carry over, as elsewhere.
+  if (lowRisk && !reviewer && reviewRounds(comments, reviews, pr, head) >= REVIEW_CAP_ROUNDS) {
+    return { state: 'failure', description: clip(`review cap: new code after round ${REVIEW_CAP_ROUNDS} needs REVIEW: APPROVE of exact head ${headSha.slice(0, 12)}`) };
   }
   // A trusted REVIEW: CHANGES holds even a low-risk PR (an exempt bot's included) until a later independent approval.
   if (lowRisk && cutoff && !reviewer) {
