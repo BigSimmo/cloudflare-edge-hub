@@ -495,6 +495,13 @@ test('low risk: new code needs an exact-head approval as soon as two rounds are 
   const threeOnOld = [...twoOnOld, verdict('APPROVE', OLD, '2026-12-21T12:00:00Z', 'agent-four')];
   assert.equal(low(threeOnOld).state, 'failure');
   assert.equal(low(threeOnOld, { sameDiff: [OLD] }).state, 'success');
+  // Josh's override replaces the fresh approval, but not while a changes request stands.
+  const override = [
+    at(`OWNER-OVERRIDE: ${HEAD}\nJOSH-WORDS: "override review on this PR" (21 Dec 2026 21:21 AWST)`, '2026-12-21T13:00:00Z'),
+    at(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one`, '2026-12-21T13:01:00Z'),
+  ];
+  assert.equal(low([...twoOnOld, ...override]).state, 'success');
+  assert.equal(low([...twoOnOld, verdict('CHANGES', '', '2026-12-21T12:30:00Z'), ...override]).state, 'failure');
   // A Codex review that is still running is not a round, so it cannot start the waiver.
   const twoRounds = [verdict('APPROVE', HEAD, '2026-12-21T10:00:00Z'), verdict('CHANGES', '', '2026-12-21T11:00:00Z')];
   assert.equal(reviewRounds([codexState(OLD, 'running')], [], capPr()), 0);

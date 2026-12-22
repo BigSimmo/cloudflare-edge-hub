@@ -514,7 +514,8 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   }
   // Once two rounds are complete on earlier code, new code requires an approval even on low-risk paths. It applies
   // as soon as the new head arrives. Rounds and approvals on an identical diff (`head`) carry over, as elsewhere.
-  if (lowRisk && !reviewer && reviewRounds(comments, reviews, pr, head) >= REVIEW_CAP_ROUNDS) {
+  // A valid owner override still replaces that approval.
+  if (lowRisk && !reviewer && !overrideClears && reviewRounds(comments, reviews, pr, head) >= REVIEW_CAP_ROUNDS) {
     return { state: 'failure', description: clip(`review cap: new code after round ${REVIEW_CAP_ROUNDS} needs REVIEW: APPROVE of exact head ${headSha.slice(0, 12)}`) };
   }
   // A trusted REVIEW: CHANGES holds even a low-risk PR (an exempt bot's included) until a later independent approval.
