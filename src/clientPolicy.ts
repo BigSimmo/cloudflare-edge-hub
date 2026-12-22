@@ -54,6 +54,8 @@ const MAIL_OUTLOOK_DRAFT_ONLY_TOOLS = [
 /** Read-only cross-source search (cloud door); allowed for the four cloud agent clients and their search-only labels only. */
 const CLOUD_SEARCH_TOOLS = ["search_everywhere"] as const;
 
+const AGENT_HEARTBEAT_TOOLS = ["edge_checkin"] as const;
+
 const LOCAL_ONLY_TOOLS = [
   "edge_pc_cmd_enqueue",
   "edge_pc_readonly_cmd",
@@ -65,24 +67,28 @@ const LOCAL_ONLY_TOOLS = [
  * - `anonymous` and all cloud clients (`hermes-cloud`, `openclaw`, `grok`, `dot`) NEVER get `edge_pc_cmd_enqueue` or `patient_lookup`.
  * - `dot` stays off `edge_pc_cmd_enqueue` (uses L1.10 guarded PC door or L1.11 S25 fallback).
  * - `mail_outlook_*` is strictly Draft-Only (no send/reply/forward tool exists).
+ * - `edge_checkin` is only for named signed-in agent profiles (never `anonymous` or `*-search`).
  */
 export const CLIENT_TOOL_ALLOWLISTS: Record<ClientProfileId, ReadonlySet<string>> = {
   anonymous: new Set<string>([...GENERAL_CLOUD_TOOLS]),
-  dot: new Set<string>([...BASE_READ_TOOLS, ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS, ...CLOUD_SEARCH_TOOLS]),
+  dot: new Set<string>([...BASE_READ_TOOLS, ...AGENT_HEARTBEAT_TOOLS, ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS, ...CLOUD_SEARCH_TOOLS]),
   "hermes-cloud": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...AGENT_HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
   ]),
   openclaw: new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...AGENT_HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
   ]),
   grok: new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...AGENT_HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
@@ -96,26 +102,31 @@ export const CLIENT_TOOL_ALLOWLISTS: Record<ClientProfileId, ReadonlySet<string>
   "dot-search": new Set<string>([...BASE_READ_TOOLS, ...CLOUD_SEARCH_TOOLS]),
   "pc-operator": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...AGENT_HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "hermes-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...AGENT_HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "antigravity-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...AGENT_HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "claude-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...AGENT_HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "codex-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...AGENT_HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
