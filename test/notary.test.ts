@@ -324,6 +324,14 @@ it("normalises like ai-rules: casefold, curly apostrophes and punctuation cannot
   assert.equal(affirmative("okay go ahead"), true);
 });
 
+it("refuses a yes that names the opposite action", () => {
+  for (const text of ["yes, keep the backup bucket", "ok, leave it running", "yes, abort", "yes merge nothing", "yes, skip it"]) {
+    assert.equal(affirmative(text, "backup-bucket delete"), false, text);
+  }
+  assert.equal(affirmative("yes, delete the backup bucket", "backup-bucket delete"), true);
+  assert.equal(affirmative("yes, keep them", "old-logs keep"), true);
+});
+
 it("never uses an ask row changed in the database behind the notary", async (t) => {
   t.mock.method(Date, "now", () => T0 + 10_000);
   const n = setup();
