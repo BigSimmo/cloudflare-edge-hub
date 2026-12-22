@@ -12,6 +12,7 @@ import type { ClientProfileId, Env } from "../src/types.ts";
 const HERMES_CHECKIN_BEARER = "c".repeat(36);
 const DOT_CHECKIN_BEARER = "d".repeat(36);
 const SEARCH_CHECKIN_BEARER = "k".repeat(36);
+const DUP_CHECKIN_BEARER = "x".repeat(36);
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
 const HEARTBEAT_PROFILES: ClientProfileId[] = [
@@ -201,5 +202,18 @@ describe("edge_checkin client allowlist", () => {
     });
     assert.equal(otherTool.json.error?.code, -32003);
     assert.match(otherTool.json.error?.message ?? "", /client_tool_denied/);
+
+    // Duplicate HUB_CHECKIN_KEYS hashes across two agents must fail closed on both tools/list and tools/call.
+    const dupEnv = {
+      ...env,
+      HUB_CHECKIN_KEYS: JSON.stringify({
+        "hermes-cloud": sha256(DUP_CHECKIN_BEARER),
+        openclaw: sha256(DUP_CHECKIN_BEARER),
+      }),
+    } as unknown as Env;
+    const dupList = await callMcp(dupEnv, DUP_CHECKIN_BEARER, "hermes-cloud", "tools/list");
+    assert.equal(dupList.status, 401);
+    const dupCall = await callMcp(dupEnv, DUP_CHECKIN_BEARER, "hermes-cloud", "tools/call", args);
+    assert.equal(dupCall.status, 401);
   });
 });

@@ -234,11 +234,16 @@ export async function authenticateCheckinMcpToken(
     return null;
   }
   const suppliedHash = await sha256Hex(bearer);
-  let matchedAgent: string | null = null;
+  const seenHashes = new Set<string>();
+  const matchedAgents: string[] = [];
   for (const [agent, expectedHash] of keys.entries()) {
-    if (timingSafeEqualStr(suppliedHash, expectedHash)) matchedAgent = agent;
+    // Fail closed if two configured agents share the same check-in key hash (ambiguous identity).
+    if (seenHashes.has(expectedHash)) return null;
+    seenHashes.add(expectedHash);
+    if (timingSafeEqualStr(suppliedHash, expectedHash)) matchedAgents.push(agent);
   }
-  if (!matchedAgent) return null;
+  if (matchedAgents.length !== 1) return null;
+  const matchedAgent = matchedAgents[0];
   const normalized = matchedAgent.trim().toLowerCase();
   const profile = CLIENT_ALIASES[normalized];
   if (!profile || !CLIENT_TOOL_ALLOWLISTS[profile].has("edge_checkin")) return null;
