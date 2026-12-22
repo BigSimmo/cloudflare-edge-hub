@@ -10,6 +10,7 @@ import {
 } from "./alertEvents";
 import { getHubState } from "./state";
 import { ensureOpsSchema } from "./opsDb";
+import { shouldHold } from "./quietHours";
 
 /**
  * Alert budget (B11 F22, JOSA-1070). The digest queue and the sent-date marker live in D1 OPS_DB
@@ -337,6 +338,7 @@ export async function flushAlertDigest(env: Env, nowMs = Date.now()): Promise<Di
     ...(error ? { error } : {}),
   });
   if (nowMs < cutoffMs) return none(false);
+  if (shouldHold("digest", nowMs)) return none(false);
 
   let db: D1Database | null;
   try {
