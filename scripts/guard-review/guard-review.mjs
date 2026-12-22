@@ -8,9 +8,9 @@
 // Every agent shares one GitHub login, so independence is honour-based: the PR body declares
 // `AUTHOR-AGENT: <name>`, the approval comment declares `REVIEWER: <name>` on its own line, and they must differ.
 // A comment or review from a DIFFERENT GitHub login is accepted without the declarations.
-// Review cap (JOSA-1658): once more than two distinct independent reviewers have given a verdict, a non-safety
-// finding no longer fails this status if a reviewer has approved the exact head and the author has recorded one
-// linked follow-up. Top-level files and a PR marked `RISK: top` are never waived.
+// Review cap (JOSA-1658): after two completed independent review rounds, a non-safety finding no longer fails
+// this status if a reviewer has approved the exact head and the author has recorded one linked follow-up.
+// Top-level files and a PR marked `RISK: top` are never waived.
 // A reviewer's column-0 SAFETY line still fails it. The author's own safety line does not. A new head still
 // needs its own approval. ESTOP, the patient filter and an owner override are unchanged.
 // Hardened 20 Dec 2026 (Antigravity review of PR 269): the approval line must be exactly
@@ -320,8 +320,8 @@ export function reviewApproval(reviews, head, author, cutoff = '', waiveNonSafet
 // Review cap (Josh, 21 Dec 2026; JOSA-1658). A round is one independent reviewer verdict (a column-0
 // REVIEW line, or a formal APPROVED / CHANGES_REQUESTED review), or one automatic Codex review on a head.
 // The author's own verdict does not count, so an author cannot move the cap forward.
-// Rounds only ever tighten (safety hold, exact-head approval). Waiving an objection needs more than
-// REVIEW_CAP_ROUNDS distinct reviewers: repeat verdicts and Codex reviews do not count towards that.
+// Rounds only ever tighten (safety hold, exact-head approval). From round 3 (more than REVIEW_CAP_ROUNDS
+// completed rounds), a non-safety changes request can be waived once the exact head is approved and linked.
 export const REVIEW_CAP_ROUNDS = 2;
 const VERDICT_LINE_RE = /^REVIEW(?:ER)?: (?:APPROVE|CHANGES|REQUEST[ _-]CHANGES|REJECT)\b/i;
 // Reviewer-marked safety holes: any explicit non-empty column-0 SAFETY line (optional trailing head sha),
@@ -513,9 +513,9 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   }
   // A top-level change is never waived: any objection needs a later approval.
   const waivable = !topLevel && !reviews.some((r) => TRUSTED_ASSOCIATIONS.has(r.author_association) && declaredTopRisk(r.body))
-    && distinctReviewers(comments, reviews, pr) > REVIEW_CAP_ROUNDS;
-  // With a third distinct reviewer, a non-safety changes request does not block once the exact head is approved and the author
-  // has recorded one follow-up. No approval of this head still fails: the cap does not review new code.
+    && rounds > REVIEW_CAP_ROUNDS;
+  // From round 3 (by completed rounds), a non-safety changes request does not block once the exact head is approved
+  // and the author has recorded one follow-up. No approval of this head still fails: the cap does not review new code.
   if (!safetyHold && !reviewer && cutoff && waivable) {
     const waived = commentApproval(comments, head, author, authorAgent, '', true)
       || reviewApproval(reviews, head, author, '', true);
@@ -528,8 +528,8 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
     }
     return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${waived}; non-safety findings deferred to ${followUp}`) };
   }
-  // After round 2, new code requires an exact-head approval even on low-risk paths.
-  if (lowRisk && rounds > REVIEW_CAP_ROUNDS) {
+  // Immediately after round 2 is completed, new code requires an exact-head approval even on low-risk paths.
+  if (lowRisk && rounds >= REVIEW_CAP_ROUNDS) {
     const exactReviewer = commentApproval(comments, headSha, author, authorAgent, cutoff)
       || reviewApproval(reviews, headSha, author, cutoff);
     if (!exactReviewer) {

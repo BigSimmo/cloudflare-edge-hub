@@ -283,8 +283,8 @@ test('top-level edge files never pass on a Codex review alone', () => {
   assert.equal(topPaths(['AGENTS.md'], config).length, 0);
 });
 
-// Review cap (JOSA-1658). Synthetic ids only. A round is an independent reviewer verdict; the waiver needs
-// three distinct reviewers and a change that is not top level (a workflow file is guard, not top).
+// Review cap (JOSA-1658). Synthetic ids only. A round is an independent reviewer verdict (or one Codex head);
+// after two completed rounds a non-safety finding is waived on non-top-level changes (a workflow file is guard, not top).
 const at = (body, iso, over = {}) => comment(body, { created_at: iso, ...over });
 const verdict = (kind, sha, iso, reviewer = 'agent-two') => at(`REVIEW: ${kind}${sha ? ` ${sha}` : ''}\nREVIEWER: ${reviewer}`, iso);
 const FOLLOW = 'AUTHOR-AGENT: agent-one\nFOLLOW-UP: JOSA-1700\n';
@@ -456,14 +456,22 @@ test('a new commit after round 2 still needs approval of that head', () => {
   assert.equal(lowOk.state, 'success');
 });
 
-test('repeat verdicts and Codex heads do not count towards the waiver', () => {
-  const repeats = [
-    verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
-    verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'),
-    verdict('CHANGES', '', '2026-12-21T12:00:00Z'),
+test('round 3 from the same two reviewers waives non-safety findings by completed rounds', () => {
+  const twoReviewers = [
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z', 'agent-two'),
+    verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z', 'agent-three'),
+    verdict('CHANGES', '', '2026-12-21T12:00:00Z', 'agent-two'),
   ];
-  assert.equal(distinctReviewers(repeats, [], capPr()), 1);
-  assert.equal(capRun({ pr: capPr(), comments: repeats }).state, 'failure');
+  assert.equal(reviewRounds(twoReviewers, [], capPr()), 3);
+  assert.equal(distinctReviewers(twoReviewers, [], capPr()), 2);
+  const waived = capRun({ pr: capPr(), comments: twoReviewers });
+  assert.equal(waived.state, 'success');
+  assert.match(waived.description, /JOSA-1700/);
+  assert.match(waived.description, /agent-three/);
+  // Still requires a linked follow-up and never waives top-level changes.
+  assert.equal(capRun({ pr: capPr('AUTHOR-AGENT: agent-one\nsummary'), comments: twoReviewers }).state, 'failure');
+  assert.equal(run({ pr: capPr(), comments: twoReviewers }).state, 'failure');
+  // A Codex head plus two reviewer verdicts also counts as three completed rounds.
   const codex = {
     user: { login: 'chatgpt-codex-connector[bot]', type: 'Bot' }, author_association: 'NONE',
     body: `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: OLD } })} -->`,
@@ -471,7 +479,28 @@ test('repeat verdicts and Codex heads do not count towards the waiver', () => {
   const withCodex = [codex, verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'), verdict('CHANGES', '', '2026-12-21T12:00:00Z', 'agent-three')];
   assert.equal(reviewRounds(withCodex, [], capPr()), 3);
   assert.equal(distinctReviewers(withCodex, [], capPr()), 2);
-  assert.equal(capRun({ pr: capPr(), comments: withCodex }).state, 'failure');
+  assert.equal(capRun({ pr: capPr(), comments: withCodex }).state, 'success');
+});
+
+test('an updated low-risk head pushed immediately after round 2 requires exact-head approval', () => {
+  const NEW = 'c'.repeat(40);
+  const twoRounds = [
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z', 'agent-two'),
+    verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z', 'agent-three'),
+  ];
+  assert.equal(reviewRounds(twoRounds, [], capPr()), 2);
+  // Same head already approved in round 2 still passes.
+  assert.equal(run({ pr: capPr(), files: ['README.md'], comments: twoRounds }).state, 'success');
+  // Moving to a new head immediately after round 2 must fail until NEW is approved.
+  const movedLow = run({ pr: { head: { sha: NEW }, user: { login: 'shared-login' }, body: FOLLOW }, files: ['README.md'], comments: twoRounds });
+  assert.equal(movedLow.state, 'failure');
+  assert.match(movedLow.description, /exact head/);
+  const movedLowOk = run({
+    pr: { head: { sha: NEW }, user: { login: 'shared-login' }, body: FOLLOW },
+    files: ['README.md'],
+    comments: [...twoRounds, verdict('APPROVE', NEW, '2026-12-21T12:00:00Z', 'agent-two')],
+  });
+  assert.equal(movedLowOk.state, 'success');
 });
 
 test('top-level files and RISK: top are never waived, so an earlier approval does not survive an objection', () => {
