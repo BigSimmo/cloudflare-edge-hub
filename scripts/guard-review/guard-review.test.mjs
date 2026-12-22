@@ -197,6 +197,7 @@ test('guard list catches the real guard files', () => {
     'src/estop.ts', 'src/security.ts', 'src/clientPolicy.ts', '.github/workflows/ci.yml', 'a13-c115/workers/shared/guard.ts',
     'recovered-workers/josh-mcp-gateway/src-from-sourcemap/src/security.ts', 'cloudflare.config.ts', 'AGENTS.md',
     '.github/CODEOWNERS', 'scripts/guard-review/guard-review.mjs', 'scripts/guard-review/guard-review.config.json',
+    'src/notaryRules.ts', 'src/notaryWorker.ts', 'notary/wrangler.jsonc',
     'src/checkinKeys.ts', 'src/vendor/patient-filter.mjs', 'src/vendor/patient-filter.d.mts', 'src/vendor/sensitive-patterns.json',
     'a13-c115/c115-portal/policy.ts', 'recovered-workers/josh-mcp-gateway/src-from-sourcemap/src/oauth.ts',
   ];
@@ -446,9 +447,10 @@ test('cloud intake is top level; a truncated newest marker (no closing delimiter
 });
 
 // ---- Owner override + same-diff carry-over (Josh, 21 Dec 2026 20:39 / 21:00 AWST) ----
-const WORDS = 'JOSH-WORDS: "override review on PR 7" (21:05 AWST)';
+const WORDS = 'JOSH-WORDS: "override review on PR 7" (22 Dec 2026 08:30 AWST)';
+const POSTED = { created_at: '2026-12-22T00:40:00Z' }; // 08:40 in Perth
 test('owner override + self-review replaces the agent review on guard and top-level files', () => {
-  const ov = comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`);
+  const ov = comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, POSTED);
   for (const files of [GUARD, ['src/approvals.ts']]) {
     const r = run({ files, comments: [ov, SELF] });
     assert.equal(r.state, 'success', files[0]);
@@ -456,16 +458,19 @@ test('owner override + self-review replaces the agent review on guard and top-le
   }
 });
 test('owner override fails without words, self-review, exact sha, author login, or with a standing CHANGES', () => {
-  const fail = (comments) => assert.equal(run({ comments }).state, 'failure', comments.map((c) => c.body).join(' | '));
+  const fail = (list) => {
+    const comments = list.map((c) => ({ ...POSTED, ...c }));
+    assert.equal(run({ comments }).state, 'failure', comments.map((c) => c.body).join(' | '));
+  };
   fail([comment(`OWNER-OVERRIDE: ${HEAD}`), SELF]);
   fail([comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`)]);
   fail([comment(`OWNER-OVERRIDE: ${OLD}\n${WORDS}`), SELF]);
-  fail([comment(`OWNER-OVERRIDE: ${HEAD}\nJOSH-WORDS: override (21:05 AWST)`), SELF]);
+  fail([comment(`OWNER-OVERRIDE: ${HEAD}\nJOSH-WORDS: override PR 7 (22 Dec 2026 08:30 AWST)`), SELF]);
   fail([comment(`  OWNER-OVERRIDE: ${HEAD}\n${WORDS}`), SELF]);
   fail([comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { user: { login: 'someone-else', type: 'User' } }), SELF]);
   fail([comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { author_association: 'NONE' }), SELF]);
   const changes = comment(`REVIEW: CHANGES\nREVIEWER: agent-two`, { updated_at: '2026-12-21T01:00:00Z' });
-  fail([changes, comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { updated_at: '2026-12-21T02:00:00Z' }), SELF]);
+  fail([changes, comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { updated_at: '2026-12-22T02:00:00Z' }), SELF]);
 });
 test('carry-over: an approval or self-review of an earlier same-diff head counts; others do not', () => {
   const approveOld = comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`);
@@ -563,7 +568,8 @@ test('no workflow edit is harmless here, even one that only adds a test step', (
 test('processPr passes patches on, and a file with no patch stays flagged', quiet(async () => {
   const patchApi = (patch) => {
     const { api, posts } = fakeApi();
-    const { paged: old } = api;
+    const { call, paged: old } = api;
+    api.call = async (m, path, ...a) => (path.includes('/compare/') ? withBase([]) : path.includes('/git/trees/') ? tree(GUARD) : call(m, path, ...a));
     api.paged = async (path, ...a) => (path.endsWith('/files') ? [{ filename: GUARD[0], status: 'modified', patch }] : old(path, ...a));
     return { api, posts };
   };
@@ -594,6 +600,9 @@ const at = (n) => ({ updated_at: `2026-12-22T0${n}:00:00Z` });
 const verdict = (word, sha, n, who = 'agent-two') => comment(`REVIEW: ${word} ${sha}\nREVIEWER: ${who}`, at(n));
 const closed = (sha, n, over = '') => comment(`MUST-FIX-CLOSED: ${sha}\nTEST: node --test x.test.mjs, 12 of 12\nREVIEWER: agent-one${over}`, at(n));
 const THIRD = 'c'.repeat(40);
+// Josh's words spoken at n:00 UTC on 22 Dec (n + 8 in Perth) and posted by the author five minutes later.
+const said = (text, n, over = {}) => comment(`OWNER-OVERRIDE: ${HEAD}\nJOSH-WORDS: "${text}" (22 Dec 2026 ${String(n + 8).padStart(2, '0')}:00 AWST)`,
+  { created_at: `2026-12-22T0${n}:05:00Z`, ...over });
 // Both earlier commits belong to the PR and differ from the head in reviewed code.
 const go2 = (o) => run({ prCommits: [OLD, THIRD, HEAD], changedSince: [OLD, THIRD], ...o });
 test('two rounds: the author may close must-fixes with a test only after round two', () => {
@@ -631,7 +640,7 @@ test('two rounds: approved, then the reviewed code changed -> stops and asks for
 });
 test('two rounds: Josh can settle a disagreement, but only after round two and after the last verdict', () => {
   const self = { ...SELF, ...at(4) };
-  const words = (n) => comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, at(n));
+  const words = (n) => said('override review on PR 7', n);
   const two = [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 2)];
   assert.equal(go2({ comments: [...two, self, words(3)] }).state, 'success');
   assert.equal(go2({ comments: [verdict('CHANGES', OLD, 0), words(1), verdict('CHANGES', THIRD, 2), self] }).state, 'failure', 'words older than the fault');
@@ -652,10 +661,11 @@ test('two rounds: only commits of this PR count, and the commit sent back cannot
 });
 test('owner override: the quoted words must name this PR and be newer than the last verdict of any kind', () => {
   const self = { ...SELF, ...at(5) };
-  const words = (text, n) => comment(`OWNER-OVERRIDE: ${HEAD}\nJOSH-WORDS: "${text}" (21:05 AWST)`, at(n));
+  const words = said;
   const two = [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 2)];
-  assert.equal(go2({ comments: [...two, self, words('go ahead with 7', 3)] }).state, 'success');
-  for (const text of ['yes to all', 'override review on PR 77', 'override review on PR 17']) {
+  assert.equal(go2({ comments: [...two, self, words('Yes, override and merge PR 7', 3)] }).state, 'success');
+  for (const text of ['yes to all', 'override review on PR 77', 'override review on PR 17', 'go ahead with 7', 'what is PR 7 about?',
+    "don't override PR 7", 'do not override the review on PR 7', 'never override PR 7']) {
     assert.equal(go2({ comments: [...two, self, words(text, 3)] }).state, 'failure', text);
     assert.equal(run({ comments: [self, words(text, 3)] }).state, 'failure', text);
   }
@@ -715,3 +725,39 @@ test('carry-over needs matching, readable Git modes for reviewed files only', as
   assert.equal(await go(tree(['src/hub.ts', 'HUB.md'])), 'failure', 'mode missing');
   assert.equal(await go({ ...tree(names), truncated: true }), 'failure', 'listing cut short');
 });
+test('owner override: an old note edited later, or words older than the verdict, never clears it', () => {
+  const self = { ...SELF, ...at(5) };
+  const two = [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 2)];
+  const go = (note) => go2({ comments: [...two, self, note] }).state;
+  assert.equal(go(said('override review on PR 7', 1, { updated_at: '2026-12-22T04:00:00Z' })), 'failure', 'an old note edited after the verdict');
+  assert.equal(go(said('override review on PR 7', 1, { created_at: '2026-12-22T03:00:00Z' })), 'failure', 'old words posted again');
+  assert.equal(go(said('override review on PR 7', 4, { created_at: '2026-12-22T03:00:00Z' })), 'failure', 'words from after the note');
+  assert.equal(go(said('override review on PR 7', 3, { updated_at: '2026-12-22T04:00:00Z' })), 'success', 'a new note with a typo fixed');
+  const body = (when) => ({ ...said('override review on PR 7', 3), body: `OWNER-OVERRIDE: ${HEAD}\nJOSH-WORDS: "override review on PR 7" (${when})` });
+  for (const when of ['11:00 AWST', '31 Feb 2026 11:00 AWST', '22 Dec 2026 25:00 AWST', 'today AWST']) assert.equal(go(body(when)), 'failure', when);
+});
+test('low risk: after two rounds Josh can override a standing CHANGES, and not before', () => {
+  const self = { ...SELF, ...at(5) };
+  const two = [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 2)];
+  const words = said('override review on PR 7', 3);
+  for (const files of [PLAIN, ['docs/readme.md']]) {
+    assert.equal(go2({ files, comments: [...two, self, words], changedSince: [] }).state, 'success');
+    assert.equal(go2({ files, comments: [two[0], self, words], changedSince: [] }).state, 'failure', 'one round used');
+    assert.equal(go2({ files, comments: [...two, words], changedSince: [] }).state, 'failure', 'no self-review');
+  }
+});
+test('a protected file with a comment edit still needs review when its mode changed or cannot be read', quiet(async () => {
+  const go = async (headTree) => {
+    const { api, posts } = fakeApi({ prs: { 7: { ...pr(), base: { sha: 'base1' } } } });
+    const { call, paged: old } = api;
+    api.paged = async (path, ...a) => (path.endsWith('/files') ? [{ filename: GUARD[0], status: 'modified', patch: '@@ -1 +1 @@\n-// a\n+// b' }] : old(path, ...a));
+    api.call = async (m, path, ...a) => (path.includes('/compare/') ? withBase([]) : path.includes(`/trees/${HEAD}`) ? headTree()
+      : path.includes('/git/trees/') ? tree(GUARD) : call(m, path, ...a));
+    await processPr({ repo: 'o/r', number: 7, token: 't', api, config });
+    return posts.at(-1).state;
+  };
+  assert.equal(await go(() => tree(GUARD)), 'success');
+  assert.equal(await go(() => tree(GUARD, { [GUARD[0]]: '100755' })), 'failure', 'made executable');
+  assert.equal(await go(() => { throw new Error('500'); }), 'failure', 'unreadable');
+  assert.equal(await go(() => ({ ...tree(GUARD), truncated: true })), 'failure', 'cut short');
+}));

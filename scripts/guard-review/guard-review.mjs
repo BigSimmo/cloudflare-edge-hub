@@ -15,7 +15,7 @@
 // `REVIEW: CHANGES` comment cancels earlier approvals; a PR with no author login and a truncated
 // API listing both fail closed.
 // Ported from BigSimmo/agent-estate tools/guard-review (PR 405, 22 Dec 2026), which replaces the earlier review cap here
-// (JOSA-1658). Keep the two in step. Only the config and the file-mode check in diffSignature/compareHeads differ.
+// (JOSA-1658). Keep the two in step. Only the config differs.
 // Runs from the default branch only (see .github/workflows/guard-review.yml); PR code is never executed.
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -27,10 +27,19 @@ const APPROVE_RE = /^REVIEW(?:ER)?: APPROVE ([0-9a-fA-F]{40})[ \t]*$/;
 const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})(?![0-9a-fA-F])/i;
 // Owner override (Josh, 21 Dec 2026 20:39 AWST, card "Keep the review" as the default): when Josh says in chat that
 // he overrides the agent review on a named PR, the author agent posts a column-0 `OWNER-OVERRIDE: <full head sha>`
-// and `JOSH-WORDS: "<his words>" (<time> AWST)` in the same comment. It replaces only the agent review; the author's
+// and `JOSH-WORDS: "<his words>" (<day Mon year hh:mm> AWST)` in the same comment. It replaces only the agent review; the author's
 // self-review is still required and a standing REVIEW: CHANGES still blocks. Never write one without Josh's words.
 const OWNER_OVERRIDE_RE = /^OWNER-OVERRIDE: ([0-9a-fA-F]{40})$/;
-const JOSH_WORDS_RE = /^JOSH-WORDS: "([^"]{3,})" \(.+AWST\)$/;
+const JOSH_WORDS_RE = /^JOSH-WORDS: "([^"]{3,})" \((\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}),? ([01]\d|2[0-3]):([0-5]\d) AWST\)$/;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+// When Josh spoke, from the stated Perth time (UTC+8), or NaN for a date that doesn't exist.
+const spokenAt = ([, , day, month, year, hour, minute]) => {
+  const at = Date.UTC(Number(year), MONTHS.indexOf(month), Number(day), Number(hour) - 8, Number(minute));
+  return new Date(at + 8 * 3_600_000).getUTCDate() === Number(day) ? at : NaN;
+};
+// His words must say to override, and not say the opposite ("don't override PR 7").
+const GRANTS_RE = /\boverrid(?:e|es|ing)\b/i;
+const REFUSES_RE = /\b(?:not|never|cannot|don['\u2019]?t|won['\u2019]?t|can['\u2019]?t)\b/i;
 // Two rounds at most (Josh, 22 Dec 2026 22:36 AWST). Once two commits have had an independent verdict and the last one
 // was CHANGES, the author fixes each must-fix, proves it with a test, and posts these column-0 lines in one comment:
 //   MUST-FIX-CLOSED: <full head sha>
@@ -290,16 +299,24 @@ export function mustFixClosed(comments, head, author, authorAgent, cutoff) {
   });
 }
 
-// Josh's quoted words must name this PR by number, and the note must be newer than the last verdict of any kind.
+// Josh's quoted words must say to override this PR by number, at a stated time after the last verdict of any kind. The
+// note itself must also have been first posted after that verdict: editing an old note never makes it newer.
 export function ownerOverride(comments, head, author, after = '', number = 0) {
   if (!head || !author || !number) return false;
   const namesPr = new RegExp(`(?<![0-9])${Number(number)}(?![0-9])`);
+  const last = after ? Date.parse(after) : -Infinity;
   return comments.some((c) => {
     if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) return false;
-    if (after && !(effectiveAt(c) > after)) return false;
+    const posted = Date.parse(c.created_at || '');
+    if (after && !(posted > last)) return false;
     if ((c.user?.login || '').toLowerCase() !== author.toLowerCase()) return false;
     const ls = lines(c.body);
-    if (!ls.some((l) => namesPr.test(JOSH_WORDS_RE.exec(l)?.[1] ?? ''))) return false;
+    if (!ls.some((l) => {
+      const m = JOSH_WORDS_RE.exec(l);
+      if (!m || !namesPr.test(m[1]) || !GRANTS_RE.test(m[1]) || REFUSES_RE.test(m[1])) return false;
+      const spoken = spokenAt(m);
+      return spoken > last && spoken <= posted;
+    })) return false;
     return ls.some((l) => {
       const m = OWNER_OVERRIDE_RE.exec(l);
       return Boolean(m) && shaMatches(m[1].toLowerCase(), head);
@@ -481,6 +498,13 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
   if (!reviewer && fixed && (capped || lowRisk) && mustFixClosed(comments, head, author, authorAgent, cutoff)) {
     return { state: 'success', description: clip(`${capped ? 'two review rounds used' : 'low risk'}; must-fixes closed with a test by ${authorAgent} at ${headSha.slice(0, 12)}`) };
   }
+  // Josh decides a disagreement: after two rounds his words, given after the last verdict, settle it, on any PR.
+  if (!reviewer && (cutoff ? capped : !lowRisk)) {
+    const lastVerdictAt = [cutoff, verdicts.at(-1)?.at || ''].sort().at(-1);
+    if (ownerOverride(comments, head, author, lastVerdictAt, pr.number) && selfReviewed(comments, head, author, authorAgent)) {
+      return { state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + SELF-REVIEW by ${authorAgent} for ${headSha.slice(0, 12)}`) };
+    }
+  }
   // A trusted REVIEW: CHANGES holds even a low-risk PR (an exempt bot's included) until it is approved or closed.
   if (lowRisk && cutoff && !reviewer) {
     return { state: 'failure', description: 'REVIEW: CHANGES holds this PR; fix it, then MUST-FIX-CLOSED: <head sha> + TEST: <proof>, or a later approval' };
@@ -494,10 +518,6 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
     return { state: 'success', description: reviewer ? clip(`low risk; independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) : 'low risk; no high-risk path or RISK line' };
   }
   if (reviewer) return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) };
-  // Josh decides a disagreement: after two rounds his words, posted after the last changes request, settle it.
-  const lastVerdictAt = [cutoff, verdicts.at(-1)?.at || ''].sort().at(-1);
-  const override = ownerOverride(comments, head, author, lastVerdictAt, pr.number) && selfReviewed(comments, head, author, authorAgent);
-  if (override && (!cutoff || capped)) return { state: 'success', description: clip(`OWNER-OVERRIDE (Josh's words) + SELF-REVIEW by ${authorAgent} for ${headSha.slice(0, 12)}`) };
   // A Codex state never carries over (its security review is per head): only the exact head's clean state counts.
   if (!topLevel && !all && !cutoff && codexClean(comments, headSha) && selfReviewed(comments, head, author, authorAgent)) {
     return { state: 'success', description: clip(`clean automatic Codex review of ${headSha.slice(0, 12)} + SELF-REVIEW by ${authorAgent}`) };
@@ -551,6 +571,36 @@ export async function paged(path, token, get = call, limit = PAGE_LIMIT) {
 // GitHub caps statuses at 1,000 per sha and context, which two posts every 15 minutes would exhaust in ~5 days.
 // `config` may be a loader function: it runs inside the per-head error handling, so an unreadable or malformed
 // config replaces any earlier success with `failure` instead of leaving a stale green status.
+// Reads the Git file mode of every path at a commit; throws when the listing is missing or cut short.
+const modeReader = ({ repo, token, api }) => {
+  const trees = new Map();
+  return async (sha) => {
+    if (!/^[0-9a-f]{40}$/i.test(sha || '')) throw new Error('missing tree commit');
+    if (!trees.has(sha)) {
+      const { tree, truncated } = await api.call('GET', `/repos/${repo}/git/trees/${sha}?recursive=1`, token);
+      if (truncated !== false || !Array.isArray(tree)) throw new Error('incomplete Git tree');
+      trees.set(sha, new Map(tree.map(({ path, mode }) => [path, mode])));
+    }
+    return trees.get(sha);
+  };
+};
+
+// A protected file whose patch looks harmless keeps that patch only when its mode is readable and unchanged, because a
+// patch doesn't show a mode change. Without its patch the file is judged by its path, so it needs its review.
+async function dropChangedModes({ repo, token, api, pr, patches, config }) {
+  const doubtful = [...patches].filter(([path, patch]) => harmlessPatch(path, patch, config)
+    && (guardPaths([path], config).length || topPaths([path], config).length)).map(([path]) => path);
+  if (!doubtful.length) return;
+  let before = new Map(), after = new Map();
+  try {
+    const cmp = await api.call('GET', `/repos/${repo}/compare/${pr.base?.sha}...${pr.head.sha}`, token);
+    const modesAt = modeReader({ repo, token, api });
+    before = await modesAt(cmp.merge_base_commit?.sha);
+    after = await modesAt(pr.head.sha);
+  } catch { /* unreadable: every doubtful file needs its review */ }
+  for (const path of doubtful) if (!before.get(path) || before.get(path) !== after.get(path)) patches.delete(path);
+}
+
 // Compares earlier heads named by trusted verdicts with the current head, each as a diff against the current base:
 // { same, changed }. Any API error, or an unreadable compare or tree, leaves that sha out of both. At most 10 are checked.
 export async function compareHeads({ repo, token, api, pr, comments, reviews = [], config }) {
@@ -560,16 +610,7 @@ export async function compareHeads({ repo, token, api, pr, comments, reviews = [
   if (!head || !base) return out;
   const cited = citedShas(comments, reviews).filter((s) => s !== head).slice(-10);
   if (!cited.length) return out;
-  const trees = new Map();
-  const modesAt = async (sha) => {
-    if (!/^[0-9a-f]{40}$/i.test(sha || '')) throw new Error('missing tree commit');
-    if (!trees.has(sha)) {
-      const { tree, truncated } = await api.call('GET', `/repos/${repo}/git/trees/${sha}?recursive=1`, token);
-      if (truncated !== false || !Array.isArray(tree)) throw new Error('incomplete Git tree');
-      trees.set(sha, new Map(tree.map(({ path, mode }) => [path, mode])));
-    }
-    return trees.get(sha);
-  };
+  const modesAt = modeReader({ repo, token, api });
   const sig = async (sha) => {
     try {
       const cmp = await api.call('GET', `/repos/${repo}/compare/${base}...${sha}`, token);
@@ -610,6 +651,7 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
     const comments = await api.paged(`/repos/${repo}/issues/${number}/comments`, token);
     const reviews = await api.paged(`/repos/${repo}/pulls/${number}/reviews`, token);
     const cfg = typeof config === 'function' ? config() : config;
+    await dropChangedModes({ repo, token, api, pr, patches, config: cfg });
     const { same: sameDiff, changed: changedSince } = await compareHeads({ repo, token, api, pr, comments, reviews, config: cfg });
     const prCommits = citedShas(comments, reviews).length
       ? (await api.paged(`/repos/${repo}/pulls/${number}/commits`, token)).map((c) => c.sha || '') : [];
