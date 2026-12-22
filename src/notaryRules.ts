@@ -51,7 +51,7 @@ const QUESTION_LEAD_RE = /^(?:should|shall|could|would|can|may|is|are|do|does|di
 const QUOTE_RE = /^\s*(?:>|"|\u201c|'|\u2018)|\b(?:josh|he|she|they|owner|agent|user)\s+(?:said|wrote|replied|approved|quoted)\b|"[^"]{2,}"|\u201c[^\u201d]{2,}\u201d/iu;
 const PR_NUM_RE = /\bpr[\s#-]*(\d+)\b/giu;
 const REPO_PR_RE = /(?<![A-Za-z0-9._/-])(?:([A-Za-z0-9._-]+)\/)?([A-Za-z0-9._-]+)#(\d+)\b/giu;
-const PR_URL_RE = /https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/pull\/(\d+)(?=[/?#.,;)\s]|$)/giu;
+const PR_URL_RE = /https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/pull\/(\d+)(?=[/?#.,;)>\]\}!:"'`\s]|$)/giu;
 
 function isQuestion(raw: string, n: string): boolean {
   if (raw.includes("?")) return true;

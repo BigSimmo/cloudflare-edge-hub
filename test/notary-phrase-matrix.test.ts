@@ -99,6 +99,8 @@ it("drives named-without-reply, unlinked refusal, and direct-reply target-mismat
     "accept-direct-reply-matching-pr-url",
     "refuse-direct-reply-wrong-pr-url-repo",
     "refuse-direct-reply-wrong-pr-url-number",
+    "refuse-direct-reply-autolink-wrong-pr",
+    "accept-direct-reply-autolink-matching-pr",
   ]);
   const realFetch = globalThis.fetch;
   try {
