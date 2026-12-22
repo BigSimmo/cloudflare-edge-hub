@@ -986,6 +986,87 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
     hide: "figure",
     wrong: [/\bspontaneous clonus → yes → agitation\b/],
   },
+  // Second copies: the same wrong pages stored again in other guides.
+  {
+    about: "Paracetamol overdose algorithm, page 3, slow-release chart: the page text has lost its arrows, so 30 g or more runs on to 'no further investigations'",
+    document: /b3064608/,
+    mustBeNamed: true,
+    hide: "reading",
+    wrong: [/\bconcentrations at dose ingested ≥ ?30 ?g\b/, /\b500 ?mg ?\/ ?kg least 4 hours after\b/, /\beither paracetamol no further investigations\b/, /\bnomogram line\? no yes complete standard\b/],
+  },
+  {
+    about: "Agitation algorithms, page 21: the over-65s' doses stored under the 16 to 17 year title, as in the East Metro guideline",
+    document: /6ae66e29/,
+    mustBeNamed: true,
+    pages: [21],
+    tables: ["table_11"],
+    // This file joins several guidelines, so the words are only ones its other pages don't use.
+    wrong: [
+      /\bparkinsonism(?: present)?[,:] use only quetiapine 12\.5 ?mg (?:\(frail patients\) 4 hourly|po ?\/ ?im)\b/,
+      /\bhaloperidol po ?\/ ?im\b.{0,40}\b0\.25 ?- ?0\.5 ?mg\b/,
+      /\brisperidone po\b.{0,40}\b0\.25 ?- ?0\.5 ?mg\b/,
+      /\bquetiapine ir po\b.{0,40}\b12\.5 ?- ?25 ?mg\b(?! \(less)/,
+      /\bolanzapine po ?\/ ?im\b.{0,40}\b2\.5 ?mg\b/,
+      /\badult: (?:0\.25 ?- ?0\.5|12\.5 ?- ?25|2\.5) ?mg (?:po|im|po or im) \(max dose (?:2|10|100) ?mg in 24 ?h/,
+      /\btotal of 3 doses ?\/ ?10 ?mg\b/,
+    ],
+    hide: "page",
+  },
+  {
+    about: "Clozapine side effects prompts: page 155 of the detailed clozapine guide, filed under a two-page checklist's name",
+    document: /932233f6/,
+    mustBeNamed: true,
+    pages: [155],
+    tables: ["table_52", "table_53", "table_54", "table_55"],
+    wrong: [
+      /\bdo not give paracetamol until\b/,
+      /\buse bulk forming laxatives\b/,
+      /\bmodified from maudsley\b/,
+      /\bif clozapine dose is missed for ?48 hours\b/,
+      /\bobservations during first 7 days of therapy must\b/,
+      /\bclozapine missed for ?< ?72 hours\b/,
+      /\bcheck fbc, wcc, creatine kinase\b/,
+      /\bwbc and neutrophils?\b.{0,40}\bstop clozapine therapy immediately\. contact haematologist\b/,
+      /\bwbc ?< ?3\.0\b.{0,14} and neutrophils ?< ?1\.5\b.{0,20}\bstop clozapine\b/,
+      /\bclozapine missed for less than 7 days then no change\b/,
+      /\bclozapine missed between 7-28 days then monitor weekly\b/,
+    ],
+    hide: "page",
+  },
+  {
+    about: "Suicide risk factsheet, page 3: 'discuss support options' and 'attend to immediate safety' stand for the whole of each answer",
+    document: /213fcbaa/,
+    mustBeNamed: true,
+    pages: [3],
+    hide: "figure",
+    wrong: [/\bif low, then discuss support options\b/, /\bif significant\/extreme, then attend to immediate safety\b/],
+  },
+  {
+    about: "Clozapine algorithms, page 10: six-hourly checks for the next 24 hours, where the page says until 24 hours, and twice daily for good, where it says days 2 to 7",
+    document: /e7cedf98/,
+    mustBeNamed: true,
+    pages: [10],
+    hide: "figure",
+    wrong: [/\bthen every six hours for next 24 hours\b/, /\btwice daily monitoring required from day 2 onwards\b/],
+  },
+  {
+    about: "Detailed clozapine guide, page 79, myocarditis: 'Cease clozapine' has lost its trigger, as in the WA guideline",
+    document: /ccd1b745|detailed clozapine guide/,
+    mustBeNamed: true,
+    pages: [79],
+    wrong: [
+      /\bclozapine-induced myocarditis patient starting clozapine\b/,
+      /\bcrp greater than 100\b/,
+      /\bcrp 50 to 100\b/,
+      /\btwice the upper limit\b/,
+      /\bcease clozapine\b.{0,40}\brepeat echocardiography\b/,
+      /\bcontinue clozapine with increased\b/,
+      /\bif the patient develops\b/,
+      /\bdeveloping illness until features\b/,
+      /\bbaseline:? \W{0,3}troponin\b/,
+    ],
+    hide: "page",
+  },
 ];
 
 /** The same passages by id, for routes that give one (the last two are the online library's own ids): a short piece may not hold any of the words above. */
@@ -1074,7 +1155,8 @@ export function isWithheldRow(row: Record<string, unknown>, named: string): bool
   const isReading = /^(?:figure_summary|rescue_ocr)$/.test(String(row.chunk_type ?? "")) || typeof row.figure_id === "string";
   return rules.some(
     (rule) =>
-      (rule.tables ?? []).includes(table) || ((rule.hide === "page" || isReading) && pages.some((n) => (rule.pages ?? []).includes(n))),
+      // Copies number their tables differently, so a page number wins over a table's name.
+      ((rule.tables ?? []).includes(table) && (!rule.pages || pages.length === 0)) || ((rule.hide === "page" || isReading) && pages.some((n) => (rule.pages ?? []).includes(n))),
   );
 }
 
