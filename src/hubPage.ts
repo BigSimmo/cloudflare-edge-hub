@@ -39,6 +39,7 @@ if(!Array.isArray(out.rules.items))out.rules.items=[];
 out.rules.items=out.rules.items.map(i=>Object.assign({drift:[],missing:[]},i,{drift:Array.isArray(i.drift)?i.drift:[],missing:Array.isArray(i.missing)?i.missing:[]}));
 if(!out.paperclip.by_status||typeof out.paperclip.by_status!=='object')out.paperclip.by_status={};
 return Object.assign({},x,{tiles:out,missing:miss,problems:Array.isArray(x.problems)?x.problems:[],generated_at:x.generated_at||null})}
+function summaryProblemCount(problems,watchdog){return problems+(watchdog?1:0)}
 function summarySentence(o){const n=o.problems||0,tot=o.total||0;
 if(!o.loaded)return o.error?'Status unavailable: the hub could not be reached.':'Loading status…';
 const base=n===0?(tot?'All good: '+tot+' systems checked.':'No heartbeat data reported.'):n+(n===1?' problem needs':' problems need')+' a look.';
@@ -561,7 +562,9 @@ const agentRowsCompact=()=>agentIds().filter(i=>LF(R[i].lane)).slice(0,7).map(i=
 const needRow=i=>withActs(needRow0(i),i.id);
 const needRow0=i=>{const o=R[i.id],chipEl=i.kind==='waiting_you'?sg('need','you'):G(i.id);return h('button',{c:'row'+(isStale(o)&&i.kind!=='waiting_you'&&i.kind!=='estop'?' stale':''),type:'button','data-d':i.id},h('span',{c:'rm'},h('b',{t:i.title}),h('small',{t:subLabel(i.detail,i.since&&R[i.id].heartbeat?'last seen '+hm(i.since):'')}),i.action?h('small',{c:'need-act',t:'Do this: '+i.action}):null,whyLine(i)),h('span',{c:'rt'},chipEl),ico('chev'))};
 const needsCard=()=>{const n=needsList().filter(x=>LF(x.lane)),hid=D.needs_you&&D.needs_you.hidden||0;
-return card(h('span',{},'Needs you ',n.length?h('span',{c:'need-n',t:n.length}):null),0,[n.length?listOf(n.slice(0,12).map(needRow)):h('div',{c:'note'},ico('ok'),h('span',{t:'Nothing needs you right now.'})),n.length>12||hid?h('p',{c:'sm',t:'+'+(Math.max(0,n.length-12)+hid)+' more not shown. Open the sections for the full lists.',style:'margin-top:8px'}):null],'need-strip')};
+const watchdog=LF('System')?D.switchboard_watchdog:null,count=n.length+(watchdog?1:0);
+const warning=watchdog?h('div',{c:'note','data-switchboard-watchdog':'outage'},ico('alert'),h('span',{},h('b',{t:watchdog.title}),h('small',{c:'sm',t:watchdog.detail+' · last seen '+perthStamp(watchdog.last_heartbeat_at)}))):null;
+return card(h('span',{},'Needs you ',count?h('span',{c:'need-n',t:count}):null),0,[warning,n.length?listOf(n.slice(0,12).map(needRow)):watchdog?null:h('div',{c:'note'},ico('ok'),h('span',{t:'Nothing needs you right now.'})),n.length>12||hid?h('p',{c:'sm',t:'+'+(Math.max(0,n.length-12)+hid)+' more not shown. Open the sections for the full lists.',style:'margin-top:8px'}):null],'need-strip')};
 const backupRows=()=>{const ks=(D.tiles.backups.kinds||[]);if(ks.length)return ks.map(b=>{const id='bk-'+slug(b.kind);return row(id,b.kind,'as of '+perthStamp(b.newest_at)+' · '+b.age_hours+' h old',G(id))});
 const bk=R.backups;return D.tiles.backups.newest_at?[row('backups','Newest backup','as of '+perthStamp(D.tiles.backups.newest_at),G('backups'))]:[]};
 const promptsCard=()=>{const p=D.prompts;if(!p)return ncCard('prompts');const it=arr(p.items);return card('Pending prompts'+(p.known&&it.length?' · '+it.length:''),p.as_of?ageOf(p.as_of,serverTime):null,listOf(it.slice(0,8).map(i=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:i.agent+' is waiting for your approval'}),h('small',{t:i.kind+(i.since?' · since '+perthStamp(i.since):'')})),h('span',{c:'rt'},sg('need','you')))),p.known?'No prompts waiting on you.':'Unknown: the hub cannot read Paperclip approvals yet.'))};
@@ -863,7 +866,7 @@ function talk(){
 const VIEWS={today,plan,tasks,agents,connections:conns,rules,rulescheck,docs,threads,review,money,backups,structure,mail,talk,decide,pctile:pcTile,hostmap,caps,ledger,deps,more};
 const TT=v=>(V.find(x=>x[0]===v)||['','More'])[1];
 /* ===== chrome ===== */
-function chrome(){const n=D?needsList().length:0,hl=D?health():{c:{bad:0,warn:0,stale:0},p:0},cur=S.view,dk=document.documentElement.dataset.theme==='dark';
+function chrome(){const n=D?summaryProblemCount(needsList().length,D.switchboard_watchdog):0,hl=D?health():{c:{bad:0,warn:0,stale:0},p:0},cur=S.view,dk=document.documentElement.dataset.theme==='dark';
 $('#side').replaceChildren(h('div',{c:'brand'},h('span',{c:'mark',t:'H'}),'Hub'),h('nav',{'aria-label':'Sections'},V.map(v=>h('a',{c:'nv',href:'#'+v[0],'aria-current':cur===v[0]?'page':null},ico(v[2]),v[1],v[0]==='today'&&n?h('span',{c:'bdg',t:n}):null))),h('div',{c:'foot'},D&&R.estop?G('estop'):null,h('div',{t:'Signed in as '+(document.body.dataset.who||'unknown'),style:'margin-top:6px'})));
 $('#topbar').replaceChildren(h('h1',{t:TT(cur)}),h('span',{c:'sp'}),
 h('a',{c:'pill need',href:'#today','aria-label':n+' items need you'},h('i'),h('span',{c:'n',t:n}),h('span',{t:'need you'})),
@@ -873,7 +876,7 @@ h('button',{c:'ib',type:'button','data-emerg':'1','aria-label':'Offline emergenc
 h('button',{c:'ib',type:'button','data-theme-t':'1','aria-label':'Switch to '+(dk?'light':'dark')+' theme'},ico(dk?'sun':'moon')));
 $('#tabs').replaceChildren(...[['today','Today','cal'],['tasks','Tasks','check'],['agents','Agents','bot'],['connections','Connections','plug'],['more','More','more']].map(t=>h('a',{href:'#'+t[0],'aria-current':(cur===t[0]||(t[0]==='more'&&!['today','tasks','agents','connections'].includes(cur)))?'page':null},ico(t[2]),t[1])))}
 const laneBar=()=>h('div',{c:'chips',role:'group','aria-label':'Lane'},['all','Personal','Work','Projects','System'].map(l=>h('button',{c:'chip',type:'button','data-lane':l,'aria-pressed':String(S.lane===l),t:l==='all'?'All lanes':l})));
-function sumInfo(){const n=D?needsList().length:0,tot=D?agentIds().length+connIds().length:0,lm=Math.floor((Date.now()-Tref)/6e4);return{text:summarySentence({loaded:!!D,error:ERR,problems:n,total:tot,lastMin:lm}),cls:!D?'':n?'bad':ERR||!tot?'warn':'ok'}}
+function sumInfo(){const n=D?summaryProblemCount(needsList().length,D.switchboard_watchdog):0,tot=D?agentIds().length+connIds().length:0,lm=Math.floor((Date.now()-Tref)/6e4);return{text:summarySentence({loaded:!!D,error:ERR,problems:n,total:tot,lastMin:lm}),cls:!D?'':n?'bad':ERR||!tot?'warn':'ok'}}
 function metaBar(){const si=sumInfo(),sm=$('#sum');if(sm){sm.className='sum '+si.cls;sm.textContent=si.text}$('#meta').replaceChildren(h('span',{c:'tag',t:'Live · read-only'}),h('button',{c:'rf',type:'button','data-rf':'1','aria-label':'Refresh now','aria-busy':BUSY?'true':null},ico('refresh'),BUSY?'Refreshing…':D?'Refreshed '+hm(serverTime):'Not loaded'),h('span',{id:'nxt'}),...(ERR?[h('span',{c:'err',t:'Could not refresh ('+ERR+'). Showing the last data. Missed heartbeats are marked in red.'})]:[]))}
 const AT=['data-d','data-go','data-tf','data-lane','data-pal','data-emerg','data-theme-t'];
 function render(){const ae=document.activeElement,fk=ae&&ae.closest&&ae.closest('['+AT.join('],[')+']'),at=fk&&AT.find(a=>fk.hasAttribute(a)),sel=at&&ov.hidden?'['+at+'="'+fk.getAttribute(at)+'"]':'',y=scrollY,pv=S.view,pt=(document.querySelector('.tpin')||{}).scrollTop||0;
