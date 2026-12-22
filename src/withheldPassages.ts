@@ -532,6 +532,46 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
     wrong: [/\brelevant withdrawal charts if available\b/],
     hide: "figure",
   },
+  {
+    about: "Detailed clozapine guide, pages 153 and 162: a rivaroxaban dose read off a blank page, and 200 mg written as the daily maximum",
+    document: /ccd1b745|detailed clozapine guide/,
+    mustBeNamed: true,
+    pages: [153, 162],
+    hide: "figure",
+    wrong: [/\bmedication name xarelto\b/, /\bmaximum daily dose is 200 ?mg/],
+  },
+  {
+    about: "Clozapine 'Five Cs' slides, page 2: restarting after a break of over 48 hours, not 3 months",
+    document: /75426771/,
+    mustBeNamed: true,
+    pages: [2],
+    hide: "figure",
+    wrong: [/\bre-started suddenly after break ?3 months\b/],
+  },
+  {
+    about: "Getting clozapine after hours: a low blood count goes to urgent review, and the 48-hour missed-dose question is missing",
+    document: /6b7b1e93/,
+    mustBeNamed: true,
+    pages: [1],
+    hide: "figure",
+    wrong: [/\bif wbc < 3\.0.{0,60}\bthen could presentation be clozapine-related\b/],
+  },
+  {
+    about: "Royal Perth clozapine procedure, page 15: COVID-related non-attendance goes to screening, not to rebooking",
+    document: /9950e118/,
+    mustBeNamed: true,
+    pages: [15],
+    hide: "figure",
+    wrong: [/\bdna is covid related and consumer physically well\b/],
+  },
+  {
+    about: "Suicide risk guide, page 11: 'don't let the person leave' and 'make immediate referral' are missing",
+    document: /ea0470b2/,
+    mustBeNamed: true,
+    pages: [11],
+    hide: "figure",
+    wrong: [/\bif low, then discuss support options\b/, /\bif significant\/extreme, then attend to immediate safety\b/],
+  },
 ];
 
 /** The same passages by id, for routes that give one (the last two are the online library's own ids): a short piece may not hold any of the words above. */
