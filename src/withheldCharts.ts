@@ -6,11 +6,11 @@
  * The whole document is hidden, by what identifies it (key, file name, title, path, id) and never by its wording, so both
  * halves of a page the library cut in two are covered and other documents that cite these files are unaffected.
  *
- * Copied from josh-mcp-gateway src/withheldCharts.ts. Keep the two the same, except that a passage with no named source is
- * hidden here as well.
+ * Copied from josh-mcp-gateway src/withheldCharts.ts. Keep the two the same, except that here any ending on
+ * these names is hidden, and so is a passage with no named source.
  */
 const DOCUMENT_CODES = /(?<![0-9a-z])(?:fec425ba4140|0e2b1bbaa72f|d2dfc4b3|843248a0|4be81a79)(?![0-9a-z])/i;
-const STEMS: ReadonlySet<string> = new Set(["depression_algorithm", "mdd_episode_algorithm"]);
+const STEMS = ["depression_algorithm", "mdd_episode_algorithm"];
 const STORAGE_PREFIX = /^(?:(?:[a-z_]*library_+)?(?:b[123]_+|[0-9a-f]{12}_+)?)/;
 /** Metadata that names the document itself. Links, citations and descriptions name other documents. */
 const IDENTITY_FIELDS: ReadonlySet<string> = new Set([
@@ -41,7 +41,8 @@ function namesWithheldChart(value: string): boolean {
       .replace(/^copy_of_/, "")
       .replace(/_?\(\d+\)$/, "")
       .replace(/_[0-9a-f]{8}$/, "");
-    return STEMS.has(stem) || stem.startsWith("depression_algorithms");
+    // Any ending counts, so "Depression Algorithm v2", "_final" or "(RANZCP)" stays hidden without its code.
+    return STEMS.some((name) => stem.startsWith(name));
   });
 }
 
