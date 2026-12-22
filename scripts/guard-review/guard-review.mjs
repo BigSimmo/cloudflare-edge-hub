@@ -514,11 +514,11 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   // A top-level change is never waived: any objection needs a later approval.
   const waivable = !topLevel && !reviews.some((r) => TRUSTED_ASSOCIATIONS.has(r.author_association) && declaredTopRisk(r.body))
     && rounds > REVIEW_CAP_ROUNDS;
-  // From round 3 (by completed rounds), a non-safety changes request does not block once the exact head is approved
-  // and the author has recorded one follow-up. No approval of this head still fails: the cap does not review new code.
+  // From round 3 (by completed rounds), a non-safety changes request does not block once the current exact head
+  // is approved (never a same-diff predecessor) and the author has recorded one follow-up.
   if (!safetyHold && !reviewer && cutoff && waivable) {
-    const waived = commentApproval(comments, head, author, authorAgent, '', true)
-      || reviewApproval(reviews, head, author, '', true);
+    const waived = commentApproval(comments, headSha, author, authorAgent, '', true)
+      || reviewApproval(reviews, headSha, author, '', true);
     if (!waived) {
       return { state: 'failure', description: clip(`review cap does not skip review; needs REVIEW: APPROVE of the exact head (round ${rounds})`) };
     }
