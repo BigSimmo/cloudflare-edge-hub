@@ -8,7 +8,8 @@
 // Every agent shares one GitHub login, so independence is honour-based: the PR body declares
 // `AUTHOR-AGENT: <name>`, the approval comment declares `REVIEWER: <name>` on its own line, and they must differ.
 // AUTHOR-AGENT, REVIEWER, RISK: high/top, SELF-REVIEW: PASS and REVIEW: APPROVE match case-insensitively.
-// Trailing text on an approval or self-review line must be on the benign list, so conditional text does not count.
+// Trailing text on an approval or self-review line may contain ordinary unconditional explanations;
+// conditional, exceptive, negative or uncertain wording still blocks.
 // Agent names are compared whole, ignoring case and punctuation; overlapping or self-referring names are not
 // independent. Full-SHA mismatches, quotes, indentation and CHANGES still block.
 // A comment or review from a DIFFERENT GitHub login is accepted without the declarations.
@@ -24,17 +25,16 @@ import { dirname, join } from 'node:path';
 export const CONTEXT = 'guard-review';
 export const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const APPROVE_RE = /^REVIEW(?:ER)?: APPROVE ([0-9a-fA-F]{40})(?![0-9a-fA-F])(?:[ \t]+(.*))?$/i;
-// Positive suffix grammar: only explicit benign unconditional commentary is accepted; conditionals and any
-// unfamiliar/ambiguous trailing text fail closed.
-const APPROVE_BENIGN_CLAUSE_RE = /^(?:lgtm|looks[ \t]+good(?:[ \t]+to[ \t]+me)?|changes[ \t]+look[ \t]+good|all[ \t]+good|good[ \t]+to[ \t]+go|verified(?:[ \t]+(?:tests?|locally|clean|ok))?|clean|approved|independent(?:[ \t]+review)?|ok|pass(?:ed)?|(?:with[ \t]+)?no[ \t]+(?:issues?|findings?|blockers?|concerns?|defects?|problems?|bugs?|regressions?)|(?:only[ \t]+)?minor[ \t]+nits?|non-blocking[ \t]+nits?|nits?[ \t]+only|ready(?:[ \t]+to[ \t]+merge)?|tests?[ \t]+pass(?:ed|ing)?)$/i;
+// Accept ordinary unconditional explanations alongside an exact-head approval/self-review while strictly
+// rejecting conditional, exceptive, negative, or uncertain trailing text.
+const BENIGN_NEGATION_RE = /\b(?:with[ \t]+)?(?:no|zero|0)[ \t]+(?:issues?|findings?|blockers?|concerns?|defects?|problems?|bugs?|regressions?|errors?|objections?)(?:[ \t]+(?:or|and|\/)[ \t]+(?:issues?|findings?|blockers?|concerns?|defects?|problems?|bugs?|regressions?|errors?|objections?))*\b|\bnon[- \t]+blocking\b/gi;
+const APPROVE_DISALLOWED_TAIL_RE = /[?]|\b(?:if|once|when|whenever|unless|after|pending|assuming|assumed|provided|providing|subject[ \t]+to|except|excluding|barring|until|but|however|though|although|whereas|not|no|don['’]?t|won['’]?t|can['’]?t|cannot|isn['’]?t|aren['’]?t|doesn['’]?t|didn['’]?t|shouldn['’]?t|wouldn['’]?t|changes|hold|holding|blocked?|blocking|blocker|reject(?:ed|s|ing)?|deny|denied|disapprove[sd]?|withdraw[n]?|revoke[sd]?|cancel(?:led|ed|s|ing)?|wait|waiting|maybe|perhaps|tentative(?:ly)?|provisional(?:ly)?|contingent|conditional|as[ \t]+long[ \t]+as|with[ \t]+conditions?|before|needs?|must|should|fix|fail(?:s|ed|ing)?|broken|unsafe|unverified|untested|still|halt|pause[sd]?|defer(?:red)?)\b/i;
 function isBenignApproveTail(tail) {
-  let s = String(tail || '').trim();
+  const s = String(tail || '').trim();
   if (!s) return true;
   if (s.includes('?')) return false;
-  s = s.replace(/^[-—–:,;][ \t]*/, '').replace(/[.!]+$/, '').trim();
-  if (s.startsWith('(') && s.endsWith(')')) s = s.slice(1, -1).trim();
-  if (!s) return false;
-  return s.split(/[ \t]*[,;—–][ \t]*/).every((part) => APPROVE_BENIGN_CLAUSE_RE.test(part.trim()));
+  const cleaned = s.replace(BENIGN_NEGATION_RE, ' ');
+  return !APPROVE_DISALLOWED_TAIL_RE.test(cleaned);
 }
 const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})(?![0-9a-fA-F])(?:[ \t]+(.*))?$/i;
 // Owner override (Josh, 21 Dec 2026 20:39 AWST, card "Keep the review" as the default): when Josh says in chat that

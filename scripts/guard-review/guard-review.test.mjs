@@ -303,20 +303,52 @@ test('AUTHOR-AGENT, REVIEWER, RISK: high and SELF-REVIEW: PASS match case-insens
   assert.equal(evaluate({ pr: flagged, files: PLAIN, comments: [approveTrail], reviews: [], config }).state, 'success');
 });
 
-test('positive benign trailing grammar and case variants accepted; conditional, unfamiliar, quoted/indented, short SHA, and CHANGES block', () => {
-  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} once CI is green`), null);
-  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} if tests pass`), null);
-  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} when checks pass`), null);
-  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} barring edge cases`), null);
-  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} unfamiliar note here`), null);
-  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} lgtm`), HEAD);
-  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} changes look good`), HEAD);
-  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} with no issues`), HEAD);
-  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} (no findings, minor nits)`), HEAD);
-  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} no`), null);
+test('ordinary unconditional trailing explanations and case variants accepted; conditional, negative, quoted/indented, short SHA, and CHANGES block', () => {
+  // Conditional / exceptive / negative / uncertain suffixes stay rejected.
+  for (const bad of [
+    'once CI is green',
+    'if tests pass',
+    'when checks pass',
+    'assuming rebase succeeds',
+    'pending QA',
+    'after CI',
+    'barring edge cases',
+    "don't merge",
+    'changes',
+    'changes requested',
+    'hold',
+    'not approved',
+    'no',
+    'no issues, but hold',
+    'no blockers if tests pass',
+    'blocked',
+    'lgtm?',
+  ]) {
+    assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} ${bad}`), null, `should reject: ${bad}`);
+  }
+  // Ordinary unconditional explanations outside any fixed phrase list pass.
+  for (const good of [
+    'lgtm',
+    'unfamiliar note here',
+    'verified the new fallback path and unit tests',
+    'reviewed all changed lines, matches updated contract',
+    'with no issues',
+    '(no findings, minor nits)',
+    'no findings or blockers, clean scope',
+    'checked both failure paths and confirmed non-blocking typo only',
+    'fixed the edge case cleanly',
+  ]) {
+    assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} ${good}`), HEAD, `should accept: ${good}`);
+  }
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} lgtm\nREVIEWER: agent-two`)] }).state, 'success');
-  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} changes look good\nREVIEWER: agent-two`)] }).state, 'success');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} verified the new fallback path and unit tests\nREVIEWER: agent-two`)] }).state, 'success');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} reviewed all changed lines cleanly\nREVIEWER: agent-two`)] }).state, 'success');
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} once CI is green\nREVIEWER: agent-two`)] }).state, 'failure');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} after CI\nREVIEWER: agent-two`)] }).state, 'failure');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} don't merge\nREVIEWER: agent-two`)] }).state, 'failure');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} changes requested\nREVIEWER: agent-two`)] }).state, 'failure');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} hold\nREVIEWER: agent-two`)] }).state, 'failure');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} not approved\nREVIEWER: agent-two`)] }).state, 'failure');
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} barring edge cases\nREVIEWER: agent-two`)] }).state, 'failure');
   assert.equal(run({ comments: [comment(`review: approve ${HEAD}\nREVIEWER: agent-two`)] }).state, 'success');
   assert.equal(run({ comments: [comment(`Review: Approve ${HEAD} — verified\nREVIEWER: agent-two`)] }).state, 'success');
