@@ -1,5 +1,7 @@
 {
   "_comment": "Guard-file list for the guard-review status check. Edit here only; the script reads this file from the default branch. Matching is case-insensitive on repo-relative paths.",
+  "requireDifferentLogin": false,
+  "_requireDifferentLogin": "Keep false until JOSA-1704/JOSA-1705 live Paperclip bot test confirms codex and grokbot can review BigSimmo-authored PRs as bigsimmo-agents[bot] without lock-out; flip true only after that test and owner approval.",
   "words": [
     "estop",
     "vital",
@@ -18,6 +20,7 @@
     "src/paperclipAuth.ts",
     "src/paperclipKey.ts",
     "src/approvals.ts",
+    "src/notaryRules.ts",
     "cloudflare.config.ts",
     ".github/CODEOWNERS",
     "AGENTS.md",
@@ -85,5 +88,41 @@
   ],
   "topCodeWords": [
     "guard"
+  ],
+  "ownerWordsPaths": [
+    "scripts/guard-review/guard-review.mjs",
+    "scripts/guard-review/guard-review.config.json",
+    ".github/workflows/guard-review.yml",
+    "src/estop.ts",
+    "src/approvals.ts",
+    "src/notaryRules.ts",
+    "src/vendor/patient-filter.mjs",
+    "src/vendor/sensitive-patterns.json"
+  ],
+  "ownerWordsBasenames": [
+    "sensitive-patterns.json"
+  ],
+  "ownerWordsWords": [
+    "estop",
+    "e-stop",
+    "hardstop",
+    "hard-stop",
+    "emergency-stop",
+    "hard-line",
+    "hardline",
+    "phi",
+    "patient",
+    "patient-filter",
+    "secret",
+    "secrets",
+    "secret-scan",
+    "secret-scanner",
+    "owner-approval",
+    "approvals",
+    "guard-review",
+    "agent-approved-merge",
+    "notaryrules",
+    "channel-approval",
+    "approval-record"
   ]
 }

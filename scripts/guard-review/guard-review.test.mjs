@@ -8,7 +8,7 @@ const HEAD = 'a'.repeat(40);
 const OLD = 'b'.repeat(40);
 const pr = (body = 'AUTHOR-AGENT: agent-one\nsummary') => ({ head: { sha: HEAD }, user: { login: 'shared-login' }, body });
 const comment = (body, over = {}) => ({ body, author_association: 'OWNER', user: { login: 'shared-login', type: 'User' }, ...over });
-const GUARD = ['src/estop.ts'];
+const GUARD = ['src/security.ts'];
 const run = (o) => evaluate({ pr: pr(), files: GUARD, comments: [], reviews: [], config, ...o });
 
 test('no guard files -> success', () => {
@@ -265,20 +265,80 @@ test('scan posts nothing when the current status already matches (status cap)', 
 const WORDS = 'JOSH-WORDS: "override review on edge-platform 159" (21 Dec 2026 23:04 AWST)';
 test('owner override + self-review replaces the agent review; CHANGES still blocks', () => {
   const ok = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one\nOWNER-OVERRIDE: ${HEAD}\n${WORDS}`);
-  assert.equal(run({ comments: [ok] }).state, 'success');
+  assert.equal(run({ files: ['src/security.ts'], comments: [ok] }).state, 'success');
   assert.equal(run({ files: ['AGENTS.md'], comments: [ok] }).state, 'success');
   const noWords = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one\nOWNER-OVERRIDE: ${HEAD}`);
-  assert.equal(run({ comments: [noWords] }).state, 'failure');
+  assert.equal(run({ files: ['src/security.ts'], comments: [noWords] }).state, 'failure');
   const oldSha = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one\nOWNER-OVERRIDE: ${OLD}\n${WORDS}`);
-  assert.equal(run({ comments: [oldSha] }).state, 'failure');
+  assert.equal(run({ files: ['src/security.ts'], comments: [oldSha] }).state, 'failure');
   const stranger = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one\nOWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { user: { login: 'someone-else', type: 'User' } });
-  assert.equal(run({ comments: [stranger] }).state, 'failure');
+  assert.equal(run({ files: ['src/security.ts'], comments: [stranger] }).state, 'failure');
   const changes = comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-two`, { created_at: '2026-12-21T16:00:00Z' });
-  assert.equal(run({ comments: [{ ...ok, created_at: '2026-12-21T15:00:00Z' }, changes] }).state, 'failure');
+  assert.equal(run({ files: ['src/security.ts'], comments: [{ ...ok, created_at: '2026-12-21T15:00:00Z' }, changes] }).state, 'failure');
 });
 test('top-level edge files never pass on a Codex review alone', () => {
   for (const f of ['src/estop.ts', 'src/security.ts', 'src/clientPolicy.ts', 'src/paperclipAuth.ts', 'src/approvals.ts', 'src/vendor/patient-filter.mjs', 'cloudflare.config.ts']) {
     assert.ok(topPaths([f], config).length, f);
   }
   assert.equal(topPaths(['AGENTS.md'], config).length, 0);
+});
+
+// ---- Item 14: exact bigsimmo-agents[bot], login-difference gate, and JOSH-WORDS for hard safety files ----
+const AGENTS_BOT = 'bigsimmo-agents[bot]';
+const botComment = (body, login = AGENTS_BOT, over = {}) => ({
+  body,
+  author_association: 'CONTRIBUTOR',
+  user: { login, type: 'Bot' },
+  ...over,
+});
+
+test('item 14: trusts exact bigsimmo-agents[bot] only, enforces REVIEWER != AUTHOR-AGENT, rejects all other bots', () => {
+  const OTHER = ['src/security.ts'];
+  const byBigSimmo = { head: { sha: HEAD }, user: { login: 'BigSimmo', type: 'User' }, body: 'AUTHOR-AGENT: codex\nsummary' };
+  const approve = `REVIEW: APPROVE ${HEAD}\nREVIEWER: grokbot`;
+  assert.equal(evaluate({ pr: byBigSimmo, files: OTHER, comments: [botComment(approve)], reviews: [], config }).state, 'success');
+  assert.equal(evaluate({ pr: byBigSimmo, files: OTHER, comments: [botComment(`REVIEW: APPROVE ${HEAD}`)], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: byBigSimmo, files: OTHER, comments: [botComment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: Codex`)], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: { ...byBigSimmo, body: 'no author' }, files: OTHER, comments: [botComment(approve)], reviews: [], config }).state, 'failure');
+  for (const other of ['github-actions[bot]', 'cubic-dev-ai[bot]', 'bigsimmo-agents-evil[bot]']) {
+    const c = botComment(approve, other, { author_association: 'COLLABORATOR' });
+    assert.equal(evaluate({ pr: byBigSimmo, files: OTHER, comments: [c], reviews: [], config }).state, 'failure', other);
+  }
+  const spoof = { body: approve, author_association: 'CONTRIBUTOR', user: { login: AGENTS_BOT, type: 'User' } };
+  assert.equal(evaluate({ pr: byBigSimmo, files: OTHER, comments: [spoof], reviews: [], config }).state, 'failure');
+  const rev = (over = {}) => botComment(approve, AGENTS_BOT, { state: 'COMMENTED', commit_id: HEAD, submitted_at: '2026-12-22T01:00:00Z', ...over });
+  assert.equal(evaluate({ pr: byBigSimmo, files: OTHER, comments: [], reviews: [rev()], config }).state, 'success');
+  assert.equal(evaluate({ pr: byBigSimmo, files: OTHER, comments: [], reviews: [rev({ state: 'DISMISSED' })], config }).state, 'failure');
+  assert.equal(evaluate({ pr: byBigSimmo, files: OTHER, comments: [], reviews: [rev({ commit_id: OLD })], config }).state, 'failure');
+});
+
+test('item 14: requireDifferentLogin gate blocks same-login approvals when enabled', () => {
+  const OTHER = ['src/security.ts'];
+  const gated = { ...config, requireDifferentLogin: true };
+  const approve = `REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`;
+  assert.equal(evaluate({ pr: pr(), files: OTHER, comments: [comment(approve)], reviews: [], config: gated }).state, 'failure');
+  const byAgents = { head: { sha: HEAD }, user: { login: AGENTS_BOT, type: 'Bot' }, body: 'AUTHOR-AGENT: codex' };
+  assert.equal(evaluate({ pr: byAgents, files: OTHER, comments: [botComment(approve)], reviews: [], config: gated }).state, 'failure');
+  assert.equal(evaluate({ pr: pr(), files: OTHER, comments: [botComment(approve)], reviews: [], config: gated }).state, 'success');
+  assert.equal(Boolean(config.requireDifferentLogin), false);
+});
+
+test('item 14: ESTOP, patient filter, secret scanner, and approval rules require JOSH-WORDS alongside agent approval', () => {
+  const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  const self = comment(`SELF-REVIEW: PASS ${HEAD}\nREVIEWER: agent-one`);
+  const wordsBound = comment(`OWNER-APPROVAL: ${HEAD}\n${WORDS}`);
+  const wordsInline = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two\n${WORDS}`);
+  const wordsWrongSha = comment(`OWNER-APPROVAL: ${OLD}\n${WORDS}`);
+  const wordsUnbound = comment(WORDS);
+  const ovOnly = comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`);
+  for (const f of ['src/estop.ts', 'src/vendor/patient-filter.mjs', 'src/vendor/sensitive-patterns.json',
+    'src/approvals.ts', 'src/notaryRules.ts', 'scripts/guard-review/guard-review.mjs']) {
+    assert.equal(run({ files: [f], comments: [approve] }).state, 'failure', `${f}: approve alone`);
+    assert.equal(run({ files: [f], comments: [approve, wordsWrongSha] }).state, 'failure', `${f}: wrong sha`);
+    assert.equal(run({ files: [f], comments: [approve, wordsUnbound] }).state, 'failure', `${f}: unbound`);
+    assert.equal(run({ files: [f], comments: [ovOnly, self] }).state, 'failure', `${f}: override without agent approval`);
+    assert.equal(run({ files: [f], comments: [approve, wordsBound] }).state, 'success', `${f}: approve + bound words`);
+    assert.equal(run({ files: [f], comments: [wordsInline] }).state, 'success', `${f}: inline approve + words`);
+  }
+  assert.equal(run({ files: ['src/security.ts'], comments: [approve] }).state, 'success');
 });

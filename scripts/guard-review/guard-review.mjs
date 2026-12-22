@@ -19,6 +19,8 @@ import { dirname, join } from 'node:path';
 
 export const CONTEXT = 'guard-review';
 export const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+// Only the exact BigSimmo agents App counts alongside trusted associations; every other bot is refused.
+export const TRUSTED_REVIEWER_BOTS = new Set(['bigsimmo-agents[bot]']);
 const APPROVE_RE = /^REVIEW(?:ER)?: APPROVE ([0-9a-fA-F]{40})[ \t]*$/;
 const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})$/;
 // Owner override (Josh, 21 Dec 2026 20:39 AWST, card "Keep the review" as the default): when Josh says in chat that
@@ -26,6 +28,7 @@ const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})$/;
 // and `JOSH-WORDS: "<his words>" (<time> AWST)` in the same comment. It replaces only the agent review; the author's
 // self-review is still required and a standing REVIEW: CHANGES still blocks. Never write one without Josh's words.
 const OWNER_OVERRIDE_RE = /^OWNER-OVERRIDE: ([0-9a-fA-F]{40})$/;
+const OWNER_APPROVAL_RE = /^OWNER-APPROVAL: ([0-9a-fA-F]{40})$/;
 const JOSH_WORDS_RE = /^JOSH-WORDS: "[^"]{3,}" \(.+AWST\)$/;
 // `REVIEW: CHANGES` with no sha, or with any sha (a reviewer flagging the head or an older head) cancels approvals posted before it.
 const CHANGES_RE = /^REVIEW(?:ER)?: (?:CHANGES|REQUEST[ _-]CHANGES|REJECT)\b/i;
@@ -45,10 +48,11 @@ export function validateConfig(config) {
   for (const key of ['paths', 'words']) {
     if (!strings(config[key]) || config[key].length === 0) throw new Error(`guard-review config "${key}" must be a non-empty list of strings`);
   }
-  for (const key of ['prefixes', 'basenames', 'exemptAuthors']) {
+  for (const key of ['prefixes', 'basenames', 'exemptAuthors', 'ownerWordsPaths', 'ownerWordsBasenames', 'ownerWordsWords']) {
     if (config[key] !== undefined && !strings(config[key])) throw new Error(`guard-review config "${key}" must be a list of strings`);
   }
   if (config.phiBasenameWord !== undefined && typeof config.phiBasenameWord !== 'boolean') throw new Error('guard-review config "phiBasenameWord" must be true or false');
+  if (config.requireDifferentLogin !== undefined && typeof config.requireDifferentLogin !== 'boolean') throw new Error('guard-review config "requireDifferentLogin" must be true or false');
   if (config.scope !== undefined && config.scope !== 'guard' && config.scope !== 'all') throw new Error(`guard-review config scope "${config.scope}" is not "guard" or "all"`);
   return config;
 }
@@ -124,17 +128,56 @@ export const diffSignature = (files, before, after) => {
   return rows.sort().join('\u0001');
 };
 
+export function trustedCommenter(c) {
+  const user = c?.user || {};
+  const login = (user.login || '').toLowerCase();
+  if (user.type === 'Bot' && TRUSTED_REVIEWER_BOTS.has(login) && c?.author_association === 'CONTRIBUTOR') return true;
+  return TRUSTED_ASSOCIATIONS.has(c?.author_association);
+}
+
+// Paths touching ESTOP, patient filter, secret scanner, or approval rules require JOSH-WORDS alongside agent approval.
+export function ownerWordsPaths(files, config) {
+  const explicit = new Set((config.ownerWordsPaths || []).map((p) => p.toLowerCase()));
+  const bases = new Set((config.ownerWordsBasenames || []).map((b) => b.toLowerCase()));
+  const words = (config.ownerWordsWords || []).map((w) => w.toLowerCase());
+  return files.filter((f) => {
+    const low = f.toLowerCase();
+    const base = low.split('/').pop();
+    const isDoc = /\.(md|txt|rst)$/.test(low);
+    const tokens = pathTokens(low);
+    return explicit.has(low) || bases.has(base)
+      || (!isDoc && (words.some((w) => hasPhrase(tokens, w))
+        || (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(base))));
+  }).sort();
+}
+
+export function hasOwnerWords(comments, head) {
+  if (!head) return false;
+  return comments.some((c) => {
+    if (!trustedCommenter(c)) return false;
+    const user = c.user || {};
+    const login = (user.login || '').toLowerCase();
+    if ((user.type === 'Bot' || login.endsWith('[bot]')) && !(user.type === 'Bot' && TRUSTED_REVIEWER_BOTS.has(login))) return false;
+    const ls = lines(c.body);
+    if (!ls.some((l) => JOSH_WORDS_RE.test(l))) return false;
+    return ls.some((l) => {
+      const m = OWNER_APPROVAL_RE.exec(l) || OWNER_OVERRIDE_RE.exec(l) || APPROVE_RE.exec(l);
+      return Boolean(m) && shaMatches(m[1].toLowerCase(), head);
+    });
+  });
+}
+
 // Every 40-char sha named by a verdict line (approval, self-review or owner override) in a trusted comment,
 // plus the commit of each trusted formal APPROVED review.
 export function citedShas(comments, reviews = []) {
   const out = new Set();
   for (const r of reviews) {
-    if (r.state === 'APPROVED' && TRUSTED_ASSOCIATIONS.has(r.author_association) && /^[0-9a-f]{40}$/i.test(r.commit_id || '')) out.add(r.commit_id.toLowerCase());
+    if ((r.state === 'APPROVED' || r.state === 'COMMENTED') && trustedCommenter(r) && /^[0-9a-f]{40}$/i.test(r.commit_id || '')) out.add(r.commit_id.toLowerCase());
   }
   for (const c of comments) {
-    if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) continue;
+    if (!trustedCommenter(c)) continue;
     for (const l of lines(c.body)) {
-      const m = APPROVE_RE.exec(l) || SELF_REVIEW_RE.exec(l) || OWNER_OVERRIDE_RE.exec(l);
+      const m = APPROVE_RE.exec(l) || SELF_REVIEW_RE.exec(l) || OWNER_OVERRIDE_RE.exec(l) || OWNER_APPROVAL_RE.exec(l);
       if (m) out.add(m[1].toLowerCase());
     }
   }
@@ -251,17 +294,26 @@ const effectiveAt = (c) => c.updated_at || c.created_at || '';
 const byEffectiveTime = (comments) => [...comments].sort((a, b) => (effectiveAt(a) < effectiveAt(b) ? -1 : effectiveAt(a) > effectiveAt(b) ? 1 : 0));
 
 // `cutoff` (from changesCutoff) also drops approvals posted at or before the latest changes request.
-export function commentApproval(comments, head, author, authorAgent, cutoff = '') {
+export function commentApproval(comments, head, author, authorAgent, cutoff = '', { requireDifferentLogin = false } = {}) {
   let approvedBy = null;
   for (const c of byEffectiveTime(comments)) {
-    if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) continue;
+    if (!trustedCommenter(c)) continue;
     const user = c.user || {};
-    if (user.type === 'Bot' && user.login === 'github-actions[bot]') continue;
+    const login = (user.login || '').toLowerCase();
+    const isBot = user.type === 'Bot' || login.endsWith('[bot]');
+    if (isBot && !(user.type === 'Bot' && TRUSTED_REVIEWER_BOTS.has(login))) continue;
     if (requestsChanges(c.body)) { approvedBy = null; continue; }
     if (cutoff && !(effectiveAt(c) > cutoff)) continue;
     if (!shaMatches(parseApproval(c.body), head)) continue;
-    const login = (user.login || '').toLowerCase();
+    if (TRUSTED_REVIEWER_BOTS.has(login)) {
+      const reviewer = declared(c.body, REVIEWER_RE);
+      if (requireDifferentLogin && (!author || !login || login === author.toLowerCase())) continue;
+      if (!authorAgent || !reviewer || reviewer === authorAgent) continue;
+      approvedBy = `${login}:${reviewer}`;
+      continue;
+    }
     if (!author || !login || login === author.toLowerCase()) {
+      if (requireDifferentLogin) continue;
       const reviewer = declared(c.body, REVIEWER_RE);
       if (!authorAgent || !reviewer || reviewer === authorAgent) continue;
       approvedBy = reviewer;
@@ -277,28 +329,58 @@ export function commentApproval(comments, head, author, authorAgent, cutoff = ''
 export function changesCutoff(comments, reviews) {
   let cutoff = '';
   for (const c of comments) {
-    if (!TRUSTED_ASSOCIATIONS.has(c.author_association) || !requestsChanges(c.body)) continue;
+    const user = c?.user || {};
+    const login = (user.login || '').toLowerCase();
+    if (user.type === 'Bot' && login === 'github-actions[bot]') continue;
+    if (!trustedCommenter(c) || !requestsChanges(c.body)) continue;
     if (effectiveAt(c) > cutoff) cutoff = effectiveAt(c);
   }
   for (const r of reviews) {
-    if (!TRUSTED_ASSOCIATIONS.has(r.author_association) || r.state !== 'CHANGES_REQUESTED') continue;
+    if (!trustedCommenter(r)) continue;
+    if (r.state === 'DISMISSED' || r.state === 'PENDING') continue;
+    if (r.state !== 'CHANGES_REQUESTED' && !requestsChanges(r.body)) continue;
     if ((r.submitted_at || '') > cutoff) cutoff = r.submitted_at;
   }
   return cutoff;
 }
 
-// Formal GitHub review: the latest decisive review per login must be APPROVED on exactly the head sha.
-export function reviewApproval(reviews, head, author, cutoff = '') {
-  if (!author) return null;
+// Formal GitHub review: APPROVED reviews or COMMENTED reviews from trusted reviewers carrying REVIEW: APPROVE <head>.
+export function reviewApproval(reviews, head, author, authorAgent = null, cutoff = '', { requireDifferentLogin = false } = {}) {
+  if (!author && requireDifferentLogin) return null;
+  const sorted = [...reviews].sort((a, b) => {
+    const ta = a.submitted_at || '', tb = b.submitted_at || '';
+    return ta < tb ? -1 : ta > tb ? 1 : 0;
+  });
   const latest = new Map();
-  for (const r of reviews) {
-    if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) continue;
-    latest.set((r.user?.login || '').toLowerCase(), r);
+  for (const r of sorted) {
+    if (r.state === 'PENDING') continue;
+    if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED', 'COMMENTED'].includes(r.state)) continue;
+    const user = r.user || {};
+    const login = (user.login || '').toLowerCase();
+    const reviewer = declared(r.body, REVIEWER_RE);
+    const key = TRUSTED_REVIEWER_BOTS.has(login) ? `${login}:${reviewer || ''}` : login;
+    if (r.state === 'COMMENTED' && !requestsChanges(r.body) && !parseApproval(r.body)) continue;
+    latest.set(key, r);
   }
-  for (const [login, r] of latest) {
-    if (r.state !== 'APPROVED' || !login || login === (author || '').toLowerCase()) continue;
-    if (!TRUSTED_ASSOCIATIONS.has(r.author_association)) continue;
-    if (!shaMatches((r.commit_id || '').toLowerCase(), head)) continue;
+  for (const r of latest.values()) {
+    const user = r.user || {};
+    const login = (user.login || '').toLowerCase();
+    const isBot = user.type === 'Bot' || login.endsWith('[bot]');
+    if (!trustedCommenter(r)) continue;
+    if (isBot && !(user.type === 'Bot' && TRUSTED_REVIEWER_BOTS.has(login))) continue;
+    if (r.state === 'DISMISSED' || r.state === 'CHANGES_REQUESTED') continue;
+    if (r.state === 'COMMENTED' && !shaMatches(parseApproval(r.body), head)) continue;
+    if (r.state === 'APPROVED' && !shaMatches((r.commit_id || '').toLowerCase(), head)) continue;
+    if (r.commit_id && !shaMatches((r.commit_id || '').toLowerCase(), head)) continue;
+    if (!author || !login || login === author.toLowerCase()) {
+      if (requireDifferentLogin || !TRUSTED_REVIEWER_BOTS.has(login) || r.state !== 'COMMENTED') continue;
+    }
+    if (TRUSTED_REVIEWER_BOTS.has(login)) {
+      const reviewer = declared(r.body, REVIEWER_RE);
+      if (!authorAgent || !reviewer || reviewer === authorAgent) continue;
+      if (cutoff && !((r.submitted_at || '') > cutoff)) continue;
+      return `${login}:${reviewer}`;
+    }
     if (cutoff && !((r.submitted_at || '') > cutoff)) continue;
     return r.user.login;
   }
@@ -327,13 +409,16 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
     && (config.exemptAuthors || []).map((a) => a.toLowerCase()).includes(authorLogin.toLowerCase());
   // The top level is worked out first: a top path or `RISK: top` is always high risk, even outside the guard list.
   const top = topPaths(files, config);
-  const topLevel = top.length > 0 || declaredTopRisk(pr.body, comments);
+  const needsOwnerWords = ownerWordsPaths(files, config);
+  const topLevel = top.length > 0 || needsOwnerWords.length > 0 || declaredTopRisk(pr.body, comments);
   const flagged = !guards.length && (topLevel || declaredHighRisk(pr.body, comments));
   const lowRisk = !guards.length && !flagged;
   const author = pr.user?.login || '';
   const authorAgent = authorAgentOf(pr.body);
+  const opts = { requireDifferentLogin: config.requireDifferentLogin === true };
   const cutoff = changesCutoff(comments, reviews);
-  const reviewer = commentApproval(comments, head, author, authorAgent, cutoff) || reviewApproval(reviews, head, author, cutoff);
+  const reviewer = commentApproval(comments, head, author, authorAgent, cutoff, opts)
+    || reviewApproval(reviews, head, author, authorAgent, cutoff, opts);
   // A trusted REVIEW: CHANGES holds even a low-risk PR (an exempt bot's included) until a later independent approval.
   if (lowRisk && cutoff && !reviewer) {
     return { state: 'failure', description: 'REVIEW: CHANGES holds this PR; needs a later independent REVIEW: APPROVE <head sha>' };
@@ -345,6 +430,15 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
     // Friction item 23 (Josh, 21 Dec 2026): a low-risk PR (no high-risk path, no RISK: high/top line) needs no
     // SELF-REVIEW comment; green checks and resolved threads are enough. A REVIEW: CHANGES hold is handled above.
     return { state: 'success', description: reviewer ? clip(`low risk; independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) : 'low risk; no high-risk path or RISK line' };
+  }
+  if (needsOwnerWords.length > 0) {
+    if (!reviewer) {
+      return { state: 'failure', description: clip(`owner-words path (${needsOwnerWords[0]}); needs independent REVIEW: APPROVE <head sha> + JOSH-WORDS`) };
+    }
+    if (!hasOwnerWords(comments, head)) {
+      return { state: 'failure', description: clip(`owner-words path (${needsOwnerWords[0]}); needs column-0 JOSH-WORDS bound to ${headSha.slice(0, 12)}`) };
+    }
+    return { state: 'success', description: clip(`independent approval by ${reviewer} + JOSH-WORDS for ${headSha.slice(0, 12)}`) };
   }
   if (reviewer) return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${reviewer}`) };
   const override = ownerOverride(comments, head, author) && selfReviewed(comments, head, author, authorAgent);
