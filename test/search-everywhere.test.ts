@@ -222,6 +222,36 @@ describe("search_everywhere: filtering", () => {
     assert.deepEqual(queries, ["lithium monitoring"]);
   });
 
+  it("never returns the hidden depression flowcharts from Public RAG, by any identifier", async () => {
+    const { env } = createEnv();
+    const text = "No: address the illness.";
+    const fakeEnv = {
+      ...env,
+      PUBLIC_RAG_SEARCH: {
+        search: async () => ({
+          chunks: [
+            { text, item: { key: "library__b1__Depression_Algorithm.md" } },
+            { text, filename: "MDD_Episode_Algorithm.md", item: { key: "opaque.md" } },
+            { text, item: { key: "opaque2.md", metadata: { title: "Depression Algorithms" } } },
+            { text, item: { key: "Depression Algorithm v2.pdf" } },
+            { text, item: { key: "guides/Depression Algorithm_final.pdf" } },
+            { text, item: { key: "opaque3.md", metadata: { title: "Depression Algorithm (RANZCP)" } } },
+            { text, item: { key: "opaque4.md", metadata: { title: "MDD Episode Algorithm - 2026" } } },
+            { text: "Lithium levels every 3 months. See Depression_Algorithm.md", item: { key: "guides/lithium.pdf" } },
+          ],
+        }),
+      },
+    } as unknown as Env;
+    const { adapters } = buildCloudSearchAdapters(fakeEnv);
+    const out = await runSearchEverywhere(
+      fakeEnv,
+      { query: "lithium depression", sources: ["clinical_rag"] },
+      { client: "openclaw", adapters, isEstopOn: noEstop, audit: () => {} },
+    );
+    assert.deepEqual(out.results.map((r) => r.title), ["guides/lithium.pdf"]);
+    assert.ok(!JSON.stringify(out).includes("address the illness"));
+  });
+
   it("never calls cloud-excluded sources, even when named and even if an adapter exists", async () => {
     const { env } = createEnv();
     let called = 0;
