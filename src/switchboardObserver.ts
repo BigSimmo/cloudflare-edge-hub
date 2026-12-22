@@ -1,5 +1,5 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { recordSwitchboardHeartbeat } from "./switchboardMonitor";
+import { recordSwitchboardHeartbeat, switchboardBackupVerifiedKey } from "./switchboardMonitor";
 import type { Env } from "./types";
 
 const base = "https://switchboard.internal";
@@ -72,6 +72,17 @@ function snapshot(text: string, nowMs: number): { asOfMs: number; count: number 
   return text === JSON.stringify({ version: 1, asOfMs, cutoffMs, count, receipts }) ? { asOfMs, count } : null;
 }
 
+// Null: nothing stored. False: stored content differs from the accepted snapshot.
+async function restoredMatches(bucket: R2Bucket, key: string, input: string): Promise<boolean | null> {
+  const restored = await bucket.get(key);
+  if (!restored) return null;
+  if (restored.size > maxBytes) {
+    void restored.body.cancel().catch(() => {});
+    return false;
+  }
+  return await readBounded(restored.body, maxBytes) === input;
+}
+
 // Export the WorkerEntrypoint only through the hub's private service binding.
 export class SwitchboardObserver extends WorkerEntrypoint<Env> {
   async fetch(request: Request): Promise<Response> {
@@ -86,7 +97,8 @@ export class SwitchboardObserver extends WorkerEntrypoint<Env> {
       if (!bucket) return new Response(null, { status: 503 });
       try {
         await recordSwitchboardHeartbeat(this.env, nowMs);
-        const backup = await bucket.head(backupKey(nowMs));
+        // Only a backup that passed readback counts. An unverified object is requested again.
+        const backup = await bucket.head(switchboardBackupVerifiedKey(nowMs));
         return new Response(null, { status: backup ? 204 : 202 });
       } catch {
         return new Response(null, { status: 503 });
@@ -108,15 +120,18 @@ export class SwitchboardObserver extends WorkerEntrypoint<Env> {
     const { asOfMs, count } = accepted;
     const key = backupKey(asOfMs);
     try {
-      const created = await bucket.put(key, input, { onlyIf: { etagDoesNotMatch: "*" } });
-      const restored = await bucket.get(key);
-      if (!restored) return new Response(null, { status: 503 });
-      if (restored.size > maxBytes) {
-        void restored.body.cancel().catch(() => {});
-        return new Response(null, { status: created ? 503 : 409 });
+      const verifiedKey = switchboardBackupVerifiedKey(asOfMs);
+      let created = await bucket.put(key, input, { onlyIf: { etagDoesNotMatch: "*" } });
+      let restored = await restoredMatches(bucket, key, input);
+      if (restored === false && !created && !(await bucket.head(verifiedKey))) {
+        // The stored object never passed readback, so it is not a backup. Replace it with this
+        // validated snapshot once. A verified backup is never replaced.
+        created = await bucket.put(key, input);
+        restored = await restoredMatches(bucket, key, input);
       }
-      if (await readBounded(restored.body, maxBytes) !== input)
-        return new Response(null, { status: created ? 503 : 409 });
+      if (restored === null) return new Response(null, { status: 503 });
+      if (!restored) return new Response(null, { status: created ? 503 : 409 });
+      await bucket.put(verifiedKey, "");
       return Response.json({ ok: true, count, asOfMs });
     } catch {
       return new Response(null, { status: 503 });

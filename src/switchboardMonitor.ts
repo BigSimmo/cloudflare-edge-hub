@@ -10,6 +10,11 @@ interface Heartbeat {
 
 const BACKUP_MAX_AGE_MS = 48 * 60 * 60_000;
 
+/** Written only after a day's backup was read back and matched. The backup object alone proves nothing. */
+export function switchboardBackupVerifiedKey(timeMs: number): string {
+  return `switchboard/receipts/${new Date(timeMs).toISOString().slice(0, 10)}.verified`;
+}
+
 function isoTime(value: unknown): value is string {
   if (typeof value !== "string") return false;
   const ms = Date.parse(value);
@@ -40,7 +45,7 @@ export async function readSwitchboardHeartbeat(env: Env): Promise<Heartbeat | nu
   return (await loadHeartbeat(env.BACKUPS_R2))?.heartbeat ?? null;
 }
 
-/** Panel state. A backup dated today or yesterday (UTC) is at most 48 hours old. */
+/** Panel state. A verified backup dated today or yesterday (UTC) is at most 48 hours old. */
 export async function readSwitchboardWatch(env: Env, nowMs: number): Promise<{ heartbeat: Heartbeat | null; backupOverdue: boolean }> {
   const bucket = env.BACKUPS_R2;
   if (!bucket) throw new Error("Switchboard monitor storage unavailable");
@@ -49,7 +54,7 @@ export async function readSwitchboardWatch(env: Env, nowMs: number): Promise<{ h
   let backupOverdue = nowMs - Date.parse(state.firstHeartbeatAt) > BACKUP_MAX_AGE_MS;
   if (backupOverdue) {
     const found = await Promise.all([0, 86_400_000].map(ago =>
-      bucket.head(`switchboard/receipts/${new Date(nowMs - ago).toISOString().slice(0, 10)}.json`)));
+      bucket.head(switchboardBackupVerifiedKey(nowMs - ago))));
     backupOverdue = !found.some(Boolean);
   }
   return { heartbeat: state.heartbeat, backupOverdue };

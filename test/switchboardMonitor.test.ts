@@ -107,6 +107,7 @@ function store() {
 
 const HOUR = 3_600_000;
 const receiptKey = (ms: number) => `switchboard/receipts/${new Date(ms).toISOString().slice(0, 10)}.json`;
+const verifiedKey = (ms: number) => `switchboard/receipts/${new Date(ms).toISOString().slice(0, 10)}.verified`;
 
 test("a missing backup is overdue only more than 48 hours after the first heartbeat", async () => {
   const { env } = store();
@@ -118,10 +119,18 @@ test("a missing backup is overdue only more than 48 hours after the first heartb
   assert.equal((await readSwitchboardWatch(env, START + 48 * HOUR + 1)).backupOverdue, true);
 });
 
-test("a stored backup silences the warning until it is older than 48 hours", async () => {
+test("a backup that exists but never passed readback does not silence the warning", async () => {
   const { env, objects } = store();
   await recordSwitchboardHeartbeat(env, START - 100 * HOUR);
   objects.set(receiptKey(START), { body: "", etag: "r" });
+  assert.equal((await readSwitchboardWatch(env, START + HOUR)).backupOverdue, true);
+});
+
+test("a verified backup silences the warning until it is older than 48 hours", async () => {
+  const { env, objects } = store();
+  await recordSwitchboardHeartbeat(env, START - 100 * HOUR);
+  objects.set(receiptKey(START), { body: "{}", etag: "r" });
+  objects.set(verifiedKey(START), { body: "", etag: "v" });
   assert.equal((await readSwitchboardWatch(env, START + 48 * HOUR - 1)).backupOverdue, false);
   assert.equal((await readSwitchboardWatch(env, START + 48 * HOUR)).backupOverdue, true);
 });
