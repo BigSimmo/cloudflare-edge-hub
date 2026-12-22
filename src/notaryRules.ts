@@ -52,7 +52,9 @@ const QUOTE_RE = /^\s*(?:>|"|\u201c|'|\u2018)|\b(?:josh|he|she|they|owner|agent|
 const PR_NUM_RE = /\bpr[\s#-]*(\d+)\b/giu;
 
 function isQuestion(raw: string, n: string): boolean {
-  return raw.includes("?") || QUESTION_LEAD_RE.test(n);
+  if (raw.includes("?")) return true;
+  if (/^do it\b/.test(n)) return false;
+  return QUESTION_LEAD_RE.test(n);
 }
 
 export function isBareAffirmative(text: string): boolean {
@@ -132,12 +134,13 @@ export function hardLineOf(ask: Pick<Ask, "hardLine" | "target" | "step" | "ques
   return null;
 }
 
-function namesTheAction(text: string, ask: Ask): boolean {
+function namesTheAction(text: string, ask: Ask, allowStepOnly = true): boolean {
   const saidPrs = prNums(text);
   const targetPrs = prNums(`${ask.target} ${ask.question}`);
   if (saidPrs.size && ![...saidPrs].some((p) => targetPrs.has(p))) return false;
   const said = words(text);
-  for (const whole of [ask.target, ask.step]) {
+  const wholes = allowStepOnly ? [ask.target, ask.step] : [ask.target];
+  for (const whole of wholes) {
     const parts = words(whole);
     if (parts.size && [...parts].every((p) => said.has(p))) return true;
   }
@@ -179,9 +182,10 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
   if (hard && !HARD_LINES.has(hard)) throw new Declined("unknown-hard-line");
   if (!affirmative(ev.text)) throw new Declined("not-affirmative");
   const directReply = Boolean(ev.replyTo && ev.replyTo === ask.requestId);
-  const named = namesTheAction(ev.text, ask);
+  const pendingCount = ask.pendingCount ?? 1;
+  const named = namesTheAction(ev.text, ask, pendingCount === 1);
   if (hard && !named) throw new Declined("hard-line-needs-explicit-words");
-  if ((ask.pendingCount ?? 1) > 1 && !directReply && !named) throw new Declined("ambiguous-pending");
+  if (pendingCount > 1 && !directReply && !named) throw new Declined("ambiguous-pending");
   if (isBareAffirmative(ev.text) && !directReply) throw new Declined("bare-without-reply");
   if (!directReply && !named) throw new Declined("not-linked-to-request");
   return hard ? "hard_line" : "low";
