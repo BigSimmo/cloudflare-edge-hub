@@ -75,6 +75,20 @@ describe("alert settings: what a choice does", () => {
     assert.equal((await outage(env, NOON + DAY + 2)).action, "sent_instant");
   });
 
+  it("two overlapping runs send one message between them", async () => {
+    const env = makeEnv(), sent: string[] = [];
+    captureTelegram();
+    await changeAlertSetting(env, { alert: "hub:outage", action: "silence", days: 1 }, NOON);
+    await outage(env, NOON + 1);
+    const push = async (t: string) => { await new Promise((r) => setTimeout(r, 5)); sent.push(t); return true; };
+    await Promise.all([reportEndedSilences(env, push, NOON + DAY), reportEndedSilences(env, push, NOON + DAY)]);
+    assert.equal(sent.length, 1);
+    await changeAlertSetting(env, { alert: "hub:outage", action: "silence", days: 1 }, NOON + DAY);
+    await outage(env, NOON + DAY + 1);
+    assert.equal(await reportEndedSilences(env, async () => { throw new Error("network"); }, NOON + 2 * DAY), 0);
+    assert.equal(await reportEndedSilences(env, push, NOON + 2 * DAY), 1, "a send that threw is tried again");
+  });
+
   it("turning an alert back on early also reports what was held", async () => {
     const env = makeEnv(), sent = captureTelegram();
     await changeAlertSetting(env, { alert: "hub:outage", action: "silence", days: 7 }, NOON);

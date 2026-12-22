@@ -215,12 +215,14 @@ export async function reportEndedSilences(env: Env, send: (text: string) => Prom
     const rows = (await db.prepare("SELECT alert, route, hours, silenced_until, held FROM alert_prefs WHERE held > 0 AND silenced_until <= ?").bind(nowMs).all<PrefRow>()).results ?? [];
     let told = 0;
     for (const row of rows) {
+      // Claimed before sending, so two overlapping cron runs can't both tell him. Given back if the send fails.
+      const claim = await db.prepare("UPDATE alert_prefs SET held = held - ? WHERE alert = ? AND held >= ? AND silenced_until = ?").bind(row.held, row.alert, row.held, row.silenced_until).run();
+      if (!claim.meta.changes) continue;
       const name = BY_ID.get(row.alert)?.name ?? "An alert";
       const count = row.held === 1 ? "1 alert was" : `${row.held} alerts were`;
-      const ok = await send(`AMBER: Your silence on "${name}" has ended.\nWhat it means: ${count} held back while it was on, and the cause may still be there.\nYou need to: open the hub and check: https://hub.joshsimpson.me/`);
-      if (!ok) continue; // still counted, so the next run tries again
-      await db.prepare("UPDATE alert_prefs SET held = held - ?, silenced_until = NULL WHERE alert = ? AND silenced_until = ?").bind(row.held, row.alert, row.silenced_until).run();
-      told++;
+      const ok = await send(`AMBER: Your silence on "${name}" has ended.\nWhat it means: ${count} held back while it was on, and the cause may still be there.\nYou need to: open the hub and check: https://hub.joshsimpson.me/`).catch(() => false);
+      if (ok) told++;
+      else await db.prepare("UPDATE alert_prefs SET held = held + ? WHERE alert = ?").bind(row.held, row.alert).run();
     }
     return told;
   } catch {
