@@ -33,14 +33,30 @@ async function status(env: Env) {
   return flags;
 }
 
-test("entry keeps existing public handler and classes, adds only a private stop reader", async () => {
-  const { SwitchboardStops, ...exports } = entry;
-  assert.deepEqual(exports, { ...hub });
+test("entry keeps public handlers and classes, adding only private stops, observer and scheduled check", async () => {
+  const { SwitchboardStops, SwitchboardObserver, ...exports } = entry;
+  assert.equal(typeof SwitchboardObserver, "function");
+  assert.deepEqual(exports, { ...hub, default: { ...hub.default, scheduled: entry.default.scheduled } });
   const reader = new SwitchboardStops({} as ExecutionContext, {} as Env);
   for (const req of [new Request(url + "?extra"), new Request("https://other.invalid/status"),
     new Request(url + "/"), new Request(url, { method: "POST" })]) {
     assert.ok((await reader.fetch(req)).status >= 400);
   }
+});
+
+test("only the five-minute tick adds a watchdog check and all ticks reach the hub", async t => {
+  const original = t.mock.method(hub.default, "scheduled", async () => {});
+  const pending: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (work: Promise<unknown>) => pending.push(work) } as unknown as ExecutionContext;
+  for (const cron of ["0 1 * * *", "*/5 * * * *"]) {
+    const tick = { cron, scheduledTime: Date.now() } as ScheduledController;
+    const env = {} as Env;
+    await entry.default.scheduled(tick, env, ctx);
+    assert.deepEqual(original.mock.calls.at(-1)?.arguments, [tick, env, ctx]);
+    assert.equal(pending.length, cron.startsWith("*/5") ? 1 : 0);
+  }
+  assert.equal(original.mock.callCount(), 2);
+  await Promise.all(pending);
 });
 
 test("private stop response is read-only, scoped and free of agent metadata", async () => {

@@ -51,7 +51,8 @@ import { buildDocsRegisterView, isDocsRegisterCheckin } from "./docsRegister";
 import { readBackupsOpen, readRealDrill } from "./backupGate";
 import { readRegistryStatus } from "./registryStatus";
 import { decisionBatch, pcHealth, systemMap, withReasons } from "./hubInsights";
-import { backupKinds, buildOpenWork, collectNeedsYou, truncateNeedsYou, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds } from "./hubPanels";
+import { backupKinds, buildOpenWork, collectNeedsYou, truncateNeedsYou, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds, switchboardWatchdogPanel } from "./hubPanels";
+import { readSwitchboardHeartbeat } from "./switchboardMonitor";
 import { parseMetrics, storeMetrics, validateMetrics, type PcMetrics } from "./pcMetrics";
 import { isRulesFingerprint, listRulesFingerprints, readCanaryReceipt, RULES_SOURCE_ID, storeRulesFingerprint, validateRulesFingerprint } from "./rulesCheckin";
 import { outsideWatchState } from "./outsideWatch";
@@ -747,7 +748,11 @@ export async function handleHubRoute(request: Request, env: Env, url: URL, auth:
       return jsonResponse({ error: PAPERCLIP_AUTH_ERROR }, 503, headers);
     }
   }
-  if (url.pathname === "/hub-api/summary") return jsonResponse(await buildHubSummary(env));
+  if (url.pathname === "/hub-api/summary") {
+    const nowMs = Date.now();
+    const [summary, heartbeat] = await Promise.all([buildHubSummary(env, nowMs), safe(() => readSwitchboardHeartbeat(env))]);
+    return jsonResponse({ ...summary, switchboard_watchdog: switchboardWatchdogPanel(heartbeat.value, nowMs) });
+  }
   if (url.pathname === "/hub-api/v3") return jsonResponse(await buildHubV3(env));
   if (url.pathname === "/hub-api/ledger") return jsonResponse(await loadLedger(env), 200, { "cache-control": "no-store" });
   if (url.pathname === "/sw.js") return servePwaAsset("/sw.js", url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
