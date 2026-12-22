@@ -1170,10 +1170,10 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
     assert.match(mixed, /Lithium levels/);
     assert.doesNotMatch(await ask([hidden]), /WRITTEN ANSWER|address the illness|MDD_Episode/);
     assert.match(await ask([other]), /WRITTEN ANSWER/);
-    for (const unsourced of [undefined, []]) {
+    for (const unsourced of [undefined, [], [other, { text: "No name." }], [{ text: "No name.", item: { key: " " } }]]) {
       const shown = await ask(unsourced, undefined, [hidden, other]);
       assert.doesNotMatch(shown, /WRITTEN ANSWER|address the illness/);
-      assert.match(shown, /Lithium levels/);
+      assert.match(shown, /Lithium levels|No name/);
     }
     answers = 0;
     const off = await ask([hidden, other], "off");
