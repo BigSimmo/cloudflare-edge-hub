@@ -89,7 +89,7 @@ test("global stop, corrupt record, broken listing or unavailable storage all sto
   assert.equal((await status(broken as unknown as Env)).global, true);
 });
 
-test("a failed watchdog check reaches the crash reporter", async t => {
+test("a failed watchdog check stays off the external crash reporter", async t => {
   t.mock.method(hub.default, "scheduled", async () => {});
   const reports: string[] = [];
   const env = {
@@ -99,7 +99,7 @@ test("a failed watchdog check reaches the crash reporter", async t => {
   const pending: Promise<unknown>[] = [];
   const ctx = { waitUntil: (work: Promise<unknown>) => pending.push(work) } as unknown as ExecutionContext;
   await entry.default.scheduled({ cron: "*/5 * * * *", scheduledTime: Date.now() } as ScheduledController, env, ctx);
-  await assert.rejects(Promise.all(pending));
-  assert.equal(reports.length, 1);
-  assert.equal(JSON.parse(reports[0]).path, "scheduled:switchboard_watchdog");
+  await Promise.all(pending);
+  assert.equal(pending.length, 1);
+  assert.equal(reports.length, 0);
 });
