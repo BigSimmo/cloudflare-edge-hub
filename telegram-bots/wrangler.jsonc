@@ -1,0 +1,18 @@
+{
+  "name": "josh-telegram-bots",
+  "account_id": "3595a7fd319d3f70688957006273406a",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-28",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "bots.joshsimpson.me", "custom_domain": true }],
+  "triggers": { "crons": ["*/10 * * * *"] },
+  "observability": { "enabled": true },
+  "durable_objects": { "bindings": [{ "name": "RELAY", "class_name": "Relay" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Relay"] }],
+  // OWNER_ID and every key are secrets, set in Cloudflare only.
+  "vars": {
+    "PUBLIC_ORIGIN": "https://bots.joshsimpson.me",
+    "STOP_URL": "https://edge.joshsimpson.me/api/estop/state"
+  }
+}
