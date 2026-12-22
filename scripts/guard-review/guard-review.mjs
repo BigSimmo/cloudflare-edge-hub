@@ -154,13 +154,18 @@ export function ownerWordsPaths(files, config) {
 }
 
 export function hasOwnerWords(comments, reviews, head, cutoff = '') {
-  if (!head) return false;
-  const isAllowedBot = (user) => {
-    const login = (user?.login || '').toLowerCase();
-    return !((user?.type === 'Bot' || login.endsWith('[bot]')) && !(user?.type === 'Bot' && TRUSTED_REVIEWER_BOTS.has(login)));
+  if (typeof head !== 'string' || !/^[0-9a-f]{40}$/i.test(head)) return false;
+  // Owner authorization on hard safety paths must come directly from a human repository OWNER
+  // (never bigsimmo-agents[bot] or any other bot, even if OWNER association is set)
+  // and match the exact current 40-char head SHA.
+  const isHumanOwner = (entry) => {
+    const user = entry?.user || {};
+    const login = (user.login || '').toLowerCase();
+    if (user.type !== 'User' || login.endsWith('[bot]')) return false;
+    return entry?.author_association === 'OWNER';
   };
   const commentOk = comments.some((c) => {
-    if (!trustedCommenter(c) || !isAllowedBot(c.user)) return false;
+    if (!isHumanOwner(c)) return false;
     if (requestsChanges(c.body)) return false;
     if (cutoff && !(effectiveAt(c) > cutoff)) return false;
     const ls = lines(c.body);
@@ -172,7 +177,7 @@ export function hasOwnerWords(comments, reviews, head, cutoff = '') {
   });
   if (commentOk) return true;
   return (reviews || []).some((r) => {
-    if (!trustedCommenter(r) || !isAllowedBot(r.user)) return false;
+    if (!isHumanOwner(r)) return false;
     if (r.state === 'PENDING' || r.state === 'DISMISSED' || r.state === 'CHANGES_REQUESTED') return false;
     if (requestsChanges(r.body)) return false;
     if (cutoff && !((r.submitted_at || '') > cutoff)) return false;
@@ -463,7 +468,7 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
     if (!reviewer) {
       return { state: 'failure', description: clip(`owner-words path (${needsOwnerWords[0]}); needs independent REVIEW: APPROVE <head sha> + JOSH-WORDS`) };
     }
-    if (!hasOwnerWords(comments, reviews, head, cutoff)) {
+    if (!hasOwnerWords(comments, reviews, headSha, cutoff)) {
       return { state: 'failure', description: clip(`owner-words path (${needsOwnerWords[0]}); needs column-0 JOSH-WORDS bound to ${headSha.slice(0, 12)}`) };
     }
     return { state: 'success', description: clip(`independent approval by ${reviewer} + JOSH-WORDS for ${headSha.slice(0, 12)}`) };
