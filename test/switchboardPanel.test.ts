@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { handleHubRoute } from "../src/hub.ts";
 import { HUB_LOGIC_JS } from "../src/hubPage.ts";
-import { switchboardWatchdogPanel } from "../src/hubPanels.ts";
+import type { Env } from "../src/types.ts";
+import { switchboardPanel, switchboardWatchdogPanel } from "../src/hubPanels.ts";
 
 const START = Date.UTC(2026, 11, 22);
 const QUIET = 5 * 60_000;
@@ -43,4 +45,27 @@ test("the summary counts an active Switchboard outage exactly once", () => {
   assert.equal(summarySentence({ loaded: true, total: 7, problems: summaryProblemCount(0, outage) }), "1 problem needs a look.");
   assert.equal(summaryProblemCount(2, outage), 3);
   assert.equal(summarySentence({ loaded: true, total: 7, problems: summaryProblemCount(0, null) }), "All good: 7 systems checked.");
+});
+
+test("the panel shows unreadable, quiet and backup warnings as fixed text", () => {
+  const fresh = { lastHeartbeatAt: iso(START), outageOpenedAt: null };
+  assert.equal(switchboardPanel(null, START)?.title, "Switchboard monitor unreadable");
+  assert.equal(switchboardPanel({ heartbeat: null, backupOverdue: false }, START), null);
+  assert.equal(switchboardPanel({ heartbeat: fresh, backupOverdue: false }, START), null);
+  assert.equal(switchboardPanel({ heartbeat: fresh, backupOverdue: true }, START)?.title, "Switchboard backup overdue");
+  assert.equal(switchboardPanel({ heartbeat: fresh, backupOverdue: true }, START + QUIET)?.title, "Switchboard watchdog");
+});
+
+test("the summary route shows the unreadable warning under an R2 error", async () => {
+  const env = { BACKUPS_R2: {
+    get: async () => { throw new Error("synthetic R2 failure"); },
+    head: async () => { throw new Error("synthetic R2 failure"); },
+    list: async () => { throw new Error("synthetic R2 failure"); },
+  } } as unknown as Env;
+  const url = new URL("https://hub.joshsimpson.me/hub-api/summary");
+  const res = await handleHubRoute(new Request(url), env, url, {} as Parameters<typeof handleHubRoute>[3]);
+  const { switchboard_watchdog } = await res.json() as { switchboard_watchdog: Record<string, unknown> };
+  assert.deepEqual(switchboard_watchdog, {
+    title: "Switchboard monitor unreadable", detail: "Its stored state could not be checked",
+  });
 });

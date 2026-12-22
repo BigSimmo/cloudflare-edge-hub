@@ -8,9 +8,51 @@ interface Heartbeat {
   outageOpenedAt: string | null;
 }
 
+const BACKUP_MAX_AGE_MS = 48 * 60 * 60_000;
+
+function isoTime(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value;
+}
+
+// Null means the stored state is corrupt. R2 read errors from get() still throw.
+async function parseHeartbeat(object: R2ObjectBody): Promise<Heartbeat | null> {
+  try {
+    const value = await object.json<Heartbeat>();
+    return isoTime(value?.lastHeartbeatAt) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function loadHeartbeat(bucket: R2Bucket): Promise<{ heartbeat: Heartbeat; firstHeartbeatAt: string } | null> {
+  const object = await bucket.get(KEY);
+  if (!object) return null;
+  const heartbeat = await parseHeartbeat(object);
+  if (!heartbeat) throw new Error("Switchboard monitor state is corrupt");
+  const first = object.customMetadata?.firstHeartbeatAt;
+  return { heartbeat, firstHeartbeatAt: isoTime(first) ? first : heartbeat.lastHeartbeatAt };
+}
+
 export async function readSwitchboardHeartbeat(env: Env): Promise<Heartbeat | null> {
-  const object = await env.BACKUPS_R2?.get(KEY);
-  return object ? object.json<Heartbeat>() : null;
+  if (!env.BACKUPS_R2) throw new Error("Switchboard monitor storage unavailable");
+  return (await loadHeartbeat(env.BACKUPS_R2))?.heartbeat ?? null;
+}
+
+/** Panel state. A backup dated today or yesterday (UTC) is at most 48 hours old. */
+export async function readSwitchboardWatch(env: Env, nowMs: number): Promise<{ heartbeat: Heartbeat | null; backupOverdue: boolean }> {
+  const bucket = env.BACKUPS_R2;
+  if (!bucket) throw new Error("Switchboard monitor storage unavailable");
+  const state = await loadHeartbeat(bucket);
+  if (!state) return { heartbeat: null, backupOverdue: false };
+  let backupOverdue = nowMs - Date.parse(state.firstHeartbeatAt) > BACKUP_MAX_AGE_MS;
+  if (backupOverdue) {
+    const found = await Promise.all([0, 86_400_000].map(ago =>
+      bucket.head(`switchboard/receipts/${new Date(nowMs - ago).toISOString().slice(0, 10)}.json`)));
+    backupOverdue = !found.some(Boolean);
+  }
+  return { heartbeat: state.heartbeat, backupOverdue };
 }
 
 async function updateHeartbeat(env: Env, nowMs: number, record: boolean): Promise<boolean> {
@@ -23,7 +65,9 @@ async function updateHeartbeat(env: Env, nowMs: number, record: boolean): Promis
   const now = new Date(nowMs).toISOString();
   for (let attempt = 0; attempt < 4; attempt++) {
     const object = await bucket.get(KEY);
-    const current = object ? await object.json<Heartbeat>() : null;
+    const current = object ? await parseHeartbeat(object) : null;
+    // A fresh pulse replaces corrupt state; the scheduled check reports it instead.
+    if (object && !current && !record) throw new Error("Switchboard monitor state is corrupt");
     let next: Heartbeat;
     if (record) {
       if (current && Date.parse(current.lastHeartbeatAt) >= nowMs) return false;
@@ -35,7 +79,10 @@ async function updateHeartbeat(env: Env, nowMs: number, record: boolean): Promis
 
     // A newer heartbeat or another check may have changed the state since this read.
     const onlyIf = object ? { etagMatches: object.etag } : { etagDoesNotMatch: "*" };
-    if (await bucket.put(KEY, JSON.stringify(next), { onlyIf })) return true;
+    // Metadata keeps the first pulse time without changing the stored JSON.
+    const first = object?.customMetadata?.firstHeartbeatAt;
+    const customMetadata = { firstHeartbeatAt: isoTime(first) ? first : current?.lastHeartbeatAt ?? now };
+    if (await bucket.put(KEY, JSON.stringify(next), { onlyIf, customMetadata })) return true;
   }
   throw new Error("Switchboard monitor state changed concurrently");
 }

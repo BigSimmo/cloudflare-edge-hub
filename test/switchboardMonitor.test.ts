@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkSwitchboardHeartbeat, readSwitchboardHeartbeat, recordSwitchboardHeartbeat } from "../src/switchboardMonitor.ts";
+import { checkSwitchboardHeartbeat, readSwitchboardHeartbeat, readSwitchboardWatch, recordSwitchboardHeartbeat } from "../src/switchboardMonitor.ts";
 import type { Env } from "../src/types.ts";
 
 const KEY = "switchboard/monitor/heartbeat.json";
@@ -80,4 +80,65 @@ test("simultaneous checks open a single outage and a concurrent heartbeat surviv
     lastHeartbeatAt: new Date(renewed + QUIET).toISOString(), outageOpenedAt: null,
   });
   assert.equal(writes(), 4);
+});
+
+function store() {
+  const objects = new Map<string, { body: string; etag: string; customMetadata?: Record<string, string> }>();
+  let writes = 0;
+  const env = {
+    BACKUPS_R2: {
+      async get(key: string) {
+        const o = objects.get(key);
+        return o ? { etag: o.etag, customMetadata: o.customMetadata, json: async () => JSON.parse(o.body) } : null;
+      },
+      async head(key: string) { return objects.has(key) ? { key } : null; },
+      async put(key: string, body: string, { onlyIf, customMetadata }: {
+        onlyIf: { etagMatches?: string; etagDoesNotMatch?: string }; customMetadata?: Record<string, string>;
+      }) {
+        const o = objects.get(key);
+        if (o ? onlyIf.etagMatches !== o.etag : onlyIf.etagDoesNotMatch !== "*") return null;
+        objects.set(key, { body, etag: String(++writes), customMetadata });
+        return {};
+      },
+    },
+  } as unknown as Env;
+  return { env, objects };
+}
+
+const HOUR = 3_600_000;
+const receiptKey = (ms: number) => `switchboard/receipts/${new Date(ms).toISOString().slice(0, 10)}.json`;
+
+test("a missing backup is overdue only more than 48 hours after the first heartbeat", async () => {
+  const { env } = store();
+  assert.deepEqual(await readSwitchboardWatch(env, START), { heartbeat: null, backupOverdue: false });
+  await recordSwitchboardHeartbeat(env, START);
+  await checkSwitchboardHeartbeat(env, START + QUIET);
+  await recordSwitchboardHeartbeat(env, START + 47 * HOUR);
+  assert.equal((await readSwitchboardWatch(env, START + 48 * HOUR)).backupOverdue, false);
+  assert.equal((await readSwitchboardWatch(env, START + 48 * HOUR + 1)).backupOverdue, true);
+});
+
+test("a stored backup silences the warning until it is older than 48 hours", async () => {
+  const { env, objects } = store();
+  await recordSwitchboardHeartbeat(env, START - 100 * HOUR);
+  objects.set(receiptKey(START), { body: "", etag: "r" });
+  assert.equal((await readSwitchboardWatch(env, START + 48 * HOUR - 1)).backupOverdue, false);
+  assert.equal((await readSwitchboardWatch(env, START + 48 * HOUR)).backupOverdue, true);
+});
+
+test("a missing binding, read error or corrupt state is an error, and the next pulse repairs corruption", async () => {
+  await assert.rejects(readSwitchboardWatch({} as Env, START));
+  await assert.rejects(readSwitchboardWatch({
+    BACKUPS_R2: { get: async () => { throw new Error("R2"); } },
+  } as unknown as Env, START));
+  for (const body of ["{", "null", "{}", '{"lastHeartbeatAt":"yesterday"}']) {
+    const { env, objects } = store();
+    const firstHeartbeatAt = new Date(START - HOUR).toISOString();
+    objects.set(KEY, { body, etag: "bad", customMetadata: { firstHeartbeatAt } });
+    await assert.rejects(readSwitchboardWatch(env, START), body);
+    await assert.rejects(checkSwitchboardHeartbeat(env, START), body);
+    await recordSwitchboardHeartbeat(env, START);
+    assert.equal((await readSwitchboardHeartbeat(env))?.lastHeartbeatAt, new Date(START).toISOString());
+    assert.equal(objects.get(KEY)?.customMetadata?.firstHeartbeatAt, firstHeartbeatAt);
+  }
 });

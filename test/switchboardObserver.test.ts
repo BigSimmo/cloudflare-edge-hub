@@ -25,13 +25,21 @@ function fixture() {
   const heads: string[] = [];
   const kvWrites: string[] = [];
   const faults = { badRestore: false, heartbeat: false, head: false };
+  let etag = 0;
   const env = {
     OAUTH_KV: { put: async (name: string) => { kvWrites.push(name); } },
     BACKUPS_R2: {
       async put(name: string, body: string, options: R2PutOptions) {
         if (name === heartbeatKey && faults.heartbeat) throw new Error("Heartbeat write failed");
-        assert.deepEqual(options.onlyIf, { etagDoesNotMatch: "*" });
-        if (objects.has(name)) return null;
+        const onlyIf = options.onlyIf as { etagMatches?: string; etagDoesNotMatch?: string };
+        if (name === heartbeatKey && objects.has(name)) {
+          // Only the mutable heartbeat may be replaced, and only against its current ETag.
+          if (onlyIf.etagMatches !== String(etag)) return null;
+        } else {
+          assert.deepEqual(onlyIf, { etagDoesNotMatch: "*" });
+          if (objects.has(name)) return null;
+        }
+        if (name === heartbeatKey) etag++;
         writes.push(name);
         objects.set(name, body);
         return { key: name };
@@ -40,7 +48,7 @@ function fixture() {
         reads.push(name);
         if (name === heartbeatKey) {
           const heartbeat = objects.get(name);
-          return heartbeat === undefined ? null : { json: async () => JSON.parse(heartbeat) };
+          return heartbeat === undefined ? null : { etag: String(etag), json: async () => JSON.parse(heartbeat) };
         }
         const value = faults.badRestore ? exported([]) : objects.get(name);
         if (value === undefined) return null;
@@ -146,4 +154,15 @@ test("no success receipt is returned when the isolated restore differs or storag
   assert.equal(await badRestore.text(), "");
   delete env.BACKUPS_R2;
   assert.equal((await send("/backup", exported())).status, 503);
+});
+
+test("second and third heartbeats replace the stored pulse against its ETag", async t => {
+  let now = asOfMs + 10;
+  t.mock.method(Date, "now", () => now);
+  const { send, objects, writes } = fixture();
+  for (let i = 0; i < 3; i++, now += 60_000) {
+    assert.equal((await send("/heartbeat")).status, 202);
+    assert.equal(JSON.parse(objects.get(heartbeatKey)!).lastHeartbeatAt, new Date(now).toISOString());
+  }
+  assert.deepEqual(writes, [heartbeatKey, heartbeatKey, heartbeatKey]);
 });
