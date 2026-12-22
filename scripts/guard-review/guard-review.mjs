@@ -8,8 +8,8 @@
 // Every agent shares one GitHub login, so independence is honour-based: the PR body declares
 // `AUTHOR-AGENT: <name>`, the approval comment declares `REVIEWER: <name>` on its own line, and they must differ.
 // AUTHOR-AGENT, REVIEWER, RISK: high/top, SELF-REVIEW: PASS and REVIEW: APPROVE match case-insensitively.
-// Trailing text on an approval or self-review line may contain ordinary unconditional explanations;
-// conditional, exceptive, negative or uncertain wording still blocks.
+// Approval and self-review verdict lines stay unambiguous (full 40-char SHA plus optional trailing punctuation only);
+// explanations belong on separate lines below the marker line so conditional text cannot count as approval.
 // Agent names are compared whole, ignoring case and punctuation; overlapping or self-referring names are not
 // independent. Full-SHA mismatches, quotes, indentation and CHANGES still block.
 // A comment or review from a DIFFERENT GitHub login is accepted without the declarations.
@@ -24,19 +24,8 @@ import { dirname, join } from 'node:path';
 
 export const CONTEXT = 'guard-review';
 export const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
-const APPROVE_RE = /^REVIEW(?:ER)?: APPROVE ([0-9a-fA-F]{40})(?![0-9a-fA-F])(?:[ \t]+(.*))?$/i;
-// Accept ordinary unconditional explanations alongside an exact-head approval/self-review while strictly
-// rejecting conditional, exceptive, negative, or uncertain trailing text.
-const BENIGN_NEGATION_RE = /\b(?:with[ \t]+)?(?:no|zero|0)[ \t]+(?:issues?|findings?|blockers?|concerns?|defects?|problems?|bugs?|regressions?|errors?|objections?)(?:[ \t]+(?:or|and|\/)[ \t]+(?:issues?|findings?|blockers?|concerns?|defects?|problems?|bugs?|regressions?|errors?|objections?))*\b|\bnon[- \t]+blocking\b/gi;
-const APPROVE_DISALLOWED_TAIL_RE = /[?]|\b(?:if|once|when|whenever|unless|after|pending|assuming|assumed|provided|providing|subject[ \t]+to|except|excluding|barring|until|but|however|though|although|whereas|not|no|don['’]?t|won['’]?t|can['’]?t|cannot|isn['’]?t|aren['’]?t|doesn['’]?t|didn['’]?t|shouldn['’]?t|wouldn['’]?t|changes|hold|holding|blocked?|blocking|blocker|reject(?:ed|s|ing)?|deny|denied|disapprove[sd]?|withdraw[n]?|revoke[sd]?|cancel(?:led|ed|s|ing)?|wait|waiting|maybe|perhaps|tentative(?:ly)?|provisional(?:ly)?|contingent|conditional|as[ \t]+long[ \t]+as|with[ \t]+conditions?|before|needs?|must|should|fix|fail(?:s|ed|ing)?|broken|unsafe|unverified|untested|still|halt|pause[sd]?|defer(?:red)?)\b/i;
-function isBenignApproveTail(tail) {
-  const s = String(tail || '').trim();
-  if (!s) return true;
-  if (s.includes('?')) return false;
-  const cleaned = s.replace(BENIGN_NEGATION_RE, ' ');
-  return !APPROVE_DISALLOWED_TAIL_RE.test(cleaned);
-}
-const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})(?![0-9a-fA-F])(?:[ \t]+(.*))?$/i;
+const APPROVE_RE = /^REVIEW(?:ER)?: APPROVE ([0-9a-fA-F]{40})(?![0-9a-fA-F])[ \t]*[.!]*[ \t]*$/i;
+const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})(?![0-9a-fA-F])[ \t]*[.!]*[ \t]*$/i;
 // Owner override (Josh, 21 Dec 2026 20:39 AWST, card "Keep the review" as the default): when Josh says in chat that
 // he overrides the agent review on a named PR, the author agent posts a column-0 `OWNER-OVERRIDE: <full head sha>`
 // and `JOSH-WORDS: "<his words>" (<time> AWST)` in the same comment. It replaces only the agent review; the author's
@@ -108,10 +97,7 @@ const lines = (body) => String(body || '').replace(/\r/g, '').split('\n').map((l
 export function parseApproval(body) {
   for (const line of lines(body)) {
     const m = APPROVE_RE.exec(line);
-    if (!m) continue;
-    const tail = (m[2] || '').trim();
-    if (!isBenignApproveTail(tail)) continue;
-    return m[1].toLowerCase();
+    if (m) return m[1].toLowerCase();
   }
   return null;
 }
@@ -198,7 +184,7 @@ export function selfReviewed(comments, head, author, authorAgent) {
     if (!reviewer || agentKey(reviewer) !== agentKey(authorAgent)) return false;
     return lines(c.body).some((l) => {
       const m = SELF_REVIEW_RE.exec(l);
-      return Boolean(m) && isBenignApproveTail(m[2]) && shaMatches(m[1].toLowerCase(), head);
+      return Boolean(m) && shaMatches(m[1].toLowerCase(), head);
     });
   });
 }

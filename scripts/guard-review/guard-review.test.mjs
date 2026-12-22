@@ -132,9 +132,11 @@ test('empty or truncated file list fails closed', () => {
 });
 test('parseApproval needs a whole line', () => {
   assert.equal(parseApproval(`please REVIEW: APPROVE ${HEAD}`), null);
-  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} lgtm`), HEAD);
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} lgtm`), null);
   assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} if tests pass`), null);
   assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD}  `), HEAD);
+  assert.equal(parseApproval(`review: approve ${HEAD}.`), HEAD);
+  assert.equal(parseApproval(`Review: Approve ${HEAD}!  `), HEAD);
 });
 test('guard list catches the real guard files', () => {
   const files = [
@@ -295,7 +297,7 @@ test('AUTHOR-AGENT, REVIEWER, RISK: high and SELF-REVIEW: PASS match case-insens
   const approveTrail = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two (independent cloud subagent)`);
   assert.equal(evaluate({ pr: lowerAuthor, files: GUARD, comments: [approveTrail], reviews: [], config }).state, 'success');
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD}\nreviewer: agent-two`)] }).state, 'success');
-  const mixedSelf = comment(`Self-Review: PASS ${HEAD} - tests pass\nReviewer: Agent-One`);
+  const mixedSelf = comment(`Self-Review: PASS ${HEAD}\nReviewer: Agent-One\ntests pass`);
   assert.equal(evaluate({ pr: lowerAuthor, files: MID, comments: [mixedSelf, codexState()], reviews: [], config }).state, 'success');
   const flagged = pr('AUTHOR-AGENT: agent-one\nrisk: HIGH because hooks\nsummary');
   assert.equal(evaluate({ pr: flagged, files: PLAIN, comments: [], reviews: [], config }).state, 'failure');
@@ -303,9 +305,13 @@ test('AUTHOR-AGENT, REVIEWER, RISK: high and SELF-REVIEW: PASS match case-insens
   assert.equal(evaluate({ pr: flagged, files: PLAIN, comments: [approveTrail], reviews: [], config }).state, 'success');
 });
 
-test('ordinary unconditional trailing explanations and case variants accepted; conditional, negative, quoted/indented, short SHA, and CHANGES block', () => {
-  // Conditional / exceptive / negative / uncertain suffixes stay rejected.
+test('unambiguous verdict marker accepts case variants, trailing punctuation, and separate-line explanations; trailing text, quoted/indented, short SHA, and CHANGES block', () => {
+  // Trailing clauses on the verdict line (including waiting-for-sign-off, subject to, needs, conditionals) must fail closed.
   for (const bad of [
+    'waiting for sign-off',
+    'subject to review',
+    'needs Josh',
+    'requires final check',
     'once CI is green',
     'if tests pass',
     'when checks pass',
@@ -323,26 +329,27 @@ test('ordinary unconditional trailing explanations and case variants accepted; c
     'no blockers if tests pass',
     'blocked',
     'lgtm?',
+    'lgtm',
+    '— verified',
   ]) {
     assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} ${bad}`), null, `should reject: ${bad}`);
   }
-  // Ordinary unconditional explanations outside any fixed phrase list pass.
+  // Case variants and harmless trailing punctuation pass.
   for (const good of [
-    'lgtm',
-    'unfamiliar note here',
-    'verified the new fallback path and unit tests',
-    'reviewed all changed lines, matches updated contract',
-    'with no issues',
-    '(no findings, minor nits)',
-    'no findings or blockers, clean scope',
-    'checked both failure paths and confirmed non-blocking typo only',
-    'fixed the edge case cleanly',
+    `REVIEW: APPROVE ${HEAD}`,
+    `review: approve ${HEAD}`,
+    `Review: Approve ${HEAD}.`,
+    `REVIEWER: APPROVE ${HEAD}!  `,
+    `REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two\nVerified the new fallback path and unit tests; matches updated contract.`,
+    `REVIEW: APPROVE ${HEAD}\nReviewed all changed lines, no findings or blockers.`,
   ]) {
-    assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} ${good}`), HEAD, `should accept: ${good}`);
+    assert.equal(parseApproval(good), HEAD, `should accept: ${good}`);
   }
-  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} lgtm\nREVIEWER: agent-two`)] }).state, 'success');
-  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} verified the new fallback path and unit tests\nREVIEWER: agent-two`)] }).state, 'success');
-  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} reviewed all changed lines cleanly\nREVIEWER: agent-two`)] }).state, 'success');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two\nVerified the new fallback path and unit tests.`)] }).state, 'success');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD}.\nREVIEWER: agent-two`)] }).state, 'success');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} waiting for sign-off\nREVIEWER: agent-two`)] }).state, 'failure');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} subject to review\nREVIEWER: agent-two`)] }).state, 'failure');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} needs Josh\nREVIEWER: agent-two`)] }).state, 'failure');
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} once CI is green\nREVIEWER: agent-two`)] }).state, 'failure');
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} after CI\nREVIEWER: agent-two`)] }).state, 'failure');
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} don't merge\nREVIEWER: agent-two`)] }).state, 'failure');
@@ -351,7 +358,7 @@ test('ordinary unconditional trailing explanations and case variants accepted; c
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} not approved\nREVIEWER: agent-two`)] }).state, 'failure');
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} barring edge cases\nREVIEWER: agent-two`)] }).state, 'failure');
   assert.equal(run({ comments: [comment(`review: approve ${HEAD}\nREVIEWER: agent-two`)] }).state, 'success');
-  assert.equal(run({ comments: [comment(`Review: Approve ${HEAD} — verified\nREVIEWER: agent-two`)] }).state, 'success');
+  assert.equal(run({ comments: [comment(`Review: Approve ${HEAD}!\nREVIEWER: agent-two\nverified`)] }).state, 'success');
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD}foo\nREVIEWER: agent-two`)] }).state, 'failure');
   assert.equal(run({ comments: [comment(`> REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] }).state, 'failure');
   assert.equal(run({ comments: [comment(`    REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] }).state, 'failure');
