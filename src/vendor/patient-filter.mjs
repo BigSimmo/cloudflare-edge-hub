@@ -1,4 +1,4 @@
-// Vendored from BigSimmo/ai-rules main @ 75ad3fbf9b3906ec973a0ad6a2ca5e025a13c10e
+// Vendored from BigSimmo/ai-rules main @ 0a9319a7c9959a8f25105a06d1623bc3928c7de4
 // Companion policy file: ./sensitive-patterns.json (same source sha)
 // Do not edit locally; sync from BigSimmo/ai-rules.
 // Shared zero-dependency two-tier patient data filter (Phase A4, S1a-calibrated).
@@ -25,7 +25,7 @@ const EMBEDDED_FALLBACK_SPEC = Object.freeze({
     s1a_calibrated: true,
     umrn_regex: '\\b(?:UMRN\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?)?(?:[G-Z]\\d{7}\\b|[A-F]\\d{7}\\b(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b)|(?<![0-9A-Za-z]-)(?!S-1-\\d{1,2}-)[A-Z](?:[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]{1,3}(?!\\d[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]\\d{3}[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]\\d{3}\\b)\\d(?:[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]?\\d){6}|\\d{3}[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]\\d{4})\\b(?![ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]?\\d|-[0-9A-Fa-f]{4}))',
     umrn_flags: 'i',
-    labelled_umrn_regex: '\\b(?:UMRN|MRN|URN)(?:\\\\?["\'])?\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*(?:\\\\?["\'])?)?(?:[A-Z][ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]{0,3})?(?!\\d{4}[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]{1,3}\\d{2}[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]{1,3}\\d{2}\\b)\\d(?:[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]{0,3}\\d){5,7}\\b',
+    labelled_umrn_regex: '\\b(?:UMRN|MRN|URN|hospital[\\s_]{0,3}(?:number|num|no|id)\\b(?!\\D{0,8}(?:0\\d\\)?[ -]?)?\\d{4}[ -]\\d{4}\\b))(?:\\\\?["\'])?\\s*(?:(?:no\\.?|number|#)\\s*)?(?:\\.\\s*)?(?:is\\s+)?(?:[:#-]\\s*(?:\\\\?["\'])?)?(?:[A-Z][ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]{0,3})?(?!\\d{4}[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]{1,3}\\d{2}[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]{1,3}\\d{2}\\b)\\d(?:[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]{0,3}\\d){5,7}\\b',
     labelled_umrn_flags: 'i',
     patient_name_regex:
       '(?:\\b(?:[Pp]atient|PATIENT|[Pp]t|PT)\\s+[A-Z][a-z\'’-]{1,24}(?:\\s+[A-Z][a-z\'’-]{1,24}){1,2}\\b|\\b(?:[Pp]atient|PATIENT|[Pp]t|PT|[Nn]ame|NAME|[Cc]lient|CLIENT|[Ss]urname|SURNAME|[Gg]iven\\s+[Nn]ame|GIVEN\\s+NAME|[Rr]e|RE)\\s*[:#-]\\s*[A-Z][a-z\'’-]{1,24}(?:\\s+[A-Z][a-z\'’-]{1,24}){1,2}\\b|\\b(?!(?:CRP|ECG|EEG|EMG|FBC|CBC|LFT|TSH|ANC|WBC|WCC|RBC|ESR|CK|BNP|INR|BMI|GFR|AST|ALT|GGT|LDH|PSA|CT|MRI|PET|MHA|ECT|TMS|NMS|DVT|PE|MI|AF|OSA|COPD|CKD|AKI|UTI|ICU|ED|GP|IV|IM|PO|SC|PRN|BD|TDS|QID|OD|BP|HR|RR|ULN|GCS|UEC|WA|AU|UK|US|USA|NSW|VIC|QLD|SA|NT|ACT|TAS|SOP|PBS|TGA|RANZCP|NMHS|EMHS|SMHS|WACHS|CAHS|RPH|FSH|SCGH|KEMH|PCH|AKG)\\s*,\\s*(?:Echo|Echocardiogram|Troponin|Baseline|Weekly|Monthly|Daily|Repeat|Monitor|Monitoring|Check|Review|Start|Stop|Table|Figure|Appendix|Section|Form|Clozapine|Lithium|Olanzapine|Risperidone|Quetiapine|Haloperidol|Sodium|Potassium|Glucose|Creatinine|Magnesium|Prolactin|Neutrophils|Platelets|Lipids|Thyroid|Renal|Liver|Blood|Pulse|Temp|Temperature|Weight|Height|Oral|Chest|Urine|Serum|Fasting|Metabolic|Physical|Vital)\\b)[A-Z]{2,20},\\s*[A-Z][a-z\'’-]{1,20}\\b)',
@@ -767,7 +767,7 @@ const PAPERCLIP_CAPS_WORD_RE = new RegExp(PP_CAPS_WORD, 'g');
 const PAPERCLIP_NAME_STOPLIST = new Set(
   (
     // hospital / health-system words
-    'Royal Perth Hospital Fiona Stanley Charles Gairdner Sir Graylands Bentley Armadale Rockingham Joondalup ' +
+    'Royal Perth Hospital Number ID Fiona Stanley Charles Gairdner Sir Graylands Bentley Armadale Rockingham Joondalup ' +
     'Fremantle Midland Health Service Services Mental Emergency Department Ward Clinic Unit Team Community ' +
     'East North South West Metropolitan Western Australia Australian WA Kalamunda Peel Osborne Park Swan ' +
     'Kimberley Pilbara Goldfields Wheatbelt Bunbury Albany Geraldton Kalgoorlie Broome Hospitals Centre ' +
