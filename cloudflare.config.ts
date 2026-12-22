@@ -18,10 +18,11 @@ function gitRun(args: string): string {
   return String(cp.execSync("git " + args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 })).trim();
 }
 
-// CLOUD_RULES_CANARY_HOST must be set in the environment at deploy time. If it is
-// missing, /api/checkin?id=ai-rules&view=canary returns 503 (fail-closed).
+// The host whose rules check-in releases a new rules version to the other machines. It has a default here so
+// a deploy from a shell without the variable can't drop it: that made view=canary return 503 and stopped the
+// VM rules pull on 21 Dec 2026. Set CLOUD_RULES_CANARY_HOST at deploy time only to use another host.
 const canaryHost = (globalThis as { process?: { env: Record<string, string | undefined> } })
-  .process?.env.CLOUD_RULES_CANARY_HOST;
+  .process?.env.CLOUD_RULES_CANARY_HOST?.trim() || "hermes-cloud";
 
 const buildInfo = resolveBuildInfo(
   (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {},
@@ -41,7 +42,7 @@ export default defineConfig({
       // Live build of this worker, so the hub can show "merged vs live". Bound only when known; never fails a deploy.
       ...(buildInfo.commit ? { HUB_BUILD_COMMIT: bindings.text(buildInfo.commit) } : {}),
       ...(buildInfo.at ? { HUB_BUILD_COMMIT_AT: bindings.text(buildInfo.at) } : {}),
-      ...(canaryHost ? { CLOUD_RULES_CANARY_HOST: bindings.text(canaryHost) } : {}),
+      CLOUD_RULES_CANARY_HOST: bindings.text(canaryHost),
       HUB_STATE: bindings.durableObject({ worker: "josh-edge-hub", exportName: "EdgeHubState" }),
       EDGE_WORKFLOW: {
         type: "unsafe:workflow",
