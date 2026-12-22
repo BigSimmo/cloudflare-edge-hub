@@ -91,7 +91,7 @@ export const CLIENT_TOOL_ALLOWLISTS: Record<ClientProfileId, ReadonlySet<string>
     "edge_pc_readonly_cmd",
   ]),
   // Search-only labels (Josh, 13 Dec 2026): a cloud agent can switch on search_everywhere without also gaining
-  // the Outlook draft tools or edge_pc_readonly_cmd that its full label carries. Each adds only the search tool
+  // the mail search tool or edge_pc_readonly_cmd that its full label carries. Each adds only the search tool
   // to what an unlabelled (anonymous) caller already gets; dot-search keeps dot's narrower base set.
   "hermes-cloud-search": new Set<string>([...GENERAL_CLOUD_TOOLS, ...CLOUD_SEARCH_TOOLS]),
   "openclaw-search": new Set<string>([...GENERAL_CLOUD_TOOLS, ...CLOUD_SEARCH_TOOLS]),
