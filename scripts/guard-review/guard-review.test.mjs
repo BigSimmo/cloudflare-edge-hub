@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { main, processPr, evaluate, guardPaths, loadConfig, parseApproval, paged, topPaths, sameDiffHeads } from './guard-review.mjs';
+import { main, processPr, evaluate, guardPaths, loadConfig, parseApproval, paged, topPaths, sameDiffHeads, reviewRounds } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -281,4 +281,104 @@ test('top-level edge files never pass on a Codex review alone', () => {
     assert.ok(topPaths([f], config).length, f);
   }
   assert.equal(topPaths(['AGENTS.md'], config).length, 0);
+});
+
+// Review cap (JOSA-1658). Synthetic ids only. A round is an independent reviewer verdict.
+const at = (body, iso, over = {}) => comment(body, { created_at: iso, ...over });
+const verdict = (kind, sha, iso, reviewer = 'agent-two') => at(`REVIEW: ${kind}${sha ? ` ${sha}` : ''}\nREVIEWER: ${reviewer}`, iso);
+const FOLLOW = 'AUTHOR-AGENT: agent-one\nFOLLOW-UP: JOSA-1700\n';
+const capPr = (body = FOLLOW) => pr(body);
+
+test('review rounds ignore the author and count one Codex review per head', () => {
+  const authorChanges = at('REVIEW: CHANGES\nREVIEWER: agent-one\nSAFETY: estop', '2026-12-21T12:00:00Z');
+  const comments = [verdict('CHANGES', '', '2026-12-21T10:00:00Z'), verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'), authorChanges];
+  assert.equal(reviewRounds(comments, [], pr()), 2);
+  const marker = (sha) => ({
+    user: { login: 'chatgpt-codex-connector[bot]', type: 'Bot' }, author_association: 'NONE',
+    body: `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: sha } })} -->`,
+  });
+  assert.equal(reviewRounds([marker(HEAD), marker(HEAD)], [], pr()), 1);
+  assert.equal(reviewRounds([marker(HEAD), marker(OLD)], [], pr()), 2);
+});
+
+test('round 3 non-safety finding passes only with an exact-head approval and one author follow-up', () => {
+  const comments = [
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
+    verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'),
+    verdict('CHANGES', '', '2026-12-21T12:00:00Z'),
+  ];
+  const passed = run({ pr: capPr(), comments });
+  assert.equal(passed.state, 'success');
+  assert.match(passed.description, /JOSA-1700/);
+  assert.match(passed.description, /agent-two/);
+  const noFollow = run({ pr: capPr('AUTHOR-AGENT: agent-one\nFOLLOW-UP: later\n'), comments });
+  assert.equal(noFollow.state, 'failure');
+  assert.match(noFollow.description, /FOLLOW-UP/);
+  const reviewerFiledIt = [
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
+    at(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two\nFOLLOW-UP: JOSA-1700`, '2026-12-21T11:00:00Z'),
+    verdict('CHANGES', '', '2026-12-21T12:00:00Z'),
+  ];
+  assert.equal(run({ pr: capPr('AUTHOR-AGENT: agent-one\nsummary'), comments: reviewerFiledIt }).state, 'failure');
+  const unresolvedStyle = [
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
+    verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'),
+    at(`REVIEW: CHANGES\nSAFETY: style\nREVIEWER: agent-two`, '2026-12-21T12:00:00Z'),
+  ];
+  assert.equal(run({ pr: capPr(), comments: unresolvedStyle }).state, 'success');
+});
+
+test('round 2 still blocks a non-safety finding, and a later approval needs no follow-up', () => {
+  const stillRound2 = [verdict('APPROVE', HEAD, '2026-12-21T10:00:00Z'), verdict('CHANGES', '', '2026-12-21T11:00:00Z')];
+  assert.equal(run({ pr: capPr(), comments: stillRound2 }).state, 'failure');
+  const fixed = [
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
+    verdict('CHANGES', '', '2026-12-21T11:00:00Z'),
+    verdict('CHANGES', '', '2026-12-21T12:00:00Z'),
+    verdict('APPROVE', HEAD, '2026-12-21T13:00:00Z'),
+  ];
+  const ok = run({ pr: pr(), comments: fixed });
+  assert.equal(ok.state, 'success');
+  assert.doesNotMatch(ok.description, /deferred/);
+});
+
+test('round 3 reviewer safety hole stays blocked; the author safety label does not count', () => {
+  const hole = [
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
+    verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'),
+    at(`REVIEW: CHANGES\nSAFETY: estop ${HEAD}\nREVIEWER: agent-two`, '2026-12-21T12:00:00Z'),
+  ];
+  const blocked = run({ pr: capPr(), comments: hole });
+  assert.equal(blocked.state, 'failure');
+  assert.match(blocked.description, /safety hole/);
+  const laterApproval = [...hole, verdict('APPROVE', HEAD, '2026-12-21T13:00:00Z')];
+  assert.equal(run({ pr: capPr(), comments: laterApproval }).state, 'failure');
+  const bypass = [
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
+    verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'),
+    at('REVIEW: CHANGES\nSAFETY: approval or identity bypass\nREVIEWER: agent-two', '2026-12-21T12:00:00Z'),
+  ];
+  assert.equal(run({ pr: capPr(), comments: bypass }).state, 'failure');
+  const authorLabel = [
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
+    verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'),
+    verdict('CHANGES', '', '2026-12-21T12:00:00Z'),
+    at(`SAFETY: estop ${HEAD}\nREVIEWER: agent-one`, '2026-12-21T12:30:00Z'),
+  ];
+  const allowed = run({ pr: capPr(), comments: authorLabel });
+  assert.equal(allowed.state, 'success');
+  assert.match(allowed.description, /JOSA-1700/);
+});
+
+test('a new commit after round 2 still needs approval of that head', () => {
+  const NEW = 'c'.repeat(40);
+  const comments = [
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
+    verdict('CHANGES', '', '2026-12-21T11:00:00Z'),
+    verdict('APPROVE', HEAD, '2026-12-21T12:00:00Z'),
+  ];
+  const moved = run({ pr: { head: { sha: NEW }, user: { login: 'shared-login' }, body: FOLLOW }, comments });
+  assert.equal(moved.state, 'failure');
+  assert.match(moved.description, /exact head/);
+  assert.equal(reviewRounds(comments, [], pr()), 3);
 });

@@ -8,6 +8,10 @@
 // Every agent shares one GitHub login, so independence is honour-based: the PR body declares
 // `AUTHOR-AGENT: <name>`, the approval comment declares `REVIEWER: <name>` on its own line, and they must differ.
 // A comment or review from a DIFFERENT GitHub login is accepted without the declarations.
+// Review cap (JOSA-1658): after two independent reviewer verdicts, a non-safety finding no longer fails
+// this status once a reviewer has approved the exact head and the author has recorded one linked follow-up.
+// A reviewer's column-0 SAFETY line still fails it. The author's own safety line does not. A new head still
+// needs its own approval. ESTOP, the patient filter and an owner override are unchanged.
 // Hardened 20 Dec 2026 (Antigravity review of PR 269): the approval line must be exactly
 // `REVIEW: APPROVE <full 40-char sha>` (no trailing text, no indentation); a later trusted
 // `REVIEW: CHANGES` comment cancels earlier approvals; a PR with no author login and a truncated
@@ -251,13 +255,18 @@ const effectiveAt = (c) => c.updated_at || c.created_at || '';
 const byEffectiveTime = (comments) => [...comments].sort((a, b) => (effectiveAt(a) < effectiveAt(b) ? -1 : effectiveAt(a) > effectiveAt(b) ? 1 : 0));
 
 // `cutoff` (from changesCutoff) also drops approvals posted at or before the latest changes request.
-export function commentApproval(comments, head, author, authorAgent, cutoff = '') {
+// `waiveNonSafetyChanges` keeps an exact-head approval when a later non-safety changes request would have cleared it.
+export function commentApproval(comments, head, author, authorAgent, cutoff = '', waiveNonSafetyChanges = false) {
   let approvedBy = null;
   for (const c of byEffectiveTime(comments)) {
     if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) continue;
     const user = c.user || {};
     if (user.type === 'Bot' && user.login === 'github-actions[bot]') continue;
-    if (requestsChanges(c.body)) { approvedBy = null; continue; }
+    if (requestsChanges(c.body)) {
+      if (waiveNonSafetyChanges) continue;
+      approvedBy = null;
+      continue;
+    }
     if (cutoff && !(effectiveAt(c) > cutoff)) continue;
     if (!shaMatches(parseApproval(c.body), head)) continue;
     const login = (user.login || '').toLowerCase();
@@ -305,6 +314,117 @@ export function reviewApproval(reviews, head, author, cutoff = '') {
   return null;
 }
 
+// Review cap (Josh, 21 Dec 2026; JOSA-1658). A round is one independent reviewer verdict (a column-0
+// REVIEW line, or a formal APPROVED / CHANGES_REQUESTED review), or one automatic Codex review on a head.
+// The author's own verdict does not count, so an author cannot move the cap forward.
+export const REVIEW_CAP_ROUNDS = 2;
+const VERDICT_LINE_RE = /^REVIEW(?:ER)?: (?:APPROVE|CHANGES|REQUEST[ _-]CHANGES|REJECT)\b/i;
+// Reviewer-marked safety holes only. The line is column 0 and names one category, with an optional head sha.
+const SAFETY_LINE_RE = /^SAFETY:[ \t]+(phi|patient(?:[ \t]+data)?|secrets?(?:\/keys?)?|keys?|estop|approval(?:[ \t]+or[ \t]+identity)?(?:[ \t]+bypass)?|identity(?:[ \t]+bypass)?|risk:[ \t]*top)(?:[ \t]+([0-9a-fA-F]{40}))?[ \t]*$/i;
+const FOLLOW_UP_RE = /^FOLLOW-UP:[ \t]+(\S+)[ \t]*$/i;
+
+// Independent reviewer for one comment, else null. The shared login counts only when REVIEWER is a
+// different agent from AUTHOR-AGENT. The author's own line, including a safety label, does not count.
+export function reviewerIdentity(comment, author, authorAgent) {
+  if (!TRUSTED_ASSOCIATIONS.has(comment.author_association)) return null;
+  const user = comment.user || {};
+  if (user.type === 'Bot' && (user.login === 'github-actions[bot]' || user.login === CODEX_BOT)) return null;
+  const login = (user.login || '').toLowerCase();
+  if (!author || !login || login === author.toLowerCase()) {
+    const reviewer = declared(comment.body, REVIEWER_RE);
+    if (!authorAgent || !reviewer || reviewer === authorAgent) return null;
+    return reviewer;
+  }
+  return user.login;
+}
+
+export function reviewRounds(comments, reviews, pr) {
+  const author = pr?.user?.login || '';
+  const authorAgent = authorAgentOf(pr?.body);
+  let rounds = 0;
+  for (const c of comments) {
+    if (!reviewerIdentity(c, author, authorAgent)) continue;
+    if (lines(c.body).some((l) => VERDICT_LINE_RE.test(l))) rounds += 1;
+  }
+  const codex = new Set();
+  for (const c of comments) {
+    if (c.user?.login !== CODEX_BOT || c.user?.type !== 'Bot') continue;
+    const body = String(c.body || '');
+    const starts = [...body.matchAll(CODEX_STATE_PREFIX_G)];
+    if (!starts.length) continue;
+    const last = starts[starts.length - 1];
+    const from = last.index + last[0].length;
+    const end = body.indexOf('-->', from);
+    if (end < 0) continue;
+    try {
+      const st = JSON.parse(body.slice(from, end).trim());
+      const sha = st && st.code_review && st.code_review.commit_sha;
+      if (typeof sha === 'string' && /^[0-9a-f]{40}$/i.test(sha)) codex.add(sha.toLowerCase());
+    } catch { /* a broken marker is not a round */ }
+  }
+  for (const r of reviews) {
+    const login = (r.user?.login || '').toLowerCase();
+    if (login === CODEX_BOT.toLowerCase() && /^[0-9a-f]{40}$/i.test(r.commit_id || '')) {
+      codex.add(r.commit_id.toLowerCase());
+      continue;
+    }
+    if (!['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) continue;
+    if (!TRUSTED_ASSOCIATIONS.has(r.author_association)) continue;
+    if (!author || !login || login === author.toLowerCase()) continue;
+    rounds += 1;
+  }
+  return rounds + codex.size;
+}
+
+// A standing reviewer safety mark blocks the named sha, or every head when no sha is written.
+// It stays until the reviewer edits or deletes the line. An approval does not clear it.
+export function reviewerSafetyHold(comments, head, author, authorAgent) {
+  for (const c of comments) {
+    if (!reviewerIdentity(c, author, authorAgent)) continue;
+    for (const l of lines(c.body)) {
+      const m = SAFETY_LINE_RE.exec(l);
+      if (!m) continue;
+      if (!m[2] || shaMatches(m[2].toLowerCase(), head)) return m[1].toLowerCase();
+    }
+  }
+  return null;
+}
+
+function followUpTokenOk(token) {
+  if (/^JOSA-\d+$/i.test(token)) return true;
+  if (/^#\d+$/.test(token)) return true;
+  try {
+    const url = new URL(token);
+    if (url.protocol !== 'https:') return false;
+    if (url.hostname === 'github.com' && /\/(?:issues|pull)\/\d+$/.test(url.pathname)) return true;
+    if (url.hostname === 'paperclip-mcp.joshsimpson.me' && /JOSA-\d+/i.test(url.pathname)) return true;
+  } catch { /* not a url */ }
+  return false;
+}
+
+// The author records one existing follow-up (Paperclip id, GitHub issue/PR number, or https link).
+// A line on the shared login counts only when that comment is the author speaking, not the reviewer.
+export function authorFollowUp(comments, pr) {
+  const author = (pr?.user?.login || '').toLowerCase();
+  const authorAgent = authorAgentOf(pr?.body);
+  const bodies = [pr?.body];
+  for (const c of comments) {
+    if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) continue;
+    const login = (c.user?.login || '').toLowerCase();
+    if (!author || login !== author) continue;
+    const reviewer = declared(c.body, REVIEWER_RE);
+    if (reviewer && reviewer !== authorAgent) continue;
+    bodies.push(c.body);
+  }
+  for (const body of bodies) {
+    for (const l of lines(body)) {
+      const m = FOLLOW_UP_RE.exec(l);
+      if (m && followUpTokenOk(m[1])) return m[1];
+    }
+  }
+  return null;
+}
+
 const clip = (s) => (s.length > 140 ? s.slice(0, 137) + '...' : s);
 
 // Pure: returns { state, description }.
@@ -334,6 +454,27 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   const authorAgent = authorAgentOf(pr.body);
   const cutoff = changesCutoff(comments, reviews);
   const reviewer = commentApproval(comments, head, author, authorAgent, cutoff) || reviewApproval(reviews, head, author, cutoff);
+  const rounds = reviewRounds(comments, reviews, pr);
+  const safetyHold = rounds > REVIEW_CAP_ROUNDS ? reviewerSafetyHold(comments, head, author, authorAgent) : null;
+  // Owner override still replaces the agent review only when no changes request is standing. A safety hole
+  // does not take that away, and it does not let an override through a standing REVIEW: CHANGES.
+  const overrideClears = ownerOverride(comments, head, author) && selfReviewed(comments, head, author, authorAgent) && !cutoff;
+  if (safetyHold && !overrideClears) {
+    return { state: 'failure', description: clip(`reviewer safety hole (${safetyHold}) keeps this PR blocked after ${rounds} review rounds`) };
+  }
+  // From round 3, a non-safety changes request does not block once the exact head is approved and the author
+  // has recorded one follow-up. No approval of this head still fails: the cap does not review new code.
+  if (!safetyHold && !reviewer && cutoff && rounds > REVIEW_CAP_ROUNDS) {
+    const waived = commentApproval(comments, head, author, authorAgent, '', true) || reviewApproval(reviews, head, author, '');
+    if (!waived) {
+      return { state: 'failure', description: clip(`review cap does not skip review; needs REVIEW: APPROVE of the exact head (round ${rounds})`) };
+    }
+    const followUp = authorFollowUp(comments, pr);
+    if (!followUp) {
+      return { state: 'failure', description: clip(`review cap: non-safety findings need one linked FOLLOW-UP (round ${rounds})`) };
+    }
+    return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${waived}; non-safety findings deferred to ${followUp}`) };
+  }
   // A trusted REVIEW: CHANGES holds even a low-risk PR (an exempt bot's included) until a later independent approval.
   if (lowRisk && cutoff && !reviewer) {
     return { state: 'failure', description: 'REVIEW: CHANGES holds this PR; needs a later independent REVIEW: APPROVE <head sha>' };
