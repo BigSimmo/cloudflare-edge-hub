@@ -1,0 +1,220 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, it } from "node:test";
+import worker from "../src/index.ts";
+import { dispatchTelegramAlert } from "../src/alertBudget.ts";
+import { ALERTS, changeAlertSetting, listAlertSettings, reportEndedSilences, serverAlertSettings } from "../src/alertSettings.ts";
+import { ALERTS_JS } from "../src/hubAlerts.ts";
+import { sendTelegramAlert } from "../src/monitor.ts";
+import { ESTOP_KV_KEY, setGlobalEstop } from "../src/estop.ts";
+import type { Env } from "../src/types.ts";
+
+const NOON = Date.parse("2026-12-23T04:00:00Z"); // 12:00 AWST
+const NIGHT = Date.parse("2026-12-23T15:00:00Z"); // 23:00 AWST
+const DAY = 86_400_000;
+
+function memoryD1(): D1Database {
+  const sqlite = new DatabaseSync(":memory:");
+  const prepare = (sql: string) => {
+    let params: unknown[] = [];
+    const stmt = {
+      bind(...args: unknown[]) { params = args; return stmt; },
+      async run() { return { success: true, meta: { changes: Number(sqlite.prepare(sql).run(...(params as [])).changes) } }; },
+      async all() { return { success: true, results: sqlite.prepare(sql).all(...(params as [])), meta: {} }; },
+      async first() { return sqlite.prepare(sql).get(...(params as [])) ?? null; },
+    };
+    return stmt;
+  };
+  return { prepare, async batch(stmts: Array<{ run(): Promise<unknown> }>) { const out = []; for (const s of stmts) out.push(await s.run()); return out; } } as unknown as D1Database;
+}
+function memoryKv(): KVNamespace {
+  const m = new Map<string, string>();
+  return { async get(k: string, type?: unknown) { const v = m.get(k) ?? null; return v && type === "json" ? JSON.parse(v) : v; }, async put(k: string, v: string) { m.set(k, v); }, async delete(k: string) { m.delete(k); } } as unknown as KVNamespace;
+}
+const makeEnv = (extra: object = {}) => ({ OPS_DB: memoryD1(), OAUTH_KV: memoryKv(), TELEGRAM_BOT_TOKEN: "synthetic", TELEGRAM_CHAT_ID: "1", ...extra }) as unknown as Env;
+
+const realFetch = globalThis.fetch;
+afterEach(() => { globalThis.fetch = realFetch; });
+function captureTelegram(): string[] {
+  const sent: string[] = [];
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    assert.match(String(url), /^https:\/\/api\.telegram\.org\//);
+    sent.push(JSON.parse(String(init?.body)).text);
+    return Response.json({ ok: true, result: { message_id: sent.length } });
+  }) as typeof fetch;
+  return sent;
+}
+const outage = (env: Env, nowMs = NOON, text = "RED: Connection down: mail-mcp.") => dispatchTelegramAlert(env, text, { category: "outage", nowMs });
+const view = async (env: Env, id: string, nowMs = NOON) => ((await listAlertSettings(env, nowMs))!.alerts as any[]).find((a) => a.id === id);
+
+describe("alert settings: what a choice does", () => {
+  it("changes nothing until Josh makes a choice", async () => {
+    const env = makeEnv(), sent = captureTelegram();
+    assert.equal((await outage(env)).action, "sent_instant");
+    assert.equal((await dispatchTelegramAlert(env, "x", { category: "routine_notice", nowMs: NOON })).action, "queued_digest");
+    assert.equal(sent.length, 1);
+    assert.equal((await view(env, "hub:outage")).last_at, NOON);
+  });
+
+  it("silences, counts what it held, comes back by itself and says so once in the daytime", async () => {
+    const env = makeEnv(), sent = captureTelegram();
+    await changeAlertSetting(env, { alert: "hub:outage", action: "silence", days: 1 }, NOON);
+    assert.equal((await outage(env, NOON + 1)).action, "silenced");
+    assert.equal(await sendTelegramAlert(env, "RED: x", { category: "outage", nowMs: NOON + 2 }), true, "callers must not retry it as a failed send");
+    assert.deepEqual(sent, []);
+    assert.equal((await view(env, "hub:outage")).held, 2);
+
+    const push = async (t: string) => { sent.push(t); return true; };
+    assert.equal(await reportEndedSilences(env, push, NOON + 60_000), 0, "still silenced");
+    assert.equal(await reportEndedSilences(env, push, NIGHT + DAY), 0, "not at night");
+    assert.equal(await reportEndedSilences(env, async () => false, NOON + DAY), 0, "a failed send is kept");
+    assert.equal(await reportEndedSilences(env, push, NOON + DAY), 1);
+    assert.match(sent[0], /"Something is down" has ended[\s\S]*2 alerts were held back/);
+    assert.equal(await reportEndedSilences(env, push, NOON + DAY + 1), 0, "once only");
+    assert.equal((await outage(env, NOON + DAY + 2)).action, "sent_instant");
+  });
+
+  it("turning an alert back on early also reports what was held", async () => {
+    const env = makeEnv(), sent = captureTelegram();
+    await changeAlertSetting(env, { alert: "hub:outage", action: "silence", days: 7 }, NOON);
+    await outage(env, NOON + 1);
+    await changeAlertSetting(env, { alert: "hub:outage", action: "unsilence" }, NOON + 2);
+    assert.equal((await outage(env, NOON + 3)).action, "sent_instant");
+    assert.equal(await reportEndedSilences(env, async (t) => { sent.push(t); return true; }, NOON + 4), 1);
+  });
+
+  it("moves an alert to the brief, the page only, or daytime only", async () => {
+    const env = makeEnv(), sent = captureTelegram();
+    await changeAlertSetting(env, { alert: "hub:outage", action: "route", value: "page" }, NOON);
+    assert.equal((await outage(env)).action, "page_only");
+    await changeAlertSetting(env, { alert: "hub:outage", action: "route", value: "brief" }, NOON);
+    assert.equal((await outage(env)).action, "queued_digest");
+    const queued = await env.OPS_DB!.prepare("SELECT text FROM alert_digest_queue").all<{ text: string }>();
+    assert.deepEqual(queued.results.map((r) => r.text), ["Something is down"], "the alert's own text is not stored");
+    await changeAlertSetting(env, { alert: "hub:outage", action: "route", value: "telegram" }, NOON);
+    await changeAlertSetting(env, { alert: "hub:outage", action: "hours", value: "day" }, NOON);
+    assert.equal((await outage(env, NIGHT)).action, "queued_digest");
+    assert.equal(sent.length, 0);
+    assert.equal((await outage(env, NOON)).action, "sent_instant");
+    await changeAlertSetting(env, { alert: "hub:routine_notice", action: "route", value: "telegram" }, NOON);
+    assert.equal((await dispatchTelegramAlert(env, "x", { category: "routine_notice", nowMs: NOON })).action, "sent_instant");
+  });
+});
+
+describe("alert settings: what can never be held back", () => {
+  it("refuses every change to a locked alert, and ignores a row written some other way", async () => {
+    const env = makeEnv(), sent = captureTelegram();
+    const locked = ALERTS.filter((a) => a.locked).map((a) => a.id);
+    assert.deepEqual(locked, ["server:stop", "hub:estop", "hub:secret_leak", "hub:phi_stop", "hub:guard_trip", "hub:unknown"]);
+    for (const alert of locked) {
+      for (const change of [{ action: "silence", days: 1 }, { action: "route", value: "page" }, { action: "hours", value: "day" }]) {
+        await assert.rejects(changeAlertSetting(env, { alert, ...change }, NOON), /alert_locked/);
+      }
+      await env.OPS_DB!.prepare("INSERT INTO alert_prefs (alert, route, silenced_until) VALUES (?, 'page', ?)").bind(alert, NOON + DAY).run().catch(() => undefined);
+    }
+    await listAlertSettings(env, NOON); // makes the tables
+    for (const alert of locked) await env.OPS_DB!.prepare("INSERT OR REPLACE INTO alert_prefs (alert, route, silenced_until) VALUES (?, 'page', ?)").bind(alert, NOON + DAY).run();
+    for (const category of ["estop", "secret_leak", "phi_stop", "guard_trip", "unknown", "not-a-category", undefined]) {
+      assert.equal((await dispatchTelegramAlert(env, "x", { category, nowMs: NIGHT })).action, "sent_instant", String(category));
+    }
+    assert.equal(sent.length, 7);
+    assert.deepEqual((await serverAlertSettings(env, NOON))!.alerts, {}, "the server is never told to hold a locked alert");
+  });
+
+  it("safety or security wording gets through a silenced alert, and so does everything while the stop is on", async () => {
+    const env = makeEnv(), sent = captureTelegram();
+    await changeAlertSetting(env, { alert: "hub:outage", action: "silence", days: 14 }, NOON);
+    for (const text of ["RED: guard-proxy down", "Emergency stop relay is silent", "A leaked key was found", "security check failed"]) {
+      assert.equal((await outage(env, NOON, text)).action, "sent_instant", text);
+    }
+    assert.equal((await outage(env, NOON, "RED: clinical-rag down")).action, "silenced");
+    await setGlobalEstop(env, { setBy: "test", source: "api", nowMs: NOON });
+    assert.equal((await outage(env, NOON + 1)).action, "sent_instant", "stop on");
+    await env.OAUTH_KV.put(ESTOP_KV_KEY, "{corrupt");
+    assert.equal((await outage(env, NOON + 2)).action, "sent_instant", "stop unreadable");
+    assert.equal(sent.length, 6);
+  });
+
+  it("needs an end date, within 90 days", async () => {
+    const env = makeEnv();
+    const silence = (extra: object) => changeAlertSetting(env, { alert: "hub:outage", action: "silence", ...extra }, NOON);
+    for (const bad of [{}, { days: 0 }, { days: 365 }, { until: "never" }, { until: "2026-12-22" }, { until: "2027-02-31" }]) await assert.rejects(silence(bad), /end_date_required/);
+    await assert.rejects(silence({ until: "2027-06-01" }), /end_date_too_far/);
+    await silence({ until: "2027-01-05" });
+    assert.equal((await view(env, "hub:outage")).silenced_until, Date.parse("2027-01-04T23:00:00Z"));
+  });
+
+  it("sends as before when settings can't be read", async () => {
+    const sent = captureTelegram();
+    const broken = { prepare() { throw new Error("D1 down"); }, async batch() { throw new Error("D1 down"); } } as unknown as D1Database;
+    assert.equal((await outage(makeEnv({ OPS_DB: broken }))).action, "sent_instant");
+    assert.equal((await outage(makeEnv({ OPS_DB: undefined }))).action, "sent_instant");
+    assert.equal(sent.length, 2);
+  });
+
+  it("refuses a route the alert can't use", async () => {
+    const env = makeEnv();
+    await assert.rejects(changeAlertSetting(env, { alert: "hub:outage", action: "route", value: "pushover" }, NOON), /invalid_change/);
+    await assert.rejects(changeAlertSetting(env, { alert: "server:main-disk", action: "route", value: "page" }, NOON), /invalid_change/);
+    await assert.rejects(changeAlertSetting(env, { alert: "hub:nope", action: "silence", days: 1 }, NOON), /unknown_alert/);
+  });
+});
+
+describe("alert settings: who can use it", () => {
+  const TOKEN = "synthetic-edge-token";
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const enc = (v: object) => Buffer.from(JSON.stringify(v)).toString("base64url");
+  const signIn = (aud = "owner-aud") => {
+    const body = `${enc({ alg: "RS256", kid: "alerts" })}.${enc({ aud, email: "owner@example.test", iss: "https://alerts-fixture.cloudflareaccess.com", exp: Math.floor(Date.now() / 1000) + 60 })}`;
+    return { "cf-access-jwt-assertion": `${body}.${sign("sha256", Buffer.from(body), privateKey).toString("base64url")}` };
+  };
+  const setup = () => {
+    globalThis.fetch = (async () => Response.json({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "alerts", alg: "RS256" }] })) as typeof fetch;
+    return makeEnv({ EDGE_HUB_TOKEN: TOKEN, ACCESS_TEAM_DOMAIN: "alerts-fixture.cloudflareaccess.com", HUB_ACCESS_AUD: "owner-aud", ACCESS_AUD: "dash-aud" });
+  };
+  const go = (env: Env, url: string, init: RequestInit = {}) => worker.fetch(new Request(url, init), env, {} as ExecutionContext);
+  const API = "https://hub.joshsimpson.me/hub-api/alert-settings";
+  const JSON_HEADERS = { "content-type": "application/json", "x-hub-action": "1" };
+  const body = JSON.stringify({ alert: "hub:outage", action: "silence", days: 1 });
+
+  it("only Josh's own hub sign-in can change anything", async () => {
+    const env = setup();
+    assert.equal((await go(env, API, { method: "POST", body, headers: JSON_HEADERS })).status, 401);
+    assert.equal((await go(env, API, { method: "POST", body, headers: { ...JSON_HEADERS, authorization: `Bearer ${TOKEN}` } })).status, 401);
+    assert.equal((await go(env, API, { method: "POST", body, headers: { ...JSON_HEADERS, ...signIn("dash-aud") } })).status, 401);
+    assert.equal((await go(env, API, { method: "POST", body, headers: { "content-type": "application/json", ...signIn() } })).status, 403, "no custom header");
+    assert.equal((await go(env, API, { method: "POST", body, headers: { ...JSON_HEADERS, origin: "https://evil.example", ...signIn() } })).status, 403);
+    const ok = await go(env, API, { method: "POST", body, headers: { ...JSON_HEADERS, ...signIn() } });
+    assert.equal(ok.status, 200);
+    const saved = (await ok.json()) as any;
+    assert.ok(saved.alerts.find((a: any) => a.id === "hub:outage").silenced_until > Date.now());
+    assert.match(saved.changes[0].change, /^Silenced until /);
+    assert.ok(!JSON.stringify(saved).includes("owner@example.test"));
+    const bad = await go(env, API, { method: "POST", body: JSON.stringify({ alert: "hub:estop", action: "silence", days: 1 }), headers: { ...JSON_HEADERS, ...signIn() } });
+    assert.deepEqual([bad.status, await bad.json()], [400, { error: "alert_locked" }]);
+  });
+
+  it("the page and list need sign-in", async () => {
+    const env = setup();
+    assert.equal((await go(env, "https://hub.joshsimpson.me/alerts")).status, 401);
+    assert.equal((await go(env, API)).status, 401);
+    const page = await go(env, "https://hub.joshsimpson.me/alerts", { headers: signIn() });
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("content-security-policy")!, /default-src 'none'/);
+    assert.doesNotThrow(() => new Function(ALERTS_JS));
+    assert.doesNotMatch(ALERTS_JS, /innerHTML|insertAdjacentHTML/);
+  });
+
+  it("the server reads its own choices with the hub token, and the page then says when", async () => {
+    const env = setup();
+    await changeAlertSetting(env, { alert: "server:main-disk", action: "route", value: "pushover" });
+    await changeAlertSetting(env, { alert: "hub:outage", action: "route", value: "page" });
+    const url = "https://edge.joshsimpson.me/api/alert-settings";
+    assert.equal((await go(env, url)).status, 401);
+    assert.equal((await listAlertSettings(env))!.server_read_at, null);
+    const res = await go(env, url, { headers: { authorization: `Bearer ${TOKEN}` } });
+    assert.deepEqual(((await res.json()) as any).alerts, { "main-disk": { route: "pushover", hours: "day", silencedUntil: null } });
+    assert.ok((await listAlertSettings(env))!.server_read_at);
+  });
+});

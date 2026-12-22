@@ -508,7 +508,7 @@ export async function sendTelegramAlert(
   options?: AlertBudgetOptions,
 ): Promise<boolean> {
   const res = await dispatchTelegramAlert(env, text, options);
-  return res.sent;
+  return res.sent || res.heldBySettings === true; // held by Josh's settings counts as handled, so callers don't retry
 }
 
 export async function notifyGithubWorkflow(env: Env, id: string, alertText: string): Promise<string> {
