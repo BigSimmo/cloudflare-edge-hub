@@ -378,3 +378,25 @@ test('item 14 pass 2: stale/cancelled JOSH-WORDS rejected, review-inline JOSH-WO
   assert.equal(run({ files: ['src/security.ts'], comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`), evilChanges] }).state, 'success');
   assert.equal(run({ files: ['src/dashboard.ts'], comments: [evilUserSuffix] }).state, 'success');
 });
+
+test('item 14: hard safety files need a distinct declared agent on every login, comment or formal review; review-body JOSH-WORDS count', () => {
+  const files = ['src/estop.ts'];
+  const byBot = { head: { sha: HEAD }, user: { login: AGENTS_BOT, type: 'Bot' }, body: 'AUTHOR-AGENT: codex' };
+  const human = { login: 'BigSimmo', type: 'User' };
+  const words = comment(`OWNER-APPROVAL: ${HEAD}\n${WORDS}`, { user: human });
+  const verdict = (comments, reviews = []) => evaluate({ pr: byBot, files, comments, reviews, config }).state;
+  const viaComment = (name) => comment(`REVIEW: APPROVE ${HEAD}${name}`, { user: human });
+  const viaReview = (state, name, extra = '') => ({
+    state, commit_id: HEAD, author_association: 'OWNER', user: human, submitted_at: '2026-12-22T06:00:00Z',
+    body: `REVIEW: APPROVE ${HEAD}${name}${extra}`,
+  });
+  for (const name of ['', '\nREVIEWER: codex', '\nREVIEWER: CODEX']) {
+    assert.equal(verdict([viaComment(name), words]), 'failure', `comment ${name}`);
+    for (const state of ['APPROVED', 'COMMENTED']) assert.equal(verdict([words], [viaReview(state, name)]), 'failure', `${state} ${name}`);
+  }
+  assert.equal(verdict([viaComment('\nREVIEWER: grokbot'), words]), 'success');
+  for (const state of ['APPROVED', 'COMMENTED']) {
+    assert.equal(verdict([], [viaReview(state, '\nREVIEWER: grokbot')]), 'failure', `${state} without words`);
+    assert.equal(verdict([], [viaReview(state, '\nREVIEWER: grokbot', `\n${WORDS}`)]), 'success', `${state} with words`);
+  }
+});
