@@ -229,7 +229,7 @@ export type GithubWorkflowEffectStatus = "pending" | "sending" | "sent" | "uncer
 export type PaperclipReadSource = "spend" | "costs" | "tasks" | "feed";
 
 export interface EdgeHubStateRpc {
-  noteStop(tag: string): Promise<void>;
+  noteStop(tag: string, until?: number | null): Promise<number | null>;
   recentStop(): Promise<string | null>;
   forgetStop(tag: string): Promise<void>;
   paperclipKeyRejected(source: PaperclipReadSource): Promise<boolean>;

@@ -150,7 +150,7 @@ function createFakeEnv(overrides: Partial<Env> = {}) {
 
   let lastStop: string | null = null;
   const stateStub = {
-    async noteStop(tag: string) { lastStop = tag; },
+    async noteStop(tag: string, until: number | null = null) { lastStop = tag; return until; },
     async recentStop() { return lastStop; },
     async forgetStop(tag: string) { if (lastStop === tag) lastStop = null; },
     async enqueueItem(input: Partial<InboxItem> & { id: string; source: string; title: string; body: string }) {

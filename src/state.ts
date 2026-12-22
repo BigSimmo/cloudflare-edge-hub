@@ -65,9 +65,14 @@ function toSourceRow(r: Record<string, SqlStorageValue>): AlertSourceRow {
 export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc {
   private rulesManifestRead?: Promise<string | null>;
 
-  /** KV can serve an old stop state for a minute; this object can't. It only remembers which stop is the newest. */
-  async noteStop(tag: string): Promise<void> {
-    await this.ctx.storage.put(LAST_STOP, { tag, at: Date.now() });
+  /** KV can serve an old stop state for a minute; this object can't. It remembers which stop is the newest, and the latest end
+   * (null = no end) of the stops pressed in the last few minutes, which it returns: a shorter stop must not replace a longer one. */
+  async noteStop(tag: string, until: number | null = null): Promise<number | null> {
+    const last = await this.ctx.storage.get<{ tag: string; at: number; until?: number | null }>(LAST_STOP);
+    const standing = last && Date.now() - last.at < RECENT_STOP_MS ? (last.until ?? null) : until;
+    const longest = until === null || standing === null ? null : Math.max(until, standing);
+    await this.ctx.storage.put(LAST_STOP, { tag, at: Date.now(), until: longest });
+    return longest;
   }
 
   /** The newest stop's tag if it was pressed in the last few minutes and hasn't been lifted, else null. */

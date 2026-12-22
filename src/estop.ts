@@ -278,12 +278,18 @@ export const HELD_BY_STOP_ERROR = "held_by_stop";
 /** Noting a stop must never hold the stop itself up for long. */
 const NOTE_STOP_TIMEOUT_MS = 1500;
 
-async function noteStop(env: Env, tag: string): Promise<void> {
+/** Returns when the longest of the stops pressed in the last few minutes ends. Null = no end, or that couldn't be checked. */
+async function noteStop(env: Env, tag: string, until: number | null): Promise<number | null> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
-    await Promise.race([getHubState(env).noteStop(tag), new Promise((done) => { timer = setTimeout(done, NOTE_STOP_TIMEOUT_MS); })]);
+    const longest = await Promise.race([
+      getHubState(env).noteStop(tag, until),
+      new Promise<null>((done) => { timer = setTimeout(() => done(null), NOTE_STOP_TIMEOUT_MS); }),
+    ]);
+    return typeof longest === "number" ? longest : null; // the state object can still be on the version that answers nothing
   } catch {
     // The stop goes ahead without it.
+    return null;
   } finally {
     clearTimeout(timer);
   }
@@ -358,35 +364,45 @@ export async function setGlobalEstop(
   }
 
   const createdAt = new Date(nowMs).toISOString();
-  const hardMaxAt = new Date(nowMs + ESTOP_MAX_HOLD_MS).toISOString();
-  const mode: EstopRecordV2["mode"] = opts.durationMs !== undefined ? "timed" : "until_cleared";
-  const expiresAt = opts.durationMs !== undefined ? new Date(nowMs + opts.durationMs).toISOString() : null;
   const cleanReason = redactSecrets((opts.reason || "").trim() || "Manual emergency stop").slice(0, 300);
-
-  const unsigned: Omit<EstopRecordV2, "integrity"> = {
-    schema_version: 2,
-    active: true,
-    mode,
-    stop_id: makeStopId(nowMs),
-    reason: cleanReason,
-    source: opts.source,
-    set_by: opts.setBy,
-    created_at: createdAt,
-    expires_at: expiresAt,
-    hard_max_at: hardMaxAt,
-    reminder_interval_hours: ESTOP_REMINDER_INTERVAL_HOURS,
-    last_reminded_at: null,
-    released_at: null,
-    released_by: null,
+  const stopId = makeStopId(nowMs);
+  const build = async (until: number | null): Promise<EstopRecordV2> => {
+    const unsigned: Omit<EstopRecordV2, "integrity"> = {
+      schema_version: 2,
+      active: true,
+      mode: until === null ? "until_cleared" : "timed",
+      stop_id: stopId,
+      reason: cleanReason,
+      source: opts.source,
+      set_by: opts.setBy,
+      created_at: createdAt,
+      expires_at: until === null ? null : new Date(until).toISOString(),
+      hard_max_at: new Date(nowMs + ESTOP_MAX_HOLD_MS).toISOString(),
+      reminder_interval_hours: ESTOP_REMINDER_INTERVAL_HOURS,
+      last_reminded_at: null,
+      released_at: null,
+      released_by: null,
+    };
+    return { ...unsigned, integrity: { alg: "sha256", value: await computeEstopDigest(unsigned) } };
   };
 
-  const digest = await computeEstopDigest(unsigned);
-  const record: EstopRecordV2 = {
-    ...unsigned,
-    integrity: { alg: "sha256", value: digest },
-  };
+  // A new stop can only make the standing one longer. With no end on it, or no way to tell, the new one gets no end either.
+  let until = opts.durationMs === undefined ? null : nowMs + opts.durationMs;
+  if (until !== null) {
+    const standing = await readEstopState(env, nowMs);
+    if (standing.stopped) {
+      const ends = standing.effective_expiry === null ? null : Date.parse(standing.effective_expiry);
+      until = ends === null ? null : Math.max(until, ends);
+    }
+  }
+  let record = await build(until);
+  const longest = await noteStop(env, record.integrity.value.slice(0, 16), until);
+  if (until !== null && longest !== until) {
+    until = longest;
+    record = await build(until);
+    await noteStop(env, record.integrity.value.slice(0, 16), until);
+  }
 
-  await noteStop(env, digest.slice(0, 16));
   await env.OAUTH_KV.put(ESTOP_KV_KEY, JSON.stringify(record));
   await env.OAUTH_KV.put(
     KILL_SWITCH_KEY,
@@ -397,17 +413,20 @@ export async function setGlobalEstop(
     }),
   );
   await writeAdminAudit(env.OAUTH_KV, "estop_activate", opts.source, t0, createdAt);
+  if (until !== null && (await newerStopThan(env, record.integrity.value.slice(0, 16)))) {
+    // Another stop was pressed meanwhile, and this one may have overwritten it: put one with no end in place.
+    return restoreStop(env, { reason: cleanReason, setBy: opts.setBy, source: opts.source });
+  }
 
   return { ok: true, state: record };
 }
 
 /** Sets a stop again after a write that may have replaced a newer one. KV takes one write a second for each key. */
-async function restoreStop(env: Env, opts: { reason: string; setBy: string; source: EstopRecordV2["source"] }): Promise<void> {
+async function restoreStop(env: Env, opts: { reason: string; setBy: string; source: EstopRecordV2["source"] }): ReturnType<typeof setGlobalEstop> {
   for (let attempt = 1; ; attempt++) {
     await new Promise((done) => setTimeout(done, KV_SAME_KEY_WAIT_MS));
     try {
-      await setGlobalEstop(env, opts);
-      return;
+      return await setGlobalEstop(env, opts);
     } catch (err) {
       if (attempt >= 3) throw err;
     }
