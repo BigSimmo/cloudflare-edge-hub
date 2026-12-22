@@ -215,17 +215,36 @@ export function explicitTargetConflict(text: string, ask: Pick<Ask, "target" | "
   return known.length > 0 && (rest.match(/\d+/g) ?? []).some((d) => !allowed.has(Number(d)));
 }
 
-export function namesTheAction(text: string, ask: Pick<Ask, "target" | "step" | "question">, allowStepOnly = true): boolean {
+// Placeholders and bare verbs that any request could carry: naming one identifies nothing.
+const GENERIC_NAMES = new Set([
+  "hermes-exec", "exec-approval", "exec", "approval", "action", "step", "run", "merge", "deploy",
+  "send", "delete", "push", "release", "publish",
+]);
+
+export function namesTheAction(
+  text: string,
+  ask: Pick<Ask, "target" | "step" | "question"> & { hardLine?: string | null },
+  allowStepOnly = true,
+): boolean {
   if (explicitTargetConflict(text, ask)) return false;
-  const said = words(text);
-  const wholes = allowStepOnly ? [ask.target, ask.step] : [ask.target];
-  for (const whole of wholes) {
-    const parts = words(whole);
-    if (parts.size && [...parts].every((p) => said.has(p))) return true;
+  const known = new Set(prRefs(ask.target).refs.map((r) => r.num));
+  if (known.size > 0) {
+    const saidNums = new Set(prRefs(text).refs.map((r) => r.num));
+    if ([...known].every((n) => saidNums.has(n))) return true;
   }
-  let shared = 0;
-  for (const w of words(ask.question)) if (said.has(w)) shared++;
-  return shared >= 2;
+  const saidTokens = (text || "").toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  const said = ` ${saidTokens.join(" ")} `;
+  const wholes = [ask.target];
+  if (allowStepOnly && !hardLineOf({ hardLine: ask.hardLine ?? null, target: ask.target, step: ask.step, question: ask.question })) {
+    wholes.push(ask.step);
+  }
+  for (const whole of wholes) {
+    const parts = (whole || "").toLowerCase().match(/[a-z0-9]+/g) ?? [];
+    if (parts.length && !GENERIC_NAMES.has(String(whole).trim().toLowerCase()) && said.includes(` ${parts.join(" ")} `)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export class Declined extends Error {
@@ -263,7 +282,7 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
   if (explicitTargetConflict(ev.text, ask)) throw new Declined("target-mismatch");
   const directReply = Boolean(ev.replyTo && ev.replyTo === ask.requestId);
   const pendingCount = ask.pendingCount ?? 1;
-  const named = namesTheAction(ev.text, ask, pendingCount === 1);
+  const named = namesTheAction(ev.text, ask, pendingCount === 1 && !hard);
   if (hard && !named) throw new Declined("hard-line-needs-explicit-words");
   if (pendingCount > 1 && !directReply && !named) throw new Declined("ambiguous-pending");
   if (isBareAffirmative(ev.text) && !directReply) throw new Declined("bare-without-reply");

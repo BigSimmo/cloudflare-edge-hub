@@ -292,6 +292,7 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
   const bound = await bindAsk(db, env, botId, chatId, msg, nowMs);
   let askRow: AskRow;
   let replyTo = "";
+  let pendingCount = 1;
   if (typeof bound === "string") {
     if (bound !== "not-a-reply") {
       await logEvent(db, botId, bound, nowMs);
@@ -300,12 +301,13 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     const open = (await db.prepare(`SELECT * FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND status = 'open'
       AND expires_at_ms > ?`).bind(botId, chatId, nowMs).all<AskRow>()).results ?? [];
     if (!open.length) return;
+    pendingCount = open.length;
     const msgText = typeof msg.text === "string" ? msg.text : "";
     let chosen: AskRow | undefined;
     if (open.length === 1) {
       chosen = open[0];
     } else {
-      const matches = open.filter((row) => namesTheAction(msgText, { target: row.target, step: row.step, question: row.question }, false));
+      const matches = open.filter((row) => namesTheAction(msgText, { target: row.target, step: row.step, question: row.question, hardLine: row.hard_line }, false));
       if (matches.length !== 1) {
         if (affirmative(msgText)) await logEvent(db, botId, "ambiguous-pending", nowMs);
         return;
@@ -327,11 +329,14 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
   } else {
     askRow = bound;
     replyTo = `telegram:${botId}:${chatId}:${bound.message_id}`;
+    const cnt = await db.prepare(`SELECT COUNT(*) AS n FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND status = 'open'
+      AND expires_at_ms > ?`).bind(botId, chatId, nowMs).first<number>("n");
+    pendingCount = Math.max(Number(cnt ?? 1), 1);
   }
   const ask: Ask = {
     requestId: `telegram:${botId}:${chatId}:${askRow.message_id}`, chatId, askedAtMs: Number(askRow.asked_at_ms),
     target: askRow.target, step: askRow.step, question: askRow.question, askedBy: askRow.asked_by, hardLine: askRow.hard_line,
-    expiresAtMs: Number(askRow.expires_at_ms), pendingCount: 1,
+    expiresAtMs: Number(askRow.expires_at_ms), pendingCount,
   };
   const ev: OwnerEvent = {
     chatId, chatType: String(msg?.chat?.type ?? ""), senderId: String(msg?.from?.id ?? ""), messageId: String(messageId),

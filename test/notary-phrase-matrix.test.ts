@@ -106,6 +106,9 @@ it("drives named-without-reply, unlinked refusal, and direct-reply target-mismat
     "refuse-direct-reply-schemeless-wrong-repo",
     "refuse-direct-reply-ambiguous-link",
     "refuse-direct-reply-ambiguous-pr-word",
+    "refuse-same-verb-different-target",
+    "refuse-generic-step-single-pending",
+    "refuse-shared-question-words-without-target",
   ]);
   const realFetch = globalThis.fetch;
   try {
@@ -237,4 +240,60 @@ it("matches ai-rules fail-closed PR reference table (including scheme-less and a
   ];
   for (const text of same) assert.equal(explicitTargetConflict(`yes, merge ${text}`, ask), false, text);
   for (const text of other) assert.equal(explicitTargetConflict(`yes, merge ${text}`, ask), true, text);
+});
+
+it("notaryWorker passes true open pending count and requires exact target for hard-line asks", async (t) => {
+  t.mock.method(Date, "now", () => NOW_MS);
+  const owner = Number(MATRIX.synthetic_owner_id);
+  const bot = "1111111";
+  const token = `${bot}:AAsyntheticTokenForTestsOnly_1234567`;
+  const seed = createHash("sha256").update("synthetic hardline count key").digest().toString("base64");
+  const db = new DatabaseSync(":memory:");
+  const env: NotaryEnv = {
+    OPS_DB: makeD1(db), NOTARY_SIGNING_KEY: seed, NOTARY_KEY_ID: "notary-hl",
+    NOTARY_BOTS: JSON.stringify({ [bot]: "hermes-cloud" }), NOTARY_OWNER_TELEGRAM_IDS: String(owner),
+  };
+  const pending: Promise<unknown>[] = [];
+  const ctx = { waitUntil(p: Promise<unknown>) { pending.push(p); }, passThroughOnException() {} } as unknown as ExecutionContext;
+  let nextReply: unknown = { ok: true, result: [] };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify(nextReply), {
+    status: 200, headers: { "content-type": "application/json", "content-length": "1" },
+  })) as typeof fetch;
+  try {
+    const call = async (method: string, reply: unknown) => {
+      nextReply = reply;
+      const res = await worker.fetch(new Request(`https://notary.example/bot${token}/${method}`, { method: "POST", body: "{}" }), env, ctx);
+      await res.text();
+      await Promise.all(pending.splice(0));
+    };
+    const hlAsk = {
+      message_id: 30, date: Math.floor((NOW_MS - 120_000) / 1000),
+      chat: { id: owner, type: "private" }, from: { id: Number(bot), is_bot: true },
+      text: "Send the WA Health reply?\nApproval ref: target=wa-mail step=send-mail hard=wa-health-send",
+    };
+    const otherAsk = {
+      message_id: 31, date: Math.floor((NOW_MS - 120_000) / 1000),
+      chat: { id: owner, type: "private" }, from: { id: Number(bot), is_bot: true },
+      text: "Restart worker-x?\nApproval ref: target=worker-x step=restart",
+    };
+    await call("sendMessage", { ok: true, result: hlAsk });
+    await call("sendMessage", { ok: true, result: otherAsk });
+    // Generic step-only reply with 2 open asks must NOT approve the hard-line ask.
+    await call("getUpdates", { ok: true, result: [{ update_id: 1001, message: {
+      message_id: 40, date: Math.floor((NOW_MS - 60_000) / 1000),
+      chat: { id: owner, type: "private" }, from: { id: owner, is_bot: false },
+      text: "yes, send-mail", reply_to_message: hlAsk,
+    } }] });
+    assert.equal((db.prepare("SELECT record_json FROM approvals").all() as unknown[]).length, 0);
+    // Exact target wording accepts the hard-line ask.
+    await call("getUpdates", { ok: true, result: [{ update_id: 1002, message: {
+      message_id: 41, date: Math.floor((NOW_MS - 60_000) / 1000),
+      chat: { id: owner, type: "private" }, from: { id: owner, is_bot: false },
+      text: "yes, send wa-mail", reply_to_message: hlAsk,
+    } }] });
+    assert.equal((db.prepare("SELECT record_json FROM approvals").all() as unknown[]).length, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
