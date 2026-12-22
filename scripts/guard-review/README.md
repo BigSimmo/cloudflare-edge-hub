@@ -14,7 +14,7 @@ Posts the `guard-review` commit status on every PR head. The rules are the same 
 
   The reviewed code must have changed since it was sent back. An open must-fix is never treated as approved.
 - **An approval survives** a clean update from the base branch and edits only to documents, named tests or top-of-file comments. A changed file mode (for example, a file made executable) on a reviewed file ends it, and a comment-only edit with a changed mode needs a review.
-- **Josh's override** needs, in one comment, `OWNER-OVERRIDE: <full head sha>` and `JOSH-WORDS: "<his words>" (22 Dec 2026 23:56 AWST)`, plus the author's `SELF-REVIEW: PASS <full head sha>` with `REVIEWER: <the AUTHOR-AGENT name>`. His words must say to override this PR by number. The time he said them and the time the comment was first posted must both be after the last verdict, so editing an old comment doesn't work. If changes were asked for, two rounds must have been used.
+- **Josh's override** needs, in one comment, `OWNER-OVERRIDE: <full head sha>` and `JOSH-WORDS: "<his words>" (22 Dec 2026 23:56 AWST)`, plus the author's `SELF-REVIEW: PASS <full head sha>` with `REVIEWER: <the AUTHOR-AGENT name>`. His words must be a plain instruction naming this PR, such as "Yes, override and merge PR 7"; a question, a refusal or a condition doesn't count. The time he said them and the time the comment was first posted must both be after the last verdict, so editing an old comment doesn't work. If changes were asked for, two rounds must have been used.
 
 This replaces the earlier review cap, so `FOLLOW-UP:` and `SAFETY:` lines no longer do anything. A reviewer who finds a safety fault writes `REVIEW: CHANGES <full head sha>`, which holds the PR.
 

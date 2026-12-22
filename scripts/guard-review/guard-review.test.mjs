@@ -663,9 +663,14 @@ test('owner override: the quoted words must name this PR and be newer than the l
   const self = { ...SELF, ...at(5) };
   const words = said;
   const two = [verdict('CHANGES', OLD, 1), verdict('CHANGES', THIRD, 2)];
-  assert.equal(go2({ comments: [...two, self, words('Yes, override and merge PR 7', 3)] }).state, 'success');
+  for (const text of ['Yes, override and merge PR 7', 'Yes, override review and merge 7', 'override the agent review on PR #7 please',
+    'Yes, override and merge PRs 9 and 7', 'Override PR 9, and PR 7.', 'ok override the review for PR 7 and merge it']) {
+    assert.equal(go2({ comments: [...two, self, words(text, 3)] }).state, 'success', text);
+  }
   for (const text of ['yes to all', 'override review on PR 77', 'override review on PR 17', 'go ahead with 7', 'what is PR 7 about?',
-    "don't override PR 7", 'do not override the review on PR 7', 'never override PR 7']) {
+    "don't override PR 7", 'do not override the review on PR 7', 'never override PR 7', 'should I override PR 7?', 'override PR 7?',
+    'what happens if I override PR 7', 'yes, but override PR 7 only after the tests pass', 'override PR 7 when it is green', 'override PR 9, leave PR 7',
+    'the override on PR 7 worries me', 'override PR 7 tomorrow', 'no, override PR 7']) {
     assert.equal(go2({ comments: [...two, self, words(text, 3)] }).state, 'failure', text);
     assert.equal(run({ comments: [self, words(text, 3)] }).state, 'failure', text);
   }

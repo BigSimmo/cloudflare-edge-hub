@@ -37,9 +37,13 @@ const spokenAt = ([, , day, month, year, hour, minute]) => {
   const at = Date.UTC(Number(year), MONTHS.indexOf(month), Number(day), Number(hour) - 8, Number(minute));
   return new Date(at + 8 * 3_600_000).getUTCDate() === Number(day) ? at : NaN;
 };
-// His words must say to override, and not say the opposite ("don't override PR 7").
-const GRANTS_RE = /\boverrid(?:e|es|ing)\b/i;
-const REFUSES_RE = /\b(?:not|never|cannot|don['\u2019]?t|won['\u2019]?t|can['\u2019]?t)\b/i;
+// His words must be a plain instruction to override, naming the PR, and nothing else: "Yes, override and merge PR 7" or
+// "override the review on PRs 7 and 9". A question, a refusal, a condition or any other wording doesn't count.
+const GRANT_RE = new RegExp('^(?:(?:yes|ok|okay)[,.!:]? )?(?:please |i )?override '
+  + '(?:(?:the|my|agent|guard|outside|independent|reviews?|checks?|and|merge|on|for|of|prs?|pull requests?) )*'
+  + '(#?\\d+(?:(?:, and|,| and)(?: prs?| pull requests?)? #?\\d+)*)(?: and merge(?: it| them| both)?)?(?:,? (?:please|now))?[.!]?$', 'i');
+const grantsOverride = (words, number) => (GRANT_RE.exec(words.trim().replace(/\s+/g, ' '))?.[1].match(/\d+/g) || [])
+  .some((n) => Number(n) === Number(number));
 // Two rounds at most (Josh, 22 Dec 2026 22:36 AWST). Once two commits have had an independent verdict and the last one
 // was CHANGES, the author fixes each must-fix, proves it with a test, and posts these column-0 lines in one comment:
 //   MUST-FIX-CLOSED: <full head sha>
@@ -299,11 +303,10 @@ export function mustFixClosed(comments, head, author, authorAgent, cutoff) {
   });
 }
 
-// Josh's quoted words must say to override this PR by number, at a stated time after the last verdict of any kind. The
+// Josh's quoted words must be a plain instruction to override this PR by number, at a stated time after the last verdict of any kind. The
 // note itself must also have been first posted after that verdict: editing an old note never makes it newer.
 export function ownerOverride(comments, head, author, after = '', number = 0) {
   if (!head || !author || !number) return false;
-  const namesPr = new RegExp(`(?<![0-9])${Number(number)}(?![0-9])`);
   const last = after ? Date.parse(after) : -Infinity;
   return comments.some((c) => {
     if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) return false;
@@ -313,7 +316,7 @@ export function ownerOverride(comments, head, author, after = '', number = 0) {
     const ls = lines(c.body);
     if (!ls.some((l) => {
       const m = JOSH_WORDS_RE.exec(l);
-      if (!m || !namesPr.test(m[1]) || !GRANTS_RE.test(m[1]) || REFUSES_RE.test(m[1])) return false;
+      if (!m || !grantsOverride(m[1], number)) return false;
       const spoken = spokenAt(m);
       return spoken > last && spoken <= posted;
     })) return false;
