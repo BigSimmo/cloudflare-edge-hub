@@ -587,7 +587,7 @@ const modeReader = ({ repo, token, api }) => {
 
 // A protected file whose patch looks harmless keeps that patch only when its mode is readable and unchanged, because a
 // patch doesn't show a mode change. Without its patch the file is judged by its path, so it needs its review.
-async function dropChangedModes({ repo, token, api, pr, patches, config }) {
+export async function dropChangedModes({ repo, token, api, pr, patches, config }) {
   const doubtful = [...patches].filter(([path, patch]) => harmlessPatch(path, patch, config)
     && (guardPaths([path], config).length || topPaths([path], config).length)).map(([path]) => path);
   if (!doubtful.length) return;
