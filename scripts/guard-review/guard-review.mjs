@@ -373,7 +373,11 @@ export function reviewRounds(comments, reviews, pr) {
     }
     if (!['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) continue;
     if (!TRUSTED_ASSOCIATIONS.has(r.author_association)) continue;
-    if (!author || !login || login === author.toLowerCase()) continue;
+    if (!author || !login) continue;
+    if (login === author.toLowerCase()) {
+      const reviewer = declared(r.body, REVIEWER_RE);
+      if (!authorAgent || !reviewer || reviewer === authorAgent) continue;
+    }
     rounds += 1;
   }
   return rounds + codex.size;
