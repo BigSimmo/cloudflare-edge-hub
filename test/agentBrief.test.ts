@@ -91,6 +91,12 @@ describe("agent brief", () => {
     assert.ok(json.includes('"by_status":{"in_review":2,"done":1}'));
   });
 
+  it("does not call an unknown waiting list a task waiting on you", async () => {
+    const summary = await buildHubSummary(makeEnv(), NOW);
+    const fake = { ...summary, needs_you: { items: [{ id: "waiting-unknown", kind: "waiting_you", sev: "warn", title: "Tasks waiting on you: unknown", detail: "", since: null }], total: 1, hidden: 0 } } as unknown as Awaited<ReturnType<typeof buildHubSummary>>;
+    assert.equal(buildAgentBrief(fake, health).needs_you.items[0]?.title, "Tasks waiting on you: unknown");
+  });
+
   it("GET /api/brief needs the same auth as /api/status", async () => {
     const e = makeEnv();
     for (const p of ["/api/status", "/api/brief"]) {

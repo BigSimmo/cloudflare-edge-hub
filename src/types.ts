@@ -350,6 +350,7 @@ export interface PublicRagSearchBinding {
   search(params: {
     query: string;
     ai_search_options?: {
+      cache?: { enabled?: boolean };
       retrieval?: {
         max_num_results?: number;
         match_threshold?: number;
@@ -402,6 +403,11 @@ export interface Env {
   EDGE_HUB_TOKEN_NEXT?: string;
   /** Optional secret: JSON {"<search profile>":"<bearer>"}. Only hermes-cloud-search, openclaw-search, dot-search and grok-search; each bearer works only for search_everywhere on /mcp. Never set in cloudflare.config.ts. */
   EDGE_CLIENT_TOKENS?: string;
+  // Optional secrets for search_everywhere's direct routes while the PC is off. Unset = that source is "not configured".
+  /** Notion internal connection, "Read content" only; it sees only the pages shared with it. */
+  NOTION_SEARCH_TOKEN?: string;
+  /** Google service account key (JSON) with Viewer on the AI-Agent-Storage folder only; used with drive.metadata.readonly. */
+  DRIVE_SEARCH_SA_KEY?: string;
   /** Optional secret: JSON {"<agent>":"<lowercase hex sha256 of that consumer's key>"}. Keys work only for POST /api/checkin for their own agent. Never set in cloudflare.config.ts. */
   HUB_CHECKIN_KEYS?: string;
   /** Optional secret, same shape as HUB_CHECKIN_KEYS. Keys work only for GET /api/agent/ask (read-only "ask the hub"). Never set in cloudflare.config.ts. */

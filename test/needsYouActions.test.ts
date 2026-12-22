@@ -25,7 +25,7 @@ describe("Needs-you action lines", () => {
   });
   it("unknown warn items: nothing to do", () => {
     const n = buildNeedsYou({ ...base, issues: [], issuesKnown: false, prompts: prompts([], false) });
-    for (const id of ["waiting-unknown", "prompts-unknown"]) assert.equal(n.items.find((i) => i.id === id)!.action, "Nothing to do; the hub will retry");
+    for (const id of ["waiting-unknown", "prompts-unknown"]) assert.equal(n.items.find((i) => i.id === id)!.action, "Check Paperclip directly; the hub will retry");
   });
   it("unknown kind falls back; every built item has an action", () => {
     assert.equal(needAction({ id: "x", kind: "zzz" as any, sev: "warn", title: "", detail: "", since: null }), "Open the item to see what is needed");
