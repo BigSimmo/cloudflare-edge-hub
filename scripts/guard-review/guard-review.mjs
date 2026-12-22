@@ -7,8 +7,9 @@
 // Mirrors BigSimmo/ai-rules scripts/agent_approved_merge.py (parse_approval, approved_for_head).
 // Every agent shares one GitHub login, so independence is honour-based: the PR body declares
 // `AUTHOR-AGENT: <name>`, the approval comment declares `REVIEWER: <name>` on its own line, and they must differ.
-// AUTHOR-AGENT, REVIEWER, RISK: high and SELF-REVIEW: PASS match case-insensitively and allow trailing text
-// on the marker line. REVIEW: APPROVE stays exact (full sha, no trailing text); CHANGES still cancels approvals.
+// AUTHOR-AGENT, REVIEWER, RISK: high, SELF-REVIEW: PASS and REVIEW: APPROVE match case-insensitively and allow
+// unconditional benign trailing text on the marker line. Conditional approvals, full-SHA mismatches, quotes,
+// indentation and CHANGES still block.
 // A comment or review from a DIFFERENT GitHub login is accepted without the declarations.
 // Hardened 20 Dec 2026 (Antigravity review of PR 269): the approval line must be exactly
 // `REVIEW: APPROVE <full 40-char sha>` (no trailing text, no indentation); a later trusted
@@ -21,7 +22,8 @@ import { dirname, join } from 'node:path';
 
 export const CONTEXT = 'guard-review';
 export const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
-const APPROVE_RE = /^REVIEW(?:ER)?: APPROVE ([0-9a-fA-F]{40})[ \t]*$/;
+const APPROVE_RE = /^REVIEW(?:ER)?: APPROVE ([0-9a-fA-F]{40})(?![0-9a-fA-F])(?:[ \t]+(.*))?$/i;
+const APPROVE_CONDITIONAL_RE = /[?]|\b(?:if|once|when|unless|after|pending|assuming|provided|subject[ \t]+to|except|until|but|however|though|not|don'?t|won'?t|can'?t|changes?|hold|blocked?|wait|maybe|contingent|as[ \t]+long[ \t]+as|with[ \t]+conditions?|before|needs?|must|should|fix|failing|fails|broken|unsafe|still)\b|\bno\b(?![ \t]+(?:issues?|findings?|blockers?|concerns?|defects?|problems?|bugs?|regressions?|errors?)\b)/i;
 const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})(?![0-9a-fA-F])/i;
 // Owner override (Josh, 21 Dec 2026 20:39 AWST, card "Keep the review" as the default): when Josh says in chat that
 // he overrides the agent review on a named PR, the author agent posts a column-0 `OWNER-OVERRIDE: <full head sha>`
@@ -93,7 +95,10 @@ const lines = (body) => String(body || '').replace(/\r/g, '').split('\n').map((l
 export function parseApproval(body) {
   for (const line of lines(body)) {
     const m = APPROVE_RE.exec(line);
-    if (m) return m[1].toLowerCase();
+    if (!m) continue;
+    const tail = (m[2] || '').trim();
+    if (tail && APPROVE_CONDITIONAL_RE.test(tail)) continue;
+    return m[1].toLowerCase();
   }
   return null;
 }

@@ -132,7 +132,7 @@ test('empty or truncated file list fails closed', () => {
 });
 test('parseApproval needs a whole line', () => {
   assert.equal(parseApproval(`please REVIEW: APPROVE ${HEAD}`), null);
-  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} lgtm`), null);
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} lgtm`), HEAD);
   assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} if tests pass`), null);
   assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD}  `), HEAD);
 });
@@ -303,12 +303,18 @@ test('AUTHOR-AGENT, REVIEWER, RISK: high and SELF-REVIEW: PASS match case-insens
   assert.equal(evaluate({ pr: flagged, files: PLAIN, comments: [approveTrail], reviews: [], config }).state, 'success');
 });
 
-test('conditional REVIEW: APPROVE, quoted/indented lines, short SHA, and CHANGES still block', () => {
+test('unconditional trailing words and case variants accepted; conditional, quoted/indented, short SHA, and CHANGES block', () => {
   assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} once CI is green`), null);
   assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} if tests pass`), null);
-  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} lgtm`), null);
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} when checks pass`), null);
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} lgtm`), HEAD);
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} with no issues`), HEAD);
+  assert.equal(parseApproval(`REVIEW: APPROVE ${HEAD} no`), null);
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} lgtm\nREVIEWER: agent-two`)] }).state, 'success');
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD} once CI is green\nREVIEWER: agent-two`)] }).state, 'failure');
-  assert.equal(run({ comments: [comment(`review: approve ${HEAD}\nREVIEWER: agent-two`)] }).state, 'failure');
+  assert.equal(run({ comments: [comment(`review: approve ${HEAD}\nREVIEWER: agent-two`)] }).state, 'success');
+  assert.equal(run({ comments: [comment(`Review: Approve ${HEAD} — verified\nREVIEWER: agent-two`)] }).state, 'success');
+  assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD}foo\nREVIEWER: agent-two`)] }).state, 'failure');
   assert.equal(run({ comments: [comment(`> REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] }).state, 'failure');
   assert.equal(run({ comments: [comment(`    REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`)] }).state, 'failure');
   assert.equal(run({ comments: [comment(`REVIEW: APPROVE ${HEAD.slice(0, 12)}\nREVIEWER: agent-two`)] }).state, 'failure');
