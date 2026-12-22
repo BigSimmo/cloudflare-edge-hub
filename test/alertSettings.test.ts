@@ -6,7 +6,7 @@ import worker from "../src/index.ts";
 import { dispatchTelegramAlert } from "../src/alertBudget.ts";
 import { ALERTS, changeAlertSetting, listAlertSettings, reportEndedSilences, serverAlertSettings } from "../src/alertSettings.ts";
 import { ALERTS_JS } from "../src/hubAlerts.ts";
-import { sendTelegramAlert } from "../src/monitor.ts";
+import { DEADMAN_KV_KEY, evaluateCloudDeadManAlarm, sendTelegramAlert } from "../src/monitor.ts";
 import { ESTOP_KV_KEY, setGlobalEstop } from "../src/estop.ts";
 import type { Env } from "../src/types.ts";
 
@@ -135,10 +135,25 @@ describe("alert settings: what a choice does", () => {
 });
 
 describe("alert settings: what can never be held back", () => {
+  it("still sends the dead-man, failed-backup and failed-restore alarms while everything else is silenced or page only", async () => {
+    for (const change of [{ action: "silence", days: 14 }, { action: "route", value: "page" }]) {
+      const env = makeEnv(), sent = captureTelegram();
+      for (const a of ALERTS.filter((x) => !x.locked && x.routes.includes("page"))) await changeAlertSetting(env, { alert: a.id, ...change }, NOON);
+      await env.OAUTH_KV.put(DEADMAN_KV_KEY, JSON.stringify({ last_seen_at: new Date(NOON - 3_600_000).toISOString(), source: "cron", alerted: false }));
+      const result = await evaluateCloudDeadManAlarm(env, { nowMs: NOON });
+      assert.deepEqual([result.triggered, result.alerted, sent.length], [true, true, 1]);
+      assert.match(sent[0]!, /dead-man alarm/);
+      for (const category of ["failed_backup", "failed_restore"]) {
+        assert.equal((await dispatchTelegramAlert(env, "RED: backup check", { category, nowMs: NOON })).action, "sent_instant", category);
+      }
+      assert.notEqual((await outage(env)).action, "sent_instant", "the ordinary outage alert is still held");
+    }
+  });
+
   it("refuses every change to a locked alert, and ignores a row written some other way", async () => {
     const env = makeEnv(), sent = captureTelegram();
     const locked = ALERTS.filter((a) => a.locked).map((a) => a.id);
-    assert.deepEqual(locked, ["server:stop", "hub:estop", "hub:secret_leak", "hub:phi_stop", "hub:guard_trip", "hub:unknown"]);
+    assert.deepEqual(locked, ["server:stop", "hub:estop", "hub:secret_leak", "hub:phi_stop", "hub:guard_trip", "hub:dead_man", "hub:failed_backup", "hub:failed_restore", "hub:unknown"]);
     for (const alert of locked) {
       for (const change of [{ action: "silence", days: 1 }, { action: "route", value: "page" }, { action: "hours", value: "day" }]) {
         await assert.rejects(changeAlertSetting(env, { alert, ...change }, NOON), /alert_locked/);

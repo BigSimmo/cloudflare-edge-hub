@@ -20,7 +20,7 @@ import { decideHubAlert, keepHeldAlert, noteHubAlert } from "./alertSettings";
  * Keeps ALL Telegram routes; changes timing only.
  *
  * - INSTANT (sent immediately, exactly as today):
- *   outage, estop, guard_trip, phi_stop, secret_leak, failed_backup, failed_restore,
+ *   outage, dead_man, estop, guard_trip, phi_stop, secret_leak, failed_backup, failed_restore,
  *   plus any unclear/unrecognised type (fail-safe to INSTANT).
  * - ROUTINE (stored in D1 alert_digest_queue as short fixed text with no payloads):
  *   guideline_update, health_audit, url_research, email_notice, routine_notice.
@@ -39,6 +39,7 @@ export type AlertUrgency = "INSTANT" | "ROUTINE";
 
 export type InstantAlertType =
   | "outage"
+  | "dead_man"
   | "estop"
   | "guard_trip"
   | "phi_stop"
@@ -58,6 +59,7 @@ export type AlertCategory = InstantAlertType | RoutineAlertType;
 
 const INSTANT_CATEGORIES = new Set<string>([
   "outage",
+  "dead_man",
   "estop",
   "guard_trip",
   "phi_stop",

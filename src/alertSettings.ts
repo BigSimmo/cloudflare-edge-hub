@@ -6,7 +6,7 @@ import { shouldHold } from "./quietHours";
  *
  * Rules that live here, not on the page:
  * - Every silence has an end date, at most MAX_SILENCE_DAYS away.
- * - Locked alerts (emergency stop, safety, serious security, anything unrecognised) can't be silenced or moved.
+ * - Locked alerts (emergency stop, safety, serious security, the dead-man alarm, failed backups, anything unrecognised) can't be silenced or moved.
  * - Any doubt sends the alert: no row, a bad value, or D1 being unavailable all mean today's behaviour.
  * - A silenced alert is counted, and Josh gets one message when the silence ends.
  */
@@ -41,10 +41,11 @@ export const ALERTS: readonly AlertDef[] = [
   hubLocked("secret_leak", "Password or key leak", "A key or password may be exposed."),
   hubLocked("phi_stop", "Patient detail blocked", "The patient filter stopped something."),
   hubLocked("guard_trip", "Security warning", "A safety guard or a code security check raised a warning."),
+  hubLocked("dead_man", "Monitoring has gone quiet", "The regular check-in stopped, so other faults could be missed."),
+  hubLocked("failed_backup", "Backup failed", "A backup is missing, old or failed."),
+  hubLocked("failed_restore", "Restore test failed", "A backup could not be restored in a test."),
   hubLocked("unknown", "Anything the hub doesn't recognise", "Kept on so that nothing new is missed."),
   hub("outage", "Something is down", "A service, connection or scheduled job stopped working, or came back. Anything about safety or security still gets through.", "telegram"),
-  hub("failed_backup", "Backup failed", "A backup is missing, old or failed.", "telegram"),
-  hub("failed_restore", "Restore test failed", "A backup could not be restored in a test.", "telegram"),
   server("data-disk", "Server data disk filling", "Under 2 GB free. Under 0.5 GB always wakes you, even if this is silenced.", "both"),
   server("main-disk", "Server main disk filling", "Under 2 GB free.", "both"),
   server("disk-check", "Server can't read its disks", "A disk could fill without a warning.", "both"),
