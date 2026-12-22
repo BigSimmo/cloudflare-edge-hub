@@ -1,10 +1,38 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { it } from "node:test";
 import { checkTelegramEvent, Declined, type Ask, type OwnerEvent } from "../src/notaryRules.ts";
+import worker, { type NotaryEnv } from "../src/notaryWorker.ts";
 
 const MATRIX = JSON.parse(readFileSync(new URL("./fixtures/approval-phrase-matrix.json", import.meta.url), "utf8"));
 const NOW_MS = Date.parse("2026-12-19T10:30:00Z");
+
+function makeD1(db: DatabaseSync) {
+  return {
+    prepare(sql: string) {
+      const bound = (args: (string | number | null)[]) => ({
+        async run() { return { meta: { changes: Number(db.prepare(sql).run(...args).changes) } }; },
+        async first<T>(col?: string) {
+          const row = db.prepare(sql).get(...args) as Record<string, unknown> | undefined;
+          return ((col ? row?.[col] : row) ?? null) as T;
+        },
+        async all<T>() { return { results: db.prepare(sql).all(...args) as T[] }; },
+      });
+      return { ...bound([]), bind(...args: (string | number | null)[]) { return bound(args); } };
+    },
+    async batch(stmts: { run(): Promise<unknown> }[]) {
+      db.exec("BEGIN");
+      try {
+        const out = [];
+        for (const s of stmts) out.push(await s.run());
+        db.exec("COMMIT");
+        return out;
+      } catch (err) { db.exec("ROLLBACK"); throw err; }
+    },
+  } as unknown as D1Database;
+}
 
 it("passes the shared approval phrase matrix identically to ai-rules", () => {
   const owner = String(MATRIX.synthetic_owner_id);
@@ -46,5 +74,88 @@ it("passes the shared approval phrase matrix identically to ai-rules", () => {
     } else {
       assert.throws(() => checkTelegramEvent(ev, ask, owners, NOW_MS), (err: unknown) => err instanceof Declined, c.id);
     }
+  }
+});
+
+it("drives named-without-reply, unlinked refusal, and direct-reply target-mismatch matrix cases through notaryWorker intake", async (t) => {
+  t.mock.method(Date, "now", () => NOW_MS);
+  const owner = Number(MATRIX.synthetic_owner_id);
+  const bot = "1111111";
+  const token = `${bot}:AAsyntheticTokenForTestsOnly_1234567`;
+  const seed = createHash("sha256").update("synthetic matrix notary key").digest().toString("base64");
+  const base = MATRIX.base_request;
+  const intakeIds = new Set([
+    "accept-please-merge-pr12-named",
+    "accept-yes-restart-named",
+    "refuse-i-approve-unlinked",
+    "refuse-bare-yes-no-reply",
+    "refuse-two-pending-generic-step",
+    "refuse-direct-reply-wrong-pr",
+    "refuse-direct-reply-extra-pr",
+  ]);
+  const realFetch = globalThis.fetch;
+  try {
+    for (let i = 0; i < MATRIX.cases.length; i++) {
+      const c = MATRIX.cases[i];
+      if (!intakeIds.has(c.id)) continue;
+      const db = new DatabaseSync(":memory:");
+      const env: NotaryEnv = {
+        OPS_DB: makeD1(db),
+        NOTARY_SIGNING_KEY: seed,
+        NOTARY_KEY_ID: "notary-matrix",
+        NOTARY_BOTS: JSON.stringify({ [bot]: "hermes-cloud" }),
+        NOTARY_OWNER_TELEGRAM_IDS: String(owner),
+      };
+      const pending: Promise<unknown>[] = [];
+      const ctx = { waitUntil(p: Promise<unknown>) { pending.push(p); }, passThroughOnException() {} } as unknown as ExecutionContext;
+      let nextReply: unknown = { ok: true, result: [] };
+      globalThis.fetch = (async () => new Response(JSON.stringify(nextReply), {
+        status: 200, headers: { "content-type": "application/json", "content-length": "1" },
+      })) as typeof fetch;
+      const call = async (method: string, reply: unknown) => {
+        nextReply = reply;
+        const res = await worker.fetch(new Request(`https://notary.example/bot${token}/${method}`, { method: "POST", body: "{}" }), env, ctx);
+        await res.text();
+        await Promise.all(pending.splice(0));
+      };
+      const target = c.target ?? base.target;
+      const step = c.step ?? base.step;
+      const question = c.question ?? base.question;
+      const askMsg = {
+        message_id: 10,
+        date: Math.floor((NOW_MS - 120_000) / 1000),
+        chat: { id: owner, type: "private" },
+        from: { id: Number(bot), is_bot: true },
+        text: `${question}\nApproval ref: target=${target} step=${step}`,
+      };
+      await call("sendMessage", { ok: true, result: askMsg });
+      if (c.pending_count === 2) {
+        const ask2 = {
+          message_id: 11,
+          date: Math.floor((NOW_MS - 120_000) / 1000),
+          chat: { id: owner, type: "private" },
+          from: { id: Number(bot), is_bot: true },
+          text: "Merge PR 13?\nApproval ref: target=pr-13 step=merge",
+        };
+        await call("sendMessage", { ok: true, result: ask2 });
+      }
+      const msg: Record<string, unknown> = {
+        message_id: 50 + i,
+        date: Math.floor((NOW_MS - 60_000) / 1000),
+        chat: { id: owner, type: "private" },
+        from: { id: owner, is_bot: false },
+        text: c.text,
+      };
+      if (c.reply_to === "req1") msg.reply_to_message = askMsg;
+      await call("getUpdates", { ok: true, result: [{ update_id: 500 + i, message: msg }] });
+      const rows = db.prepare("SELECT record_json FROM approvals").all() as { record_json: string }[];
+      if (c.expect === "accept") {
+        assert.equal(rows.length, 1, c.id);
+      } else {
+        assert.equal(rows.length, 0, c.id);
+      }
+    }
+  } finally {
+    globalThis.fetch = realFetch;
   }
 });

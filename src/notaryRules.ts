@@ -134,10 +134,15 @@ export function hardLineOf(ask: Pick<Ask, "hardLine" | "target" | "step" | "ques
   return null;
 }
 
-function namesTheAction(text: string, ask: Ask, allowStepOnly = true): boolean {
+function explicitTargetConflict(text: string, ask: Pick<Ask, "target" | "question">): boolean {
   const saidPrs = prNums(text);
+  if (!saidPrs.size) return false;
   const targetPrs = prNums(`${ask.target} ${ask.question}`);
-  if (saidPrs.size && ![...saidPrs].some((p) => targetPrs.has(p))) return false;
+  return [...saidPrs].some((p) => !targetPrs.has(p));
+}
+
+export function namesTheAction(text: string, ask: Pick<Ask, "target" | "step" | "question">, allowStepOnly = true): boolean {
+  if (explicitTargetConflict(text, ask)) return false;
   const said = words(text);
   const wholes = allowStepOnly ? [ask.target, ask.step] : [ask.target];
   for (const whole of wholes) {
@@ -181,6 +186,7 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
   const hard = hardLineOf(ask);
   if (hard && !HARD_LINES.has(hard)) throw new Declined("unknown-hard-line");
   if (!affirmative(ev.text)) throw new Declined("not-affirmative");
+  if (explicitTargetConflict(ev.text, ask)) throw new Declined("target-mismatch");
   const directReply = Boolean(ev.replyTo && ev.replyTo === ask.requestId);
   const pendingCount = ask.pendingCount ?? 1;
   const named = namesTheAction(ev.text, ask, pendingCount === 1);

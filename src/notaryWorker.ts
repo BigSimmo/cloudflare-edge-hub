@@ -14,7 +14,7 @@
 
 import { canonicalJson } from "./approvals";
 import {
-  affirmative, AGENTS, awst, checkTelegramEvent, Declined, HARD_TTL_MS, isoUtc, LOW_TTL_MS, parseAsk,
+  affirmative, AGENTS, awst, checkTelegramEvent, Declined, HARD_TTL_MS, isoUtc, LOW_TTL_MS, namesTheAction, parseAsk,
   type Ask, type OwnerEvent,
 } from "./notaryRules";
 
@@ -290,14 +290,48 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     return;
   }
   const bound = await bindAsk(db, env, botId, chatId, msg, nowMs);
+  let askRow: AskRow;
+  let replyTo = "";
   if (typeof bound === "string") {
-    if (bound !== "not-a-reply") await logEvent(db, botId, bound, nowMs);
-    return;
+    if (bound !== "not-a-reply") {
+      await logEvent(db, botId, bound, nowMs);
+      return;
+    }
+    const open = (await db.prepare(`SELECT * FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND status = 'open'
+      AND expires_at_ms > ?`).bind(botId, chatId, nowMs).all<AskRow>()).results ?? [];
+    if (!open.length) return;
+    const msgText = typeof msg.text === "string" ? msg.text : "";
+    let chosen: AskRow | undefined;
+    if (open.length === 1) {
+      chosen = open[0];
+    } else {
+      const matches = open.filter((row) => namesTheAction(msgText, { target: row.target, step: row.step, question: row.question }, false));
+      if (matches.length !== 1) {
+        if (affirmative(msgText)) await logEvent(db, botId, "ambiguous-pending", nowMs);
+        return;
+      }
+      chosen = matches[0];
+    }
+    const key = await macKey(env);
+    if (!key) {
+      await logEvent(db, botId, "signing-key-unavailable", nowMs);
+      return;
+    }
+    const fields = [botId, chatId, chosen.message_id, chosen.asked_by, chosen.target, chosen.step, chosen.question,
+      chosen.hard_line, chosen.ask_sha256, Number(chosen.edit_date), Number(chosen.asked_at_ms), Number(chosen.expires_at_ms)];
+    if (!await askMacOk(key, fields, chosen.mac)) {
+      await logEvent(db, botId, "ask-row-tampered", nowMs);
+      return;
+    }
+    askRow = chosen;
+  } else {
+    askRow = bound;
+    replyTo = `telegram:${botId}:${chatId}:${bound.message_id}`;
   }
   const ask: Ask = {
-    requestId: `telegram:${botId}:${chatId}:${bound.message_id}`, chatId, askedAtMs: Number(bound.asked_at_ms),
-    target: bound.target, step: bound.step, question: bound.question, askedBy: bound.asked_by, hardLine: bound.hard_line,
-    expiresAtMs: Number(bound.expires_at_ms),
+    requestId: `telegram:${botId}:${chatId}:${askRow.message_id}`, chatId, askedAtMs: Number(askRow.asked_at_ms),
+    target: askRow.target, step: askRow.step, question: askRow.question, askedBy: askRow.asked_by, hardLine: askRow.hard_line,
+    expiresAtMs: Number(askRow.expires_at_ms), pendingCount: 1,
   };
   const ev: OwnerEvent = {
     chatId, chatType: String(msg?.chat?.type ?? ""), senderId: String(msg?.from?.id ?? ""), messageId: String(messageId),
@@ -306,7 +340,7 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     viaBot: Boolean(msg.via_bot || msg?.from?.is_bot || msg.sender_business_bot || msg.business_connection_id),
     edited: Boolean(edited || msg.edit_date),
     inbound: true,
-    replyTo: ask.requestId,
+    replyTo,
   };
   let risk: "low" | "hard_line";
   try {
@@ -336,11 +370,11 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     db.prepare(`UPDATE notary_asks SET status = 'used', record_id = ?
       WHERE bot_id = ? AND chat_id = ? AND message_id = ? AND status = 'open' AND expires_at_ms > ?
         AND NOT EXISTS (SELECT 1 FROM notary_withdrawn WHERE bot_id = ? AND rec_id = ?)`)
-      .bind(recId, botId, chatId, bound.message_id, nowMs, botId, recId),
+      .bind(recId, botId, chatId, askRow.message_id, nowMs, botId, recId),
     db.prepare(`INSERT INTO approvals (id, expires_at_us, record_json)
       SELECT ?, ?, ? WHERE changes() > 0 AND EXISTS (SELECT 1 FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
         AND status = 'used' AND record_id = ?) ON CONFLICT(id) DO NOTHING`)
-      .bind(recId, expiresMs * 1000, canonicalJson(record), botId, chatId, bound.message_id, recId),
+      .bind(recId, expiresMs * 1000, canonicalJson(record), botId, chatId, askRow.message_id, recId),
   ]) as { meta?: { changes?: number } }[];
   await logEvent(db, botId, stored?.meta?.changes ? (risk === "hard_line" ? "signed-hard-line" : "signed") : "ask-already-used", nowMs);
 }
