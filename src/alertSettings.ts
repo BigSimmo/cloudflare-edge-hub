@@ -66,6 +66,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS alert_prefs (alert TEXT PRIMARY KEY, route TEXT, hours TEXT, silenced_until INTEGER, held INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS alert_prefs_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, alert TEXT NOT NULL, change TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS alert_activity (alert TEXT PRIMARY KEY, last_at INTEGER NOT NULL, action TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS alert_held (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, alert TEXT NOT NULL, text TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS alert_prefs_reads (reader TEXT PRIMARY KEY, at INTEGER NOT NULL)`,
 ];
 let readyDb: D1Database | null = null;
@@ -125,12 +126,31 @@ export async function noteHubAlert(env: Env, category: string, action: string, n
   } catch { /* the page shows the older time */ }
 }
 
+const HELD_DAYS = 30;
+const HELD_MAX = 200;
+
+/** Keeps what a held alert said, so the page can show it. `safeText` must already be filtered. False means it wasn't kept. */
+export async function keepHeldAlert(env: Env, category: string, safeText: string, nowMs: number): Promise<boolean> {
+  try {
+    const db = await prefsDb(env);
+    if (!db) return false;
+    await db.batch([
+      db.prepare("INSERT INTO alert_held (at, alert, text) VALUES (?, ?, ?)").bind(nowMs, `hub:${category}`, safeText),
+      db.prepare("DELETE FROM alert_held WHERE at < ? OR id <= (SELECT MAX(id) FROM alert_held) - ?").bind(nowMs - HELD_DAYS * DAY_MS, HELD_MAX),
+    ]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function listAlertSettings(env: Env, nowMs = Date.now()): Promise<Record<string, unknown> | null> {
   const db = await prefsDb(env);
   if (!db) return null;
   const rows = new Map(((await db.prepare("SELECT alert, route, hours, silenced_until, held FROM alert_prefs").all<PrefRow>()).results ?? []).map((r) => [r.alert, r]));
   const seen = new Map(((await db.prepare("SELECT alert, last_at FROM alert_activity").all<{ alert: string; last_at: number }>()).results ?? []).map((r) => [r.alert, r.last_at]));
   const log = (await db.prepare("SELECT at, alert, change FROM alert_prefs_log ORDER BY id DESC LIMIT 20").all<{ at: number; alert: string; change: string }>()).results ?? [];
+  const held = (await db.prepare("SELECT at, alert, text FROM alert_held WHERE at >= ? ORDER BY id DESC LIMIT 50").bind(nowMs - HELD_DAYS * DAY_MS).all<{ at: number; alert: string; text: string }>()).results ?? [];
   const read = await db.prepare("SELECT at FROM alert_prefs_reads WHERE reader = 'server'").first<{ at: number }>();
   return {
     now: nowMs,
@@ -145,6 +165,7 @@ export async function listAlertSettings(env: Env, nowMs = Date.now()): Promise<R
         held: silenced ? rows.get(def.id)?.held ?? 0 : 0, last_at: seen.get(def.id) ?? null,
       };
     }),
+    held: held.map((h) => ({ at: h.at, name: BY_ID.get(h.alert)?.name ?? "Removed alert", text: h.text })),
     changes: log.map((l) => ({ at: l.at, name: BY_ID.get(l.alert)?.name ?? "Removed alert", change: l.change })),
   };
 }
@@ -220,7 +241,7 @@ export async function reportEndedSilences(env: Env, send: (text: string) => Prom
       if (!claim.meta.changes) continue;
       const name = BY_ID.get(row.alert)?.name ?? "An alert";
       const count = row.held === 1 ? "1 alert was" : `${row.held} alerts were`;
-      const ok = await send(`AMBER: Your silence on "${name}" has ended.\nWhat it means: ${count} held back while it was on, and the cause may still be there.\nYou need to: open the hub and check: https://hub.joshsimpson.me/`).catch(() => false);
+      const ok = await send(`AMBER: Your silence on "${name}" has ended.\nWhat it means: ${count} held back while it was on, and the cause may still be there.\nYou need to: see what they were: https://hub.joshsimpson.me/alerts`).catch(() => false);
       if (ok) told++;
       else await db.prepare("UPDATE alert_prefs SET held = held + ? WHERE alert = ?").bind(row.held, row.alert).run();
     }

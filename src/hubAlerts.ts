@@ -38,7 +38,7 @@ main{max-width:860px;margin:0 auto;padding:20px max(16px,env(safe-area-inset-rig
 a{color:var(--accent)}h1{font-size:26px;line-height:1.2;margin:12px 0 6px;letter-spacing:-.02em}h2{font-size:17px;margin:28px 0 8px}p{margin:0}[hidden]{display:none!important}h2+.mu{margin-bottom:8px}.mu{color:var(--mu);font-size:14px}
 .list{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
 .row{padding:14px 16px;border-top:1px solid var(--line)}.row:first-child{border-top:0}
-.name{font-weight:600}.state{font-size:14px;margin-top:4px}.state.off{color:var(--warn);font-weight:600}
+.name{font-weight:600}.txt{overflow-wrap:anywhere}.state{font-size:14px;margin-top:4px}.state.off{color:var(--warn);font-weight:600}
 summary{cursor:pointer;color:var(--accent);font-weight:600;min-height:44px;display:flex;align-items:center;width:max-content}details[open]>.ctl{margin-top:0}
 .ctl{display:flex;flex-wrap:wrap;gap:10px 14px;margin-top:10px;align-items:end}
 label{display:grid;gap:4px;font-size:13px;color:var(--mu)}
@@ -91,6 +91,8 @@ function render(focusId){
   const A=data.alerts,off=A.filter(a=>a.silenced_until),open=A.filter(a=>!a.locked&&!a.silenced_until);
   $('view').replaceChildren(...[
     ...section('Silenced now','',off),
+    el('h2',{textContent:'Held for you to read here'}),el('p',{className:'mu',textContent:'What silenced, page-only and brief alerts said, for 30 days.'}),
+    data.held.length?el('div',{className:'list'},...data.held.map(h=>el('div',{className:'row'},el('div',{className:'name',textContent:h.name}),el('div',{className:'txt',textContent:h.text}),el('p',{className:'mu',textContent:when(h.at)})))):el('p',{className:'mu',textContent:'Nothing held.'}),
     ...section('Server alerts',data.server_read_at?'The server last picked up your choices '+when(data.server_read_at)+'.':'The server hasn’t picked up these choices yet, so they don’t apply there so far.',open.filter(a=>a.source==='server')),
     ...section('Hub alerts','A daytime-only alert that happens overnight goes in the 07:30 brief.',open.filter(a=>a.source==='hub')),
     ...section('Always on','Safety, emergency stop and security alerts can’t be silenced.',A.filter(a=>a.locked)),

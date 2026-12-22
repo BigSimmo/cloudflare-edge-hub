@@ -89,6 +89,24 @@ describe("alert settings: what a choice does", () => {
     assert.equal(await reportEndedSilences(env, push, NOON + 2 * DAY), 1, "a send that threw is tried again");
   });
 
+  it("keeps what a held alert said, filtered, and sends it if it can't be kept", async () => {
+    const env = makeEnv(), sent = captureTelegram();
+    await changeAlertSetting(env, { alert: "hub:outage", action: "route", value: "page" }, NOON);
+    await outage(env, NOON, "RED: Connection down: mail-mcp. key sk-abcdefghijklmnopqrstuv");
+    await outage(env, NOON + 1, "RED: Connection down: calendar-mcp.");
+    await outage(env, NOON + 2, "RED: job failed for John Citizen UMRN A1234567");
+    const held = (await listAlertSettings(env, NOON + 3))!.held as Array<{ name: string; text: string; at: number }>;
+    assert.deepEqual(held.map((h) => h.at), [NOON + 2, NOON + 1, NOON]);
+    assert.equal(held[1].text, "RED: Connection down: calendar-mcp.");
+    assert.equal(held[0].name, "Something is down");
+    assert.match(held[2].text, /mail-mcp/);
+    assert.doesNotMatch(JSON.stringify(held), /abcdefghijkl|Citizen|A1234567/);
+    assert.deepEqual((await listAlertSettings(env, NOON + 31 * DAY))!.held, [], "gone after 30 days");
+    assert.deepEqual(sent, []);
+    await env.OPS_DB!.prepare("DROP TABLE alert_held").run();
+    assert.equal((await outage(env)).action, "sent_instant");
+  });
+
   it("turning an alert back on early also reports what was held", async () => {
     const env = makeEnv(), sent = captureTelegram();
     await changeAlertSetting(env, { alert: "hub:outage", action: "silence", days: 7 }, NOON);

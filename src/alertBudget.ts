@@ -11,7 +11,7 @@ import {
 import { getHubState } from "./state";
 import { ensureOpsSchema } from "./opsDb";
 import { shouldHold } from "./quietHours";
-import { decideHubAlert, noteHubAlert } from "./alertSettings";
+import { decideHubAlert, keepHeldAlert, noteHubAlert } from "./alertSettings";
 
 /**
  * Alert budget (B11 F22, JOSA-1070). The digest queue and the sent-date marker live in D1 OPS_DB
@@ -301,13 +301,16 @@ async function applyAlertSettings(
   });
   if (decision === "default") return null;
   const urgency = classifyAlert(category);
+  // Same patient and secret filter as the brief. What it withholds stays withheld; the alert's name still shows.
+  const kept = decision !== "send" && (await keepHeldAlert(env, category, formatRoutineDigestText("routine_notice", text), nowMs));
+  if (decision === "page" && !kept) return null; // nowhere to show it, so it goes out as it did before
   if (decision === "silenced" || decision === "page") {
     return { urgency, category, action: decision === "page" ? "page_only" : "silenced", sent: false, queued: false, heldBySettings: true };
   }
   if (decision === "brief") {
-    // Urgent text can quote an upstream system, so the brief stores the alert's fixed name unless the caller gave fixed text.
-    const kept = await queueRoutineDigestItem(env, urgency === "ROUTINE" ? (category as RoutineAlertType) : "routine_notice", digestText ?? name, nowMs);
-    if (kept) return { urgency, category, action: "queued_digest", sent: false, queued: true, heldBySettings: true };
+    // Urgent text can quote an upstream system, so the brief gives the alert's fixed name unless the caller gave fixed text. The page has the detail.
+    const queued = await queueRoutineDigestItem(env, urgency === "ROUTINE" ? (category as RoutineAlertType) : "routine_notice", digestText ?? name, nowMs);
+    if (queued) return { urgency, category, action: "queued_digest", sent: false, queued: true, heldBySettings: true };
   }
   const res = await sendTelegramMessage(env, text);
   return { urgency, category, action: res.ok ? "sent_instant" : "failed", sent: res.ok, queued: false, ...(res.error ? { error: res.error } : {}) };
