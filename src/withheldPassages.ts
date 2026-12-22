@@ -159,11 +159,66 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
     wrong: [/\bwbc ?< ?3\.0\b.{0,14} and neutrophils ?< ?1\.5\b.{0,20}\bstop clozapine\b/, /\bclozapine dose: 12\.5 ?mg once daily on day 1, then titrated\b/],
     hide: "line",
   },
+  {
+    about: "Fiona Stanley agitation guide, pages 9 to 14: wrong medicines and doses, such as lurasidone or quetiapine injections written for olanzapine",
+    document: /agitation|arousal/,
+    wrong: [
+      /\blurasidone im\b/,
+      /\boral clozapine 1 ?mg prn\b/,
+      /\b0\.5 ?mg ?- ?1 ?mg or quetiapine immediate release po 25 ?mg\b/,
+      /\bchlorpromazine im 5 to 10 ?mg\b/,
+      /\bquetiapine im 2\.5 to 5 ?mg\b/,
+      /\blorazepam im 2\.5 ?mg ?- ?5 ?mg\b/,
+    ],
+    hide: "reading",
+  },
+  {
+    about: "The same guide: every AI reading in it was wrong, so a cut-off piece of one goes too. The page text and the guide's other version stay",
+    document: /medication for agitation and arousal in inpatients/,
+    mustBeNamed: true,
+    wrong: [
+      /\bai-extracted\b/,
+      /\bthis guideline outlines the pharmacological management\b/,
+      /\bif (?:agitation|mild|moderate|unwilling)\b.{0,160}\bthen\b/,
+      /(?:^|\s)[a-z]{1,2}\[[a-z]/,
+      /\bmedication,? then\b/,
+      /\bthen (?:use|consider|step|specify)\b/,
+      /", "/,
+    ],
+    hide: "reading",
+  },
+  {
+    about: "Fiona Stanley ICU infusion guideline, pages 2 to 8: doses and rates moved to the wrong medicine, or with the wrong unit",
+    document: /43e11d14|\binfusions? in the intensive care unit\b|\bicu (?:drug|intravenous) infusion guideline/,
+    wrong: [
+      /\bloading dose peripheral\W{0,6}500 ?mg in 500 ?ml at 300 ?ml\b/,
+      /\bover 30-60 minutes: glucose 5 ?%\W{0,6}value\W{0,6}4\.2 ?ml\b/,
+      /\binitial rate: calcium gluconate\b/,
+      /\b0-0\.1 microg ?\/ ?kg ?\/ ?hr\b/,
+      /\binitially 2\.5-5 microg ?\/ ?min\b/,
+      /\bglyceryl trinitrate\W{0,6}value\W{0,6}dose: 50 ?mg ?\/ ?10 ?ml\b/,
+      /\bmaximum labetalol dose\b/,
+      /\bmaximum dose: 30 ?mcg ?\/ ?min\b/,
+      /\bmidazolam infusion recommended only on consultant order\b/,
+      /\bmaximum daily dosage: 1\.13 ?mg\b/,
+      /\b50 ?ml \(single strength\)\W{0,3}100 ?ml \(double strength\)/,
+    ],
+    hide: "reading",
+  },
+  {
+    about: "The same guideline: its AI readings are the only text in it written as name and value pairs, so a cut-off piece of one goes too",
+    document: /43e11d14/,
+    mustBeNamed: true,
+    wrong: [
+      /"[^"]{2,80}": ?"/,
+    ],
+    hide: "reading",
+  },
 ];
 
 /** The same passages by id, for routes that give one (the last two are the online library's own ids): a short piece may not hold any of the words above. */
 const WRONG_PASSAGE_IDS =
-  /(?:b3064608__c_0012|Paracetamol_Overdose_b33eb0d3__c_000[56]|b40315cb__c_0084|33356fd6__c_0087|6b61daa8__c_00(?:28|30)|f07a68b2__c_005[12]|72d3cedb__c_0003|4d844cd6__c_01(?:44|51)|31b054c4__c_0090|ef47e1af__c_0096|a082f095__c_003[24]|0b97f304__c_0100)(?!\d)|^(?:6c1a6773d07e67ce4be24053ff415d68ba366495240f3e966f0ab0370edcdf0c|be36d5cb83da943c09a2b285c6dd42304dbd3da58711eddb9f2926aaf2b75ea1)$/i;
+  /(?:b3064608__c_0012|Paracetamol_Overdose_b33eb0d3__c_000[56]|b40315cb__c_0084|33356fd6__c_0087|6b61daa8__c_00(?:28|30)|f07a68b2__c_005[12]|72d3cedb__c_0003|4d844cd6__c_01(?:44|51)|31b054c4__c_0090|ef47e1af__c_0096|a082f095__c_003[24]|0b97f304__c_0100|Arousal_in_Inpatients_FSH__c_014[2-7]|43e11d14__c_(?:009[7-9]|010[0-3]))(?!\d)|^(?:6c1a6773d07e67ce4be24053ff415d68ba366495240f3e966f0ab0370edcdf0c|be36d5cb83da943c09a2b285c6dd42304dbd3da58711eddb9f2926aaf2b75ea1)$/i;
 export const isWrongPassageId = (id: unknown): boolean => typeof id === "string" && WRONG_PASSAGE_IDS.test(id);
 
 const PAGE_START = /^[>\s]*(?:\[\d+\]\s.*\bdoc_id\b|\[Source:|<!--\s*pdf_page:)/;
