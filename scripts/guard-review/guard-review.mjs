@@ -9,8 +9,8 @@
 // `AUTHOR-AGENT: <name>`, the approval comment declares `REVIEWER: <name>` on its own line, and they must differ.
 // A comment or review from a DIFFERENT GitHub login is accepted without the declarations.
 // Review cap (JOSA-1658): from the third independent review round, a non-safety finding no longer fails this
-// status if a reviewer has approved the exact head and the author has recorded one linked follow-up. Top-level files and a PR marked `RISK: top` are never waived.
-// A reviewer's column-0 SAFETY line still fails it. The author's own safety line does not. A new head still
+// status if a reviewer has approved the exact head, has not since objected, and the author has recorded one linked follow-up. Top-level files and a PR marked `RISK: top` are never waived.
+// A column-0 SAFETY line still fails it, signed or not. Only the author's own signed safety line does not. A new head still
 // needs its own approval. ESTOP, the patient filter and an owner override are unchanged.
 // Hardened 20 Dec 2026 (Antigravity review of PR 269): the approval line must be exactly
 // `REVIEW: APPROVE <full 40-char sha>` (no trailing text, no indentation); a later trusted
@@ -255,15 +255,13 @@ const effectiveAt = (c) => c.updated_at || c.created_at || '';
 const byEffectiveTime = (comments) => [...comments].sort((a, b) => (effectiveAt(a) < effectiveAt(b) ? -1 : effectiveAt(a) > effectiveAt(b) ? 1 : 0));
 
 // `cutoff` (from changesCutoff) also drops approvals posted at or before the latest changes request.
-// `waiveNonSafetyChanges` keeps an exact-head approval when a later non-safety changes request would have cleared it.
-export function commentApproval(comments, head, author, authorAgent, cutoff = '', waiveNonSafetyChanges = false) {
+export function commentApproval(comments, head, author, authorAgent, cutoff = '') {
   let approvedBy = null;
   for (const c of byEffectiveTime(comments)) {
     if (!TRUSTED_ASSOCIATIONS.has(c.author_association)) continue;
     const user = c.user || {};
     if (user.type === 'Bot' && user.login === 'github-actions[bot]') continue;
     if (requestsChanges(c.body)) {
-      if (waiveNonSafetyChanges) continue;
       approvedBy = null;
       continue;
     }
@@ -297,12 +295,10 @@ export function changesCutoff(comments, reviews) {
 }
 
 // Formal GitHub review: the latest decisive review per login must be APPROVED on exactly the head sha.
-// `waiveNonSafetyChanges` skips CHANGES_REQUESTED so a non-safety finding past the review cap cannot hide an approval.
-export function reviewApproval(reviews, head, author, cutoff = '', waiveNonSafetyChanges = false) {
+export function reviewApproval(reviews, head, author, cutoff = '') {
   if (!author) return null;
   const latest = new Map();
   for (const r of reviews) {
-    if (waiveNonSafetyChanges && r.state === 'CHANGES_REQUESTED') continue;
     if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) continue;
     latest.set((r.user?.login || '').toLowerCase(), r);
   }
@@ -312,6 +308,52 @@ export function reviewApproval(reviews, head, author, cutoff = '', waiveNonSafet
     if (!shaMatches((r.commit_id || '').toLowerCase(), head)) continue;
     if (cutoff && !((r.submitted_at || '') > cutoff)) continue;
     return r.user.login;
+  }
+  return null;
+}
+
+// Who may be speaking in a comment or formal review: a login of their own, any declared REVIEWER, or both.
+// Null when the shared login names no reviewer, so the speaker could be anyone.
+function speakerNames(item, author) {
+  const login = (item.user?.login || '').toLowerCase();
+  const reviewer = declared(item.body, REVIEWER_RE);
+  const names = [];
+  if (author && login && login !== author.toLowerCase()) names.push(login);
+  if (reviewer) names.push(reviewer);
+  return names.length ? names : null;
+}
+
+// Only a line signed with the author agent's own name on the author's login is the author speaking.
+function authorSpeaking(item, author, authorAgent) {
+  const login = (item.user?.login || '').toLowerCase();
+  return Boolean(authorAgent) && (!author || !login || login === author.toLowerCase()) && declared(item.body, REVIEWER_RE) === authorAgent;
+}
+
+// An independent approval of the exact head, posted after `after`, that its own reviewer has not taken back.
+// This is the approval the review cap relies on: another reviewer's later non-safety objection leaves it standing,
+// but a later objection from the same reviewer, in a comment or a formal review, or from an unnamed speaker, does not.
+export function standingApproval(comments, reviews, head, author, authorAgent, after = '') {
+  const withdrawals = [];
+  for (const c of comments) {
+    if (TRUSTED_ASSOCIATIONS.has(c.author_association) && requestsChanges(c.body)) withdrawals.push({ names: speakerNames(c, author), at: effectiveAt(c) });
+  }
+  for (const r of reviews) {
+    // As in reviewApproval, the latest decisive formal review speaks for its login, so one for another commit replaces an approval.
+    const decisive = ['CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)
+      || (r.state === 'APPROVED' && !shaMatches((r.commit_id || '').toLowerCase(), head));
+    if (decisive && TRUSTED_ASSOCIATIONS.has(r.author_association)) withdrawals.push({ names: speakerNames(r, author), at: r.submitted_at || '' });
+  }
+  const stands = (item, at) => {
+    const names = speakerNames(item, author) || [];
+    return at > after && !withdrawals.some((w) => (!w.at || w.at >= at) && (!w.names || w.names.some((n) => names.includes(n))));
+  };
+  for (const c of byEffectiveTime(comments).reverse()) {
+    const by = stands(c, effectiveAt(c)) && commentApproval([c], head, author, authorAgent);
+    if (by) return by;
+  }
+  for (const r of reviews) {
+    const by = stands(r, r.submitted_at || '') && reviewApproval([r], head, author);
+    if (by) return by;
   }
   return null;
 }
@@ -405,29 +447,19 @@ const namesHead = (body, head) => lines(body).some((l) => {
   return Boolean(sha) && shaMatches(sha.toLowerCase(), head);
 });
 
-// A standing reviewer safety mark blocks the named sha, or every head when no sha is written.
+// A standing safety mark blocks the named sha, or every head when no sha is written.
 // Reads both conversation comments and formal CHANGES_REQUESTED reviews. A mark that names no sha is cleared by an
 // independent approval of the exact head posted after it, as before round 3. A mark that names this head is not.
+// Agents share one login, so an unsigned mark may be a reviewer's: every trusted mark counts except the author's own signed one.
 export function reviewerSafetyHold(comments, head, author, authorAgent, reviews = []) {
-  const reapproved = (at) => Boolean(at)
-    && Boolean(commentApproval(comments, head, author, authorAgent, at, true) || reviewApproval(reviews || [], head, author, at, true));
-  for (const c of comments) {
-    if (!reviewerIdentity(c, author, authorAgent)) continue;
-    const hit = safetyHoldReason(c.body, head, requestsChanges(c.body));
-    if (hit && (namesHead(c.body, head) || !reapproved(effectiveAt(c)))) return hit;
-  }
-  for (const r of reviews || []) {
-    if (r.state !== 'CHANGES_REQUESTED') continue;
-    if (!TRUSTED_ASSOCIATIONS.has(r.author_association)) continue;
-    const login = (r.user?.login || '').toLowerCase();
-    if (!login || login === CODEX_BOT.toLowerCase()) continue;
-    // Agents share one login, so a formal review from that login counts only when it declares a different REVIEWER.
-    if (!author || login === author.toLowerCase()) {
-      const reviewer = declared(r.body, REVIEWER_RE);
-      if (!authorAgent || !reviewer || reviewer === authorAgent) continue;
-    }
-    const hit = safetyHoldReason(r.body, head, true);
-    if (hit && (namesHead(r.body, head) || !reapproved(r.submitted_at))) return hit;
+  const marks = [
+    ...comments.map((c) => ({ item: c, at: effectiveAt(c), riskTop: requestsChanges(c.body) })),
+    ...(reviews || []).filter((r) => r.state === 'CHANGES_REQUESTED').map((r) => ({ item: r, at: r.submitted_at, riskTop: true })),
+  ];
+  for (const { item, at, riskTop } of marks) {
+    if (!TRUSTED_ASSOCIATIONS.has(item.author_association) || authorSpeaking(item, author, authorAgent)) continue;
+    const hit = safetyHoldReason(item.body, head, riskTop);
+    if (hit && (namesHead(item.body, head) || !at || !standingApproval(comments, reviews || [], head, author, authorAgent, at))) return hit;
   }
   return null;
 }
@@ -508,11 +540,10 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   // waiver: the author can request a Codex review, so one must not turn a standing objection into a follow-up.
   const waivable = !topLevel && !reviews.some((r) => TRUSTED_ASSOCIATIONS.has(r.author_association) && declaredTopRisk(r.body))
     && reviewRounds(comments, reviews, pr, [], false) > REVIEW_CAP_ROUNDS;
-  // From round 3, a non-safety changes request does not block once the exact head is approved and the author
+  // From round 3, a non-safety changes request does not block once another reviewer's approval of the exact head stands and the author
   // has recorded one follow-up. No approval of this head still fails: the cap does not review new code.
   if (!safetyHold && !reviewer && cutoff && waivable) {
-    const waived = commentApproval(comments, head, author, authorAgent, '', true)
-      || reviewApproval(reviews, head, author, '', true);
+    const waived = standingApproval(comments, reviews, head, author, authorAgent);
     if (!waived) {
       return { state: 'failure', description: clip(`review cap does not skip review; needs REVIEW: APPROVE of the exact head (round ${rounds})`) };
     }

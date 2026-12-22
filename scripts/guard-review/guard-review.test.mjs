@@ -458,9 +458,9 @@ test('a new commit after round 2 still needs approval of that head', () => {
 
 test('the cap counts completed rounds, so a third verdict from the same reviewers is round 3', () => {
   const repeats = [
-    verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z', 'agent-three'),
     verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'),
-    verdict('CHANGES', '', '2026-12-21T12:00:00Z'),
+    verdict('CHANGES', '', '2026-12-21T12:00:00Z', 'agent-three'),
   ];
   assert.equal(capRun({ pr: capPr(), comments: repeats }).state, 'success');
   assert.equal(capRun({ pr: capPr(), comments: repeats.slice(1) }).state, 'failure');
@@ -532,7 +532,7 @@ test('automatic Codex reviews cannot waive an objection, and a clean one is enou
   const objection = [verdict('APPROVE', HEAD, '2026-12-21T10:00:00Z'), verdict('CHANGES', '', '2026-12-21T11:00:00Z', 'agent-three')];
   for (const files of [CAP_FILES, ['README.md']]) {
     assert.equal(run({ pr: capPr(), files, comments: [...objection, codex(OLD), codex(HEAD), codex(NEW)] }).state, 'failure');
-    assert.equal(run({ pr: capPr(), files, comments: [...objection, codex(HEAD), verdict('CHANGES', '', '2026-12-21T13:00:00Z')] }).state, 'success');
+    assert.equal(run({ pr: capPr(), files, comments: [...objection, codex(HEAD), verdict('CHANGES', '', '2026-12-21T13:00:00Z', 'agent-three')] }).state, 'success');
   }
   const low = (comments, body = FOLLOW) => run({ pr: capPr(body), files: ['README.md'], comments });
   assert.equal(low([codex(OLD), codex(NEW)]).state, 'failure');
@@ -560,4 +560,71 @@ test('a safety mark without a sha is cleared only by a later independent approva
   }
   const named = [first(), at(`REVIEW: CHANGES\nSAFETY: estop ${HEAD}\nREVIEWER: agent-two`, '2026-12-21T11:00:00Z'), verdict('APPROVE', HEAD, '2026-12-21T12:00:00Z')];
   assert.equal(capRun({ pr: capPr(), comments: named }).state, 'failure');
+});
+
+const formalAt = (state, login, iso, over = {}) => ({
+  state, body: '', commit_id: HEAD, submitted_at: iso, author_association: 'MEMBER', user: { login, type: 'User' }, ...over,
+});
+
+test('the waiver never revives an approval its own reviewer took back', () => {
+  const go = (comments, reviews = []) => capRun({ pr: capPr(), comments: [first(), ...comments], reviews }).state;
+  const ok = verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z');
+  const minor = verdict('CHANGES', '', '2026-12-21T12:00:00Z', 'agent-four');
+  const back = verdict('CHANGES', '', '2026-12-21T12:00:00Z');
+  assert.equal(go([ok, minor]), 'success');
+  // Withdrawn by comment, by any head it names, at the same moment, by an edit, or without a signature.
+  assert.equal(go([ok, back]), 'failure');
+  assert.equal(go([ok, back, minor]), 'failure');
+  assert.equal(go([ok, verdict('CHANGES', OLD, '2026-12-21T12:00:00Z'), minor]), 'failure');
+  assert.equal(go([ok, verdict('CHANGES', '', '2026-12-21T11:00:00Z'), minor]), 'failure');
+  assert.equal(go([ok, { ...verdict('CHANGES', '', '2026-12-21T09:00:00Z'), updated_at: '2026-12-21T12:30:00Z' }, minor]), 'failure');
+  assert.equal(go([ok, minor, at('REVIEW: CHANGES', '2026-12-21T12:30:00Z')]), 'failure');
+  assert.equal(go([ok, minor, comment('REVIEW: CHANGES\nREVIEWER: agent-two')]), 'failure');
+  // Somebody else's approval still stands, and the same reviewer may approve again.
+  assert.equal(go([ok, verdict('APPROVE', HEAD, '2026-12-21T11:30:00Z', 'agent-five'), back]), 'success');
+  assert.equal(go([ok, back, verdict('APPROVE', HEAD, '2026-12-21T12:30:00Z'), verdict('CHANGES', '', '2026-12-21T13:00:00Z', 'agent-four')]), 'success');
+  // The author's own signed objection and an untrusted stranger's withdraw nothing.
+  assert.equal(go([ok, minor, verdict('CHANGES', '', '2026-12-21T12:30:00Z', 'agent-one')]), 'success');
+  assert.equal(go([ok, minor, at('REVIEW: CHANGES', '2026-12-21T12:30:00Z', { author_association: 'NONE' })]), 'success');
+});
+
+test('the waiver respects a withdrawal across comments and formal reviews', () => {
+  const go = (comments, reviews) => capRun({ pr: capPr(), comments: [first(), ...comments], reviews }).state;
+  const minor = verdict('CHANGES', '', '2026-12-21T12:00:00Z', 'agent-four');
+  const ok = formalAt('APPROVED', 'other-user', '2026-12-21T11:00:00Z');
+  const byComment = at('REVIEW: CHANGES', '2026-12-21T12:10:00Z', { user: { login: 'Other-User', type: 'User' }, author_association: 'MEMBER' });
+  assert.equal(go([minor], [ok]), 'success');
+  assert.equal(go([minor], [ok, formalAt('CHANGES_REQUESTED', 'other-user', '2026-12-21T12:10:00Z')]), 'failure');
+  assert.equal(go([minor], [ok, formalAt('DISMISSED', 'other-user', '2026-12-21T12:10:00Z')]), 'failure');
+  assert.equal(go([minor], [ok, formalAt('APPROVED', 'other-user', '2026-12-21T12:10:00Z', { commit_id: OLD })]), 'failure');
+  assert.equal(go([minor, byComment], [ok]), 'failure');
+  assert.equal(go([minor], [ok, formalAt('CHANGES_REQUESTED', 'fourth-user', '2026-12-21T12:10:00Z')]), 'success');
+  const commentOk = verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z');
+  const shared = (body) => formalAt('CHANGES_REQUESTED', 'shared-login', '2026-12-21T12:10:00Z', { body, author_association: 'OWNER' });
+  assert.equal(go([commentOk, minor], [shared('REVIEWER: agent-two')]), 'failure');
+  assert.equal(go([commentOk, minor], [shared('unsigned')]), 'failure');
+  assert.equal(go([commentOk, minor], [shared('REVIEWER: agent-five')]), 'success');
+  // A reviewer who signs the same name from a login of their own is still the same reviewer.
+  assert.equal(go([commentOk, minor], [formalAt('CHANGES_REQUESTED', 'other-user', '2026-12-21T12:10:00Z', { body: 'REVIEWER: agent-two' })]), 'failure');
+});
+
+test('an unsigned safety mark holds like a signed one; only the author signed mark is ignored', () => {
+  const base = [first(), verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'), verdict('CHANGES', '', '2026-12-21T12:00:00Z', 'agent-four')];
+  const go = (comments, reviews = []) => capRun({ pr: capPr(), comments: [...base, ...comments], reviews });
+  const later = verdict('APPROVE', HEAD, '2026-12-21T13:00:00Z');
+  const shared = (body) => formalAt('CHANGES_REQUESTED', 'shared-login', '2026-12-21T12:30:00Z', { body, author_association: 'OWNER' });
+  for (const body of ['REVIEW: CHANGES\nSAFETY: secret', 'SAFETY: secret', 'REVIEW: CHANGES\nSAFETY: secret\nREVIEWER: agent two']) {
+    const mark = at(body, '2026-12-21T12:30:00Z');
+    assert.match(go([mark]).description, /safety hole \(secret\)/, body);
+    assert.equal(go([mark, later]).state, 'success', body);
+  }
+  assert.match(go([], [shared('SAFETY: secret')]).description, /safety hole/);
+  assert.match(go([], [shared('RISK: top')]).description, /safety hole/);
+  assert.equal(go([later], [shared('SAFETY: secret')]).state, 'success');
+  // One that names this head stays until the code changes, whoever approves later.
+  assert.equal(go([at(`REVIEW: CHANGES\nSAFETY: secret ${HEAD}`, '2026-12-21T12:30:00Z'), later]).state, 'failure');
+  // A later approval that was itself taken back does not clear the mark.
+  assert.match(go([at('SAFETY: secret', '2026-12-21T12:30:00Z'), later, verdict('CHANGES', '', '2026-12-21T13:30:00Z')]).description, /safety hole/);
+  assert.equal(go([at('SAFETY: secret\nREVIEWER: agent-one', '2026-12-21T12:30:00Z')]).state, 'success');
+  assert.equal(go([at('SAFETY: secret', '2026-12-21T12:30:00Z', { author_association: 'NONE' })]).state, 'success');
 });
