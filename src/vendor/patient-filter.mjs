@@ -1,4 +1,4 @@
-// Vendored from BigSimmo/ai-rules main @ e83f9441f658d22f1a933c4bc0d4b948438b3fa8
+// Vendored from BigSimmo/ai-rules main @ 75ad3fbf9b3906ec973a0ad6a2ca5e025a13c10e
 // Companion policy file: ./sensitive-patterns.json (same source sha)
 // Do not edit locally; sync from BigSimmo/ai-rules.
 // Shared zero-dependency two-tier patient data filter (Phase A4, S1a-calibrated).
@@ -349,6 +349,8 @@ const CORE_URL_PASSWORD_TAIL_RE = /:\/\/[^\s/@:<>"'`]*:([^\s/@<>"'`]+)@/g;
 // start). assignMatches below gives the same matches as the old pattern:
 // /\b((?:[A-Za-z][A-Za-z0-9]*[_-])*(?:<secret word>))["']?\s*[:=]\s*(<value>)/gi
 const CORE_ASSIGN_WORD_RE = /^(?:api[_-]?key|access[_-]?key[_-]?id|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|password|pass[_-]?phrase|passwd|pwd|secret|client[_-]?secret|private[_-]?key)$/i;
+// How every one of those words ends: one quick look that rules out ordinary words.
+const CORE_ASSIGN_WORD_END_RE = /(?:key|id|token|word|phrase|wd|secret)$/i;
 const CORE_ASSIGN_WORD_MAX = 17; // the longest secret word ("secret_access_key")
 const CORE_ASSIGN_NAME_RUN_RE = /[A-Za-z0-9_-]+/g;
 const CORE_ASSIGN_TAIL_RE = /(?:\\?["'])?\s*[:=]\s*(\\"[^"\\\n]*\\"|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>]+)/y;
@@ -358,6 +360,9 @@ const CORE_PASSCODE_PIN_PREFIX_RE = /\b(?:[A-Za-z][A-Za-z0-9]{0,31}[_-]){1,4}$/;
 const CORE_CLI_SECRET_RE = /--(?:password|pass[-_]?phrase|passwd|token|api[-_]?key|access[-_]?token|auth[-_]?token|secret|client[-_]?secret|private[-_]?key)(?:\s*=\s*|\s+)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>]+)/gi;
 // Common English predicate words that follow "password is ..." in ordinary prose without disclosing a secret.
 const CORE_PROSE_NOT_SECRET_RE = /^(?:required|optional|mandatory|incorrect|correct|invalid|valid|expired|expiring|missing|empty|blank|hidden|masked|redacted|encrypted|decrypted|hashed|salted|stored|saved|cached|loaded|changed|unchanged|updated|rotated|reset|deleted|removed|cleared|created|checked|verified|validated|accepted|rejected|blocked|allowed|disabled|enabled|locked|unlocked|active|inactive|forgotten|compromised|deprecated|supported|unsupported|configured|unconfigured|generated|protected|unprotected|provided|supplied|specified|expected|received|returned|selected|attached|included|excluded|replaced|restored|remembered|recognized|recognised|documented|restricted|recommended|established|maintained|accessible|acceptable|available|unavailable|different|identical|forbidden|permitted|submitted|confirmed|completed|cancelled|canceled|processed|displayed|preserved|overridden|inherited|associated|registered|provisioned|authorized|authorised|authenticated|automatically|currently|previously|temporary|permanent|sensitive|confidential|plaintext|cleartext|something|everything|anything|nothing|neither|another|already|default|present|visible|readable|writable|undefined|unknown|hardcoded|working|failing|running|waiting|loading|pending|passing|testing|checking|matching|blocking|masking|sending|storing|reading|writing|leaking|sharing|keeping|holding|setting|getting|broken|failed|leaked|copied|pasted|public|private|static|manual|normal|simple|unique|custom|global|remote|secure|unsafe|strong|medium|always|before|behind|within|inside|without|through|between|against|because|instead|needed|wanted|shared|synced|logged|passed|1password|case-sensitive|read-only|one-time|non-empty|auto-generated|user-defined|pre-shared|hard-coded|two-factor|multi-factor|client-side|server-side|short-lived|long-lived|single-use|self-service|well-formed|\d+-(?:bit|char|character|digit|word|byte|day|hour|min|minute|month|year)s?)$/i;
+// Hyphenated descriptions ("user-supplied", "bcrypt-hashed", "operator-only"): a known describing word on each side.
+// Read only in an unquoted "password is ..." sentence, never after ":" or "=". Any other hyphenated value is a secret.
+const CORE_PROSE_COMPOUND_RE = /^(?:user|client|server|system|admin|operator|owner|developer|vendor|customer|tenant|staff|team|host|app|application|service|platform|machine|browser|device|account|environment|session|project|site|vault|keychain|auto|automatically|randomly|pre|well|self|securely|externally|internally|centrally|manually|previously|properly|poorly|non|bcrypt|scrypt|argon2(?:id|i|d)?|pbkdf2|sha-?\d{1,3}|md5)-(?:hashed|salted|encrypted|protected|generated|supplied|provided|defined|specified|configured|managed|controlled|stored|rotated|issued|assigned|chosen|created|derived|dependent|specific|only)$/;
 // Cursor and page tokens are not secrets.
 const CORE_NOT_SECRET_NAME_RE = /(?:^|[_-])(?:page|next|prev|previous|cursor|continuation|sync|resume|csrf|xsrf|max|min|num|count)[_-]?token$/i;
 const CORE_CARD_RE = /(?<![\w.-])(?:(?:4\d{3}|5[1-5]\d{2}|2[2-7]\d{2}|6011)(?:[ -]?\d{4}){3}|3[47]\d{2}[ -]?\d{6}[ -]?\d{5})(?![\w-]|\.\d)/g;
@@ -407,6 +412,7 @@ function isProsePasswordValue(hasDelim, rawVal) {
   const clean = stripTrailingProsePunct(unquote(rawVal), quoted);
   if (!isSecretValue(clean, 6) || CORE_PROSE_NOT_SECRET_RE.exec(clean)) return false;
   if (hasDelim || quoted) return true;
+  if (CORE_PROSE_COMPOUND_RE.test(clean)) return false;
   return /[^A-Za-z]/.test(clean) || /[a-z][A-Z]/.test(clean);
 }
 
@@ -486,6 +492,10 @@ function jsonListSpans(keyRe, itemRe, text) {
   return out;
 }
 
+// Every pattern below needs one of these words, so text without them is not searched.
+const CORE_TFN_WORD_RE = /tfn|tax/i;
+const CORE_MEDICARE_WORD_RE = /medicare/i;
+
 const isAsciiLetter = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
 const isAsciiDigit = (c) => c >= 48 && c <= 57;
 // A regex word character (\w without the u flag), for the \b checks the old patterns made.
@@ -532,6 +542,7 @@ function assignMatches(text) {
   while ((run = runRe.exec(text)) !== null) {
     const r = run.index;
     const e = r + run[0].length;
+    if (!CORE_ASSIGN_WORD_END_RE.test(text.slice(Math.max(r, e - CORE_ASSIGN_WORD_MAX), e))) continue;
     // Where the secret word could start (it must end the run).
     const wordStarts = [];
     for (let q = Math.max(r, e - CORE_ASSIGN_WORD_MAX); q < e; q += 1) {
@@ -633,10 +644,14 @@ export function findCoreSpans(text) {
   ]);
   add(CORE_REASONS.card, matchAllSpans(CORE_CARD_RE, text, m => luhnOk(m[0].replace(/\D/g, ''))));
   add(CORE_REASONS.bank, [...matchAllSpans(CORE_BSB_RE, text), ...matchAllSpans(CORE_ACCOUNT_RE, text), ...matchAllSpans(CORE_IBAN_RE, text)]);
-  add(CORE_REASONS.tfn, [...matchAllSpans(CORE_TFN_RE, text), ...matchAllSpans(CORE_TFN_JSON_RE, text),
-    ...jsonListSpans(CORE_TFN_JSON_LIST_RE, CORE_TFN_ITEM_RE, text)]);
-  add(CORE_REASONS.medicare, [...matchAllSpans(CORE_MEDICARE_RE, text), ...matchAllSpans(CORE_MEDICARE_JSON_RE, text),
-    ...jsonListSpans(CORE_MEDICARE_JSON_LIST_RE, CORE_MEDICARE_ITEM_RE, text)]);
+  if (CORE_TFN_WORD_RE.test(text)) {
+    add(CORE_REASONS.tfn, [...matchAllSpans(CORE_TFN_RE, text), ...matchAllSpans(CORE_TFN_JSON_RE, text),
+      ...jsonListSpans(CORE_TFN_JSON_LIST_RE, CORE_TFN_ITEM_RE, text)]);
+  }
+  if (CORE_MEDICARE_WORD_RE.test(text)) {
+    add(CORE_REASONS.medicare, [...matchAllSpans(CORE_MEDICARE_RE, text), ...matchAllSpans(CORE_MEDICARE_JSON_RE, text),
+      ...jsonListSpans(CORE_MEDICARE_JSON_LIST_RE, CORE_MEDICARE_ITEM_RE, text)]);
+  }
   add(CORE_REASONS.passport, matchAllSpans(CORE_PASSPORT_RE, text));
   return out;
 }
@@ -810,13 +825,13 @@ function paperclipViews(text) {
   let changed = false;
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
-    if (PAPERCLIP_ZERO_WIDTH_RE.test(ch)) {
+    if (text.charCodeAt(i) >= 0x200b && PAPERCLIP_ZERO_WIDTH_RE.test(ch)) {
       changed = true;
       continue;
     }
     if (
       ch === '_' ||
-      (ch === '-' && !uuidHyphens.has(i) && /[A-Za-z]/.test(text[i - 1] || '') && /[A-Za-z]/.test(text[i + 1] || ''))
+      (ch === '-' && !uuidHyphens.has(i) && isAsciiLetter(text.charCodeAt(i - 1)) && isAsciiLetter(text.charCodeAt(i + 1)))
     ) {
       chars.push(' ');
       changed = true;
@@ -956,11 +971,12 @@ function evaluateText(text, tier, spec) {
   // Josh, 19 Dec 2026 13:51 AWST: 'store_send' is the core filter unless HARDSTOPS_STRICT=1 (then the older store_send patterns).
   const legacyStoreSend = normalizedTier === 'store_send' && coreFilterStrict();
   const coreTier = normalizedTier !== 'read';
+  let views = null; // built once, when a check below first needs it
   if (normalizedTier === PAPERCLIP_WRITE_TIER || (normalizedTier === 'store_send' && !legacyStoreSend)) {
     // A bare identifier is allowed; an identifier with digits near a likely person name is not. This also covers
     // everything the read tier blocks, so it never allows what the read tier would refuse.
     const prox = [];
-    for (const view of paperclipViews(text)) {
+    for (const view of (views ??= paperclipViews(text))) {
       const vt = view.text;
       const umrnSpans = [
         ...findSpans(c.umrnRe, vt),
@@ -1007,7 +1023,7 @@ function evaluateText(text, tier, spec) {
         // counts only with an upper-case start (lower-case hex such as a short git commit id is not a UMRN); a
         // labelled UMRN/MRN/URN counts in any case. A bare UMRN with no likely name nearby still shows.
         const prox = [...findProximitySpans(umrnSpans, nameSpans, c.proximityChars)];
-        for (const view of paperclipViews(text)) {
+        for (const view of (views ??= paperclipViews(text))) {
           const vt = view.text;
           const viewUmrns = [
             ...findSpans(c.umrnRe, vt).filter(([st]) => /[A-Z]/.test(vt[st])),
