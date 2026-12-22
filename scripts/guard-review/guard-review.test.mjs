@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { main, processPr, evaluate, guardPaths, loadConfig, parseApproval, paged, topPaths, sameDiffHeads, reviewRounds, distinctReviewers } from './guard-review.mjs';
+import { main, processPr, evaluate, guardPaths, loadConfig, parseApproval, paged, topPaths, sameDiffHeads, reviewRounds } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -284,7 +284,7 @@ test('top-level edge files never pass on a Codex review alone', () => {
 });
 
 // Review cap (JOSA-1658). Synthetic ids only. A round is an independent reviewer verdict; the waiver needs
-// three distinct reviewers and a change that is not top level (a workflow file is guard, not top).
+// a third round and a change that is not top level (a workflow file is guard, not top).
 const at = (body, iso, over = {}) => comment(body, { created_at: iso, ...over });
 const verdict = (kind, sha, iso, reviewer = 'agent-two') => at(`REVIEW: ${kind}${sha ? ` ${sha}` : ''}\nREVIEWER: ${reviewer}`, iso);
 const FOLLOW = 'AUTHOR-AGENT: agent-one\nFOLLOW-UP: JOSA-1700\n';
@@ -456,22 +456,42 @@ test('a new commit after round 2 still needs approval of that head', () => {
   assert.equal(lowOk.state, 'success');
 });
 
-test('repeat verdicts and Codex heads do not count towards the waiver', () => {
+test('the cap counts completed rounds, so a third verdict from the same reviewers is round 3', () => {
   const repeats = [
     verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
     verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'),
     verdict('CHANGES', '', '2026-12-21T12:00:00Z'),
   ];
-  assert.equal(distinctReviewers(repeats, [], capPr()), 1);
-  assert.equal(capRun({ pr: capPr(), comments: repeats }).state, 'failure');
-  const codex = {
+  assert.equal(capRun({ pr: capPr(), comments: repeats }).state, 'success');
+  assert.equal(capRun({ pr: capPr(), comments: repeats.slice(1) }).state, 'failure');
+  const safety = [...repeats.slice(0, 2), at('REVIEW: CHANGES\nREVIEWER: agent-two\nSAFETY: secret', '2026-12-21T12:00:00Z')];
+  assert.match(capRun({ pr: capPr(), comments: safety }).description, /safety hole/);
+  // No exact-head approval, or only the author's own verdicts: the cap waives nothing.
+  assert.equal(capRun({ pr: capPr(), comments: [repeats[0], verdict('APPROVE', OLD, '2026-12-21T11:00:00Z'), repeats[2]] }).state, 'failure');
+  const byAuthor = ['10', '11', '12'].map((h) => verdict('CHANGES', '', `2026-12-21T${h}:00:00Z`, 'agent-one'));
+  assert.equal(capRun({ pr: capPr(), comments: [...byAuthor, verdict('APPROVE', HEAD, '2026-12-21T09:00:00Z')] }).state, 'failure');
+});
+
+test('low risk: new code needs an exact-head approval as soon as two rounds are complete', () => {
+  const codexState = (sha) => ({
     user: { login: 'chatgpt-codex-connector[bot]', type: 'Bot' }, author_association: 'NONE',
-    body: `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: OLD } })} -->`,
-  };
-  const withCodex = [codex, verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'), verdict('CHANGES', '', '2026-12-21T12:00:00Z', 'agent-three')];
-  assert.equal(reviewRounds(withCodex, [], capPr()), 3);
-  assert.equal(distinctReviewers(withCodex, [], capPr()), 2);
-  assert.equal(capRun({ pr: capPr(), comments: withCodex }).state, 'failure');
+    body: `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: sha } })} -->`,
+  });
+  const low = (comments, extra = {}) => run({ pr: capPr(), files: ['README.md'], comments, ...extra });
+  const twoOnOld = [verdict('APPROVE', OLD, '2026-12-21T10:00:00Z'), verdict('APPROVE', OLD, '2026-12-21T11:00:00Z', 'agent-three')];
+  assert.equal(reviewRounds(twoOnOld, [], capPr()), 2);
+  assert.match(low(twoOnOld).description, /exact head/);
+  assert.equal(low([...twoOnOld, verdict('APPROVE', HEAD, '2026-12-21T12:00:00Z')]).state, 'success');
+  assert.equal(low([codexState(OLD), twoOnOld[0]]).state, 'failure');
+  const formalOld = { state: 'APPROVED', body: '', commit_id: OLD, submitted_at: '2026-12-21T11:00:00Z', author_association: 'MEMBER', user: { login: 'other-user', type: 'User' } };
+  assert.equal(low([twoOnOld[0]], { reviews: [formalOld] }).state, 'failure');
+  // A verdict that names no sha counts as earlier code.
+  const unnamed = [verdict('CHANGES', '', '2026-12-21T09:00:00Z'), twoOnOld[0]];
+  assert.equal(low(unnamed).state, 'failure');
+  // Round 2 given on the current head is not new code, and an unchanged diff keeps its rounds (carry-over).
+  assert.equal(low([twoOnOld[0], codexState(HEAD)]).state, 'success');
+  assert.equal(low([twoOnOld[0]]).state, 'success');
+  assert.equal(low(twoOnOld, { sameDiff: [OLD] }).state, 'success');
 });
 
 test('top-level files and RISK: top are never waived, so an earlier approval does not survive an objection', () => {

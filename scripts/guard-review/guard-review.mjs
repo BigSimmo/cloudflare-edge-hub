@@ -8,9 +8,8 @@
 // Every agent shares one GitHub login, so independence is honour-based: the PR body declares
 // `AUTHOR-AGENT: <name>`, the approval comment declares `REVIEWER: <name>` on its own line, and they must differ.
 // A comment or review from a DIFFERENT GitHub login is accepted without the declarations.
-// Review cap (JOSA-1658): once more than two distinct independent reviewers have given a verdict, a non-safety
-// finding no longer fails this status if a reviewer has approved the exact head and the author has recorded one
-// linked follow-up. Top-level files and a PR marked `RISK: top` are never waived.
+// Review cap (JOSA-1658): from the third independent review round, a non-safety finding no longer fails this
+// status if a reviewer has approved the exact head and the author has recorded one linked follow-up. Top-level files and a PR marked `RISK: top` are never waived.
 // A reviewer's column-0 SAFETY line still fails it. The author's own safety line does not. A new head still
 // needs its own approval. ESTOP, the patient filter and an owner override are unchanged.
 // Hardened 20 Dec 2026 (Antigravity review of PR 269): the approval line must be exactly
@@ -320,8 +319,7 @@ export function reviewApproval(reviews, head, author, cutoff = '', waiveNonSafet
 // Review cap (Josh, 21 Dec 2026; JOSA-1658). A round is one independent reviewer verdict (a column-0
 // REVIEW line, or a formal APPROVED / CHANGES_REQUESTED review), or one automatic Codex review on a head.
 // The author's own verdict does not count, so an author cannot move the cap forward.
-// Rounds only ever tighten (safety hold, exact-head approval). Waiving an objection needs more than
-// REVIEW_CAP_ROUNDS distinct reviewers: repeat verdicts and Codex reviews do not count towards that.
+// The cap counts completed rounds, not reviewers: a third verdict from one of the same reviewers is round 3.
 export const REVIEW_CAP_ROUNDS = 2;
 const VERDICT_LINE_RE = /^REVIEW(?:ER)?: (?:APPROVE|CHANGES|REQUEST[ _-]CHANGES|REJECT)\b/i;
 // Reviewer-marked safety holes: any explicit non-empty column-0 SAFETY line (optional trailing head sha),
@@ -344,13 +342,17 @@ export function reviewerIdentity(comment, author, authorAgent) {
   return user.login;
 }
 
-export function reviewRounds(comments, reviews, pr) {
+// `skipHeads` leaves out rounds given on those heads, so the rest are rounds completed before the current code.
+// A verdict that names no sha cannot be tied to the current head, so it always counts.
+export function reviewRounds(comments, reviews, pr, skipHeads = []) {
+  const skipped = (sha) => shaMatches(sha, skipHeads);
   const author = pr?.user?.login || '';
   const authorAgent = authorAgentOf(pr?.body);
   let rounds = 0;
   for (const c of comments) {
     if (!reviewerIdentity(c, author, authorAgent)) continue;
-    if (lines(c.body).some((l) => VERDICT_LINE_RE.test(l))) rounds += 1;
+    const verdicts = lines(c.body).filter((l) => VERDICT_LINE_RE.test(l));
+    if (verdicts.some((l) => !skipped(/\b[0-9a-f]{40}\b/i.exec(l)?.[0]))) rounds += 1;
   }
   const codex = new Set();
   for (const c of comments) {
@@ -365,13 +367,13 @@ export function reviewRounds(comments, reviews, pr) {
     try {
       const st = JSON.parse(body.slice(from, end).trim());
       const sha = st && st.code_review && st.code_review.commit_sha;
-      if (typeof sha === 'string' && /^[0-9a-f]{40}$/i.test(sha)) codex.add(sha.toLowerCase());
+      if (typeof sha === 'string' && /^[0-9a-f]{40}$/i.test(sha) && !skipped(sha)) codex.add(sha.toLowerCase());
     } catch { /* a broken marker is not a round */ }
   }
   for (const r of reviews) {
     const login = (r.user?.login || '').toLowerCase();
     if (login === CODEX_BOT.toLowerCase() && /^[0-9a-f]{40}$/i.test(r.commit_id || '')) {
-      codex.add(r.commit_id.toLowerCase());
+      if (!skipped(r.commit_id)) codex.add(r.commit_id.toLowerCase());
       continue;
     }
     if (!['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) continue;
@@ -381,29 +383,10 @@ export function reviewRounds(comments, reviews, pr) {
       const reviewer = declared(r.body, REVIEWER_RE);
       if (!authorAgent || !reviewer || reviewer === authorAgent) continue;
     }
+    if (skipped(r.commit_id)) continue;
     rounds += 1;
   }
   return rounds + codex.size;
-}
-
-export function distinctReviewers(comments, reviews, pr) {
-  const author = pr?.user?.login || '';
-  const authorAgent = authorAgentOf(pr?.body);
-  const names = new Set();
-  for (const c of comments) {
-    const name = reviewerIdentity(c, author, authorAgent);
-    if (name && lines(c.body).some((l) => VERDICT_LINE_RE.test(l))) names.add(name.toLowerCase());
-  }
-  for (const r of reviews) {
-    const login = (r.user?.login || '').toLowerCase();
-    if (!['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) continue;
-    if (!TRUSTED_ASSOCIATIONS.has(r.author_association)) continue;
-    if (!author || !login || login === CODEX_BOT.toLowerCase()) continue;
-    if (login !== author.toLowerCase()) { names.add(login); continue; }
-    const reviewer = declared(r.body, REVIEWER_RE);
-    if (authorAgent && reviewer && reviewer !== authorAgent) names.add(reviewer);
-  }
-  return names.size;
 }
 
 function safetyHoldReason(body, head, allowRiskTop = false) {
@@ -513,8 +496,8 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   }
   // A top-level change is never waived: any objection needs a later approval.
   const waivable = !topLevel && !reviews.some((r) => TRUSTED_ASSOCIATIONS.has(r.author_association) && declaredTopRisk(r.body))
-    && distinctReviewers(comments, reviews, pr) > REVIEW_CAP_ROUNDS;
-  // With a third distinct reviewer, a non-safety changes request does not block once the exact head is approved and the author
+    && rounds > REVIEW_CAP_ROUNDS;
+  // From round 3, a non-safety changes request does not block once the exact head is approved and the author
   // has recorded one follow-up. No approval of this head still fails: the cap does not review new code.
   if (!safetyHold && !reviewer && cutoff && waivable) {
     const waived = commentApproval(comments, head, author, authorAgent, '', true)
@@ -528,8 +511,9 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
     }
     return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${waived}; non-safety findings deferred to ${followUp}`) };
   }
-  // After round 2, new code requires an exact-head approval even on low-risk paths.
-  if (lowRisk && rounds > REVIEW_CAP_ROUNDS) {
+  // Once two rounds are complete on earlier code, new code requires an exact-head approval even on low-risk paths.
+  // It applies as soon as the new head arrives, not only once a third round has been counted.
+  if (lowRisk && (rounds > REVIEW_CAP_ROUNDS || reviewRounds(comments, reviews, pr, head) >= REVIEW_CAP_ROUNDS)) {
     const exactReviewer = commentApproval(comments, headSha, author, authorAgent, cutoff)
       || reviewApproval(reviews, headSha, author, cutoff);
     if (!exactReviewer) {
