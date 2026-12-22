@@ -23,7 +23,18 @@ import { dirname, join } from 'node:path';
 export const CONTEXT = 'guard-review';
 export const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const APPROVE_RE = /^REVIEW(?:ER)?: APPROVE ([0-9a-fA-F]{40})(?![0-9a-fA-F])(?:[ \t]+(.*))?$/i;
-const APPROVE_CONDITIONAL_RE = /[?]|\b(?:if|once|when|unless|after|pending|assuming|provided|subject[ \t]+to|except|until|but|however|though|not|don'?t|won'?t|can'?t|changes?|hold|blocked?|wait|maybe|contingent|as[ \t]+long[ \t]+as|with[ \t]+conditions?|before|needs?|must|should|fix|failing|fails|broken|unsafe|still)\b|\bno\b(?![ \t]+(?:issues?|findings?|blockers?|concerns?|defects?|problems?|bugs?|regressions?|errors?)\b)/i;
+// Positive suffix grammar: only explicit benign unconditional commentary is accepted; conditionals and any
+// unfamiliar/ambiguous trailing text fail closed.
+const APPROVE_BENIGN_CLAUSE_RE = /^(?:lgtm|looks[ \t]+good(?:[ \t]+to[ \t]+me)?|changes[ \t]+look[ \t]+good|all[ \t]+good|good[ \t]+to[ \t]+go|verified(?:[ \t]+(?:tests?|locally|clean|ok))?|clean|approved|independent(?:[ \t]+review)?|ok|pass(?:ed)?|(?:with[ \t]+)?no[ \t]+(?:issues?|findings?|blockers?|concerns?|defects?|problems?|bugs?|regressions?)|(?:only[ \t]+)?minor[ \t]+nits?|non-blocking[ \t]+nits?|nits?[ \t]+only|ready(?:[ \t]+to[ \t]+merge)?|tests?[ \t]+pass(?:ed|ing)?)$/i;
+function isBenignApproveTail(tail) {
+  let s = String(tail || '').trim();
+  if (!s) return true;
+  if (s.includes('?')) return false;
+  s = s.replace(/^[-—–:,;][ \t]*/, '').replace(/[.!]+$/, '').trim();
+  if (s.startsWith('(') && s.endsWith(')')) s = s.slice(1, -1).trim();
+  if (!s) return false;
+  return s.split(/[ \t]*[,;—–][ \t]*/).every((part) => APPROVE_BENIGN_CLAUSE_RE.test(part.trim()));
+}
 const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})(?![0-9a-fA-F])/i;
 // Owner override (Josh, 21 Dec 2026 20:39 AWST, card "Keep the review" as the default): when Josh says in chat that
 // he overrides the agent review on a named PR, the author agent posts a column-0 `OWNER-OVERRIDE: <full head sha>`
@@ -97,7 +108,7 @@ export function parseApproval(body) {
     const m = APPROVE_RE.exec(line);
     if (!m) continue;
     const tail = (m[2] || '').trim();
-    if (tail && APPROVE_CONDITIONAL_RE.test(tail)) continue;
+    if (!isBenignApproveTail(tail)) continue;
     return m[1].toLowerCase();
   }
   return null;
