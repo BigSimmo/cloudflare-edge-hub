@@ -8,6 +8,7 @@ import { ALERTS, changeAlertSetting, listAlertSettings, reportEndedSilences, ser
 import { ALERTS_JS } from "../src/hubAlerts.ts";
 import { DEADMAN_KV_KEY, evaluateCloudDeadManAlarm, sendTelegramAlert } from "../src/monitor.ts";
 import { ESTOP_KV_KEY, setGlobalEstop } from "../src/estop.ts";
+import { observePaperclipAuth } from "../src/paperclipAuth.ts";
 import type { Env } from "../src/types.ts";
 
 const NOON = Date.parse("2026-12-23T04:00:00Z"); // 12:00 AWST
@@ -181,6 +182,15 @@ describe("alert settings: what can never be held back", () => {
     await env.OAUTH_KV.put(ESTOP_KV_KEY, "{corrupt");
     assert.equal((await outage(env, NOON + 2)).action, "sent_instant", "stop unreadable");
     assert.equal(sent.length, 6);
+  });
+
+  it("a refused Paperclip key still reaches him when Something is down is silenced", async () => {
+    const state = { recordPaperclipAuth: async () => true };
+    const env = makeEnv({ HUB_STATE: { idFromName: () => "primary", get: () => state } as unknown as Env["HUB_STATE"] });
+    const sent = captureTelegram();
+    await changeAlertSetting(env, { alert: "hub:outage", action: "silence", days: 14 }, Date.now());
+    await observePaperclipAuth(env, "tasks", true, Date.now());
+    assert.equal(sent.length, 1);
   });
 
   it("needs an end date, within 90 days", async () => {
