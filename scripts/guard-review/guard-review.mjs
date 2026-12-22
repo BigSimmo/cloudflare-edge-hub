@@ -540,10 +540,10 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   // waiver: the author can request a Codex review, so one must not turn a standing objection into a follow-up.
   const waivable = !topLevel && !reviews.some((r) => TRUSTED_ASSOCIATIONS.has(r.author_association) && declaredTopRisk(r.body))
     && reviewRounds(comments, reviews, pr, [], false) > REVIEW_CAP_ROUNDS;
-  // From round 3, a non-safety changes request does not block once another reviewer's approval of the exact head stands and the author
+  // From round 3, a non-safety changes request does not block once another reviewer's approval of the exact current head (never a same-diff earlier one) stands and the author
   // has recorded one follow-up. No approval of this head still fails: the cap does not review new code.
   if (!safetyHold && !reviewer && cutoff && waivable) {
-    const waived = standingApproval(comments, reviews, head, author, authorAgent);
+    const waived = standingApproval(comments, reviews, headSha, author, authorAgent);
     if (!waived) {
       return { state: 'failure', description: clip(`review cap does not skip review; needs REVIEW: APPROVE of the exact head (round ${rounds})`) };
     }

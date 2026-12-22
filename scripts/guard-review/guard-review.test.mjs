@@ -509,6 +509,26 @@ test('low risk: new code needs an exact-head approval as soon as two rounds are 
   assert.equal(capRun({ pr: capPr(), comments: [...twoRounds, codexState(OLD)] }).state, 'failure');
 });
 
+test('round 3 waiver requires exact current headSha, never a same-diff predecessor approval', () => {
+  const withPredecessorOnly = [
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z', 'agent-two'),
+    verdict('APPROVE', OLD, '2026-12-21T11:00:00Z', 'agent-three'),
+    verdict('CHANGES', '', '2026-12-21T12:00:00Z', 'agent-two'),
+  ];
+  assert.equal(reviewRounds(withPredecessorOnly, [], capPr()), 3);
+  const blocked = capRun({ pr: capPr(), comments: withPredecessorOnly, sameDiff: [OLD] });
+  assert.equal(blocked.state, 'failure');
+  assert.match(blocked.description, /exact head/);
+  const exactApproved = [
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z', 'agent-two'),
+    verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z', 'agent-three'),
+    verdict('CHANGES', '', '2026-12-21T12:00:00Z', 'agent-two'),
+  ];
+  const passed = capRun({ pr: capPr(), comments: exactApproved, sameDiff: [OLD] });
+  assert.equal(passed.state, 'success');
+  assert.match(passed.description, /JOSA-1700/);
+});
+
 test('top-level files and RISK: top are never waived, so an earlier approval does not survive an objection', () => {
   const comments = [first(), verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'), verdict('CHANGES', '', '2026-12-21T12:00:00Z', 'agent-four')];
   assert.equal(capRun({ pr: capPr(), comments }).state, 'success');

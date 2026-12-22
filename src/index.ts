@@ -903,7 +903,7 @@ export default {
               `[estop] Scheduled monitor cycle running with flush disabled (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
             );
           }
-          await flushAlertDigest(env, controller.scheduledTime).catch(async (err) => {
+          await flushAlertDigest(env, controller.scheduledTime, Date.now()).catch(async (err) => {
             await reportWorkerCrash(env, "josh-edge-hub", err, {
               path: "scheduled:alert_digest",
               status: 500,
