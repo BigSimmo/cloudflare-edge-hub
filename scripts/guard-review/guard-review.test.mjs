@@ -502,11 +502,11 @@ test('low risk: new code needs an exact-head approval as soon as two rounds are 
   ];
   assert.equal(low([...twoOnOld, ...override]).state, 'success');
   assert.equal(low([...twoOnOld, verdict('CHANGES', '', '2026-12-21T12:30:00Z'), ...override]).state, 'failure');
-  // A Codex review that is still running is not a round, so it cannot start the waiver.
+  // A Codex review that is still running is not a round, and even a finished one cannot start the waiver.
   const twoRounds = [verdict('APPROVE', HEAD, '2026-12-21T10:00:00Z'), verdict('CHANGES', '', '2026-12-21T11:00:00Z')];
   assert.equal(reviewRounds([codexState(OLD, 'running')], [], capPr()), 0);
   assert.equal(capRun({ pr: capPr(), comments: [...twoRounds, codexState(OLD, 'running')] }).state, 'failure');
-  assert.equal(capRun({ pr: capPr(), comments: [...twoRounds, codexState(OLD)] }).state, 'success');
+  assert.equal(capRun({ pr: capPr(), comments: [...twoRounds, codexState(OLD)] }).state, 'failure');
 });
 
 test('top-level files and RISK: top are never waived, so an earlier approval does not survive an objection', () => {
@@ -521,4 +521,43 @@ test('top-level files and RISK: top are never waived, so an earlier approval doe
   assert.equal(capRun({ pr: capPr(), comments, reviews: formalRisk }).state, 'failure');
   const later = [...comments, verdict('APPROVE', HEAD, '2026-12-21T13:00:00Z')];
   assert.equal(run({ pr: capPr(), comments: later }).state, 'success');
+});
+
+test('automatic Codex reviews cannot waive an objection, and a clean one is enough for new low-risk code', () => {
+  const codex = (sha, clean = true) => ({
+    user: { login: 'chatgpt-codex-connector[bot]', type: 'Bot' }, author_association: 'NONE', created_at: '2026-12-21T12:30:00Z',
+    body: `<!-- codex-review-state:v1 ${JSON.stringify({ code_review: { commit_sha: sha, status: 'completed', has_unresolved_findings: !clean } })} -->`,
+  });
+  const NEW = 'c'.repeat(40);
+  const objection = [verdict('APPROVE', HEAD, '2026-12-21T10:00:00Z'), verdict('CHANGES', '', '2026-12-21T11:00:00Z', 'agent-three')];
+  for (const files of [CAP_FILES, ['README.md']]) {
+    assert.equal(run({ pr: capPr(), files, comments: [...objection, codex(OLD), codex(HEAD), codex(NEW)] }).state, 'failure');
+    assert.equal(run({ pr: capPr(), files, comments: [...objection, codex(HEAD), verdict('CHANGES', '', '2026-12-21T13:00:00Z')] }).state, 'success');
+  }
+  const low = (comments, body = FOLLOW) => run({ pr: capPr(body), files: ['README.md'], comments });
+  assert.equal(low([codex(OLD), codex(NEW)]).state, 'failure');
+  assert.equal(low([codex(OLD), codex(NEW), codex(HEAD, false)]).state, 'failure');
+  assert.equal(low([codex(OLD), codex(NEW), codex(HEAD)]).state, 'success');
+  // A top-level change still needs an independent approval, however many Codex reviews are clean.
+  assert.equal(low([codex(OLD), codex(NEW), codex(HEAD)], `${FOLLOW}RISK: top`).state, 'failure');
+});
+
+test('a safety mark without a sha is cleared only by a later independent approval of the exact head', () => {
+  const formal = (body) => ({
+    state: 'CHANGES_REQUESTED', body, commit_id: OLD, submitted_at: '2026-12-21T11:00:00Z', author_association: 'MEMBER', user: { login: 'other-user', type: 'User' },
+  });
+  for (const mark of ['SAFETY: estop', 'RISK: top']) {
+    for (const [comments, reviews] of [
+      [[first(), at(`REVIEW: CHANGES\n${mark}\nREVIEWER: agent-two`, '2026-12-21T11:00:00Z')], []],
+      [[first(), verdict('CHANGES', '', '2026-12-21T10:30:00Z')], [formal(mark)]],
+    ]) {
+      const go = (...more) => capRun({ pr: capPr(), comments: [...comments, ...more], reviews }).state;
+      assert.equal(go(verdict('APPROVE', HEAD, '2026-12-21T12:00:00Z')), 'success', mark);
+      assert.equal(go(verdict('APPROVE', HEAD, '2026-12-21T10:45:00Z')), 'failure', mark);
+      assert.equal(go(verdict('APPROVE', OLD, '2026-12-21T12:00:00Z')), 'failure', mark);
+      assert.equal(go(verdict('APPROVE', HEAD, '2026-12-21T12:00:00Z', 'agent-one')), 'failure', mark);
+    }
+  }
+  const named = [first(), at(`REVIEW: CHANGES\nSAFETY: estop ${HEAD}\nREVIEWER: agent-two`, '2026-12-21T11:00:00Z'), verdict('APPROVE', HEAD, '2026-12-21T12:00:00Z')];
+  assert.equal(capRun({ pr: capPr(), comments: named }).state, 'failure');
 });

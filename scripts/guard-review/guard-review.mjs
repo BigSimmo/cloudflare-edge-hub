@@ -344,7 +344,8 @@ export function reviewerIdentity(comment, author, authorAgent) {
 
 // `skipHeads` leaves out rounds given on those heads, so the rest are rounds completed before the current code.
 // A verdict that names no sha cannot be tied to the current head, so it always counts.
-export function reviewRounds(comments, reviews, pr, skipHeads = []) {
+// `countCodex` false leaves out automatic Codex reviews, which the author can request.
+export function reviewRounds(comments, reviews, pr, skipHeads = [], countCodex = true) {
   const skipped = (sha) => shaMatches(sha, skipHeads);
   const author = pr?.user?.login || '';
   const authorAgent = authorAgentOf(pr?.body);
@@ -387,7 +388,7 @@ export function reviewRounds(comments, reviews, pr, skipHeads = []) {
     if (skipped(r.commit_id)) continue;
     rounds += 1;
   }
-  return rounds + codex.size;
+  return rounds + (countCodex ? codex.size : 0);
 }
 
 function safetyHoldReason(body, head, allowRiskTop = false) {
@@ -399,13 +400,21 @@ function safetyHoldReason(body, head, allowRiskTop = false) {
   return null;
 }
 
+const namesHead = (body, head) => lines(body).some((l) => {
+  const sha = SAFETY_LINE_RE.exec(l)?.[2];
+  return Boolean(sha) && shaMatches(sha.toLowerCase(), head);
+});
+
 // A standing reviewer safety mark blocks the named sha, or every head when no sha is written.
-// Reads both conversation comments and formal CHANGES_REQUESTED reviews. An approval does not clear it.
+// Reads both conversation comments and formal CHANGES_REQUESTED reviews. A mark that names no sha is cleared by an
+// independent approval of the exact head posted after it, as before round 3. A mark that names this head is not.
 export function reviewerSafetyHold(comments, head, author, authorAgent, reviews = []) {
+  const reapproved = (at) => Boolean(at)
+    && Boolean(commentApproval(comments, head, author, authorAgent, at, true) || reviewApproval(reviews || [], head, author, at, true));
   for (const c of comments) {
     if (!reviewerIdentity(c, author, authorAgent)) continue;
     const hit = safetyHoldReason(c.body, head, requestsChanges(c.body));
-    if (hit) return hit;
+    if (hit && (namesHead(c.body, head) || !reapproved(effectiveAt(c)))) return hit;
   }
   for (const r of reviews || []) {
     if (r.state !== 'CHANGES_REQUESTED') continue;
@@ -418,7 +427,7 @@ export function reviewerSafetyHold(comments, head, author, authorAgent, reviews 
       if (!authorAgent || !reviewer || reviewer === authorAgent) continue;
     }
     const hit = safetyHoldReason(r.body, head, true);
-    if (hit) return hit;
+    if (hit && (namesHead(r.body, head) || !reapproved(r.submitted_at))) return hit;
   }
   return null;
 }
@@ -495,9 +504,10 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   if (safetyHold && !overrideClears) {
     return { state: 'failure', description: clip(`reviewer safety hole (${safetyHold}) keeps this PR blocked after ${rounds} review rounds`) };
   }
-  // A top-level change is never waived: any objection needs a later approval.
+  // A top-level change is never waived: any objection needs a later approval. Only independent verdicts open the
+  // waiver: the author can request a Codex review, so one must not turn a standing objection into a follow-up.
   const waivable = !topLevel && !reviews.some((r) => TRUSTED_ASSOCIATIONS.has(r.author_association) && declaredTopRisk(r.body))
-    && rounds > REVIEW_CAP_ROUNDS;
+    && reviewRounds(comments, reviews, pr, [], false) > REVIEW_CAP_ROUNDS;
   // From round 3, a non-safety changes request does not block once the exact head is approved and the author
   // has recorded one follow-up. No approval of this head still fails: the cap does not review new code.
   if (!safetyHold && !reviewer && cutoff && waivable) {
@@ -512,11 +522,12 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
     }
     return { state: 'success', description: clip(`independent approval for ${headSha.slice(0, 12)} by ${waived}; non-safety findings deferred to ${followUp}`) };
   }
-  // Once two rounds are complete on earlier code, new code requires an approval even on low-risk paths. It applies
-  // as soon as the new head arrives. Rounds and approvals on an identical diff (`head`) carry over, as elsewhere.
+  // Once two rounds are complete on earlier code, new code requires an approval, or a clean Codex review of the
+  // exact head, even on low-risk paths. It applies as soon as the new head arrives. Rounds and approvals on an
+  // identical diff (`head`) carry over, as elsewhere.
   // A valid owner override still replaces that approval.
-  if (lowRisk && !reviewer && !overrideClears && reviewRounds(comments, reviews, pr, head) >= REVIEW_CAP_ROUNDS) {
-    return { state: 'failure', description: clip(`review cap: new code after round ${REVIEW_CAP_ROUNDS} needs REVIEW: APPROVE of exact head ${headSha.slice(0, 12)}`) };
+  if (lowRisk && !reviewer && !overrideClears && !codexClean(comments, headSha) && reviewRounds(comments, reviews, pr, head) >= REVIEW_CAP_ROUNDS) {
+    return { state: 'failure', description: clip(`review cap: new code after round ${REVIEW_CAP_ROUNDS} needs REVIEW: APPROVE of exact head ${headSha.slice(0, 12)}, or a clean Codex review`) };
   }
   // A trusted REVIEW: CHANGES holds even a low-risk PR (an exempt bot's included) until a later independent approval.
   if (lowRisk && cutoff && !reviewer) {
