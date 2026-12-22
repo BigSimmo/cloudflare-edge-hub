@@ -1134,7 +1134,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
     const hidden = { text: "No: address the illness.", item: { key: "library__b1__MDD_Episode_Algorithm.md" } };
     const other = { text: "Lithium levels every 3 months.", item: { key: "guides/lithium.md" } };
     let answers = 0;
-    const ask = async (chunks: unknown[], switchValue?: string) => {
+    const ask = async (chunks: unknown[] | undefined, switchValue?: string, found: unknown[] = chunks ?? []) => {
       const { env } = createFakeEnv({
         TELEGRAM_APPROVAL_CHAT_ID: "7094862245",
         RAG_WRITTEN_ANSWERS: switchValue,
@@ -1144,7 +1144,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
             return { choices: [{ message: { content: "WRITTEN ANSWER" } }], chunks };
           },
           async search() {
-            return { chunks };
+            return { chunks: found };
           },
         } as unknown as Env["PUBLIC_RAG_SEARCH"],
       });
@@ -1170,6 +1170,11 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
     assert.match(mixed, /Lithium levels/);
     assert.doesNotMatch(await ask([hidden]), /WRITTEN ANSWER|address the illness|MDD_Episode/);
     assert.match(await ask([other]), /WRITTEN ANSWER/);
+    for (const unsourced of [undefined, []]) {
+      const shown = await ask(unsourced, undefined, [hidden, other]);
+      assert.doesNotMatch(shown, /WRITTEN ANSWER|address the illness/);
+      assert.match(shown, /Lithium levels/);
+    }
     answers = 0;
     const off = await ask([hidden, other], "off");
     assert.equal(answers, 0);

@@ -405,8 +405,9 @@ async function handleRagCommand(env: Env, question: string): Promise<{ blocked?:
           ai_search_options: { retrieval },
         })) as Record<string, unknown>);
     const allowed = withoutWithheldCharts(res.chunks);
-    // An answer written with a hidden flowchart in view may repeat its wrong steps, so only passages are shown.
-    if (Array.isArray(res.chunks) && allowed.length < res.chunks.length) res = { chunks: allowed };
+    // An answer written with a hidden flowchart in view may repeat its wrong steps, and one that names no sources can't
+    // be checked for that, so in both cases only passages are shown.
+    if (allowed.length === 0 || allowed.length < (res.chunks as unknown[]).length) res = { chunks: allowed };
     const choices = Array.isArray(res.choices) ? res.choices : [];
     const chunks = Array.isArray(res.chunks) ? res.chunks : [];
     const hasAnswer =
