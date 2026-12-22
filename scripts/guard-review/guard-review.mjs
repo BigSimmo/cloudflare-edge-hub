@@ -10,8 +10,8 @@
 // A comment or review from a DIFFERENT GitHub login is accepted without the declarations.
 // Review cap (JOSA-1658): from the third independent review round, a non-safety finding no longer fails this
 // status if a reviewer has approved the exact head, has not since objected, and the author has recorded one linked follow-up. Top-level files and a PR marked `RISK: top` are never waived.
-// A column-0 SAFETY line still fails it, signed or not. Only the author's own signed safety line does not. A new head still
-// needs its own approval. ESTOP, the patient filter and an owner override are unchanged.
+// A column-0 SAFETY line fails it in any round, with or without REVIEW: CHANGES, signed or not. Only the author's own signed
+// safety line does not. A new head still needs its own approval. ESTOP, the patient filter and an owner override are unchanged.
 // Hardened 20 Dec 2026 (Antigravity review of PR 269): the approval line must be exactly
 // `REVIEW: APPROVE <full 40-char sha>` (no trailing text, no indentation); a later trusted
 // `REVIEW: CHANGES` comment cancels earlier approvals; a PR with no author login and a truncated
@@ -448,18 +448,20 @@ const namesHead = (body, head) => lines(body).some((l) => {
 });
 
 // A standing safety mark blocks the named sha, or every head when no sha is written.
-// Reads both conversation comments and formal CHANGES_REQUESTED reviews. A mark that names no sha is cleared by an
-// independent approval of the exact head posted after it, as before round 3. A mark that names this head is not.
+// Reads conversation comments and submitted formal reviews that were not dismissed, whatever their verdict. A mark that names
+// no sha is cleared by an independent approval of the head posted after it. From round 3 (`namedStays`), a mark that names
+// this head is not; before that, a later approval clears it, as it clears a changes request.
 // Agents share one login, so an unsigned mark may be a reviewer's: every trusted mark counts except the author's own signed one.
-export function reviewerSafetyHold(comments, head, author, authorAgent, reviews = []) {
+export function reviewerSafetyHold(comments, head, author, authorAgent, reviews = [], namedStays = true) {
   const marks = [
     ...comments.map((c) => ({ item: c, at: effectiveAt(c), riskTop: requestsChanges(c.body) })),
-    ...(reviews || []).filter((r) => r.state === 'CHANGES_REQUESTED').map((r) => ({ item: r, at: r.submitted_at, riskTop: true })),
+    ...(reviews || []).filter((r) => ['CHANGES_REQUESTED', 'COMMENTED', 'APPROVED'].includes(r.state))
+      .map((r) => ({ item: r, at: r.submitted_at, riskTop: r.state === 'CHANGES_REQUESTED' })),
   ];
   for (const { item, at, riskTop } of marks) {
     if (!TRUSTED_ASSOCIATIONS.has(item.author_association) || authorSpeaking(item, author, authorAgent)) continue;
     const hit = safetyHoldReason(item.body, head, riskTop);
-    if (hit && (namesHead(item.body, head) || !at || !standingApproval(comments, reviews || [], head, author, authorAgent, at))) return hit;
+    if (hit && ((namedStays && namesHead(item.body, head)) || !at || !standingApproval(comments, reviews || [], head, author, authorAgent, at))) return hit;
   }
   return null;
 }
@@ -529,12 +531,12 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   const cutoff = changesCutoff(comments, reviews);
   const reviewer = commentApproval(comments, head, author, authorAgent, cutoff) || reviewApproval(reviews, head, author, cutoff);
   const rounds = reviewRounds(comments, reviews, pr);
-  const safetyHold = rounds > REVIEW_CAP_ROUNDS ? reviewerSafetyHold(comments, head, author, authorAgent, reviews) : null;
+  const safetyHold = reviewerSafetyHold(comments, head, author, authorAgent, reviews, rounds > REVIEW_CAP_ROUNDS);
   // Owner override still replaces the agent review only when no changes request is standing. A safety hole
   // does not take that away, and it does not let an override through a standing REVIEW: CHANGES.
   const overrideClears = ownerOverride(comments, head, author) && selfReviewed(comments, head, author, authorAgent) && !cutoff;
   if (safetyHold && !overrideClears) {
-    return { state: 'failure', description: clip(`reviewer safety hole (${safetyHold}) keeps this PR blocked after ${rounds} review rounds`) };
+    return { state: 'failure', description: clip(`reviewer safety hole (${safetyHold}) keeps this PR blocked (${rounds} review rounds so far)`) };
   }
   // A top-level change is never waived: any objection needs a later approval. Only independent verdicts open the
   // waiver: the author can request a Codex review, so one must not turn a standing objection into a follow-up.

@@ -648,3 +648,35 @@ test('an unsigned safety mark holds like a signed one; only the author signed ma
   assert.equal(go([at('SAFETY: secret\nREVIEWER: agent-one', '2026-12-21T12:30:00Z')]).state, 'success');
   assert.equal(go([at('SAFETY: secret', '2026-12-21T12:30:00Z', { author_association: 'NONE' })]).state, 'success');
 });
+
+test('a safety mark holds before round 3 without a changes request, until a later independent approval', () => {
+  const ok = verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z');
+  const later = verdict('APPROVE', HEAD, '2026-12-21T13:00:00Z', 'agent-three');
+  const go = (comments, reviews = [], files = CAP_FILES) => run({ pr: capPr(), files, comments, reviews });
+  for (const body of ['SAFETY: secret', 'SAFETY: secret\nREVIEWER: agent-two', `SAFETY: secret ${HEAD}\nREVIEWER: agent-two`]) {
+    const mark = at(body, '2026-12-21T12:00:00Z');
+    assert.match(go([ok, mark]).description, /safety hole \(secret\)/, body);
+    assert.match(go([mark], [], ['README.md']).description, /safety hole/, body);
+    assert.equal(go([ok, mark, later]).state, 'success', body);
+    assert.equal(go([ok, mark, verdict('APPROVE', HEAD, '2026-12-21T13:00:00Z', 'agent-one')]).state, 'failure', body);
+  }
+  // An approval cannot clear a mark in its own text.
+  assert.equal(go([at(`REVIEW: APPROVE ${HEAD}\nSAFETY: secret\nREVIEWER: agent-two`, '2026-12-21T12:00:00Z')]).state, 'failure');
+  // The author's signed mark, a stranger's, one naming other code, and an indented one hold nothing.
+  for (const [body, over] of [['SAFETY: secret\nREVIEWER: agent-one', {}], ['SAFETY: secret', { author_association: 'NONE' }], [`SAFETY: secret ${OLD}`, {}], ['  SAFETY: secret', {}]]) {
+    assert.equal(go([ok, at(body, '2026-12-21T12:00:00Z', over)]).state, 'success', body);
+  }
+});
+
+test('a safety mark in a formal review holds whatever its verdict, unless it was dismissed', () => {
+  const ok = verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z');
+  const later = verdict('APPROVE', HEAD, '2026-12-21T13:00:00Z', 'agent-three');
+  const formal = (state, body = 'SAFETY: secret') => formalAt(state, 'other-user', '2026-12-21T12:00:00Z', { body });
+  const go = (comments, review) => capRun({ pr: capPr(), comments, reviews: [review] });
+  for (const state of ['COMMENTED', 'APPROVED', 'CHANGES_REQUESTED']) {
+    assert.match(go([ok], formal(state)).description, /safety hole/, state);
+    assert.equal(go([ok, later], formal(state)).state, 'success', state);
+  }
+  assert.equal(go([ok], formal('DISMISSED')).state, 'success');
+  assert.equal(go([ok], formal('COMMENTED', 'looks fine')).state, 'success');
+});
