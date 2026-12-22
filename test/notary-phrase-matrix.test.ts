@@ -109,6 +109,15 @@ it("drives named-without-reply, unlinked refusal, and direct-reply target-mismat
     "refuse-same-verb-different-target",
     "refuse-generic-step-single-pending",
     "refuse-shared-question-words-without-target",
+    "refuse-hardline-target-only",
+    "refuse-hardline-wrong-operation",
+    "refuse-hardline-verb-only-inside-target",
+    "refuse-hardline-placeholder-step",
+    "accept-hardline-operation-and-target",
+    "refuse-hardline-bare-yes",
+    "refuse-hardline-i-approve",
+    "accept-hardline-named",
+    "refuse-hardline-question-words-only",
   ]);
   const realFetch = globalThis.fetch;
   try {
@@ -138,12 +147,13 @@ it("drives named-without-reply, unlinked refusal, and direct-reply target-mismat
       const target = String(c.target ?? base.target);
       const step = c.step ?? base.step;
       const question = c.question ?? base.question;
+      const hardSuffix = c.hard_line ? ` hard=${c.hard_line}` : "";
       const askMsg = {
         message_id: 10,
         date: Math.floor((NOW_MS - 120_000) / 1000),
         chat: { id: owner, type: "private" },
         from: { id: Number(bot), is_bot: true },
-        text: `${question}\nApproval ref: target=${target} step=${step}`,
+        text: `${question}\nApproval ref: target=${target} step=${step}${hardSuffix}`,
       };
       await call("sendMessage", { ok: true, result: askMsg });
       if (c.pending_count === 2) {
@@ -286,11 +296,39 @@ it("notaryWorker passes true open pending count and requires exact target for ha
       text: "yes, send-mail", reply_to_message: hlAsk,
     } }] });
     assert.equal((db.prepare("SELECT record_json FROM approvals").all() as unknown[]).length, 0);
-    // Exact target wording accepts the hard-line ask.
+    // Correct target with missing, wrong, or partial operation must NOT approve the hard-line ask (direct or unlinked).
+    for (const [idx, text] of ["yes, wa-mail", "yes, restart wa-mail", "yes, mail wa-mail", "yes, send wa-mail"].entries()) {
+      await call("getUpdates", { ok: true, result: [{ update_id: 1010 + idx, message: {
+        message_id: 50 + idx, date: Math.floor((NOW_MS - 60_000) / 1000),
+        chat: { id: owner, type: "private" }, from: { id: owner, is_bot: false },
+        text, reply_to_message: hlAsk,
+      } }] });
+      assert.equal((db.prepare("SELECT record_json FROM approvals").all() as unknown[]).length, 0, `direct: ${text}`);
+      await call("getUpdates", { ok: true, result: [{ update_id: 1020 + idx, message: {
+        message_id: 60 + idx, date: Math.floor((NOW_MS - 60_000) / 1000),
+        chat: { id: owner, type: "private" }, from: { id: owner, is_bot: false },
+        text,
+      } }] });
+      assert.equal((db.prepare("SELECT record_json FROM approvals").all() as unknown[]).length, 0, `unlinked: ${text}`);
+    }
+    // Matching operation + exact target accepts the hard-line ask.
     await call("getUpdates", { ok: true, result: [{ update_id: 1002, message: {
       message_id: 41, date: Math.floor((NOW_MS - 60_000) / 1000),
       chat: { id: owner, type: "private" }, from: { id: owner, is_bot: false },
-      text: "yes, send wa-mail", reply_to_message: hlAsk,
+      text: "yes, send-mail for wa-mail", reply_to_message: hlAsk,
+    } }] });
+    assert.equal((db.prepare("SELECT record_json FROM approvals").all() as unknown[]).length, 1);
+    // Repeated target name containing the step verb must NOT lend the verb token to step.
+    const dupTargetAsk = {
+      message_id: 32, date: Math.floor((NOW_MS - 120_000) / 1000),
+      chat: { id: owner, type: "private" }, from: { id: Number(bot), is_bot: true },
+      text: "Delete prod-delete-db?\nApproval ref: target=prod-delete-db step=delete hard=unrecoverable-delete",
+    };
+    await call("sendMessage", { ok: true, result: dupTargetAsk });
+    await call("getUpdates", { ok: true, result: [{ update_id: 1030, message: {
+      message_id: 70, date: Math.floor((NOW_MS - 60_000) / 1000),
+      chat: { id: owner, type: "private" }, from: { id: owner, is_bot: false },
+      text: "yes, prod-delete-db prod-delete-db", reply_to_message: dupTargetAsk,
     } }] });
     assert.equal((db.prepare("SELECT record_json FROM approvals").all() as unknown[]).length, 1);
   } finally {

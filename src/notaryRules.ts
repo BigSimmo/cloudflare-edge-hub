@@ -220,6 +220,58 @@ const GENERIC_NAMES = new Set([
   "hermes-exec", "exec-approval", "exec", "approval", "action", "step", "run", "merge", "deploy",
   "send", "delete", "push", "release", "publish",
 ]);
+// Non-operation step placeholders that cannot satisfy a hard-line operation requirement.
+// Real verbs like send/delete/merge/deploy/push/release/publish stay in GENERIC_NAMES so alone
+// they never identify a target, while paired with an exact target they do identify the operation.
+const PLACEHOLDER_STEPS = new Set([
+  "hermes-exec", "exec-approval", "exec", "approval", "action", "step", "run",
+]);
+
+function exactTargetMatch(
+  text: string,
+  ask: Pick<Ask, "target" | "step">,
+): { matched: boolean; rest: string } {
+  if (explicitTargetConflict(text, ask)) return { matched: false, rest: "" };
+  const known = prRefs(ask.target).refs;
+  if (known.length > 0) {
+    const said = prRefs(text);
+    const saidNums = new Set(said.refs.map((r) => r.num));
+    if (known.every((k) => saidNums.has(k.num))) {
+      return { matched: true, rest: norm(said.rest) };
+    }
+    return { matched: false, rest: "" };
+  }
+  const targetParts = norm(ask.target).split(" ").filter(Boolean);
+  if (
+    !targetParts.length
+    || GENERIC_NAMES.has(String(ask.target).trim().toLowerCase())
+    || GENERIC_NAMES.has(targetParts.join("-"))
+  ) {
+    return { matched: false, rest: "" };
+  }
+  const phrase = ` ${targetParts.join(" ")} `;
+  let padded = ` ${norm(text)} `;
+  if (!padded.includes(phrase)) return { matched: false, rest: "" };
+  // Strip ALL occurrences of the target phrase so repeating it cannot lend a verb token to step.
+  while (padded.includes(phrase)) padded = padded.replace(phrase, " ");
+  return { matched: true, rest: padded.trim() };
+}
+
+/** Hard lines require BOTH an explicit matching operation (ask.step) AND the exact target (ask.target). */
+export function namesHardLineAction(
+  text: string,
+  ask: Pick<Ask, "target" | "step" | "question"> & { hardLine?: string | null },
+): boolean {
+  const { matched, rest } = exactTargetMatch(text, ask);
+  if (!matched) return false;
+  const rawStep = String(ask.step || "").trim().toLowerCase();
+  const stepParts = norm(ask.step).split(" ").filter(Boolean);
+  if (!stepParts.length || PLACEHOLDER_STEPS.has(rawStep) || PLACEHOLDER_STEPS.has(stepParts.join("-"))) {
+    return false;
+  }
+  const restTokens = new Set(rest.split(" ").filter(Boolean));
+  return stepParts.every((t) => restTokens.has(t));
+}
 
 export function namesTheAction(
   text: string,
@@ -227,6 +279,9 @@ export function namesTheAction(
   allowStepOnly = true,
 ): boolean {
   if (explicitTargetConflict(text, ask)) return false;
+  if (hardLineOf({ hardLine: ask.hardLine ?? null, target: ask.target, step: ask.step, question: ask.question })) {
+    return namesHardLineAction(text, ask);
+  }
   const known = new Set(prRefs(ask.target).refs.map((r) => r.num));
   if (known.size > 0) {
     const saidNums = new Set(prRefs(text).refs.map((r) => r.num));
@@ -235,7 +290,7 @@ export function namesTheAction(
   const saidTokens = (text || "").toLowerCase().match(/[a-z0-9]+/g) ?? [];
   const said = ` ${saidTokens.join(" ")} `;
   const wholes = [ask.target];
-  if (allowStepOnly && !hardLineOf({ hardLine: ask.hardLine ?? null, target: ask.target, step: ask.step, question: ask.question })) {
+  if (allowStepOnly) {
     wholes.push(ask.step);
   }
   for (const whole of wholes) {
@@ -282,7 +337,7 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
   if (explicitTargetConflict(ev.text, ask)) throw new Declined("target-mismatch");
   const directReply = Boolean(ev.replyTo && ev.replyTo === ask.requestId);
   const pendingCount = ask.pendingCount ?? 1;
-  const named = namesTheAction(ev.text, ask, pendingCount === 1 && !hard);
+  const named = hard ? namesHardLineAction(ev.text, ask) : namesTheAction(ev.text, ask, pendingCount === 1);
   if (hard && !named) throw new Declined("hard-line-needs-explicit-words");
   if (pendingCount > 1 && !directReply && !named) throw new Declined("ambiguous-pending");
   if (isBareAffirmative(ev.text) && !directReply) throw new Declined("bare-without-reply");
