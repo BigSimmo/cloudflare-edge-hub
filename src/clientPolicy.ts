@@ -54,6 +54,9 @@ const MAIL_OUTLOOK_DRAFT_ONLY_TOOLS = [
 /** Read-only cross-source search (cloud door); allowed for the four cloud agent clients and their search-only labels only. */
 const CLOUD_SEARCH_TOOLS = ["search_everywhere"] as const;
 
+/** Heartbeat check-in tool; allowed only for signed-in agent profiles that send heartbeats (never anonymous, dot, or search-only). */
+const HEARTBEAT_TOOLS = ["edge_checkin"] as const;
+
 const LOCAL_ONLY_TOOLS = [
   "edge_pc_cmd_enqueue",
   "edge_pc_readonly_cmd",
@@ -71,18 +74,21 @@ export const CLIENT_TOOL_ALLOWLISTS: Record<ClientProfileId, ReadonlySet<string>
   dot: new Set<string>([...BASE_READ_TOOLS, ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS, ...CLOUD_SEARCH_TOOLS]),
   "hermes-cloud": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
   ]),
   openclaw: new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
   ]),
   grok: new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
@@ -96,26 +102,31 @@ export const CLIENT_TOOL_ALLOWLISTS: Record<ClientProfileId, ReadonlySet<string>
   "dot-search": new Set<string>([...BASE_READ_TOOLS, ...CLOUD_SEARCH_TOOLS]),
   "pc-operator": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "hermes-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "antigravity-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "claude-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "codex-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
