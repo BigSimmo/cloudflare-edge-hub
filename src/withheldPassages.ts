@@ -214,11 +214,78 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
     ],
     hide: "reading",
   },
+  {
+    about: "Fiona Stanley clozapine guideline, page 12 chart: a made-up rule for people over 65, and the 25-50 mg steps and 100 mg weekly maximum are missing",
+    document: /33356fd6|clozapine/,
+    wrong: [
+      /\b65 years of age must have\b/,
+      /\bbaseline monitoring before starting therapy\b/,
+      /\bbefore starting therapy beyond 200 ?mg\b/,
+    ],
+    hide: "reading",
+  },
+  {
+    about: "The same chart: a cut-off piece that says the dose may be increased and stops before 'slowly in increments of 25-50 mg (maximum 100 mg/week)'",
+    document: /33356fd6/,
+    mustBeNamed: true,
+    wrong: [
+      /\bdaily dose may be increased(?! slowly)/,
+    ],
+    hide: "reading",
+  },
+  {
+    about: "Clozapine titration slides, page 1: doses that aren't on the page, which is a title slide",
+    document: /a0c89d21|clozapine/,
+    wrong: [
+      /\bincrease dose by 7\.5 ?mg every week\b/,
+    ],
+    hide: "reading",
+  },
+  {
+    about: "The same slide: a cut-off piece with its invented starting dose",
+    document: /a0c89d21/,
+    mustBeNamed: true,
+    wrong: [
+      /\binitiate treatment at 12\.5 ?mg\b/,
+      /\b7\.5 ?mg every week\b/,
+      /\buntil reaching target dose\b/,
+    ],
+    hide: "reading",
+  },
+  {
+    about: "Clozapine titration slides, page 2: call the doctor at a drop of 5 mmHg or a breathing rate of 6 or more, written for over 30 mmHg and under 8 or over 22",
+    document: /a0c89d21|clozapine/,
+    wrong: [
+      /\bpostural drop\W{0,4}≥ ?5 ?mm ?hg\b/,
+      /\brate\W{0,4}≥ ?6 or\b/,
+    ],
+    hide: "reading",
+  },
+  {
+    about: "WACHS clozapine chart guidelines, page 12: evening doses for days 6, 7 and 8 written as 25, 50 and 75 mg where the page says 50, 75 and 100 mg",
+    document: /4ca5d626|clozapine/,
+    wrong: [
+      /\bday 5-6: morning - 25 ?mg.{0,4}evening - 25 ?mg\b/,
+      /\bday 7: morning - 25 ?mg.{0,4}evening - 50 ?mg\b/,
+      /\bday 8: morning - 25 ?mg.{0,4}evening - 75 ?mg\b/,
+    ],
+    hide: "reading",
+  },
+  {
+    about: "The same page: a cut-off piece of its day-by-day list. The guideline's own text isn't written this way",
+    document: /4ca5d626/,
+    mustBeNamed: true,
+    wrong: [
+      /\bday \d{1,2}(?:-\d{1,2})?: morning -/,
+      /\bmorning - \d[\d.]* ?mg.{0,4}evening -/,
+    ],
+    hide: "reading",
+  },
 ];
 
 /** The same passages by id, for routes that give one (the last two are the online library's own ids): a short piece may not hold any of the words above. */
 const WRONG_PASSAGE_IDS =
-  /(?:b3064608__c_0012|Paracetamol_Overdose_b33eb0d3__c_000[56]|b40315cb__c_0084|33356fd6__c_0087|6b61daa8__c_00(?:28|30)|f07a68b2__c_005[12]|72d3cedb__c_0003|4d844cd6__c_01(?:44|51)|31b054c4__c_0090|ef47e1af__c_0096|a082f095__c_003[24]|0b97f304__c_0100|Arousal_in_Inpatients_FSH__c_014[2-7]|43e11d14__c_(?:009[7-9]|010[0-3]))(?!\d)|^(?:6c1a6773d07e67ce4be24053ff415d68ba366495240f3e966f0ab0370edcdf0c|be36d5cb83da943c09a2b285c6dd42304dbd3da58711eddb9f2926aaf2b75ea1)$/i;
+  /(?:b3064608__c_0012|Paracetamol_Overdose_b33eb0d3__c_000[56]|b40315cb__c_0084|33356fd6__c_008[78]|a0c89d21__c_00(?:28|31)|4ca5d626__c_0056|6b61daa8__c_00(?:28|30)|f07a68b2__c_005[12]|72d3cedb__c_0003|4d844cd6__c_01(?:44|51)|31b054c4__c_0090|ef47e1af__c_0096|a082f095__c_003[24]|0b97f304__c_0100|Arousal_in_Inpatients_FSH__c_014[2-7]|43e11d14__c_(?:009[7-9]|010[0-3]))(?!\d)|^(?:6c1a6773d07e67ce4be24053ff415d68ba366495240f3e966f0ab0370edcdf0c|be36d5cb83da943c09a2b285c6dd42304dbd3da58711eddb9f2926aaf2b75ea1)$/i;
 export const isWrongPassageId = (id: unknown): boolean => typeof id === "string" && WRONG_PASSAGE_IDS.test(id);
 
 const PAGE_START = /^[>\s]*(?:\[\d+\]\s.*\bdoc_id\b|\[Source:|<!--\s*pdf_page:)/;
