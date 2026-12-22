@@ -370,4 +370,11 @@ test('item 14 pass 2: stale/cancelled JOSH-WORDS rejected, review-inline JOSH-WO
   const formalDiff = { ...formalMissing, body: `REVIEWER: grokbot\n${WORDS}` };
   assert.equal(evaluate({ pr: byAgents, files: f, comments: [], reviews: [formalMissing], config }).state, 'failure');
   assert.equal(evaluate({ pr: byAgents, files: f, comments: [], reviews: [formalDiff], config }).state, 'success');
+  // Non-allowlisted bots with OWNER/COLLABORATOR association never pass trustedCommenter (cannot set RISK or CHANGES).
+  const evilRisk = botComment('RISK: high', 'untrusted-helper[bot]', { author_association: 'OWNER' });
+  const evilChanges = botComment(`REVIEW: CHANGES ${HEAD}`, 'untrusted-helper[bot]', { author_association: 'OWNER' });
+  const evilUserSuffix = { body: 'RISK: top', author_association: 'OWNER', user: { login: 'spoofed[bot]', type: 'User' } };
+  assert.equal(run({ files: ['src/dashboard.ts'], comments: [evilRisk] }).state, 'success');
+  assert.equal(run({ files: ['src/security.ts'], comments: [comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`), evilChanges] }).state, 'success');
+  assert.equal(run({ files: ['src/dashboard.ts'], comments: [evilUserSuffix] }).state, 'success');
 });

@@ -131,7 +131,9 @@ export const diffSignature = (files, before, after) => {
 export function trustedCommenter(c) {
   const user = c?.user || {};
   const login = (user.login || '').toLowerCase();
-  if (user.type === 'Bot' && TRUSTED_REVIEWER_BOTS.has(login) && c?.author_association === 'CONTRIBUTOR') return true;
+  if (user.type === 'Bot' || login.endsWith('[bot]')) {
+    return user.type === 'Bot' && TRUSTED_REVIEWER_BOTS.has(login) && c?.author_association === 'CONTRIBUTOR';
+  }
   return TRUSTED_ASSOCIATIONS.has(c?.author_association);
 }
 
