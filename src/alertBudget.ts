@@ -10,6 +10,7 @@ import {
 } from "./alertEvents";
 import { getHubState } from "./state";
 import { ensureOpsSchema } from "./opsDb";
+import { shouldHold } from "./quietHours";
 
 /**
  * Alert budget (B11 F22, JOSA-1070). The digest queue and the sent-date marker live in D1 OPS_DB
@@ -330,13 +331,18 @@ export async function dispatchTelegramAlert(
  * 3. Deletes only the ids it read. If Telegram fails, deletes the date marker so the next tick retries.
  * Empty days send nothing and perform zero writes.
  */
-export async function flushAlertDigest(env: Env, nowMs = Date.now()): Promise<DigestFlushResult> {
+export async function flushAlertDigest(
+  env: Env,
+  nowMs = Date.now(),
+  dispatchNowMs = nowMs,
+): Promise<DigestFlushResult> {
   const { awstDate, cutoffMs } = awstDigestWindow(nowMs);
   const none = (due: boolean, error?: string): DigestFlushResult => ({
     awstDate, due, sent: false, itemCount: 0, telegramSent: false, paperclipRecorded: false,
     ...(error ? { error } : {}),
   });
   if (nowMs < cutoffMs) return none(false);
+  if (shouldHold("digest", nowMs) || shouldHold("digest", dispatchNowMs)) return none(false);
 
   let db: D1Database | null;
   try {
