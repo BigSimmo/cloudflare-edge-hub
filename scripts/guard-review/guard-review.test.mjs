@@ -447,3 +447,12 @@ test('item 14: hasOwnerWords refuses bots and non-OWNER collaborators/members; r
   const oldOwner = comment(`OWNER-APPROVAL: ${OLD}\n${WORDS}`, { author_association: 'OWNER', user: { login: 'BigSimmo', type: 'User' } });
   assert.equal(run({ files: f, comments: [approve, oldOwner], sameDiff: [OLD] }).state, 'failure');
 });
+
+test('the notary worker holds the approval signing key, so it needs an approval and Josh words', () => {
+  const files = ['src/notaryWorker.ts'];
+  assert.equal(run({ files }).state, 'failure');
+  const approve = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+  assert.equal(run({ files, comments: [approve] }).state, 'failure', 'approval alone');
+  const words = comment(`OWNER-APPROVAL: ${HEAD}\n${WORDS}`);
+  assert.equal(run({ files, comments: [approve, words] }).state, 'success');
+});

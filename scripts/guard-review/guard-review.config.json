@@ -21,6 +21,7 @@
     "src/paperclipKey.ts",
     "src/approvals.ts",
     "src/notaryRules.ts",
+    "src/notaryWorker.ts",
     "cloudflare.config.ts",
     ".github/CODEOWNERS",
     "AGENTS.md",
@@ -96,6 +97,7 @@
     "src/estop.ts",
     "src/approvals.ts",
     "src/notaryRules.ts",
+    "src/notaryWorker.ts",
     "src/vendor/patient-filter.mjs",
     "src/vendor/sensitive-patterns.json"
   ],
