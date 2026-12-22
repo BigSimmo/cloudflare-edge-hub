@@ -320,12 +320,35 @@ test('round 3 non-safety finding passes only with an exact-head approval and one
     verdict('CHANGES', '', '2026-12-21T12:00:00Z'),
   ];
   assert.equal(run({ pr: capPr('AUTHOR-AGENT: agent-one\nsummary'), comments: reviewerFiledIt }).state, 'failure');
-  const unresolvedStyle = [
+  const explicitSafety = [
     verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
     verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'),
     at(`REVIEW: CHANGES\nSAFETY: style\nREVIEWER: agent-two`, '2026-12-21T12:00:00Z'),
   ];
-  assert.equal(run({ pr: capPr(), comments: unresolvedStyle }).state, 'success');
+  assert.equal(run({ pr: capPr(), comments: explicitSafety }).state, 'failure');
+  assert.match(run({ pr: capPr(), comments: explicitSafety }).description, /safety hole/);
+});
+
+test('round 3 waiver applies to formal GitHub reviews and formal safety marks block', () => {
+  const formal = (state, body, sha, iso, login = 'other-user') => ({
+    state, body, commit_id: sha, submitted_at: iso, author_association: 'MEMBER', user: { login, type: 'User' },
+  });
+  const waivedReviews = [
+    formal('CHANGES_REQUESTED', 'first pass', HEAD, '2026-12-21T10:00:00Z'),
+    formal('APPROVED', 'looks good', HEAD, '2026-12-21T11:00:00Z'),
+    formal('CHANGES_REQUESTED', 'minor naming nit', HEAD, '2026-12-21T12:00:00Z'),
+  ];
+  const passed = run({ pr: capPr(), comments: [], reviews: waivedReviews });
+  assert.equal(passed.state, 'success');
+  assert.match(passed.description, /JOSA-1700/);
+  const safetyReview = [
+    formal('CHANGES_REQUESTED', 'first pass', HEAD, '2026-12-21T10:00:00Z'),
+    formal('APPROVED', 'looks good', HEAD, '2026-12-21T11:00:00Z'),
+    formal('CHANGES_REQUESTED', 'SAFETY: custom-risk', HEAD, '2026-12-21T12:00:00Z'),
+  ];
+  const blocked = run({ pr: capPr(), comments: [], reviews: safetyReview });
+  assert.equal(blocked.state, 'failure');
+  assert.match(blocked.description, /safety hole \(custom-risk\)/);
 });
 
 test('round 2 still blocks a non-safety finding, and a later approval needs no follow-up', () => {
@@ -359,6 +382,18 @@ test('round 3 reviewer safety hole stays blocked; the author safety label does n
     at('REVIEW: CHANGES\nSAFETY: approval or identity bypass\nREVIEWER: agent-two', '2026-12-21T12:00:00Z'),
   ];
   assert.equal(run({ pr: capPr(), comments: bypass }).state, 'failure');
+  const estopBypass = [
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
+    verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'),
+    at('REVIEW: CHANGES\nSAFETY: estop bypass\nREVIEWER: agent-two', '2026-12-21T12:00:00Z'),
+  ];
+  assert.equal(run({ pr: capPr(), comments: estopBypass }).state, 'failure');
+  const riskTop = [
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
+    verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'),
+    at('REVIEW: CHANGES\nRISK: top\nREVIEWER: agent-two', '2026-12-21T12:00:00Z'),
+  ];
+  assert.equal(run({ pr: capPr(), comments: riskTop }).state, 'failure');
   const authorLabel = [
     verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
     verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'),
@@ -381,4 +416,9 @@ test('a new commit after round 2 still needs approval of that head', () => {
   assert.equal(moved.state, 'failure');
   assert.match(moved.description, /exact head/);
   assert.equal(reviewRounds(comments, [], pr()), 3);
+  const lowMoved = run({ pr: { head: { sha: NEW }, user: { login: 'shared-login' }, body: FOLLOW }, files: ['README.md'], comments });
+  assert.equal(lowMoved.state, 'failure');
+  assert.match(lowMoved.description, /exact head/);
+  const lowOk = run({ pr: { head: { sha: NEW }, user: { login: 'shared-login' }, body: FOLLOW }, files: ['README.md'], comments: [...comments, verdict('APPROVE', NEW, '2026-12-21T13:00:00Z')] });
+  assert.equal(lowOk.state, 'success');
 });
