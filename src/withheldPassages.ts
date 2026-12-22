@@ -14,12 +14,18 @@ interface PassageRule {
   about: string;
   /** Names the document, for words that could be right elsewhere. */
   document?: RegExp;
+  /** Names the document inside a text, where the plain name could turn up in another. Without it, `document` is used. */
+  inText?: RegExp;
   /** Leave text alone when nothing names its document. Without this, a rule also applies to unnamed text. */
   mustBeNamed?: boolean;
   /** Any one is enough. Each is wording the original page doesn't have. */
   wrong: readonly RegExp[];
-  /** "line" hides the matching line; "reading" hides the whole AI reading of that page. */
-  hide: "line" | "reading";
+  /** Pages of the named document that go whole, with "page", or whose AI readings go, with "figure". Needs `document`. */
+  pages?: readonly number[];
+  /** Tables on those pages, for the routes that open one by its own key and so never say which page it is on. */
+  tables?: readonly string[];
+  /** "line" hides the matching line; "reading" hides the whole AI reading of that page. "page" and "figure" go by page number, and by the words for a piece cut away from its page marker. */
+  hide: "line" | "reading" | "page" | "figure";
 }
 
 /** Every rule was compared with the original page image on 22 Dec 2026. */
@@ -215,6 +221,75 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
     hide: "reading",
   },
   {
+    about: "Peel alcohol withdrawal guideline, page 9 chart: diazepam from a score of 8 where the page says none until 10, and the 120 mg daily maximum is missing",
+    document: /e44ed571|alcohol|ciwa/,
+    wrong: [
+      /\bciwa-ar score = 8-15\b/,
+    ],
+    hide: "reading",
+  },
+  {
+    about: "The same chart: a cut-off piece, which would show doses without the daily maximum. The guideline's other pages aren't written this way",
+    document: /e44ed571/,
+    mustBeNamed: true,
+    wrong: [
+      /(?:^|\s)[a-z]{1,2}\[[a-z]/,
+      /\bif ciwa-ar score\b.{0,20}\bthen\b/,
+    ],
+    hide: "reading",
+  },
+  {
+    about: "Rockingham acutely aroused patient standard, page 3 chart: boluses up to 30 mg written for 10 to 20 mg, and antipsychotics called benzodiazepines",
+    document: /8a975b8b|acutely aroused|agitation|arousal/,
+    wrong: [
+      /\blarger boluses up to 30 ?mg\b/,
+      /\boral benzodiazepines like lorazepam\b.{0,60}\bolanzapine wafer\b/,
+    ],
+    hide: "reading",
+  },
+  {
+    about: "Rockingham acutely aroused patient standard, page 4 chart: antipsychotics given at step 1, and step 2 at the higher alternative doses",
+    document: /8a975b8b|acutely aroused|agitation|arousal/,
+    wrong: [
+      /\bstep 1: lorazepam 1-2\.5 ?mg or quetiapine\b/,
+      /\bstep 2: quetiapine 100 ?mg or olanzapine 10 ?mg\b/,
+    ],
+    hide: "reading",
+  },
+  {
+    about: "The same two charts: cut-off pieces, including IM olanzapine without the page's warning about IM benzodiazepines",
+    document: /8a975b8b/,
+    mustBeNamed: true,
+    wrong: [
+      /\bdroperidol 5 ?mg im or olanzapine 10 ?mg im\b/,
+      /\bolanzapine 10 ?mg im dose may be repeated\b/,
+      /\bevery 15 minutes for 30 minutes then hourly\b/,
+      /\b1-2\.5 ?mg or quetiapine\b/,
+      /\bquetiapine (?:50|100) ?mg or olanzapine (?:5|10) ?mg or chlorpromazine\b/,
+    ],
+    hide: "reading",
+  },
+  {
+    about: "Fiona Stanley emergency drug tables, page 1: aminophylline loading dose and adrenaline starting rate that aren't on the page",
+    document: /11e32125|\bed drug tables\b|\bicu intravenous infusion guideline/,
+    wrong: [
+      /\bloading dose peripheral\W{0,6}500 ?mg in 500 ?ml\b/,
+      /\bloading dose central\W{0,6}1250 ?mg\b/,
+      /\binitial rate\W{0,6}1-15 ?microg ?\/ ?min\b/,
+    ],
+    hide: "reading",
+  },
+  {
+    about: "The same page: a cut-off piece. The other AI readings in these tables use different field names",
+    document: /11e32125|\bed drug tables\b/,
+    mustBeNamed: true,
+    wrong: [
+      /"(?:(?:single|double) strength )?(?:initial|loading|maintenance) (?:dose|rate|peripheral|central)(?: peripheral| central)?": ?"/,
+      /"(?:pump rate|usual range|admin route|infusion volume)": ?["\[{]/,
+    ],
+    hide: "reading",
+  },
+  {
     about: "Fiona Stanley clozapine guideline, page 12 chart: a made-up rule for people over 65, and the 25-50 mg steps and 100 mg weekly maximum are missing",
     document: /33356fd6|clozapine/,
     wrong: [
@@ -281,11 +356,187 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
     ],
     hide: "reading",
   },
+  {
+    about: "Paracetamol overdose flow charts, pages 1 and 2: Yes and No swapped, and 30 g or more sent to 'no further investigations'. The page text has lost its arrows, so all of it goes",
+    document: /b33eb0d3/,
+    mustBeNamed: true,
+    pages: [1, 2],
+    wrong: [/\bparacetamol\b/, /\bacetylcysteine\b/, /\bnomogram\b/, /\bcharcoal\b/, /\balt ?[≤>] ?50\b/, /\bno further (?:treatment|investigations?)\b/, /\bdose second bag\b/, /\b4 hours apart\b/],
+    hide: "page",
+  },
+  {
+    // Three heart-disease guides share this title and their text is right, so here the title needs the chart's own words too.
+    about: "The same paracetamol charts in a copy known only by its title",
+    document: /\bguideline summary\b/,
+    // The article these pages come from may print the same heading, so words inside a text name the document only in its citation header.
+    inText: /\bsource: guideline summary\b/,
+    mustBeNamed: true,
+    wrong: [/\bacetylcysteine\b/, /\bnomogram\b/, /\bparacetamol (?:concentrations?|ingestions?|overdoses?)\b/, /\bactivated charcoal\b/, /\bdose ingested\b/, /\bdose second bag\b/, /\b4 hours apart\b/],
+    hide: "reading",
+  },
+  {
+    about: "East Metro agitation guideline, page 12, over 65s: IM haloperidol or olanzapine in Parkinsonism where the page says only quetiapine, single doses written as 24-hour maximums, and the 16-17 table merged in",
+    document: /be897afd/,
+    mustBeNamed: true,
+    pages: [12],
+    tables: ["table_06"],
+    wrong: [
+      /\bparkinsonism\b.{0,80}\b(?:quetiapine|haloperidol|arousal)\b/,
+      /\bolder patients \(over 65\b/,
+      /\bhaloperidol po ?\/ ?im\b.{0,40}\b0\.25 ?- ?0\.5 ?mg\b/,
+      /\badult: 12\.5 ?- ?25 ?mg\b/,
+      /\bolanzapine\b.{0,40}\b2\.5 ?mg\b/,
+      /\badult: 2\.5 ?mg po or im\b/,
+      /\badult: (?:0\.25 ?- ?0\.5|12\.5 ?- ?25|2\.5) ?mg (?:po|im|po or im) \(max dose (?:2|10|100) ?mg in 24 ?h/,
+      /\btotal of 3 doses ?\/ ?10 ?mg\b/,
+      /\bnot proceed onto steps 2 - 4\b/,
+    ],
+    hide: "page",
+  },
+  {
+    about: "WA clozapine safety guideline, page 42, myocarditis: 'Cease clozapine' has lost its trigger, and CRP over 100 runs straight on to 'Continue clozapine'",
+    document: /50327080/,
+    mustBeNamed: true,
+    pages: [42],
+    wrong: [
+      /\bclozapine-induced myocarditis patient starting clozapine\b/,
+      /\bcrp greater than 100\b/,
+      /\bcrp 50 to 100\b/,
+      /\btwice the upper limit\b/,
+      /\bcease clozapine\b.{0,40}\brepeat echocardiography\b/,
+      /\bcontinue clozapine with increased\b/,
+      /\bif the patient develops\b/,
+      /\bdeveloping illness until features\b/,
+      /\bbaseline:? \W{0,3}troponin\b/,
+    ],
+    hide: "page",
+  },
+  {
+    about: "Detailed clozapine guide, page 155: an old chart that says no paracetamol until a doctor is told, and bulk-forming laxatives, both reversed in the chart that replaced it",
+    document: /ccd1b745|detailed clozapine guide/,
+    mustBeNamed: true,
+    pages: [155],
+    tables: ["table_51", "table_52", "table_53", "table_54"],
+    wrong: [
+      /\bdo not give paracetamol until\b/,
+      /\buse bulk forming laxatives\b/,
+      /\bmodified from maudsley\b/,
+      /\bif clozapine dose is missed for ?48 hours\b/,
+      /\bobservations during first 7 days of therapy must\b/,
+      /\bclozapine missed for ?< ?72 hours\b/,
+      /\bcheck fbc, wcc, creatine kinase\b/,
+      /\bwbc and neutrophils?\b.{0,40}\bstop clozapine therapy immediately\. contact haematologist\b/,
+    ],
+    hide: "page",
+  },
+  {
+    about: "King Edward emergency file, page 13: lorazepam in grams, the wrong Act for the mental health arm, and no injection box",
+    document: /1c16c893/,
+    mustBeNamed: true,
+    pages: [13],
+    wrong: [/\bcapacity to consent = \w+ then\b/, /\bassessment principles for mental health\/psychiatric\b/, /\bmental health\/psychiatric\] b\[/],
+    hide: "figure",
+  },
+  {
+    about: "Emergency department psychiatry guide, page 52, methamphetamine sedation: doses without the page's warnings",
+    document: /d7582542/,
+    mustBeNamed: true,
+    pages: [52],
+    wrong: [/"rule": "/],
+    hide: "figure",
+  },
+  {
+    about: "Acuphase monitoring, page 3, private and public copies: pregnancy is a contraindication, not 'avoid unless benefits outweigh risks'",
+    document: /3efa6b42|\brecommended frequency times for vital observations\b/,
+    mustBeNamed: true,
+    pages: [3],
+    wrong: [/\bif pregnancy then avoid\b/, /\bcautionary use during pregnancy\b/, /\bthis chart outlines the contraindications and precautions for prescribing clopixol\b/, /\bthen contraindicated\b/],
+    hide: "figure",
+  },
+  {
+    about: "Rockingham acutely aroused patient standard, page 9: intubation without the consultants' agreement",
+    document: /8a975b8b/,
+    mustBeNamed: true,
+    pages: [9],
+    wrong: [/\bthe decision to intubate must occur under extenuating\b/, /\bif highly aggressive patient then\b/, /\bmanagement plan for highly aggressive patients requiring\b/, /\bintubation criteria\] m\[/, /\bbed available\?\] - ?h\[/],
+    hide: "figure",
+  },
+  {
+    about: "Seclusion in child and adolescent wards, page 17: the doctor's examination at least every two hours is left out",
+    document: /e38da347/,
+    mustBeNamed: true,
+    pages: [17],
+    wrong: [/\bseclosion\b/, /\bpsychosocial care workers\b/, /\bthis flowchart outlines the process for (?:authorizing seclusion|extending and ceasing)\b/, /\"if (?:child|release child|revocation|debrief|provide|notify|update|complete|mp makes)\b/],
+    hide: "figure",
+  },
+  {
+    about: "Restraint and seclusion slides, page 5: an oral order lasts under 2 hours, not up to 3",
+    document: /c249c37c/,
+    mustBeNamed: true,
+    pages: [5],
+    wrong: [/≤ ?3 hours\b/, /\bhas an oral order been made to seclude\? then\b/, /\bpost seclusion then complete 110\b/, /\b11e to decide if inclusion\b/],
+    hide: "figure",
+  },
+  {
+    about: "Serotonin syndrome, page 32: the Yes branches that make the diagnosis are missing",
+    document: /d6d032dc/,
+    mustBeNamed: true,
+    pages: [32],
+    wrong: [/\bspontaneous clonus no\b/, /\bocular clonus no\b/, /\btremor and hyperreflexia no\b/, /\bnot significant serotonin toxicity\b/],
+    hide: "figure",
+  },
+  {
+    about: "Side effects guide, page 4: 'renal surgery' for 'renal, surgery', and the red-flags table is missing",
+    document: /side effects v11|0575263e/,
+    mustBeNamed: true,
+    pages: [4],
+    wrong: [/\bcardiology, renal surgery\b/, /\bmarication\b/, /"step": ?\d, "action": "/],
+    hide: "figure",
+  },
+  {
+    about: "North Metro acute deterioration procedure, page 8: 'the darker colour applies' and 'escalate to the next level' are missing",
+    document: /0f9f3bf4/,
+    mustBeNamed: true,
+    pages: [8],
+    wrong: [/\btwo different colou?r areas then refer\b/, /\bif increased surveillance shows no improvement\b/, /\bpatients repeatedly triggering\]/, /\bif no improvement after senior nurse\b/],
+    hide: "figure",
+  },
+  {
+    about: "Clozapine monitoring slides, pages 2, 5 and 6: doses made up from a page that only lists resources, and constipation checks written as every two weeks for every four",
+    document: /19264a89/,
+    mustBeNamed: true,
+    pages: [2, 5, 6],
+    wrong: [/\bstart low dose of clozapine\b/, /\bincrease dose by 50-75 ?mg every week\b/, /\bcontinue monitoring monthly thereafter\b/, /\bthen biweekly thereafter\b/, /\burine and electrolyte balance\b/],
+    hide: "figure",
+  },
+  {
+    about: "Graylands clozapine bulletin, page 2: wrong observation times, and rapid re-titration written about the blood test",
+    document: /a082f095/,
+    mustBeNamed: true,
+    pages: [2],
+    wrong: [/\bfbc re-titration should be rapid\b/, /\bthen every six hours for next 24 hours\b/, /\bmonitor temperature, respiration rate, pulse, blood pressure daily\b/],
+    hide: "figure",
+  },
+  {
+    about: "The same bulletin, page 3: waist and weight 'regularly' where the page says at the start, then monthly",
+    document: /a082f095/,
+    mustBeNamed: true,
+    wrong: [/\bassess bmi and waist circumference regularly\b/],
+    hide: "reading",
+  },
+  {
+    about: "East Metro alcohol and drug withdrawal guideline, page 1: use the charts 'if available', where the page says who supplies them if they aren't on the ward",
+    document: /f13667bd/,
+    mustBeNamed: true,
+    pages: [1],
+    wrong: [/\brelevant withdrawal charts if available\b/],
+    hide: "figure",
+  },
 ];
 
 /** The same passages by id, for routes that give one (the last two are the online library's own ids): a short piece may not hold any of the words above. */
 const WRONG_PASSAGE_IDS =
-  /(?:b3064608__c_0012|Paracetamol_Overdose_b33eb0d3__c_000[56]|b40315cb__c_0084|33356fd6__c_008[78]|a0c89d21__c_00(?:28|31)|4ca5d626__c_0056|6b61daa8__c_00(?:28|30)|f07a68b2__c_005[12]|72d3cedb__c_0003|4d844cd6__c_01(?:44|51)|31b054c4__c_0090|ef47e1af__c_0096|a082f095__c_003[24]|0b97f304__c_0100|Arousal_in_Inpatients_FSH__c_014[2-7]|43e11d14__c_(?:009[7-9]|010[0-3]))(?!\d)|^(?:6c1a6773d07e67ce4be24053ff415d68ba366495240f3e966f0ab0370edcdf0c|be36d5cb83da943c09a2b285c6dd42304dbd3da58711eddb9f2926aaf2b75ea1)$/i;
+  /(?:b3064608__c_0012|Paracetamol_Overdose_b33eb0d3__c_\d{4}|b40315cb__c_0084|33356fd6__c_008[78]|a0c89d21__c_00(?:28|31)|4ca5d626__c_0056|6b61daa8__c_00(?:28|30)|f07a68b2__c_005[12]|72d3cedb__c_0003|4d844cd6__c_01(?:44|51)|31b054c4__c_0090|ef47e1af__c_0096|a082f095__c_003[24]|0b97f304__c_0100|Arousal_in_Inpatients_FSH__c_014[2-7]|be897afd__c_0(?:043|04[78]|050|05[345]|16[1-6])|50327080__c_0076|43e11d14__c_(?:009[7-9]|010[0-3]))(?!\d)|^(?:6c1a6773d07e67ce4be24053ff415d68ba366495240f3e966f0ab0370edcdf0c|be36d5cb83da943c09a2b285c6dd42304dbd3da58711eddb9f2926aaf2b75ea1)$/i;
 export const isWrongPassageId = (id: unknown): boolean => typeof id === "string" && WRONG_PASSAGE_IDS.test(id);
 
 const PAGE_START = /^[>\s]*(?:\[\d+\]\s.*\bdoc_id\b|\[Source:|<!--\s*pdf_page:)/;
@@ -297,8 +548,85 @@ const plain = (text: string) =>
   text.normalize("NFKC").toLowerCase().replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/<br\s*\/?>/g, " ").replace(/>=/g, "≥").replace(/<=/g, "≤").replace(/×/g, "x")
     .replace(/[\u2010-\u2015\u2212]/g, "-").replace(/[*_`|>#\\]+/g, " ").replace(/\s+/g, " ");
 
+interface PageStart {
+  /** First and last page, or null when the text doesn't say. */
+  pages: readonly [number, number] | null;
+  /** Whether what follows is an AI reading of a picture, not the page's own text. */
+  reading: boolean;
+  /** Whether the line is only a marker or heading, which stays. */
+  marker: boolean;
+}
+
+const PAGE_MARKER = /<!--\s*pdf_page:\s*(\d+)/i;
+const RESCUE = /\bPage (\d+) Visual OCR Rescue\b|\bVisual OCR Rescue p\.\s?(\d+)/i;
+const FIGURE_OR_TABLE = /^[>\s]*#{2,6}\s*(fig|table)_\d+\b/i;
+const EXTRACTS = /^[>\s]*#{1,3}\s*(?:Extracted (?:Clinical Tables|Figures)|Anchored Visual OCR Supplement)\b/i;
+/** "(p.12)", "(p.12–13)" or "table_51: Page 155". */
+const PAGE_NUMBER = /(?:\bp\.\s?|\bPage )(\d+)(?:\s?[-\u2013]\s?(\d+))?/i;
+
+function pagesIn(text: string): readonly [number, number] | null {
+  const m = PAGE_NUMBER.exec(text);
+  return m ? [Number(m[1]), Number(m[2] ?? m[1])] : null;
+}
+
+/** What a line says about the page of the text after it, or null when it says nothing. */
+function pageStart(line: string, before: PageStart | null): PageStart | null {
+  const page = PAGE_MARKER.exec(line);
+  if (page) return { pages: [Number(page[1]), Number(page[1])], reading: false, marker: true };
+  const rescue = RESCUE.exec(line);
+  if (rescue) {
+    const n = Number(rescue[1] ?? rescue[2]);
+    return { pages: [n, n], reading: true, marker: true };
+  }
+  const part = FIGURE_OR_TABLE.exec(line);
+  if (part) return { pages: pagesIn(line), reading: part[1].toLowerCase() === "fig", marker: true };
+  if (EXTRACTS.test(line)) return { pages: null, reading: false, marker: true };
+  if (PAGE_START.test(line)) return { pages: pagesIn(line), reading: /\bFigure fig_\d/i.test(line), marker: true };
+  if (READING_START.test(line)) return { pages: before?.pages ?? null, reading: true, marker: false };
+  return null;
+}
+
+const overlaps = (rule: PassageRule, pages: readonly [number, number] | null) =>
+  pages !== null && (rule.pages ?? []).some((n) => n >= pages[0] && n <= pages[1]);
+
+function hideByPage(rule: PassageRule, isWrong: (text: string) => boolean, lines: string[], hidden: boolean[]): void {
+  let at = pageStart(lines[0], null);
+  for (let start = 0; start < lines.length; ) {
+    let end = start + 1;
+    let next: PageStart | null = null;
+    while (end < lines.length && !(next = pageStart(lines[end], at))) end += 1;
+    const listed = overlaps(rule, at?.pages ?? null) && (rule.hide === "page" || at?.reading === true);
+    // The words count only where nothing says which page this is: the document's other pages can rightly use some of them.
+    if (listed || (!at?.pages && isWrong(plain(lines.slice(start, end).join(" "))))) {
+      const from = at?.marker && !isWrong(plain(lines[start])) ? start + 1 : start;
+      for (let i = from; i < end; i += 1) hidden[i] = true;
+    }
+    start = end;
+    at = next;
+  }
+}
+
+/** Whether a search row or an opened table comes from a page that is hidden, going by its own page number or table name. */
+export function isWithheldRow(row: Record<string, unknown>, named: string): boolean {
+  const names = plain(named);
+  const rules = PASSAGE_RULES.filter((rule) => rule.pages && rule.document?.test(names));
+  if (rules.length === 0) return false;
+  const table = typeof row.table_id === "string" ? row.table_id.toLowerCase() : "";
+  // A bare "pages" can be how many pages the document has, so it counts only as a list.
+  const list = Array.isArray(row.pages) || /^\s*\[/.test(String(row.pages ?? "")) ? row.pages : undefined;
+  const pages = [row.page_numbers, row.page_number, row.page, row.pdf_page, list]
+    .flatMap((v) => (typeof v === "number" || typeof v === "string" || Array.isArray(v) ? (String(v).match(/\d+/g) ?? []) : []))
+    .map(Number);
+  const isReading = /^(?:figure_summary|rescue_ocr)$/.test(String(row.chunk_type ?? "")) || typeof row.figure_id === "string";
+  return rules.some(
+    (rule) =>
+      (rule.tables ?? []).includes(table) || ((rule.hide === "page" || isReading) && pages.some((n) => (rule.pages ?? []).includes(n))),
+  );
+}
+
 function hideInText(rule: PassageRule, lines: string[], hidden: boolean[]): void {
   const isWrong = (text: string) => rule.wrong.some((re) => re.test(text));
+  if (rule.hide === "page" || rule.hide === "figure") return hideByPage(rule, isWrong, lines, hidden);
   if (rule.hide === "line") {
     // Two lines are read together, because a stored line can be wrapped in the middle of a dose.
     for (let i = 0; i < lines.length; i += 1) {
@@ -328,9 +656,9 @@ function hideInText(rule: PassageRule, lines: string[], hidden: boolean[]): void
 export function withholdWrongPassages(text: string, named = ""): { text: string; withheld: number } {
   const whole = plain(text);
   const names = plain(named);
-  const applies = ({ document, mustBeNamed }: PassageRule) =>
-    !document || document.test(names) || document.test(whole) || (!mustBeNamed && !names.trim());
-  const rules = PASSAGE_RULES.filter((rule) => rule.wrong.some((re) => re.test(whole)) && applies(rule));
+  const applies = ({ document, inText, mustBeNamed }: PassageRule) =>
+    !document || document.test(names) || (inText ?? document).test(whole) || (!mustBeNamed && !names.trim());
+  const rules = PASSAGE_RULES.filter((rule) => (rule.pages !== undefined || rule.wrong.some((re) => re.test(whole))) && applies(rule));
   if (rules.length === 0) return { text, withheld: 0 };
   const lines = text.split("\n");
   const hidden: boolean[] = new Array(lines.length).fill(false);
