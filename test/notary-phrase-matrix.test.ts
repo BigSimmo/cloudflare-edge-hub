@@ -209,3 +209,33 @@ it("drives named-without-reply, unlinked refusal, and direct-reply target-mismat
     globalThis.fetch = realFetch;
   }
 });
+
+it("refuses any direct reply holding a reference that is not exactly the asked PR", () => {
+  const owner = String(MATRIX.synthetic_owner_id);
+  const ask: Ask = {
+    requestId: "req1", chatId: owner, askedAtMs: NOW_MS - 120_000, target: "BigSimmo/ai-rules#12", step: "merge",
+    question: "Merge BigSimmo/ai-rules#12?", askedBy: "hermes-cloud", hardLine: null,
+  };
+  const check = (text: string, hiddenLinks: string[] = [], target = ask.target) => checkTelegramEvent({
+    chatId: owner, chatType: "private", senderId: owner, messageId: "m", text, sentAtMs: NOW_MS - 60_000,
+    forwarded: false, viaBot: false, edited: false, replyTo: "req1", hiddenLinks,
+  }, { ...ask, target }, new Set([owner]), NOW_MS);
+  const refused = (err: unknown) => err instanceof Declined && err.code === "target-mismatch";
+  const url = "https://github.com/BigSimmo/ai-rules/pull/";
+  const forms = (n: number) => [
+    `${url}${n}`, `${url}${n}.`, `<${url}${n}>`, `<${url}${n}>.`, `(${url}${n}/files),`, `**${url}${n}**`,
+    `[the change](${url}${n})`, `[PR ${n}](${url}${n})!`, `BigSimmo/ai-rules#${n}`, `ai-rules#${n};`,
+    `PR ${n}`, `PR#${n}`, `PR-${n}`, `#${n}`, `pull request ${n}`,
+  ];
+  for (const form of forms(12)) assert.equal(check(`yes, merge ${form}`), "low", form);
+  for (const form of forms(99)) assert.throws(() => check(`yes, merge ${form}`), refused, form);
+  for (const bad of [
+    "PR 12 and 99", "PRs 12,99", `${url}12,${url}99`, `${url}12><${url}99>`, `[${url}12](${url}99)`,
+    `${url}12#discussion`, "https://github.com/BigSimmo/ai-rules/issues/12", "https://example.test/pull/12",
+    "github.com/BigSimmo/ai-rules/pull/99", "BigSimmo/other #12", "PR 9\u200b9", "PR \u0669\u0669", "99th one",
+  ]) assert.throws(() => check(`yes, merge ${bad}`), refused, bad);
+  assert.equal(check("yes, merge this PR 12", [`${url}12`]), "low");
+  assert.throws(() => check("yes, merge PR 12", [`${url}99`]), refused);
+  assert.equal(check("yes, merge test-service-2.", [], "test-service-2"), "low");
+  assert.throws(() => check("yes, merge PR 2", [], "test-service-2"), refused);
+});

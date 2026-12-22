@@ -341,6 +341,8 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     edited: Boolean(edited || msg.edit_date),
     inbound: true,
     replyTo,
+    hiddenLinks: (Array.isArray(msg.entities) ? msg.entities : []).filter((e: any) => e?.type === "text_link")
+      .map((e: any) => String(e.url ?? "") || "unreadable://link"),
   };
   let risk: "low" | "hard_line";
   try {

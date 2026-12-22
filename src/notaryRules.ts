@@ -50,8 +50,6 @@ const CONDITIONAL_RE = /\b(if|once|when|unless|assuming|provided|pending|after|u
 const QUESTION_LEAD_RE = /^(?:should|shall|could|would|can|may|is|are|do|does|did|will|what|which|when|where|why|how)\b/;
 const QUOTE_RE = /^\s*(?:>|"|\u201c|'|\u2018)|\b(?:josh|he|she|they|owner|agent|user)\s+(?:said|wrote|replied|approved|quoted)\b|"[^"]{2,}"|\u201c[^\u201d]{2,}\u201d/iu;
 const PR_NUM_RE = /\bpr[\s#-]*(\d+)\b/giu;
-const REPO_PR_RE = /(?<![A-Za-z0-9._/-])(?:([A-Za-z0-9._-]+)\/)?([A-Za-z0-9._-]+)#(\d+)\b/giu;
-const PR_URL_RE = /https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/pull\/(\d+)(?=[/?#.,;)>\]\}!:"'`\s]|$)/giu;
 
 function isQuestion(raw: string, n: string): boolean {
   if (raw.includes("?")) return true;
@@ -126,6 +124,8 @@ export interface OwnerEvent {
   edited: boolean;
   inbound?: boolean;
   replyTo?: string;
+  /** Link destinations Telegram hides behind the message text (text_link entities). */
+  hiddenLinks?: string[];
 }
 
 export function hardLineOf(ask: Pick<Ask, "hardLine" | "target" | "step" | "question">): string | null {
@@ -138,37 +138,41 @@ export function hardLineOf(ask: Pick<Ask, "hardLine" | "target" | "step" | "ques
 
 interface PrRef { owner: string | null; repo: string | null; num: string; }
 
-function prRefs(text: string): PrRef[] {
-  const out: PrRef[] = [];
-  for (const m of (text || "").matchAll(REPO_PR_RE)) {
-    const repo = m[2].toLowerCase();
-    if (repo === "pr" && !m[1]) continue;
-    out.push({ owner: m[1] ? m[1].toLowerCase() : null, repo, num: m[3] });
-  }
-  for (const m of (text || "").matchAll(PR_URL_RE)) {
-    out.push({ owner: m[1].toLowerCase(), repo: m[2].toLowerCase(), num: m[3] });
-  }
-  for (const m of (text || "").matchAll(PR_NUM_RE)) {
-    out.push({ owner: null, repo: null, num: m[1] });
-  }
-  return out;
+// Do not add link forms here one by one. Any token of an owner reply that could point at something must match one of
+// these whole, or the reply is refused.
+const REFERENCE_LIKE_RE = /[\p{N}#\/\\]|:\/\/|www\.|(?!\u200d)\p{Cf}/iu;
+const WRAP_LEAD_RE = /^[([{<"'`*_~\u201c\u2018]+/u;
+const WRAP_TAIL_RE = /[)\]}>"'`*_~\u201d\u2019.,;:!?]+$/u;
+const URL_REF_RE = /^https?:\/\/(?:www\.)?github\.com\/([a-z0-9._-]+)\/([a-z0-9._-]+)\/pull\/(\d+)(?:\/(?:files|commits|checks))?\/?$/;
+const REPO_REF_RE = /^(?:([a-z0-9._-]+)\/)?([a-z0-9._-]+)#(\d+)$/;
+const NUM_REF_RE = /^(?:(?:pr)?[#-]?)?(\d+)$/;
+
+function parseRef(token: string): PrRef | null {
+  const num = NUM_REF_RE.exec(token);
+  if (num) return { owner: null, repo: null, num: num[1] };
+  const m = URL_REF_RE.exec(token) ?? REPO_REF_RE.exec(token);
+  return m ? { owner: m[1] ?? null, repo: m[2], num: m[3] } : null;
 }
 
-function explicitTargetConflict(text: string, ask: Pick<Ask, "target">): boolean {
-  const said = prRefs(text);
-  if (!said.length) return false;
-  const known = prRefs(ask.target);
-  for (const s of said) {
-    const matched = known.some((k) => {
-      if (s.num !== k.num) return false;
-      if (s.repo === null) return true;
-      if (k.repo === null || s.repo !== k.repo) return false;
-      if (s.owner !== null && (k.owner === null || s.owner !== k.owner)) return false;
-      return true;
-    });
-    if (!matched) return true;
-  }
-  return false;
+/** The reply's words, lower-cased, with Markdown link and autolink wrapping and sentence punctuation removed. */
+function tokens(text: string): string[] {
+  return (text || "").normalize("NFKC").toLowerCase().replace(/\]\(|></g, " ").split(/\s+/u)
+    .map((t) => t.replace(WRAP_LEAD_RE, "").replace(WRAP_TAIL_RE, "")).filter(Boolean);
+}
+
+/** True when the reply holds a reference to another target, or one that cannot be read with certainty. */
+function explicitTargetConflict(text: string, ask: Pick<Ask, "target"> & { step?: string }): boolean {
+  const target = ask.target.toLowerCase();
+  const known = parseRef(target);
+  return tokens(text).some((t) => {
+    if (!REFERENCE_LIKE_RE.test(t)) return false;
+    const s = parseRef(t);
+    // Not a PR reference: only the ask's own target or step, written exactly, is understood.
+    if (!s) return t !== target && t !== ask.step?.toLowerCase();
+    if (!known || s.num !== known.num) return true;
+    if (s.repo === null) return false;
+    return s.repo !== known.repo || (s.owner !== null && s.owner !== known.owner);
+  });
 }
 
 export function namesTheAction(text: string, ask: Pick<Ask, "target" | "step" | "question">, allowStepOnly = true): boolean {
@@ -216,7 +220,7 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
   const hard = hardLineOf(ask);
   if (hard && !HARD_LINES.has(hard)) throw new Declined("unknown-hard-line");
   if (!affirmative(ev.text)) throw new Declined("not-affirmative");
-  if (explicitTargetConflict(ev.text, ask)) throw new Declined("target-mismatch");
+  if (explicitTargetConflict([ev.text, ...(ev.hiddenLinks ?? [])].join(" "), ask)) throw new Declined("target-mismatch");
   const directReply = Boolean(ev.replyTo && ev.replyTo === ask.requestId);
   const pendingCount = ask.pendingCount ?? 1;
   const named = namesTheAction(ev.text, ask, pendingCount === 1);
