@@ -109,7 +109,7 @@ function store() {
 }
 
 const HOUR = 3_600_000;
-const receiptKey = (ms: number) => `switchboard/receipts/${new Date(ms).toISOString().slice(0, 10)}.json`;
+const receiptKey = (ms: number) => `switchboard/receipts/${new Date(ms).toISOString().slice(0, 10)}/${"a".repeat(64)}.json`;
 const verifiedKey = (ms: number) => `switchboard/receipts/${new Date(ms).toISOString().slice(0, 10)}.verified`;
 
 test("a missing backup is overdue only more than 48 hours after the first heartbeat", async () => {
@@ -133,11 +133,11 @@ test("a verified backup silences the warning until it is older than 48 hours", a
   const { env, objects } = store();
   await recordSwitchboardHeartbeat(env, START - 100 * HOUR);
   objects.set(receiptKey(START), { body: "{}", etag: "r" });
-  objects.set(verifiedKey(START), { body: "", etag: "v", customMetadata: { etag: "r" } });
+  objects.set(verifiedKey(START), { body: "", etag: "v", customMetadata: { key: receiptKey(START) } });
   assert.equal((await readSwitchboardWatch(env, START + 48 * HOUR - 1)).backupOverdue, false);
   assert.equal((await readSwitchboardWatch(env, START + 48 * HOUR)).backupOverdue, true);
-  // A marker that names a version no longer stored does not silence the warning.
-  objects.set(receiptKey(START), { body: "[]", etag: "r2" });
+  // A marker whose snapshot is no longer stored does not silence the warning.
+  objects.delete(receiptKey(START));
   assert.equal((await readSwitchboardWatch(env, START + 48 * HOUR - 1)).backupOverdue, true);
 });
 

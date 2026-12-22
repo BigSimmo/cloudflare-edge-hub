@@ -70,15 +70,20 @@ function snapshot(text: string, nowMs: number): { asOfMs: number; count: number 
   return text === JSON.stringify({ version: 1, asOfMs, cutoffMs, count, receipts }) ? { asOfMs, count } : null;
 }
 
-// Null: nothing stored. Otherwise the stored version, and whether it equals the accepted snapshot.
-async function restoredVersion(bucket: R2Bucket, key: string, input: string): Promise<{ etag: string; matches: boolean } | null> {
+// Null: nothing stored. False: stored content differs from the accepted snapshot.
+async function restoredMatches(bucket: R2Bucket, key: string, input: string): Promise<boolean | null> {
   const restored = await bucket.get(key);
   if (!restored) return null;
   if (restored.size > maxBytes) {
     void restored.body.cancel().catch(() => {});
-    return { etag: restored.etag, matches: false };
+    return false;
   }
-  return { etag: restored.etag, matches: await readBounded(restored.body, maxBytes) === input };
+  return await readBounded(restored.body, maxBytes) === input;
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 // Export the WorkerEntrypoint only through the hub's private service binding.
@@ -96,7 +101,7 @@ export class SwitchboardObserver extends WorkerEntrypoint<Env> {
       try {
         await recordSwitchboardHeartbeat(this.env, nowMs);
         // Only a backup that passed readback counts. An unverified object is requested again.
-        return new Response(null, { status: await switchboardBackupVerified(bucket, nowMs) ? 204 : 202 });
+        return new Response(null, { status: await switchboardBackupVerified(bucket, nowMs) === null ? 202 : 204 });
       } catch {
         return new Response(null, { status: 503 });
       }
@@ -115,27 +120,30 @@ export class SwitchboardObserver extends WorkerEntrypoint<Env> {
     if (!bucket) return new Response(null, { status: 503 });
 
     const { asOfMs, count } = accepted;
-    const key = switchboardBackupKey(asOfMs);
     try {
-      let created = Boolean(await bucket.put(key, input, { onlyIf: { etagDoesNotMatch: "*" } }));
-      let restored = await restoredVersion(bucket, key, input);
-      if (restored && !restored.matches && !created && !(await switchboardBackupVerified(bucket, asOfMs))) {
-        // The stored object never passed readback, so it is not a backup. Replace exactly the
-        // version that was read, once: an overlapping request that stored another version first
-        // makes this write fail instead of being overwritten.
-        created = Boolean(await bucket.put(key, input, { onlyIf: { etagMatches: restored.etag } }));
-        if (!created) return new Response(null, { status: 409 });
-        restored = await restoredVersion(bucket, key, input);
+      // The key is the snapshot's own hash, so every write to it carries these exact bytes. Two
+      // requests for one day with different snapshots write different objects and cannot replace
+      // each other; the create-only marker below is the single point where one of them wins.
+      const key = switchboardBackupKey(asOfMs, await sha256Hex(input));
+      const verifiedKey = switchboardBackupVerifiedKey(asOfMs);
+      const committed = await switchboardBackupVerified(bucket, asOfMs);
+      // A verified backup is never replaced: another snapshot for that day is refused untouched.
+      if (committed !== null && committed !== key) return new Response(null, { status: 409 });
+
+      const created = await bucket.put(key, input, { onlyIf: { etagDoesNotMatch: "*" } });
+      let restored = await restoredMatches(bucket, key, input);
+      if (restored === false && !created) {
+        // An earlier write under this hash did not store these bytes. Writing them again can only
+        // repair it, whoever else is writing, because nothing else is ever stored under this key.
+        await bucket.put(key, input);
+        restored = await restoredMatches(bucket, key, input);
       }
-      if (restored === null) return new Response(null, { status: 503 });
-      if (!restored.matches) return new Response(null, { status: created ? 503 : 409 });
-      // The marker names the version that was read back. Success is reported only if that version
-      // is still the stored one afterwards, so an overlapping replacement can never be counted
-      // as this request's verified backup. A marker naming a replaced version verifies nothing.
-      await bucket.put(switchboardBackupVerifiedKey(asOfMs), "", { customMetadata: { etag: restored.etag } });
-      const [marker, stored] = await Promise.all([bucket.head(switchboardBackupVerifiedKey(asOfMs)), bucket.head(key)]);
-      if (marker?.customMetadata?.etag !== restored.etag || stored?.etag !== restored.etag)
-        return new Response(null, { status: 503 });
+      if (!restored) return new Response(null, { status: 503 });
+
+      if (committed === null && !(await bucket.put(verifiedKey, "", { onlyIf: { etagDoesNotMatch: "*" }, customMetadata: { key } }))) {
+        // An overlapping request committed first. Only its snapshot is the day's backup.
+        if (await switchboardBackupVerified(bucket, asOfMs) !== key) return new Response(null, { status: 409 });
+      }
       return Response.json({ ok: true, count, asOfMs });
     } catch {
       return new Response(null, { status: 503 });

@@ -10,25 +10,32 @@ interface Heartbeat {
 
 const BACKUP_MAX_AGE_MS = 48 * 60 * 60_000;
 
-export function switchboardBackupKey(timeMs: number): string {
-  return `switchboard/receipts/${new Date(timeMs).toISOString().slice(0, 10)}.json`;
-}
-
-/** Written only after a day's backup was read back and matched. It names that object's ETag. */
-export function switchboardBackupVerifiedKey(timeMs: number): string {
-  return `switchboard/receipts/${new Date(timeMs).toISOString().slice(0, 10)}.verified`;
+function day(timeMs: number): string {
+  return new Date(timeMs).toISOString().slice(0, 10);
 }
 
 /**
- * True only while the marker names the object that is stored now. A marker left behind by an
- * overlapping write that replaced the object proves nothing, and neither does the object alone.
+ * A snapshot is stored under its own SHA-256, so an object can only ever be rewritten with the
+ * same bytes. Overlapping requests for one day cannot replace each other's snapshot.
  */
-export async function switchboardBackupVerified(bucket: R2Bucket, timeMs: number): Promise<boolean> {
-  const [marker, backup] = await Promise.all([
-    bucket.head(switchboardBackupVerifiedKey(timeMs)), bucket.head(switchboardBackupKey(timeMs)),
-  ]);
-  const etag = marker?.customMetadata?.etag;
-  return typeof etag === "string" && etag !== "" && backup?.etag === etag;
+export function switchboardBackupKey(timeMs: number, sha256Hex: string): string {
+  return `switchboard/receipts/${day(timeMs)}/${sha256Hex}.json`;
+}
+
+/**
+ * The day's single commit point. Created once, only after a snapshot was read back and matched,
+ * and never replaced. Its metadata names that snapshot's key.
+ */
+export function switchboardBackupVerifiedKey(timeMs: number): string {
+  return `switchboard/receipts/${day(timeMs)}.verified`;
+}
+
+/** The key of the day's verified snapshot, or null. A snapshot without the marker proves nothing. */
+export async function switchboardBackupVerified(bucket: R2Bucket, timeMs: number): Promise<string | null> {
+  const key = (await bucket.head(switchboardBackupVerifiedKey(timeMs)))?.customMetadata?.key;
+  const prefix = `switchboard/receipts/${day(timeMs)}/`;
+  if (typeof key !== "string" || !key.startsWith(prefix) || !/^[0-9a-f]{64}\.json$/.test(key.slice(prefix.length))) return null;
+  return await bucket.head(key) ? key : null;
 }
 
 function isoTime(value: unknown): value is string {
