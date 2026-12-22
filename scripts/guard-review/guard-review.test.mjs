@@ -342,3 +342,32 @@ test('item 14: ESTOP, patient filter, secret scanner, and approval rules require
   }
   assert.equal(run({ files: ['src/security.ts'], comments: [approve] }).state, 'success');
 });
+
+test('item 14 pass 2: stale/cancelled JOSH-WORDS rejected, review-inline JOSH-WORDS accepted, bot RISK lines honoured, distinct REVIEWER enforced on all logins', () => {
+  const f = ['src/estop.ts'];
+  const earlyWords = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two\n${WORDS}`, { created_at: '2026-12-22T01:00:00Z' });
+  const changes = comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-three`, { created_at: '2026-12-22T02:00:00Z' });
+  const laterApprove = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`, { created_at: '2026-12-22T03:00:00Z' });
+  assert.equal(run({ files: f, comments: [earlyWords, changes, laterApprove] }).state, 'failure');
+  const changesWithWords = comment(`REVIEW: CHANGES ${HEAD}\nREVIEWER: agent-three\n${WORDS}`, { created_at: '2026-12-22T04:00:00Z' });
+  assert.equal(run({ files: f, comments: [changesWithWords, { ...laterApprove, created_at: '2026-12-22T05:00:00Z' }] }).state, 'failure');
+  const ov = comment(`OWNER-OVERRIDE: ${HEAD}\n${WORDS}`, { created_at: '2026-12-22T05:00:00Z' });
+  assert.equal(run({ files: f, comments: [laterApprove, ov] }).state, 'failure');
+  const byBigSimmo = { head: { sha: HEAD }, user: { login: 'BigSimmo', type: 'User' }, body: 'AUTHOR-AGENT: codex' };
+  const botRev = botComment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: grokbot\n${WORDS}`, AGENTS_BOT,
+    { state: 'COMMENTED', commit_id: HEAD, submitted_at: '2026-12-22T06:00:00Z' });
+  assert.equal(evaluate({ pr: byBigSimmo, files: f, comments: [], reviews: [botRev], config }).state, 'success');
+  assert.equal(run({ files: ['src/dashboard.ts'], comments: [botComment('RISK: high')] }).state, 'failure');
+  assert.equal(run({ files: ['src/dashboard.ts'], comments: [botComment('RISK: top')] }).state, 'failure');
+  const byAgents = { head: { sha: HEAD }, user: { login: AGENTS_BOT, type: 'Bot' }, body: 'AUTHOR-AGENT: codex' };
+  const sameName = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: codex\n${WORDS}`, { user: { login: 'BigSimmo', type: 'User' } });
+  const missingName = comment(`REVIEW: APPROVE ${HEAD}\n${WORDS}`, { user: { login: 'BigSimmo', type: 'User' } });
+  const diffName = comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: grokbot\n${WORDS}`, { user: { login: 'BigSimmo', type: 'User' } });
+  assert.equal(evaluate({ pr: byAgents, files: f, comments: [sameName], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: byAgents, files: f, comments: [missingName], reviews: [], config }).state, 'failure');
+  assert.equal(evaluate({ pr: byAgents, files: f, comments: [diffName], reviews: [], config }).state, 'success');
+  const formalMissing = { state: 'APPROVED', commit_id: HEAD, author_association: 'OWNER', user: { login: 'BigSimmo', type: 'User' }, body: WORDS, submitted_at: '2026-12-22T06:00:00Z' };
+  const formalDiff = { ...formalMissing, body: `REVIEWER: grokbot\n${WORDS}` };
+  assert.equal(evaluate({ pr: byAgents, files: f, comments: [], reviews: [formalMissing], config }).state, 'failure');
+  assert.equal(evaluate({ pr: byAgents, files: f, comments: [], reviews: [formalDiff], config }).state, 'success');
+});

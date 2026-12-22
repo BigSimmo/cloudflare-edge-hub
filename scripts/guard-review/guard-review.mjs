@@ -151,17 +151,35 @@ export function ownerWordsPaths(files, config) {
   }).sort();
 }
 
-export function hasOwnerWords(comments, head) {
+export function hasOwnerWords(comments, reviews, head, cutoff = '') {
   if (!head) return false;
-  return comments.some((c) => {
-    if (!trustedCommenter(c)) return false;
-    const user = c.user || {};
-    const login = (user.login || '').toLowerCase();
-    if ((user.type === 'Bot' || login.endsWith('[bot]')) && !(user.type === 'Bot' && TRUSTED_REVIEWER_BOTS.has(login))) return false;
+  const isAllowedBot = (user) => {
+    const login = (user?.login || '').toLowerCase();
+    return !((user?.type === 'Bot' || login.endsWith('[bot]')) && !(user?.type === 'Bot' && TRUSTED_REVIEWER_BOTS.has(login)));
+  };
+  const commentOk = comments.some((c) => {
+    if (!trustedCommenter(c) || !isAllowedBot(c.user)) return false;
+    if (requestsChanges(c.body)) return false;
+    if (cutoff && !(effectiveAt(c) > cutoff)) return false;
     const ls = lines(c.body);
     if (!ls.some((l) => JOSH_WORDS_RE.test(l))) return false;
     return ls.some((l) => {
-      const m = OWNER_APPROVAL_RE.exec(l) || OWNER_OVERRIDE_RE.exec(l) || APPROVE_RE.exec(l);
+      const m = OWNER_APPROVAL_RE.exec(l) || APPROVE_RE.exec(l);
+      return Boolean(m) && shaMatches(m[1].toLowerCase(), head);
+    });
+  });
+  if (commentOk) return true;
+  return (reviews || []).some((r) => {
+    if (!trustedCommenter(r) || !isAllowedBot(r.user)) return false;
+    if (r.state === 'PENDING' || r.state === 'DISMISSED' || r.state === 'CHANGES_REQUESTED') return false;
+    if (requestsChanges(r.body)) return false;
+    if (cutoff && !((r.submitted_at || '') > cutoff)) return false;
+    if (r.commit_id && !shaMatches(r.commit_id.toLowerCase(), head)) return false;
+    const ls = lines(r.body);
+    if (!ls.some((l) => JOSH_WORDS_RE.test(l))) return false;
+    if (r.state === 'APPROVED' && shaMatches((r.commit_id || '').toLowerCase(), head)) return true;
+    return ls.some((l) => {
+      const m = OWNER_APPROVAL_RE.exec(l) || APPROVE_RE.exec(l);
       return Boolean(m) && shaMatches(m[1].toLowerCase(), head);
     });
   });
@@ -240,7 +258,7 @@ export function topPaths(files, config) {
 const RISK_TOP_RE = /^RISK:[ \t]*top$/i;
 export function declaredTopRisk(body, comments = []) {
   if (lines(body).some((l) => RISK_TOP_RE.test(l))) return true;
-  return comments.some((c) => TRUSTED_ASSOCIATIONS.has(c.author_association) && lines(c.body).some((l) => RISK_TOP_RE.test(l)));
+  return comments.some((c) => trustedCommenter(c) && lines(c.body).some((l) => RISK_TOP_RE.test(l)));
 }
 // Only the real GitHub App account counts: `[bot]` logins cannot be taken by people or other apps.
 export const CODEX_BOT = 'chatgpt-codex-connector[bot]';
@@ -283,7 +301,7 @@ export function codexClean(comments, head) {
 const RISK_HIGH_RE = /^RISK:[ \t]*high$/i;
 export function declaredHighRisk(body, comments = []) {
   if (lines(body).some((l) => RISK_HIGH_RE.test(l))) return true;
-  return comments.some((c) => TRUSTED_ASSOCIATIONS.has(c.author_association) && lines(c.body).some((l) => RISK_HIGH_RE.test(l)));
+  return comments.some((c) => trustedCommenter(c) && lines(c.body).some((l) => RISK_HIGH_RE.test(l)));
 }
 
 // Returns the reviewer label (string) for a valid independent approval comment that no later trusted
@@ -294,7 +312,7 @@ const effectiveAt = (c) => c.updated_at || c.created_at || '';
 const byEffectiveTime = (comments) => [...comments].sort((a, b) => (effectiveAt(a) < effectiveAt(b) ? -1 : effectiveAt(a) > effectiveAt(b) ? 1 : 0));
 
 // `cutoff` (from changesCutoff) also drops approvals posted at or before the latest changes request.
-export function commentApproval(comments, head, author, authorAgent, cutoff = '', { requireDifferentLogin = false } = {}) {
+export function commentApproval(comments, head, author, authorAgent, cutoff = '', { requireDifferentLogin = false, requireDistinctAgent = false } = {}) {
   let approvedBy = null;
   for (const c of byEffectiveTime(comments)) {
     if (!trustedCommenter(c)) continue;
@@ -318,6 +336,10 @@ export function commentApproval(comments, head, author, authorAgent, cutoff = ''
       if (!authorAgent || !reviewer || reviewer === authorAgent) continue;
       approvedBy = reviewer;
       continue;
+    }
+    if (requireDistinctAgent) {
+      const reviewer = declared(c.body, REVIEWER_RE);
+      if (!authorAgent || !reviewer || reviewer === authorAgent) continue;
     }
     approvedBy = user.login;
   }
@@ -345,7 +367,7 @@ export function changesCutoff(comments, reviews) {
 }
 
 // Formal GitHub review: APPROVED reviews or COMMENTED reviews from trusted reviewers carrying REVIEW: APPROVE <head>.
-export function reviewApproval(reviews, head, author, authorAgent = null, cutoff = '', { requireDifferentLogin = false } = {}) {
+export function reviewApproval(reviews, head, author, authorAgent = null, cutoff = '', { requireDifferentLogin = false, requireDistinctAgent = false } = {}) {
   if (!author && requireDifferentLogin) return null;
   const sorted = [...reviews].sort((a, b) => {
     const ta = a.submitted_at || '', tb = b.submitted_at || '';
@@ -381,6 +403,10 @@ export function reviewApproval(reviews, head, author, authorAgent = null, cutoff
       if (cutoff && !((r.submitted_at || '') > cutoff)) continue;
       return `${login}:${reviewer}`;
     }
+    if (requireDistinctAgent) {
+      const reviewer = declared(r.body, REVIEWER_RE);
+      if (!authorAgent || !reviewer || reviewer === authorAgent) continue;
+    }
     if (cutoff && !((r.submitted_at || '') > cutoff)) continue;
     return r.user.login;
   }
@@ -415,7 +441,7 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   const lowRisk = !guards.length && !flagged;
   const author = pr.user?.login || '';
   const authorAgent = authorAgentOf(pr.body);
-  const opts = { requireDifferentLogin: config.requireDifferentLogin === true };
+  const opts = { requireDifferentLogin: config.requireDifferentLogin === true, requireDistinctAgent: needsOwnerWords.length > 0 };
   const cutoff = changesCutoff(comments, reviews);
   const reviewer = commentApproval(comments, head, author, authorAgent, cutoff, opts)
     || reviewApproval(reviews, head, author, authorAgent, cutoff, opts);
@@ -435,7 +461,7 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
     if (!reviewer) {
       return { state: 'failure', description: clip(`owner-words path (${needsOwnerWords[0]}); needs independent REVIEW: APPROVE <head sha> + JOSH-WORDS`) };
     }
-    if (!hasOwnerWords(comments, head)) {
+    if (!hasOwnerWords(comments, reviews, head, cutoff)) {
       return { state: 'failure', description: clip(`owner-words path (${needsOwnerWords[0]}); needs column-0 JOSH-WORDS bound to ${headSha.slice(0, 12)}`) };
     }
     return { state: 'success', description: clip(`independent approval by ${reviewer} + JOSH-WORDS for ${headSha.slice(0, 12)}`) };
