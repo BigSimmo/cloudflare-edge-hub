@@ -349,6 +349,23 @@ test('round 3 waiver applies to formal GitHub reviews and formal safety marks bl
   const blocked = run({ pr: capPr(), comments: [], reviews: safetyReview });
   assert.equal(blocked.state, 'failure');
   assert.match(blocked.description, /safety hole \(custom-risk\)/);
+  const shared = (body, iso) => formal('CHANGES_REQUESTED', body, HEAD, iso, 'shared-login');
+  const sharedComments = [
+    verdict('CHANGES', '', '2026-12-21T10:00:00Z'),
+    verdict('APPROVE', HEAD, '2026-12-21T11:00:00Z'),
+    verdict('CHANGES', '', '2026-12-21T11:30:00Z'),
+  ];
+  const sharedHold = run({
+    pr: capPr(), comments: sharedComments,
+    reviews: [{ ...shared('SAFETY: estop\nREVIEWER: agent-two', '2026-12-21T12:00:00Z'), author_association: 'OWNER' }],
+  });
+  assert.equal(sharedHold.state, 'failure');
+  assert.match(sharedHold.description, /safety hole/);
+  const authorFormal = run({
+    pr: capPr(), comments: sharedComments,
+    reviews: [{ ...shared('SAFETY: estop\nREVIEWER: agent-one', '2026-12-21T12:00:00Z'), author_association: 'OWNER' }],
+  });
+  assert.equal(authorFormal.state, 'success');
 });
 
 test('round 2 still blocks a non-safety finding, and a later approval needs no follow-up', () => {

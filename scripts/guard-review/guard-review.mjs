@@ -400,7 +400,12 @@ export function reviewerSafetyHold(comments, head, author, authorAgent, reviews 
     if (r.state !== 'CHANGES_REQUESTED') continue;
     if (!TRUSTED_ASSOCIATIONS.has(r.author_association)) continue;
     const login = (r.user?.login || '').toLowerCase();
-    if (!author || !login || login === author.toLowerCase() || login === CODEX_BOT.toLowerCase()) continue;
+    if (!login || login === CODEX_BOT.toLowerCase()) continue;
+    // Agents share one login, so a formal review from that login counts only when it declares a different REVIEWER.
+    if (!author || login === author.toLowerCase()) {
+      const reviewer = declared(r.body, REVIEWER_RE);
+      if (!authorAgent || !reviewer || reviewer === authorAgent) continue;
+    }
     const hit = safetyHoldReason(r.body, head, true);
     if (hit) return hit;
   }
