@@ -1,4 +1,5 @@
 import type { Env, IntakeMessage } from "./types";
+import { isWithheldChunk } from "./withheldCharts";
 import {
   jsonResponse,
   matchesClinicalPolicy,
@@ -342,6 +343,10 @@ function formatRagAnswer(raw: Record<string, unknown>): string {
   return redactSecrets(parts.join("\n\n")).slice(0, 3600);
 }
 
+function withoutWithheldCharts(chunks: unknown): Array<Record<string, unknown>> {
+  return Array.isArray(chunks) ? (chunks as Array<Record<string, unknown>>).filter((chunk) => !isWithheldChunk(chunk)) : [];
+}
+
 async function handleRagCommand(env: Env, question: string): Promise<{ blocked?: boolean }> {
   const trimmed = question.trim();
   if (!trimmed) {
@@ -388,22 +393,31 @@ async function handleRagCommand(env: Env, question: string): Promise<{ blocked?:
 
   try {
     const retrieval = { max_num_results: 5, return_on_failure: true };
-    let res = await env.PUBLIC_RAG_SEARCH.chatCompletions({
-      messages: [{ role: "user", content: trimmed }],
-      ai_search_options: { retrieval },
-    });
+    const answersOff = (env.RAG_WRITTEN_ANSWERS ?? "").trim().toLowerCase() === "off";
+    const passagesOnly = async (): Promise<Record<string, unknown>> => {
+      const found = await env.PUBLIC_RAG_SEARCH!.search({ query: trimmed, ai_search_options: { retrieval } });
+      return { chunks: withoutWithheldCharts(found.chunks) };
+    };
+    let res = answersOff
+      ? await passagesOnly()
+      : ((await env.PUBLIC_RAG_SEARCH.chatCompletions({
+          messages: [{ role: "user", content: trimmed }],
+          ai_search_options: { retrieval },
+        })) as Record<string, unknown>);
+    const allowed = withoutWithheldCharts(res.chunks);
+    // An answer written with a hidden flowchart in view may repeat its wrong steps, so only passages are shown.
+    if (Array.isArray(res.chunks) && allowed.length < res.chunks.length) res = { chunks: allowed };
     const choices = Array.isArray(res.choices) ? res.choices : [];
     const chunks = Array.isArray(res.chunks) ? res.chunks : [];
     const hasAnswer =
       Boolean(typeof res.response === "string" && res.response.trim()) ||
       Boolean(typeof (choices[0] as { message?: { content?: unknown } } | undefined)?.message?.content === "string");
     if (!hasAnswer && chunks.length === 0) {
-      res = await env.PUBLIC_RAG_SEARCH.search({
-        query: trimmed,
-        ai_search_options: { retrieval },
-      });
+      res = await passagesOnly();
     }
-    const formatted = formatRagAnswer(res);
+    const formatted = answersOff
+      ? `Written answers are off. These are passages only: check the patient group and the dose in the original.\n\n${formatRagAnswer(res)}`
+      : formatRagAnswer(res);
     if (matchesStrictPhiPolicy(formatted)) {
       await sendApprovalTelegramMessage(
         env,

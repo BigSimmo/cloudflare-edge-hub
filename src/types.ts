@@ -394,6 +394,8 @@ export interface Env {
   OPS_DB?: D1Database;
   AI?: Ai;
   PUBLIC_RAG_SEARCH?: PublicRagSearchBinding;
+  /** "off" makes /rag show library passages only, with no written answer. Unset = on. */
+  RAG_WRITTEN_ANSWERS?: string;
   PAPERCLIP_SERVICE?: Fetcher;
   TAIL_MONITOR?: Fetcher;
   EDGE_HUB_TOKEN: string;

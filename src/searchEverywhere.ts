@@ -14,6 +14,7 @@
  *   dropped. Never the query text or any result.
  */
 import type { Env } from "./types";
+import { isWithheldChunk } from "./withheldCharts";
 import { checkStoreSendPatientData, matchesClinicalPolicy, redactSecrets as redactGatewaySecrets, resolveSecret } from "./security";
 import { readEstopState } from "./estop";
 import { fetchTarget, resolveAccessAndBridgeAuth } from "./monitor";
@@ -678,7 +679,7 @@ export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean
         ai_search_options: { retrieval: { max_num_results: Math.min(limit, 25), return_on_failure: true } },
       });
       const chunks = Array.isArray(res.chunks) ? (res.chunks as Array<Record<string, unknown>>) : [];
-      return chunks.map((c) => {
+      return chunks.filter((c) => !isWithheldChunk(c)).map((c) => {
         const item = (c.item && typeof c.item === "object" ? c.item : {}) as Record<string, unknown>;
         const meta = (item.metadata && typeof item.metadata === "object" ? item.metadata : {}) as Record<string, unknown>;
         const title = [meta.title, meta.doc_id, item.key, c.filename].find((v) => typeof v === "string" && v) as

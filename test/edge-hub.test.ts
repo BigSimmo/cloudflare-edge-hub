@@ -1130,6 +1130,53 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
     }
   });
 
+  it("/rag never shows a hidden flowchart or an answer written from one, and can show passages only", async () => {
+    const hidden = { text: "No: address the illness.", item: { key: "library__b1__MDD_Episode_Algorithm.md" } };
+    const other = { text: "Lithium levels every 3 months.", item: { key: "guides/lithium.md" } };
+    let answers = 0;
+    const ask = async (chunks: unknown[], switchValue?: string) => {
+      const { env } = createFakeEnv({
+        TELEGRAM_APPROVAL_CHAT_ID: "7094862245",
+        RAG_WRITTEN_ANSWERS: switchValue,
+        PUBLIC_RAG_SEARCH: {
+          async chatCompletions() {
+            answers += 1;
+            return { choices: [{ message: { content: "WRITTEN ANSWER" } }], chunks };
+          },
+          async search() {
+            return { chunks };
+          },
+        } as unknown as Env["PUBLIC_RAG_SEARCH"],
+      });
+      const texts: string[] = [];
+      const origFetch = globalThis.fetch;
+      try {
+        globalThis.fetch = async (_input, init) => {
+          const body = JSON.parse(String(init?.body || "{}")) as { text?: string };
+          if (body.text) texts.push(body.text);
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 61 } }), { status: 200 });
+        };
+        await handleTelegramWebhook(
+          tgReq({ message: { message_id: 3, chat: { id: 7094862245 }, from: { id: 7094862245 }, text: "/rag lithium monitoring" } }),
+          env,
+        );
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+      return texts.join("\n");
+    };
+    const mixed = await ask([hidden, other]);
+    assert.doesNotMatch(mixed, /WRITTEN ANSWER|address the illness|MDD_Episode/);
+    assert.match(mixed, /Lithium levels/);
+    assert.doesNotMatch(await ask([hidden]), /WRITTEN ANSWER|address the illness|MDD_Episode/);
+    assert.match(await ask([other]), /WRITTEN ANSWER/);
+    answers = 0;
+    const off = await ask([hidden, other], "off");
+    assert.equal(answers, 0);
+    assert.match(off, /Written answers are off[\s\S]*Lithium levels/);
+    assert.doesNotMatch(off, /address the illness/);
+  });
+
   it("handles /rag with clinical policy block before AI Search and strict PHI-only output check", async () => {
     let ragCalled = 0;
     let mockAnswer =
