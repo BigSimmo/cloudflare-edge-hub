@@ -520,6 +520,9 @@ export const PC_THEN_DIRECT_TIMEOUT_MS = 26000;
 /** Paperclip's issue search on its 4 GB server often takes longer than 8 s. */
 export const PAPERCLIP_TIMEOUT_MS = 20000;
 
+/** Sources whose results are documents, so a hidden flowchart could be one of them. */
+const FILE_SOURCES: ReadonlySet<SearchSourceName> = new Set(["notion", "drive", "onedrive_personal", "pc_files", "zotero"]);
+
 /** A GitHub result is allowed only when its link names a repository that is not excluded (case-insensitive). */
 export function isAllowedGithubResult(o: Record<string, unknown>): boolean {
   const link = [o.link, o.url].find((v) => typeof v === "string") as string | undefined;
@@ -573,7 +576,10 @@ export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean
     });
     if (pcDoor && resp.status >= 500) throw new PcDoorDownError(`pc bridge HTTP ${resp.status}`);
     if (!resp.ok) throw new Error(`pc bridge HTTP ${resp.status}`);
-    return resp.json();
+    return resp.json().catch((err) => {
+      // A reply cut off part way is the PC going away; a complete reply that is not JSON is a real fault.
+      throw pcDoor && !(err instanceof SyntaxError) ? new PcDoorDownError("pc bridge dropped the reply") : err;
+    });
   };
 
   // Direct cloud routes for when the PC is off. Each is on only when its own read-only key is set.
@@ -582,7 +588,10 @@ export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean
     drive: { keyName: "DRIVE_SEARCH_SA_KEY", key: env.DRIVE_SEARCH_SA_KEY, search: (args) => searchDriveDirect(env, args) },
   };
   /** PC first; the direct route only when the PC does not answer. Sources without a direct route keep the PC alone. */
-  const pcFirst = (source: SearchSourceName, viaPc: SearchAdapter): SearchAdapter => {
+  const pcFirst = (source: SearchSourceName, askPc: SearchAdapter): SearchAdapter => {
+    // Hidden flowcharts stay hidden on both routes: by name, path, id or link, never by wording.
+    const visible = (rows: RawSearchItem[]) => FILE_SOURCES.has(source) ? rows.filter((r) => !isWithheldChart([r.title, r.path, r.id, r.link])) : rows;
+    const viaPc: SearchAdapter = async (args) => visible(await askPc(args));
     const route = direct[source];
     if (!route) return Object.assign(viaPc, { timeoutMs: PC_BRIDGE_TIMEOUT_MS });
     const configured = Boolean(route.key?.trim());
@@ -596,8 +605,7 @@ export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean
           // The PC wait can be long, so ESTOP is read again before anything new is contacted.
           if (await isGatewayEstopOn(env)) throw new SourceUnavailableError("ESTOP is on");
           if (matchesClinicalPolicy(args.query)) throw new Error("query not sent: direct routes take no patient details");
-          // Hidden flowcharts stay hidden here too: by name, path, id or link, never by wording.
-          return (await route.search(args)).filter((r) => !isWithheldChart([r.title, r.path, r.id, r.link]));
+          return visible(await route.search(args));
         }
       },
       { timeoutMs: configured ? PC_THEN_DIRECT_TIMEOUT_MS : PC_BRIDGE_TIMEOUT_MS },

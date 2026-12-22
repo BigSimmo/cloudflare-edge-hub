@@ -41,7 +41,10 @@ export async function runLibraryDaily(env: Env, nowMs: number, timeoutMs = TIMEO
   const estop = await readEstopState(env, nowMs);
   // No check-in while stopped: the last one goes stale, so a skipped run never reads as a pass.
   if (estop.stopped || estop.corrupt) return;
-  const result = await search(env, timeoutMs).catch(() => ({ ok: false, note: "test could not run" }));
+  const attempt = () => search(env, timeoutMs).catch(() => ({ ok: false, note: "test could not run" }));
+  let result = await attempt();
+  // One brief failure should not page: ask once more before recording it.
+  if (!result.ok) result = await attempt();
   await recordCheckin(env, validateCheckin({
     agent: LIBRARY_DAILY_ID, kind: "service", status: result.ok ? "ok" : "fail", interval_min: 1440, note: result.note,
   }), nowMs);

@@ -171,16 +171,26 @@ export async function searchDriveDirect(env: Env, { query, since, until }: Searc
     throw new Error("Drive has too many folders to check");
   };
 
-  const [found, folders] = await Promise.all([
-    list({
-      q: clauses.join(" and "),
-      fields: "files(id,name,parents,modifiedTime,webViewLink)",
-      orderBy: "modifiedTime desc",
-      pageSize: "100",
-    }),
-    listFolders(),
-  ]);
-  return records(found.files).flatMap((f): RawSearchItem[] => {
+  // Google may send an empty page with more to come, so an empty page is not yet "no matches".
+  const listMatches = async () => {
+    let pageToken = "";
+    for (let page = 0; page < MAX_FOLDER_PAGES; page += 1) {
+      const reply = await list({
+        q: clauses.join(" and "),
+        fields: "nextPageToken,files(id,name,parents,modifiedTime,webViewLink)",
+        orderBy: "modifiedTime desc",
+        pageSize: "100",
+        ...(pageToken ? { pageToken } : {}),
+      });
+      const files = records(reply.files);
+      pageToken = text(reply.nextPageToken);
+      if (files.length || !pageToken) return files;
+    }
+    throw new Error("Drive search did not finish");
+  };
+
+  const [found, folders] = await Promise.all([listMatches(), listFolders()]);
+  return found.flatMap((f): RawSearchItem[] => {
     const path = drivePath(f, folders);
     if (!path) return [];
     return [{ title: text(f.name), snippet: "", date: text(f.modifiedTime), link: text(f.webViewLink) || undefined, id: text(f.id), path }];

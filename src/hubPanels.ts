@@ -148,8 +148,8 @@ export function buildNeedsYou(input: NeedsInput): NeedsYou {
   return truncateNeedsYou(collectNeedsYou(input));
 }
 
-/** Two refresh intervals: one missed rebuild is tolerated, anything older may list closed or reassigned tasks. */
-export const NEEDS_YOU_MAX_AGE_MS = 2 * PAPERCLIP_CACHE_REFRESH_MS;
+/** Two refresh intervals plus one 5-minute cron step: one missed rebuild is tolerated, anything older may list closed or reassigned tasks. */
+export const NEEDS_YOU_MAX_AGE_MS = 2 * PAPERCLIP_CACHE_REFRESH_MS + 5 * 60_000;
 
 /** Pure: what Needs-you may trust from the cached Paperclip copy. Missing, cut off or old = unknown, never stale. */
 export function needsSnapshot(cache: PaperclipIssueCache | null, nowMs: number): { issues: CachedIssue[]; issuesKnown: boolean; approvals: PendingApprovals | undefined } {
