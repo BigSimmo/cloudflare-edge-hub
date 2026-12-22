@@ -222,6 +222,20 @@ describe("search_everywhere: filtering", () => {
     assert.deepEqual(queries, ["lithium monitoring"]);
   });
 
+  it("replaces a wrong library passage with a pointer to the original, and keeps the text around it", async () => {
+    const { env } = createEnv();
+    const text = "Lithium intro.\nFor atrial fibrillation: ≥50 mL/min - 150mg twice daily, <75 years & ≤49 mL/min - 110mg twice daily.\nLithium end.";
+    const fakeEnv = { ...env, PUBLIC_RAG_SEARCH: { search: async () => ({ chunks: [{ text, item: { key: "DOAC_Algorithm.md" } }] }) } } as unknown as Env;
+    const { adapters } = buildCloudSearchAdapters(fakeEnv);
+    const out = JSON.stringify(await runSearchEverywhere(
+      fakeEnv,
+      { query: "lithium", sources: ["clinical_rag"] },
+      { client: "openclaw", adapters, isEstopOn: noEstop, audit: () => {} },
+    ));
+    assert.ok(!out.includes("75 years"));
+    assert.match(out, /Lithium intro\..*Withheld: the library's copy.*Lithium end\./);
+  });
+
   it("never returns the hidden depression flowcharts from Public RAG, by any identifier", async () => {
     const { env } = createEnv();
     const text = "No: address the illness.";

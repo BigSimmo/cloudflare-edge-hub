@@ -1,5 +1,6 @@
 import type { Env, IntakeMessage } from "./types";
 import { isWithheldChunk } from "./withheldCharts";
+import { cleanChunks } from "./withheldPassages";
 import {
   jsonResponse,
   matchesClinicalPolicy,
@@ -396,7 +397,7 @@ async function handleRagCommand(env: Env, question: string): Promise<{ blocked?:
     const answersOff = (env.RAG_WRITTEN_ANSWERS ?? "").trim().toLowerCase() === "off";
     const passagesOnly = async (): Promise<Record<string, unknown>> => {
       const found = await env.PUBLIC_RAG_SEARCH!.search({ query: trimmed, ai_search_options: { retrieval } });
-      return { chunks: withoutWithheldCharts(found.chunks) };
+      return { chunks: cleanChunks(withoutWithheldCharts(found.chunks)).chunks };
     };
     let res = answersOff
       ? await passagesOnly()
@@ -407,7 +408,9 @@ async function handleRagCommand(env: Env, question: string): Promise<{ blocked?:
     const allowed = withoutWithheldCharts(res.chunks);
     // An answer written with a hidden flowchart in view may repeat its wrong steps. One with no sources, or a source with
     // no name, can't be checked for that. In all these cases only the passages from named sources are shown.
-    if (allowed.length === 0 || allowed.length < (res.chunks as unknown[]).length) res = { chunks: allowed };
+    // The same goes for one written with a wrong passage in view.
+    const clean = cleanChunks(allowed);
+    if (clean.changed || allowed.length === 0 || allowed.length < (res.chunks as unknown[]).length) res = { chunks: clean.chunks };
     const choices = Array.isArray(res.choices) ? res.choices : [];
     const chunks = Array.isArray(res.chunks) ? res.chunks : [];
     const hasAnswer =
