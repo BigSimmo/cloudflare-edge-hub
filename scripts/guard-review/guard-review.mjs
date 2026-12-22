@@ -155,12 +155,10 @@ export function ownerWordsPaths(files, config) {
 
 export function hasOwnerWords(comments, reviews, head, cutoff = '') {
   if (!head) return false;
-  const isAllowedBot = (user) => {
-    const login = (user?.login || '').toLowerCase();
-    return !((user?.type === 'Bot' || login.endsWith('[bot]')) && !(user?.type === 'Bot' && TRUSTED_REVIEWER_BOTS.has(login)));
-  };
+  // A bot account never supplies Josh's words, even a trusted reviewer bot: it may approve, not speak for the owner.
+  const isPerson = (user) => !(user?.type === 'Bot' || (user?.login || '').toLowerCase().endsWith('[bot]'));
   const commentOk = comments.some((c) => {
-    if (!trustedCommenter(c) || !isAllowedBot(c.user)) return false;
+    if (!trustedCommenter(c) || !isPerson(c.user)) return false;
     if (requestsChanges(c.body)) return false;
     if (cutoff && !(effectiveAt(c) > cutoff)) return false;
     const ls = lines(c.body);
@@ -172,7 +170,7 @@ export function hasOwnerWords(comments, reviews, head, cutoff = '') {
   });
   if (commentOk) return true;
   return (reviews || []).some((r) => {
-    if (!trustedCommenter(r) || !isAllowedBot(r.user)) return false;
+    if (!trustedCommenter(r) || !isPerson(r.user)) return false;
     if (r.state === 'PENDING' || r.state === 'DISMISSED' || r.state === 'CHANGES_REQUESTED') return false;
     if (requestsChanges(r.body)) return false;
     if (cutoff && !((r.submitted_at || '') > cutoff)) return false;
