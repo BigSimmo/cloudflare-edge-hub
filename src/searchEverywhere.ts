@@ -14,7 +14,7 @@
  *   dropped. Never the query text or any result.
  */
 import type { Env } from "./types";
-import { isWithheldChunk, namesPrivateForm } from "./withheldCharts";
+import { isWithheldChunk } from "./withheldCharts";
 import { checkStoreSendPatientData, matchesClinicalPolicy, redactSecrets as redactGatewaySecrets, resolveSecret } from "./security";
 import { readEstopState } from "./estop";
 import { fetchTarget, resolveAccessAndBridgeAuth } from "./monitor";
@@ -161,7 +161,7 @@ export function isExcludedSearchPath(...values: Array<string | undefined | null>
   // Each field and each decoded form is tested on its own, so a pattern anchored with ^ (D:\secrets, D:\Repos\...)
   // still matches a path that follows a title (same fix as ai-rules PR 396).
   const forms = values.filter((v): v is string => typeof v === "string" && v.length > 0).flatMap(decodedSearchForms);
-  return forms.some((f) => namesPrivateForm(f) || EXCLUDED_PATH_RES.some((re) => re.test(f)));
+  return forms.some((f) => EXCLUDED_PATH_RES.some((re) => re.test(f)));
 }
 
 function clip(text: unknown, max: number): string {

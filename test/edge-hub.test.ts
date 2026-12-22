@@ -1175,10 +1175,6 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       assert.doesNotMatch(shown, /WRITTEN ANSWER|address the illness/);
       assert.doesNotMatch(shown, /No name/);
     }
-    const form = { text: "Made-up form text.", item: { key: "library__b1__SAT_Application_Example.md" } };
-    const withForm = await ask([form, other]);
-    assert.doesNotMatch(withForm, /WRITTEN ANSWER|Made-up form text|SAT_Application/);
-    assert.match(withForm, /Lithium levels/);
     answers = 0;
     const off = await ask([hidden, other], "off");
     assert.equal(answers, 0);

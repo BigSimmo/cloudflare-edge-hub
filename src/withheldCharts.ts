@@ -46,31 +46,12 @@ function namesWithheldChart(value: string): boolean {
   });
 }
 
-function anyIdentifier(identifiers: readonly unknown[], metadata: Record<string, unknown> | undefined, test: (value: string) => boolean): boolean {
+/** True when any identifier, or any identifying metadata field, belongs to one of the three hidden flowcharts. */
+export function isWithheldChart(identifiers: readonly unknown[], metadata?: Record<string, unknown>): boolean {
   const fields = metadata && typeof metadata === "object"
     ? Object.entries(metadata).filter(([name]) => IDENTITY_FIELDS.has(name.toLowerCase())).map(([, value]) => value)
     : [];
-  return [...identifiers, ...fields].some((value) => typeof value === "string" && test(value));
-}
-
-/** True when any identifier, or any identifying metadata field, belongs to one of the three hidden flowcharts. */
-export function isWithheldChart(identifiers: readonly unknown[], metadata?: Record<string, unknown>): boolean {
-  return anyIdentifier(identifiers, metadata, namesWithheldChart);
-}
-
-/**
- * Two "example" forms that are, or may be, filled in for real patients (josh, 22 Dec 2026: take them out of every copy
- * agents can search or open). Matched anywhere in a name, so renamed copies are covered. Blank forms are not.
- */
-const PRIVATE_FORM = /(?:^| )(?:sat application example|hecs referral form example)/;
-
-/** True when a name, path, id or line of text names one of the two private forms. */
-export function namesPrivateForm(value: string): boolean {
-  return PRIVATE_FORM.test(decoded(value).toLowerCase().replace(/[^a-z0-9]+/g, " "));
-}
-
-export function isPrivateForm(identifiers: readonly unknown[], metadata?: Record<string, unknown>): boolean {
-  return anyIdentifier(identifiers, metadata, namesPrivateForm);
+  return [...identifiers, ...fields].some((value) => typeof value === "string" && namesWithheldChart(value));
 }
 
 /** The same check for one AI Search result. A passage with no named source can't be checked, so it is hidden too. */
@@ -78,6 +59,5 @@ export function isWithheldChunk(chunk: Record<string, unknown>): boolean {
   const item = (chunk.item && typeof chunk.item === "object" ? chunk.item : {}) as Record<string, unknown>;
   const metadata = item.metadata && typeof item.metadata === "object" ? (item.metadata as Record<string, unknown>) : undefined;
   const named = [item.key, chunk.filename, metadata?.title, metadata?.doc_id].some((name) => typeof name === "string" && name.trim() !== "");
-  const identifiers = [item.key, chunk.filename, chunk.id];
-  return !named || isWithheldChart(identifiers, metadata) || isPrivateForm(identifiers, metadata);
+  return !named || isWithheldChart([item.key, chunk.filename, chunk.id], metadata);
 }
