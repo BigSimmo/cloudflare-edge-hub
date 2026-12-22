@@ -11,7 +11,7 @@ import {
   validateWorkflowPayload,
 } from "./security";
 import { getHubState } from "./state";
-import { readAgentStops, readEstopState, resumeAgent, setGlobalEstop, stopAgent } from "./estop";
+import { checkEstopHttpGate, readAgentStops, readEstopState, resumeAgent, setGlobalEstop, stopAgent } from "./estop";
 import { observedMonitorStatus } from "./monitorStatus";
 import { flushPaperclipInbox, runMonitorCycle } from "./monitor";
 import { renderMarkdownText } from "./browser";
@@ -502,6 +502,12 @@ export async function handleDashboardRoute(request: Request, env: Env, url: URL)
       : await resumeAgent(env, { agent: body.agent, resumedBy: who });
     if (!res.ok) return jsonResponse({ ok: false, error: res.error }, res.status);
     return jsonResponse({ ok: true, agent: res.agent, stopped: res.stopped, changed: res.changed, agent_stops: { ok: true, corrupt: false, agents: res.agents } });
+  }
+
+  // Stop routes stay open during a stop. Every other write is refused here, so a new route is covered by default.
+  if (method !== "GET" && method !== "HEAD" && !path.startsWith("/dashboard-api/estop/")) {
+    const blocked = await checkEstopHttpGate(env);
+    if (blocked) return blocked;
   }
 
   if (method === "GET" && (path === "/dashboard/health" || path === "/dashboard-api/health")) {

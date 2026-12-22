@@ -63,6 +63,7 @@ function createRealStateFixture() {
       return fn();
     },
     storage: {
+      async get() { return undefined; },
       sql: {
         exec(query: string, ...args: (string | number | null)[]) {
           if (!args.length && /CREATE TABLE/.test(query)) {

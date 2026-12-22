@@ -35,6 +35,12 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
     hide: "reading",
   },
   {
+    about: "Peel severe behavioural disturbance guideline, page 15 chart: ketamine 4.5 mg/kg written for 4-5 mg/kg",
+    document: /547923d4|behaviou?ral disturbance|\basbd\b/,
+    wrong: [/\bketamine\W{0,4}4\.5 ?mg ?\/ ?kg\b/, /\b4\.5 ?mg ?\/ ?kg \(?(?:im|intramuscular)/],
+    hide: "reading",
+  },
+  {
     about: "Fiona Stanley clozapine guideline, page 11 chart: wrong blood limits, missed-dose times and side-effect advice",
     document: /33356fd6|clozapine/,
     wrong: [
@@ -139,11 +145,12 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
     hide: "line",
   },
   {
+    // The rest of the chart gives clonidine doses, which must not show without the rule for when not to give it.
     about: "Next Step withdrawal guide, page 17: any one of low blood pressure, slow pulse or dizziness is enough, not two together",
     document: /4d844cd6|aod withdrawal|alcohol and other drug withdrawal/,
     mustBeNamed: true,
     wrong: [/\bbp ?< ?90\/50 ?mmhg and hr ?< ?50 or light/],
-    hide: "line",
+    hide: "reading",
   },
   {
     about: "Armadale clozapine chart: stop rule says AND where the page says AND/OR",

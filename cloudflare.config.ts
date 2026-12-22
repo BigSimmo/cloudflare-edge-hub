@@ -67,6 +67,7 @@ export default defineConfig({
       // Optional second accepted bearer during token rotation (PR #40). Unset = current behaviour.
       EDGE_HUB_TOKEN_NEXT: bindings.secret(),
       WEBHOOK_SECRET: bindings.secret(),
+      TELEGRAM_WEBHOOK_SECRET: bindings.secret(),
       CF_WEBHOOK_AUTH_SECRET: bindings.secret(),
       TELEGRAM_BOT_TOKEN: bindings.secret(),
       PAPERCLIP_API_KEY: bindings.secret(),

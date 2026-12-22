@@ -4,7 +4,7 @@ import { cleanText, isAlertsToPaperclipEnabled, isHealthOnly, type AlertEventInp
 import { listCheckins } from "./hub";
 import { incidentKeyImpact } from "./impacts";
 import { getHubState } from "./state";
-import { readEstopState } from "./estop";
+import { readStopGate } from "./estop";
 import { RULES_SOURCE_ID } from "./rulesCheckin";
 import { findPlaybook, playbookDetail, type Playbook } from "./playbooks";
 
@@ -425,7 +425,7 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
 /** Cron entry point: never throws. */
 export async function runRepairThenAlert(env: Env, probes: ProbeResult[], nowMs = Date.now()): Promise<IncidentCycleResult | null> {
   try {
-    const estop = await readEstopState(env, nowMs);
+    const estop = await readStopGate(env, nowMs);
     const observations = [
       ...probes.map((p) => ({ key: monitorIncidentKey(p.target), ok: p.ok })),
       ...(await collectCheckinObservations(env, nowMs)),

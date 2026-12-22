@@ -2,7 +2,7 @@ import type { Env, InboxItem, PcMailCommand, ProbeResult, ProbeStatus, ProbeTarg
 import { matchesClinicalPolicy, redactSecrets, resolveSecret, validatePcMailCommand } from "./security";
 import { getHubState } from "./state";
 import { logMonitorHistory } from "./opsDb";
-import { readEstopState } from "./estop";
+import { HELD_BY_STOP_ERROR, heldByStop, readEstopState, readStopGate } from "./estop";
 import { bridgeInboxAlerts, type BridgeRunResult } from "./alertBridge";
 import { collectHealth, evaluateHealthAlerts, type HealthAlertRun } from "./health";
 import { isHealthOnly } from "./alertEvents";
@@ -531,6 +531,11 @@ export async function deliverItemToPaperclip(
   const { token } = await state.claimGithubWorkflowEffect(item.id, "paperclip");
   if (!token) return { delivered: false, effectRecorded: true };
   const result = await createPaperclipIssue(env, item);
+  if (result.error === HELD_BY_STOP_ERROR) {
+    // Nothing was sent, so this item can safely go back in the queue.
+    await state.requeueUnsentGithubWorkflow(item.id, token);
+    return { ...result, effectRecorded: true };
+  }
   const confirmed = result.delivered && result.remoteId !== "created";
   if (confirmed) {
     await state.markDelivered(item.id, result.remoteId ?? null);
@@ -574,6 +579,8 @@ async function createPaperclipIssue(
     return { delivered: false, error: "Paperclip credentials not configured in Worker secrets" };
   }
 
+  // Last wait before sending: a stop pressed during the steps above still holds this item back.
+  if (await heldByStop(env)) return { delivered: false, error: HELD_BY_STOP_ERROR };
   try {
     const resp = await fetchTarget(
       "paperclip-hub",
@@ -615,7 +622,10 @@ export async function flushPaperclipInbox(env: Env): Promise<{
   let failed = 0;
 
   for (const item of queued) {
+    // A job that started before a stop can still get here: leave the rest queued.
+    if (await heldByStop(env)) break;
     const res = await deliverItemToPaperclip(env, item);
+    if (res.error === HELD_BY_STOP_ERROR) break;
     if (!res.effectRecorded) {
       if (res.delivered) await state.markDelivered(item.id, res.remoteId ?? null);
       else await state.markAttemptFailed(item.id, res.error || "delivery_failed");
@@ -650,6 +660,8 @@ export async function deliverPcMailCommand(
     ...buildAccessHeaders(auth),
   };
 
+  // Last wait before sending: a stop pressed during the steps above still holds this item back.
+  if (await heldByStop(env)) return { delivered: false, error: HELD_BY_STOP_ERROR };
   try {
     const resp = await fetch(`${baseUrl}/api/pc-cmd`, {
       method: "POST",
@@ -682,7 +694,10 @@ export async function flushPcMailCommandQueue(env: Env): Promise<{
   let failed = 0;
 
   for (const item of queued) {
+    // A job that started before a stop can still get here: leave the rest queued.
+    if (await heldByStop(env)) break;
     const res = await deliverPcMailCommand(env, item);
+    if (res.error === HELD_BY_STOP_ERROR) break;
     if (res.delivered) {
       await state.markDelivered(item.id, res.remoteId ?? null);
       delivered++;
@@ -773,7 +788,7 @@ export async function runMonitorCycle(
   const paperclipOk = results.find((r) => r.target === "paperclip-hub")?.ok === true;
   const mailMcpOk = results.find((r) => r.target === "mail-mcp")?.ok === true;
   if (options.flushInboxIfHealthy !== false) {
-    const estop = await readEstopState(env);
+    const estop = await readStopGate(env);
     if (estop.stopped || estop.corrupt) {
       console.log(
         `[estop] Skipping monitor inbox/pc-cmd flush (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,

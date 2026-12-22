@@ -1,5 +1,5 @@
 import type { CheckinView } from "./hub";
-import { readEstopState } from "./estop";
+import { readStopGate } from "./estop";
 import { resolveAccessAndBridgeAuth } from "./monitor";
 import { buildCloudSearchAdapters } from "./searchEverywhere";
 import { redactSecrets, resolveSecret } from "./security";
@@ -120,7 +120,7 @@ export async function readHubDailyReport(env: Env) {
 // Daily schedule, generic traffic only. A missing real read stays unconfigured.
 export async function runHubDailyChecks(env: Env, loadCheckins: () => Promise<CheckinView[] | null>, nowMs: number) {
   if (!env.HUB_REGISTRY_CHECKS || !env.OAUTH_KV) return;
-  const estop = await readEstopState(env, nowMs);
+  const estop = await readStopGate(env, nowMs);
   if (estop.stopped || estop.corrupt) return;
   const registry = registryChecks(env.HUB_REGISTRY_CHECKS);
   const day = perthDay(nowMs);
@@ -173,7 +173,7 @@ export async function runHubDailyChecks(env: Env, loadCheckins: () => Promise<Ch
   for (const task of new Map(tasks.map((item) => [item.key, item])).values()) {
     const receipt = `hub-daily:task:${task.key}`;
     if (await env.OAUTH_KV.get(receipt)) continue;
-    const state = await readEstopState(env);
+    const state = await readStopGate(env);
     if (state.stopped || state.corrupt) return;
     try {
       if (!pc) throw new Error("paperclip_write_unavailable");

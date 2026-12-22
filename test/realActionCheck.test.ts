@@ -228,6 +228,7 @@ function createCycleFixture() {
   const ctx = {
     blockConcurrencyWhile(fn: () => Promise<void>) { return fn(); },
     storage: {
+      async get() { return undefined; },
       sql: {
         exec(query: string, ...args: (string | number | null)[]) {
           if (!args.length && /CREATE TABLE/.test(query)) {

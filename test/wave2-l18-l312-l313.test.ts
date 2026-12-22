@@ -43,6 +43,7 @@ function createWave2Env(overrides: Record<string, unknown> = {}) {
   const queued: unknown[] = [];
 
   const stateStub = {
+    async recentStop() { return null; },
     async enqueueItem(input: Record<string, unknown>) {
       return {
         id: String(input.id || "item-1"),

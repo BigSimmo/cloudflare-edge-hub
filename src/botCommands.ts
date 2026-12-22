@@ -23,7 +23,7 @@ import {
 } from "./monitor";
 import { ensureOpsSchema, logMonitorHistory, logWebhookAudit } from "./opsDb";
 import { transcribeAndStructureVoice } from "./voice";
-import { readEstopState, releaseGlobalEstop, setGlobalEstop } from "./estop";
+import { heldByStop, KV_SAME_KEY_WAIT_MS, readEstopState, releaseGlobalEstop, resumeButtonData, setGlobalEstop, STOP_CHANGED, STOP_NOT_SET, STOP_UNREADABLE } from "./estop";
 
 const MAX_TELEGRAM_AUDIO_BYTES = 8 * 1024 * 1024;
 const KILL_SWITCH_KEY = "config:remote_pc_bridge_enabled";
@@ -45,6 +45,9 @@ interface VoiceDraftRecord {
   priority: IntakeMessage["priority"];
   createdAt: string;
 }
+
+// Lower case. The dedicated hub bot, and the shared bot it replaces.
+const HUB_BOT_USERNAMES = new Set(["hubstop_8391_bot", "joshs_antigravity_bot"]);
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -156,6 +159,9 @@ async function readKillSwitchState(env: Env): Promise<KillSwitchState> {
     };
   }
 }
+
+const NO_STOP_SET = "The emergency stop isn't on, so nothing was changed. If you have only just pressed Stop, wait a few minutes and send /status. To switch a paused PC link back on, send /restore.";
+const HELD_BY_STOP = "The emergency stop is on, so nothing was changed. Send /go first if you want to resume.";
 
 async function writeKillSwitchState(
   env: Env,
@@ -611,7 +617,7 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
 
   const cmd = cmdMatch[1].toLowerCase();
   const mention = (cmdMatch[2] || "").toLowerCase();
-  if (mention && mention !== "joshs_antigravity_bot") {
+  if (mention && !HUB_BOT_USERNAMES.has(mention)) {
     return jsonResponse({ ok: true, ignored: true, reason: "other_bot_mention" });
   }
   const arg = cmdMatch[3] || "";
@@ -657,6 +663,10 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
     }
     case "go": {
       const current = await readEstopState(env);
+      if (!current.stopped && !current.expired) {
+        await sendApprovalTelegramMessage(env, NO_STOP_SET);
+        return jsonResponse({ ok: true, handled: "go", stopped: false });
+      }
       const currentLabel = current.corrupt
         ? "CORRUPT (STOP)"
         : current.stopped
@@ -667,7 +677,7 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
         replyMarkup: {
           inline_keyboard: [
             [
-              { text: "✅ Confirm Resume (/go)", callback_data: "bot:estop:go:confirm" },
+              { text: "✅ Confirm Resume (/go)", callback_data: await resumeButtonData(current) },
               { text: "Cancel", callback_data: "bot:cancel" },
             ],
           ],
@@ -677,6 +687,10 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
     }
     case "kill":
     case "restore": {
+      if (cmd === "restore" && (await heldByStop(env))) {
+        await sendApprovalTelegramMessage(env, HELD_BY_STOP);
+        return jsonResponse({ ok: true, handled: cmd, held: true });
+      }
       const current = await readKillSwitchState(env);
       const currentLabel = current.remote_pc_bridge_enabled ? "ENABLED" : "PAUSED (KILLED)";
       const prompt =
@@ -697,6 +711,10 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
       return jsonResponse({ ok: true, handled: "rag", blocked: Boolean(ragRes.blocked) });
     }
     case "pc": {
+      if (await heldByStop(env)) {
+        await sendApprovalTelegramMessage(env, HELD_BY_STOP);
+        return jsonResponse({ ok: true, handled: "pc", held: true });
+      }
       await sendApprovalTelegramMessage(
         env,
         "Select an allowlisted non-patient PC Outlook/mail action (Draft-Only):",
@@ -775,11 +793,33 @@ export async function handleBotCallbackQuery(env: Env, cq: Record<string, unknow
     return jsonResponse({ ok: true, action: "estop_stop", state: res.state, callbackAnswered, messageEdited });
   }
 
-  if (data === "bot:estop:go:confirm") {
+  const goMatch = /^bot:estop:go:confirm(?::([a-z0-9]{1,24}))?$/.exec(data);
+  if (goMatch) {
+    // A button with no tag was sent before tags existed, so it cannot say which stop it is for: treat it as old.
     const res = await releaseGlobalEstop(env, {
       releasedBy: `josh:telegram:${lock.dmId}`,
       source: "telegram",
+      expectTag: goMatch[1] ?? "",
     });
+    if (!res.ok && res.error === STOP_CHANGED) {
+      const { callbackAnswered, messageEdited } = await finishCallback(
+        "Old button: nothing changed",
+        "This Resume button was for an earlier state of the emergency stop, or a newer stop has just been pressed, so nothing was lifted. If you have only just pressed Stop, wait a few minutes. Send /status to check, or /go for a new button.",
+      );
+      return jsonResponse({ ok: true, action: "estop_go_stale", callbackAnswered, messageEdited });
+    }
+    if (!res.ok && res.error === STOP_NOT_SET) {
+      const { callbackAnswered, messageEdited } = await finishCallback("No stop to lift", NO_STOP_SET);
+      return jsonResponse({ ok: true, action: "estop_go_not_set", callbackAnswered, messageEdited });
+    }
+    if (!res.ok && res.error === STOP_UNREADABLE) {
+      // Answered with 200 so that Telegram doesn't deliver this tap again later.
+      const { callbackAnswered, messageEdited } = await finishCallback(
+        "Can't read the stop: nothing changed",
+        "The hub couldn't read the emergency stop, so nothing was changed. Wait a minute, then send /go for a new button.",
+      );
+      return jsonResponse({ ok: true, action: "estop_go_unreadable", callbackAnswered, messageEdited });
+    }
     if (!res.ok) {
       const { callbackAnswered, messageEdited } = await finishCallback("Error", `Failed to clear ESTOP: ${res.error}`);
       return jsonResponse({ ok: false, action: "estop_go", error: res.error, callbackAnswered, messageEdited }, 500);
@@ -791,10 +831,21 @@ export async function handleBotCallbackQuery(env: Env, cq: Record<string, unknow
 
   if (data === "bot:kill:confirm" || data === "bot:restore:confirm") {
     const enable = data === "bot:restore:confirm";
+    if (enable && (await heldByStop(env))) {
+      const { callbackAnswered, messageEdited } = await finishCallback("Emergency stop is on", HELD_BY_STOP);
+      return jsonResponse({ ok: true, action: "restore_held", callbackAnswered, messageEdited });
+    }
     const res = await writeKillSwitchState(env, enable, lock.dmId);
     if (!res.ok) {
       const { callbackAnswered, messageEdited } = await finishCallback("Error", `Failed: ${res.error}`);
       return jsonResponse({ ok: false, action: data, error: res.error, callbackAnswered, messageEdited }, 500);
+    }
+    if (enable && (await heldByStop(env))) {
+      // A stop was pressed while this was being switched on: switch it off again.
+      await new Promise((done) => setTimeout(done, KV_SAME_KEY_WAIT_MS));
+      await writeKillSwitchState(env, false, lock.dmId);
+      const { callbackAnswered, messageEdited } = await finishCallback("Emergency stop is on", HELD_BY_STOP);
+      return jsonResponse({ ok: true, action: "restore_held", callbackAnswered, messageEdited });
     }
     const label = enable ? "RESTORED (ENABLED)" : "PAUSED (KILLED)";
     const msg = `Remote PC Bridge ${label} by ${lock.by} at ${res.state.updated_at}. Audit entry recorded.`;
@@ -808,6 +859,10 @@ export async function handleBotCallbackQuery(env: Env, cq: Record<string, unknow
     if (!ALLOWED_PC_TRIGGERS.has(cmdName)) {
       const { callbackAnswered, messageEdited } = await finishCallback("Rejected", `Rejected disallowed PC command: ${cmdName}`);
       return jsonResponse({ ok: true, action: "pc_rejected", cmd: cmdName, callbackAnswered, messageEdited });
+    }
+    if (await heldByStop(env)) {
+      const { callbackAnswered, messageEdited } = await finishCallback("Emergency stop is on", HELD_BY_STOP);
+      return jsonResponse({ ok: true, action: "pc_held", cmd: cmdName, callbackAnswered, messageEdited });
     }
     const validCmd = validatePcMailCommand({ cmd: cmdName });
     const state = getHubState(env);

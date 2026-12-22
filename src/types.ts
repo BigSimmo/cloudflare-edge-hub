@@ -29,6 +29,8 @@ export interface EstopEvaluation {
   reason: string | null;
   effective_expiry: string | null;
   state: EstopRecordV2 | null;
+  /** The exact stored value that failed its check. Never shown; it only ties a Resume button to that value. */
+  corrupt_raw?: string;
 }
 
 export interface BrowserRunBinding {
@@ -227,6 +229,9 @@ export type GithubWorkflowEffectStatus = "pending" | "sending" | "sent" | "uncer
 export type PaperclipReadSource = "spend" | "costs" | "tasks" | "feed";
 
 export interface EdgeHubStateRpc {
+  noteStop(tag: string): Promise<void>;
+  recentStop(): Promise<string | null>;
+  forgetStop(tag: string): Promise<void>;
   paperclipKeyRejected(source: PaperclipReadSource): Promise<boolean>;
   recordPaperclipAuth(source: PaperclipReadSource, rejected: boolean, startedAt: number): Promise<boolean>;
   getExpectedRulesManifest(): Promise<string | null>;
@@ -244,6 +249,7 @@ export interface EdgeHubStateRpc {
     message: IntakeMessage | null;
   }>;
   saveGithubWorkflowPlan(id: string, token: string, message: IntakeMessage): Promise<boolean>;
+  requeueUnsentGithubWorkflow(id: string, token: string): Promise<void>;
   finishGithubWorkflowEffect(id: string, effect: GithubWorkflowEffect, token: string, status: "sent" | "uncertain" | "pending"): Promise<void>;
   confirmGithubWorkflowQueued(id: string): Promise<void>;
   enqueueItem(input: Partial<InboxItem> & { id: string; source: string; title: string; body: string }): Promise<InboxItem>;

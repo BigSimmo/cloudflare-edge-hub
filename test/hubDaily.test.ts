@@ -11,6 +11,8 @@ const checkin = (seen: number) => observeCheckin({
   last_seen_at: new Date(seen).toISOString(),
 }, now);
 
+const NO_RECENT_STOP = { idFromName: () => "primary", get: () => ({ async recentStop() { return null; } }) };
+
 describe("Hub daily checks", () => {
   it("uses Perth dates and gives the same renewal distinct 30- and 14-day task keys", () => {
     assert.equal(perthDay(Date.parse("2026-12-19T16:00:00Z")), "2026-12-20");
@@ -28,6 +30,7 @@ describe("Hub daily checks", () => {
 
   it("checks Outlook with a store-list tool call and treats an MCP error as a failed read", async (t) => {
     const config = {
+      HUB_STATE: NO_RECENT_STOP,
       HUB_REGISTRY_CHECKS: JSON.stringify({ agents: [], connections: ["outlook-local"], expiries: [] }),
       OAUTH_KV: { get: () => null, put: t.mock.fn() },
       MAIL_MCP_URL: "https://mail.example.test",
@@ -59,6 +62,7 @@ describe("Hub daily checks", () => {
     const requests: { route: string; method: string; key?: string }[] = [];
     let failResponse = true;
     const env = {
+      HUB_STATE: NO_RECENT_STOP,
       HUB_REGISTRY_CHECKS: JSON.stringify({
         agents: [{ id: "example", expectedVersion: "2.0" }],
         connections: ["paperclip", "clinical-rag", "unconfigured-example"],

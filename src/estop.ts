@@ -1,14 +1,19 @@
 import type { Env, EstopEvaluation, EstopRecordV2 } from "./types";
-import { redactSecrets, timingSafeEqualStr } from "./security";
+import { jsonResponse, redactSecrets, timingSafeEqualStr } from "./security";
 import { sendApprovalTelegramMessage } from "./monitor";
+import { getHubState } from "./state";
 
 export const ESTOP_KV_KEY = "estop:global";
 export const ESTOP_CORRUPT_ALERT_KEY = "estop:corrupt_alert_last";
 export const KILL_SWITCH_KEY = "config:remote_pc_bridge_enabled";
 export const ESTOP_MAX_HOLD_MS = 7 * 24 * 3600 * 1000;
+/** Remembers the last 12-hour reminder: `{tag, at}`. */
+const ESTOP_REMINDED_KEY = "estop:last-reminder";
 export const ESTOP_REMINDER_INTERVAL_HOURS = 12;
 export const ESTOP_REMINDER_MS = ESTOP_REMINDER_INTERVAL_HOURS * 3600 * 1000;
 const CORRUPT_ALERT_COOLDOWN_MS = 3600 * 1000;
+/** KV refuses a second write to the same key within a second. */
+export const KV_SAME_KEY_WAIT_MS = 1100;
 const AUDIT_TTL_SECONDS = 30 * 24 * 3600;
 
 export async function computeEstopDigest(
@@ -162,6 +167,7 @@ export async function readEstopState(env: Env, nowMs = Date.now()): Promise<Esto
       reason: "corrupt_or_tampered_estop",
       effective_expiry: null,
       state: null,
+      corrupt_raw: raw,
     };
   }
 
@@ -175,6 +181,7 @@ export async function readEstopState(env: Env, nowMs = Date.now()): Promise<Esto
       reason: "corrupt_or_tampered_estop",
       effective_expiry: null,
       state: null,
+      corrupt_raw: raw,
     };
   }
 
@@ -188,6 +195,7 @@ export async function readEstopState(env: Env, nowMs = Date.now()): Promise<Esto
       reason: "corrupt_or_tampered_estop",
       effective_expiry: null,
       state: null,
+      corrupt_raw: raw,
     };
   }
 
@@ -227,6 +235,76 @@ export async function readEstopState(env: Env, nowMs = Date.now()): Promise<Esto
     effective_expiry: effectiveExpiryIso,
     state: rec,
   };
+}
+
+/** Shown when a Resume button belongs to an earlier stop. Nothing is changed. */
+export const STOP_CHANGED = "stop_changed";
+/** The stop state could not be read, so nobody can tell which stop would be lifted. Nothing is changed. */
+export const STOP_UNREADABLE = "stop_unreadable";
+/** There is no stop to lift. Nothing is changed, so a PC link paused with /kill stays paused. */
+export const STOP_NOT_SET = "stop_not_set";
+
+/**
+ * Short fingerprint of the exact global stop state, carried by every Resume button so an old button can never lift a
+ * newer stop. A reminder does not change it; a new stop, a release or a different corrupt value does.
+ */
+export async function estopResumeTag(ev: EstopEvaluation): Promise<string> {
+  if (ev.state) return ev.state.integrity.value.slice(0, 16);
+  if (ev.ok) return "clear";
+  if (ev.corrupt_raw === undefined) return "unreadable";
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(ev.corrupt_raw));
+  return `c${Array.from(new Uint8Array(hash)).map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 16)}`;
+}
+
+/**
+ * The stop state for anything that starts work: also stopped when a stop was pressed in the last few minutes and KV
+ * hasn't caught up, or when that can't be checked. Use readEstopState to show the state or to lift a stop.
+ */
+export async function readStopGate(env: Env, nowMs = Date.now()): Promise<EstopEvaluation> {
+  const ev = await readEstopState(env, nowMs);
+  if (ev.stopped || ev.corrupt || !(await newerStopThan(env, await estopResumeTag(ev)))) return ev;
+  return { ...ev, stopped: true, reason: "A stop was just pressed, or the newest stop could not be checked" };
+}
+
+/** True while no work may start. Check it right before acting. */
+export async function heldByStop(env: Env): Promise<boolean> {
+  const gate = await readStopGate(env);
+  return gate.stopped || gate.corrupt;
+}
+
+/** Delivery error for an item held back by the stop. It stays queued and is sent after the stop is lifted. */
+export const HELD_BY_STOP_ERROR = "held_by_stop";
+
+/** Noting a stop must never hold the stop itself up for long. */
+const NOTE_STOP_TIMEOUT_MS = 1500;
+
+async function noteStop(env: Env, tag: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([getHubState(env).noteStop(tag), new Promise((done) => { timer = setTimeout(done, NOTE_STOP_TIMEOUT_MS); })]);
+  } catch {
+    // The stop goes ahead without it.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * True when a stop newer than `tag` was pressed in the last few minutes, even if KV still serves the older state here.
+ * Also true when that can't be checked, so callers leave everything as it is.
+ */
+export async function newerStopThan(env: Env, tag: string): Promise<boolean> {
+  try {
+    const recent = await getHubState(env).recentStop();
+    return recent !== null && recent !== tag;
+  } catch {
+    return true;
+  }
+}
+
+/** Callback data for a Resume button tied to the stop it was sent for. */
+export async function resumeButtonData(ev: EstopEvaluation): Promise<string> {
+  return `bot:estop:go:confirm:${await estopResumeTag(ev)}`;
 }
 
 async function writeAdminAudit(
@@ -308,6 +386,7 @@ export async function setGlobalEstop(
     integrity: { alg: "sha256", value: digest },
   };
 
+  await noteStop(env, digest.slice(0, 16));
   await env.OAUTH_KV.put(ESTOP_KV_KEY, JSON.stringify(record));
   await env.OAUTH_KV.put(
     KILL_SWITCH_KEY,
@@ -322,6 +401,19 @@ export async function setGlobalEstop(
   return { ok: true, state: record };
 }
 
+/** Sets a stop again after a write that may have replaced a newer one. KV takes one write a second for each key. */
+async function restoreStop(env: Env, opts: { reason: string; setBy: string; source: EstopRecordV2["source"] }): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    await new Promise((done) => setTimeout(done, KV_SAME_KEY_WAIT_MS));
+    try {
+      await setGlobalEstop(env, opts);
+      return;
+    } catch (err) {
+      if (attempt >= 3) throw err;
+    }
+  }
+}
+
 /**
  * Releases `estop:global`.
  * Human-only gate: must ONLY be invoked from Josh's DM-locked Telegram `/go` handler or the expiry cron for an explicitly timed stop — never from `EDGE_HUB_TOKEN` APIs, and never for an `until_cleared` stop.
@@ -331,6 +423,8 @@ export async function releaseGlobalEstop(
   opts: {
     releasedBy: string;
     source: EstopRecordV2["source"];
+    /** From estopResumeTag: the stop this release is for. Any other current state is left alone. */
+    expectTag: string;
     nowMs?: number;
   },
 ): Promise<{ ok: true; state: EstopRecordV2 } | { ok: false; error: string }> {
@@ -342,6 +436,10 @@ export async function releaseGlobalEstop(
   const nowIso = new Date(nowMs).toISOString();
 
   const existing = await readEstopState(env, nowMs);
+  const tag = await estopResumeTag(existing);
+  if (tag === "unreadable") return { ok: false, error: STOP_UNREADABLE };
+  if (opts.expectTag !== tag || (await newerStopThan(env, tag))) return { ok: false, error: STOP_CHANGED };
+  if (!existing.stopped && !existing.expired) return { ok: false, error: STOP_NOT_SET };
   const prev = existing.state;
 
   const unsigned: Omit<EstopRecordV2, "integrity"> = prev
@@ -384,15 +482,30 @@ export async function releaseGlobalEstop(
     integrity: { alg: "sha256", value: digest },
   };
 
-  await env.OAUTH_KV.put(ESTOP_KV_KEY, JSON.stringify(record));
-  await env.OAUTH_KV.put(
-    KILL_SWITCH_KEY,
-    JSON.stringify({
-      remote_pc_bridge_enabled: true,
-      updated_at: nowIso,
-      updated_by: opts.releasedBy,
-    }),
-  );
+  let cleared = false;
+  let writeError: unknown = null;
+  try {
+    await env.OAUTH_KV.put(ESTOP_KV_KEY, JSON.stringify(record));
+    cleared = true;
+    await env.OAUTH_KV.put(
+      KILL_SWITCH_KEY,
+      JSON.stringify({
+        remote_pc_bridge_enabled: true,
+        updated_at: nowIso,
+        updated_by: opts.releasedBy,
+      }),
+    );
+  } catch (err) {
+    writeError = err ?? new Error("release write failed");
+  }
+  // Checked even when a write failed: the newer stop may already have been overwritten by then.
+  if (await newerStopThan(env, tag)) {
+    // A stop was pressed while this was being lifted and may have been overwritten: put a stop back.
+    await restoreStop(env, { reason: "Stop pressed while resuming", setBy: opts.releasedBy, source: opts.source });
+    return { ok: false, error: STOP_CHANGED };
+  }
+  if (cleared) await getHubState(env).forgetStop(tag).catch(() => {});
+  if (writeError) throw writeError;
   await writeAdminAudit(env.OAUTH_KV, "estop_release", opts.source, t0, nowIso);
 
   return { ok: true, state: record };
@@ -402,6 +515,16 @@ export interface EstopCronResult {
   action: "clear" | "active_no_reminder" | "reminder_sent" | "expired_released" | "corrupt_alert";
   notified: boolean;
   detail?: string;
+}
+
+/** When Josh was last reminded about this exact stop, or 0. */
+async function lastRemindedMs(env: Env, tag: string): Promise<number> {
+  try {
+    const seen = JSON.parse((await env.OAUTH_KV?.get(ESTOP_REMINDED_KEY)) ?? "null") as { tag?: unknown; at?: unknown } | null;
+    return seen?.tag === tag ? Date.parse(String(seen.at)) || 0 : 0;
+  } catch {
+    return 0;
+  }
 }
 
 /**
@@ -431,7 +554,7 @@ export async function checkEstopReminderAndExpiry(
         `🚨 URGENT: Global ESTOP KV state is CORRUPT or unavailable (${ev.reason}). System is in fail-closed STOP.\nTap below or send /go after inspecting to restore normal operation.`,
         {
           replyMarkup: {
-            inline_keyboard: [[{ text: "✅ Resume (/go)", callback_data: "bot:estop:go:confirm" }]],
+            inline_keyboard: [[{ text: "✅ Resume (/go)", callback_data: await resumeButtonData(ev) }]],
           },
         },
       );
@@ -445,11 +568,14 @@ export async function checkEstopReminderAndExpiry(
 
   if (ev.expired && ev.state?.active) {
     const releasedBy = "system:timed_expiry";
-    await releaseGlobalEstop(env, {
+    const released = await releaseGlobalEstop(env, {
       releasedBy,
       source: "edge-api",
+      expectTag: await estopResumeTag(ev),
       nowMs,
     });
+    // A newer stop arrived in between: leave it alone and say nothing. The next tick reads it afresh.
+    if (!released.ok) return { action: "active_no_reminder", notified: false, detail: released.error };
     const label = "timed expiry";
     await sendApprovalTelegramMessage(
       env,
@@ -460,23 +586,22 @@ export async function checkEstopReminderAndExpiry(
 
   if (ev.stopped && ev.state) {
     const intervalMs = (ev.state.reminder_interval_hours || ESTOP_REMINDER_INTERVAL_HOURS) * 3600 * 1000;
-    const lastRefIso = ev.state.last_reminded_at ?? ev.state.created_at;
-    const lastRefMs = Date.parse(lastRefIso);
+    const tag = await estopResumeTag(ev);
+    const lastRefMs = Math.max(
+      Date.parse(ev.state.last_reminded_at ?? ev.state.created_at),
+      await lastRemindedMs(env, tag),
+    );
     if (Number.isFinite(lastRefMs) && nowMs - lastRefMs >= intervalMs) {
+      if (await newerStopThan(env, tag)) return { action: "active_no_reminder", notified: false, detail: STOP_CHANGED };
       const remindedIso = new Date(nowMs).toISOString();
-      const updated: EstopRecordV2 = {
-        ...ev.state,
-        last_reminded_at: remindedIso,
-      };
-      if (env.OAUTH_KV) {
-        await env.OAUTH_KV.put(ESTOP_KV_KEY, JSON.stringify(updated));
-      }
+      // Kept apart from the stop itself: writing an out-of-date copy of the stop back could bring a lifted stop back on.
+      await env.OAUTH_KV?.put(ESTOP_REMINDED_KEY, JSON.stringify({ tag, at: remindedIso }));
       await sendApprovalTelegramMessage(
         env,
         `⏰ Global ESTOP Reminder (${ev.state.stop_id})\nReason: ${ev.state.reason}\nActive since: ${ev.state.created_at}\n${ev.effective_expiry ? `Timed expiry: ${ev.effective_expiry}` : "Holds until you lift it"}\nTap below or send /go when ready to resume.`,
         {
           replyMarkup: {
-            inline_keyboard: [[{ text: "✅ Resume (/go)", callback_data: "bot:estop:go:confirm" }]],
+            inline_keyboard: [[{ text: "✅ Resume (/go)", callback_data: await resumeButtonData(ev) }]],
           },
         },
       );
@@ -764,4 +889,22 @@ export async function resumeAgent(
   if (after.corrupt || after.agents.some((a) => a.agent === agent)) return { ok: false, status: 409, error: "agent_stop_write_conflict" };
   await writeAdminAudit(kv, "estop_agent_resume", `${agent} by ${opts.resumedBy}`.slice(0, 120), t0, nowIso);
   return { ok: true, agent, stopped: false, changed: true, agents: after.agents };
+}
+
+/** 423 response while the global stop is set, corrupt or unreadable; null when work may go ahead. */
+export async function checkEstopHttpGate(env: Env): Promise<Response | null> {
+  const estop = await readStopGate(env);
+  if (estop.stopped || estop.corrupt) {
+    return jsonResponse(
+      {
+        error: estop.corrupt ? "estop_corrupt_stop" : "estop_active",
+        detail: estop.corrupt
+          ? "Global ESTOP state is corrupt/unavailable (fail-closed STOP)"
+          : `Global ESTOP is active: ${estop.reason || "Manual emergency stop"}`,
+        estop: { stopped: estop.stopped, corrupt: estop.corrupt, effective_expiry: estop.effective_expiry },
+      },
+      423,
+    );
+  }
+  return null;
 }

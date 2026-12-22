@@ -3,6 +3,7 @@ import { createHmac } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import worker from "../src/index.ts";
+import { setGlobalEstop } from "../src/estop.ts";
 import { deliverItemToPaperclip, flushPaperclipInbox } from "../src/monitor.ts";
 import { flushPaperclipInbox as flushPaperclipInboxV22 } from "./monitor-v22.fixture.ts";
 import { EdgeHubState } from "../src/state.ts";
@@ -40,6 +41,7 @@ function fixture() {
   const ctx = {
     blockConcurrencyWhile(fn: () => Promise<void>) { return fn(); },
     storage: {
+      async get() { return undefined; },
       sql: { exec(query: string, ...args: (string | number | null)[]) {
         if (!args.length && /CREATE TABLE/.test(query)) {
           db.exec(query);
@@ -357,5 +359,30 @@ test("later claimant plans only from the first admitted identity snapshot", { ti
       await first;
     }
     assert.deepEqual(f.counts(), { queue: 1, telegram: 1, paperclip: 1 });
+  });
+});
+
+test("a stop pressed after the claim but before sending puts the item back in the queue, to be sent once later", async () => {
+  await withFixture(async (f) => {
+    const kv = new Map<string, string>();
+    Object.assign(f.env, { OAUTH_KV: {
+      async get(k: string) { return kv.get(k) ?? null; }, async put(k: string, v: string) { kv.set(k, v); },
+    } });
+    const { eventId } = await (await handleWebhook(request(), f.env, "github")).json();
+    const item = await f.state.enqueueItem(f.stored[0]);
+    Object.assign(f.env, { PAPERCLIP_API_KEY: undefined, SS_PAPERCLIP_API_KEY: { async get() {
+      await setGlobalEstop(f.env, { setBy: "test", source: "telegram" });
+      return "fixture";
+    } } });
+    assert.equal((await deliverItemToPaperclip(f.env, item)).delivered, false);
+    assert.equal(f.counts().paperclip, 0);
+    assert.equal(await f.state.getGithubWorkflowEffect(eventId, "paperclip"), "pending");
+    assert.equal((await f.state.listItems()).find((i) => i.id === eventId)?.status, "queued");
+
+    kv.clear();
+    Object.assign(f.env, { PAPERCLIP_API_KEY: "fixture", SS_PAPERCLIP_API_KEY: undefined });
+    await flushPaperclipInbox(f.env);
+    await flushPaperclipInbox(f.env);
+    assert.equal(f.counts().paperclip, 1);
   });
 });
