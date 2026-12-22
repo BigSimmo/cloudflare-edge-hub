@@ -23,7 +23,7 @@ async function search(env: Env, timeoutMs: number): Promise<{ ok: boolean; note:
   let timer: number | null = null;
   try {
     const rows = await Promise.race([
-      run({ query, limit: TOP, since: null }),
+      run({ query, limit: TOP, since: null, live: true }),
       new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs) as unknown as number; }),
     ]);
     if (rows === null) return fail("search timed out");

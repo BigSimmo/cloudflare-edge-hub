@@ -79,6 +79,8 @@ const DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files";
 const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.metadata.readonly";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const FOLDER_MIME = "application/vnd.google-apps.folder";
+/** A shortcut carries the name of, and opens, a file that may sit outside the allowed folder. */
+const SHORTCUT_MIME = "application/vnd.google-apps.shortcut";
 const MAX_FOLDER_PAGES = 5;
 const MAX_FOLDER_DEPTH = 20;
 
@@ -148,7 +150,7 @@ export async function searchDriveDirect(env: Env, { query, since, until }: Searc
   // Names only: with a content match, a document about a patient under a harmless name would give the filter nothing to see.
   const quote = (s: string) => `'${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
   const clauses = query.split(/\s+/).filter(Boolean).map((word) => `name contains ${quote(word)}`);
-  clauses.push("trashed = false", `mimeType != '${FOLDER_MIME}'`);
+  clauses.push("trashed = false", `mimeType != '${FOLDER_MIME}'`, `mimeType != '${SHORTCUT_MIME}'`);
   if (since) clauses.push(`modifiedTime >= '${since}'`);
   if (until) clauses.push(`modifiedTime <= '${until}'`);
 

@@ -350,6 +350,7 @@ export interface PublicRagSearchBinding {
   search(params: {
     query: string;
     ai_search_options?: {
+      cache?: { enabled?: boolean };
       retrieval?: {
         max_num_results?: number;
         match_threshold?: number;

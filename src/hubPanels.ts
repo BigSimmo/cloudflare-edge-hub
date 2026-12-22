@@ -200,7 +200,9 @@ export function collectNeedsYou(input: NeedsInput): NeedsYouFull {
     items.push({ id: "backups", kind: "backup", sev: input.backupAgeHours === null ? "bad" : "warn", title: input.backupAgeHours === null ? "No backup on record" : "Newest backup is old", detail: input.backupAgeHours === null ? "No backup record found." : `Newest backup is ${input.backupAgeHours} h old (limit ${BACKUP_MAX_AGE_H} h).`, since: null });
   }
   for (const it of items) if (!it.action) it.action = needAction(it);
-  items.sort((a, b) => SEV_RANK[a.sev] - SEV_RANK[b.sev] || (a.kind === b.kind ? 0 : a.kind < b.kind ? -1 : 1));
+  // "Unknown" rows rank with the items they stand in for, so a row limit cannot drop them first.
+  const rank = (i: NeedItem) => (i.id === "waiting-unknown" || i.id === "prompts-unknown" ? SEV_RANK.need - 0.5 : SEV_RANK[i.sev]);
+  items.sort((a, b) => rank(a) - rank(b) || (a.kind === b.kind ? 0 : a.kind < b.kind ? -1 : 1));
   return { items, waiting: { known, count: waiting.length, ids } };
 }
 

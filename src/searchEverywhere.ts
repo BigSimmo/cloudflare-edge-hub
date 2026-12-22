@@ -65,6 +65,8 @@ export interface SearchAdapterArgs {
   until?: string | null;
   /** Every source this call runs, so a batched door (the PC door) asks only for these. */
   running?: readonly SearchSourceName[];
+  /** clinical_rag only: skip the library's own reply cache. */
+  live?: boolean;
 }
 
 export type SearchAdapter = ((args: SearchAdapterArgs) => Promise<RawSearchItem[]>) & { timeoutMs?: number };
@@ -718,13 +720,13 @@ export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean
   // entitlement the hub can verify (a client label is caller-supplied, so it can't gate B2; PR 25 review).
   const rag = env.PUBLIC_RAG_SEARCH;
   if (rag) {
-    adapters.clinical_rag = async ({ query, limit }) => {
+    adapters.clinical_rag = async ({ query, limit, live }) => {
       // Public RAG is outside Josh's own systems: never send it a query that looks like patient details,
       // matching the /rag bot command's input check.
       if (matchesClinicalPolicy(query)) throw new Error("query not sent: Public RAG takes no patient details");
       const res = await rag.search({
         query,
-        ai_search_options: { retrieval: { max_num_results: Math.min(limit, 25), return_on_failure: true } },
+        ai_search_options: { retrieval: { max_num_results: Math.min(limit, 25), return_on_failure: true }, ...(live ? { cache: { enabled: false } } : {}) },
       });
       const chunks = Array.isArray(res.chunks) ? (res.chunks as Array<Record<string, unknown>>) : [];
       return chunks.map((c) => {

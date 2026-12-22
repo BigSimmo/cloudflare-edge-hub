@@ -253,6 +253,6 @@ describe("search_everywhere direct routes: safeguards", () => {
   it("escapes the Drive query, so search text cannot add a clause", async () => {
     const { calls } = await search(makeEnv(), {}, { query: "x' or name contains 'y \\", sources: ["drive"] });
     const q = calls.map((c) => new URL(c.url).searchParams.get("q") ?? "").find((v) => v.startsWith("name"))!;
-    assert.equal(q.replace(/'(?:[^'\\]|\\.)*'/g, "S"), "name contains S and name contains S and name contains S and name contains S and name contains S and name contains S and trashed = false and mimeType != S");
+    assert.equal(q.replace(/'(?:[^'\\]|\\.)*'/g, "S"), "name contains S and name contains S and name contains S and name contains S and name contains S and name contains S and trashed = false and mimeType != S and mimeType != S");
   });
 });
