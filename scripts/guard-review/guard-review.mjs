@@ -8,8 +8,9 @@
 // Every agent shares one GitHub login, so independence is honour-based: the PR body declares
 // `AUTHOR-AGENT: <name>`, the approval comment declares `REVIEWER: <name>` on its own line, and they must differ.
 // A comment or review from a DIFFERENT GitHub login is accepted without the declarations.
-// Review cap (JOSA-1658): after two independent reviewer verdicts, a non-safety finding no longer fails
-// this status once a reviewer has approved the exact head and the author has recorded one linked follow-up.
+// Review cap (JOSA-1658): once more than two distinct independent reviewers have given a verdict, a non-safety
+// finding no longer fails this status if a reviewer has approved the exact head and the author has recorded one
+// linked follow-up. Top-level files and a PR marked `RISK: top` are never waived.
 // A reviewer's column-0 SAFETY line still fails it. The author's own safety line does not. A new head still
 // needs its own approval. ESTOP, the patient filter and an owner override are unchanged.
 // Hardened 20 Dec 2026 (Antigravity review of PR 269): the approval line must be exactly
@@ -319,6 +320,8 @@ export function reviewApproval(reviews, head, author, cutoff = '', waiveNonSafet
 // Review cap (Josh, 21 Dec 2026; JOSA-1658). A round is one independent reviewer verdict (a column-0
 // REVIEW line, or a formal APPROVED / CHANGES_REQUESTED review), or one automatic Codex review on a head.
 // The author's own verdict does not count, so an author cannot move the cap forward.
+// Rounds only ever tighten (safety hold, exact-head approval). Waiving an objection needs more than
+// REVIEW_CAP_ROUNDS distinct reviewers: repeat verdicts and Codex reviews do not count towards that.
 export const REVIEW_CAP_ROUNDS = 2;
 const VERDICT_LINE_RE = /^REVIEW(?:ER)?: (?:APPROVE|CHANGES|REQUEST[ _-]CHANGES|REJECT)\b/i;
 // Reviewer-marked safety holes: any explicit non-empty column-0 SAFETY line (optional trailing head sha),
@@ -381,6 +384,26 @@ export function reviewRounds(comments, reviews, pr) {
     rounds += 1;
   }
   return rounds + codex.size;
+}
+
+export function distinctReviewers(comments, reviews, pr) {
+  const author = pr?.user?.login || '';
+  const authorAgent = authorAgentOf(pr?.body);
+  const names = new Set();
+  for (const c of comments) {
+    const name = reviewerIdentity(c, author, authorAgent);
+    if (name && lines(c.body).some((l) => VERDICT_LINE_RE.test(l))) names.add(name.toLowerCase());
+  }
+  for (const r of reviews) {
+    const login = (r.user?.login || '').toLowerCase();
+    if (!['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) continue;
+    if (!TRUSTED_ASSOCIATIONS.has(r.author_association)) continue;
+    if (!author || !login || login === CODEX_BOT.toLowerCase()) continue;
+    if (login !== author.toLowerCase()) { names.add(login); continue; }
+    const reviewer = declared(r.body, REVIEWER_RE);
+    if (authorAgent && reviewer && reviewer !== authorAgent) names.add(reviewer);
+  }
+  return names.size;
 }
 
 function safetyHoldReason(body, head, allowRiskTop = false) {
@@ -488,9 +511,12 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [] }
   if (safetyHold && !overrideClears) {
     return { state: 'failure', description: clip(`reviewer safety hole (${safetyHold}) keeps this PR blocked after ${rounds} review rounds`) };
   }
-  // From round 3, a non-safety changes request does not block once the exact head is approved and the author
+  // A top-level change is never waived: any objection needs a later approval.
+  const waivable = !topLevel && !reviews.some((r) => TRUSTED_ASSOCIATIONS.has(r.author_association) && declaredTopRisk(r.body))
+    && distinctReviewers(comments, reviews, pr) > REVIEW_CAP_ROUNDS;
+  // With a third distinct reviewer, a non-safety changes request does not block once the exact head is approved and the author
   // has recorded one follow-up. No approval of this head still fails: the cap does not review new code.
-  if (!safetyHold && !reviewer && cutoff && rounds > REVIEW_CAP_ROUNDS) {
+  if (!safetyHold && !reviewer && cutoff && waivable) {
     const waived = commentApproval(comments, head, author, authorAgent, '', true)
       || reviewApproval(reviews, head, author, '', true);
     if (!waived) {
