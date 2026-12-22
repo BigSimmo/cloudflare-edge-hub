@@ -164,4 +164,29 @@ describe("flushAlertDigest quiet-hours guard", () => {
     assert.equal(held.sent, false);
     assert.equal(dbTouched, false);
   });
+
+  it("defers when scheduled before 21:00 AWST but dispatched during quiet hours", async () => {
+    let dbTouched = false;
+    const fakeEnv = {
+      OPS_DB: {
+        prepare() {
+          dbTouched = true;
+          throw new Error("should not query D1 during quiet hours");
+        },
+        exec() {
+          dbTouched = true;
+          throw new Error("should not exec D1 during quiet hours");
+        },
+      },
+    } as unknown as Env;
+
+    const held = await flushAlertDigest(
+      fakeEnv,
+      awst("2026-12-22", "20:55"),
+      awst("2026-12-22", "21:01"),
+    );
+    assert.equal(held.due, false);
+    assert.equal(held.sent, false);
+    assert.equal(dbTouched, false);
+  });
 });
