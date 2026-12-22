@@ -226,6 +226,9 @@ const GENERIC_NAMES = new Set([
 const PLACEHOLDER_STEPS = new Set([
   "hermes-exec", "exec-approval", "exec", "approval", "action", "step", "run",
 ]);
+const PLACEHOLDER_STEP_TOKENS = new Set([
+  "hermes", "exec", "approval", "action", "step", "run",
+]);
 
 function exactTargetMatch(
   text: string,
@@ -266,7 +269,12 @@ export function namesHardLineAction(
   if (!matched) return false;
   const rawStep = String(ask.step || "").trim().toLowerCase();
   const stepParts = norm(ask.step).split(" ").filter(Boolean);
-  if (!stepParts.length || PLACEHOLDER_STEPS.has(rawStep) || PLACEHOLDER_STEPS.has(stepParts.join("-"))) {
+  if (
+    !stepParts.length
+    || PLACEHOLDER_STEPS.has(rawStep)
+    || PLACEHOLDER_STEPS.has(stepParts.join("-"))
+    || stepParts.every((t) => PLACEHOLDER_STEP_TOKENS.has(t))
+  ) {
     return false;
   }
   const restTokens = new Set(rest.split(" ").filter(Boolean));

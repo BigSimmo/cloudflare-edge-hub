@@ -113,6 +113,8 @@ it("drives named-without-reply, unlinked refusal, and direct-reply target-mismat
     "refuse-hardline-wrong-operation",
     "refuse-hardline-verb-only-inside-target",
     "refuse-hardline-placeholder-step",
+    "refuse-hardline-normalized-placeholder-step",
+    "refuse-hardline-placeholder-combo-step",
     "accept-hardline-operation-and-target",
     "refuse-hardline-bare-yes",
     "refuse-hardline-i-approve",
@@ -331,6 +333,22 @@ it("notaryWorker passes true open pending count and requires exact target for ha
       text: "yes, prod-delete-db prod-delete-db", reply_to_message: dupTargetAsk,
     } }] });
     assert.equal((db.prepare("SELECT record_json FROM approvals").all() as unknown[]).length, 1);
+    // Registered underscore/mixed-case placeholder step (EXEC_APPROVAL) must be refused by namesHardLineAction.
+    const comboPlaceholderAsk = {
+      message_id: 33, date: Math.floor((NOW_MS - 120_000) / 1000),
+      chat: { id: owner, type: "private" }, from: { id: Number(bot), is_bot: true },
+      text: "Delete prod-db?\nApproval ref: target=prod-db step=EXEC_APPROVAL hard=unrecoverable-delete",
+    };
+    await call("sendMessage", { ok: true, result: comboPlaceholderAsk });
+    assert.ok(db.prepare("SELECT 1 FROM notary_asks WHERE message_id = '33' AND status = 'open'").get(), "EXEC_APPROVAL registered");
+    await call("getUpdates", { ok: true, result: [{ update_id: 1031, message: {
+      message_id: 71, date: Math.floor((NOW_MS - 60_000) / 1000),
+      chat: { id: owner, type: "private" }, from: { id: owner, is_bot: false },
+      text: "yes, exec approval prod-db", reply_to_message: comboPlaceholderAsk,
+    } }] });
+    assert.equal((db.prepare("SELECT record_json FROM approvals").all() as unknown[]).length, 1);
+    const lastEv = db.prepare("SELECT code FROM notary_events ORDER BY rowid DESC LIMIT 1").get() as { code?: string } | undefined;
+    assert.equal(lastEv?.code, "hard-line-needs-explicit-words");
   } finally {
     globalThis.fetch = realFetch;
   }
