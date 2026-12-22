@@ -454,10 +454,6 @@ export class Relay extends DurableObject<Env> {
   // ---- Assistant to Telegram -------------------------------------------------------------------------------------
 
   async reply(bot: BotId, id: number, raw: string, final: boolean): Promise<{ ok: boolean; error?: string; note?: string }> {
-    const msg = this.rows<{ tg_id: number; state: string; replies: number; answers: string | null }>(
-      "SELECT tg_id,state,replies,answers FROM messages WHERE id=? AND role='user'", id,
-    )[0];
-    if (!msg) return { ok: false, error: "That message no longer exists." };
     const text = redactSecrets(raw).trim();
     if (!text || text.length > 40_000) return { ok: false, error: "The text must be 1 to 40,000 characters." };
     if (await stopped(this.env)) return { ok: false, error: "The emergency stop is on. Stop work." };
@@ -465,6 +461,11 @@ export class Relay extends DurableObject<Env> {
       return { ok: false, error: "Not sent: it has a patient's name with their record number. Remove one and send again." };
     }
     const hash = await sha256(text);
+    // No await between reading the message and claiming it, so overlapping calls can't both send.
+    const msg = this.rows<{ tg_id: number; state: string; replies: number; answers: string | null }>(
+      "SELECT tg_id,state,replies,answers FROM messages WHERE id=? AND role='user'", id,
+    )[0];
+    if (!msg) return { ok: false, error: "That message no longer exists." };
     const seen: string[] = msg.answers ? JSON.parse(msg.answers) : [];
     if (seen.includes(hash)) return { ok: true, note: "Already sent." };
     if (msg.state === "answered") return { ok: false, error: "This message already has its final answer." };

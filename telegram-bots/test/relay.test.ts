@@ -161,6 +161,14 @@ test("reply tokens can't be altered, reused elsewhere or used late", async () =>
   assert.equal(await readReplyToken("z".repeat(48), t), null);
 });
 
+test("overlapping answers post only once", async () => {
+  await send("grok", "hi");
+  const t = to("hooks.grok.com")[0].body.reply_token;
+  const same = await Promise.all([reply(t, { text: "A" }), reply(t, { text: "A" }), reply(t, { text: "B" })]);
+  assert.equal(says().length, 1);
+  assert.equal(same.filter((r) => r.status === 409).length, 1);
+});
+
 test("a failed Telegram send can be retried", async () => {
   await send("grok", "hi");
   const t = to("hooks.grok.com")[0].body.reply_token;
