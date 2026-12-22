@@ -22,7 +22,7 @@ interface PassageRule {
   wrong: readonly RegExp[];
   /** Pages of the named document that go whole, with "page", or whose AI readings go, with "figure". Needs `document`. */
   pages?: readonly number[];
-  /** Tables on those pages, for the routes that open one by its own key and so never say which page it is on. */
+  /** Tables of the named document that go whole on the routes that open one by its own key, and so never say which page it is on. */
   tables?: readonly string[];
   /** "line" hides the matching line; "reading" hides the whole AI reading of that page. "page" and "figure" go by page number, and by the words for a piece cut away from its page marker. */
   hide: "line" | "reading" | "page" | "figure";
@@ -810,6 +810,182 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
     hide: "reading",
     wrong: [/\bwbc 3\.0 andior neutrophils 1\.5\b/],
   },
+  {
+    about: "Anticoagulant flowchart, page 3 table: columns shifted, so contraindications such as a clearance under 30 read as indications, enoxaparin's 1 mg/kg daily loses its number, and a BMI of 30 or more reads 230",
+    document: /ef47e1af/,
+    mustBeNamed: true,
+    tables: ["table_01"],
+    hide: "line",
+    wrong: [/\bpregnancy ?\/ ?breastfeeding (?:contraindications: )?(?:rivaroxaban|apixaban) \(/, /\(tbw\W{0,3} mg ?\/ ?kg daily if crcl\b/, /\bbmi 230 ?kg\b/, /\bwarfarin using\b/, /\banticoagulation chart it start warfarin\b/, /\banti-phospholipid ee tesa\b/],
+  },
+  {
+    about: "Fiona Stanley agitation charts: the adults' and over-65s' daily maximums joined to the 16 to 17 year table, so lorazepam 10 mg reads as an adolescent dose",
+    document: /ce316f7e/,
+    mustBeNamed: true,
+    tables: ["table_02", "table_03"],
+    hide: "line",
+    wrong: [/\boral chlorpromazine (?:col 2: |recommended maximum daily prn dose: )?600 ?mg\b/, /\boral lorazepam (?:col 2: |recommended maximum daily prn dose: )?(?:10|3) ?mg\b/, /\boral olanzapine (?:col 2: |recommended maximum daily prn dose: )?30 ?mg\b/, /\boral quetiapine (?:col 2: |recommended maximum daily prn dose: )?(?:600|200) ?mg\b/, /\boral haloperidol (?:col 2: |recommended maximum daily prn dose: )?4 ?mg\b/, /\bim droperidol (?:col 2: |recommended maximum daily prn dose: )?20 ?mg\b/, /\bim lorazepam (?:col 2: |recommended maximum daily prn dose: )?(?:10|2) ?mg\b/, /\bim midazolam (?:col 2: |recommended maximum daily prn dose: )?20 ?mg\b/, /\bim haloperidol (?:col 2: |recommended maximum daily prn dose: )?2 ?mg\b/],
+  },
+  {
+    about: "The same charts, page 1: a third olanzapine injection after 2 hours, where the page says 6 hours after the first",
+    document: /ce316f7e/,
+    mustBeNamed: true,
+    pages: [1],
+    hide: "figure",
+    wrong: [/\bevery 2 hours up to three times\b/],
+  },
+  {
+    about: "Armadale clot guideline, the DVT pathway, page 10: the anticoagulant table has the medicine under contraindications, and its contraindications under indication",
+    document: /e2986905/,
+    mustBeNamed: true,
+    tables: ["table_08"],
+    hide: "line",
+    wrong: [/\bpregnancy ?\/ ?breastfeeding (?:contraindications: )?(?:rivaroxaban|apixaban) \(/, /\bbmi ≥ ?30 ?kg ?\/ ?m ?2? (?:contraindications: )?lmwh\b/, /\bpregnancy allergy (?:contraindications: )?warfarin\b/],
+  },
+  {
+    about: "Armadale clot guideline, the newer DVT pathway, page 13: the anticoagulant table has the medicine under contraindications, and its contraindications under indication",
+    document: /686e83ec/,
+    mustBeNamed: true,
+    tables: ["table_10"],
+    hide: "line",
+    wrong: [/\bpregnancy ?\/ ?breastfeeding (?:contraindications: )?(?:rivaroxaban|apixaban) \(/, /\bbmi ≥ ?30 ?kg ?\/ ?m ?2? (?:contraindications: )?lmwh\b/, /\bpregnancy allergy (?:contraindications: )?warfarin\b/],
+  },
+  {
+    about: "Armadale clot guideline, the VTE algorithms, page 8: the anticoagulant table has the medicine under contraindications, and its contraindications under indication",
+    document: /bb41194a/,
+    mustBeNamed: true,
+    tables: ["table_06"],
+    hide: "line",
+    wrong: [/\bpregnancy ?\/ ?breastfeeding (?:contraindications: )?(?:rivaroxaban|apixaban) \(/, /\bbmi ≥ ?30 ?kg ?\/ ?m ?2? (?:contraindications: )?lmwh\b/, /\bpregnancy allergy (?:contraindications: )?warfarin\b/],
+  },
+  {
+    about: "RACGP smoking cessation, page 6 table: clearance rises on stopping smoking, where the page says it rises with smoking, so levels rise on stopping",
+    document: /3d441a7b/,
+    mustBeNamed: true,
+    pages: [6],
+    hide: "figure",
+    wrong: [/\bclearance increases upon smoking cessation\b/, /\bclearance doubles after smoking cessation\b/, /\b(?:olanzapine|warfarin|theophylline) clearance increases\b/, /\bexposure decreases post-smoking cessation\b/],
+  },
+  {
+    about: "Paracetamol overdose algorithm, page 2: over 24 hours reads 'measure first', where the page starts acetylcysteine",
+    document: /b3064608/,
+    mustBeNamed: true,
+    pages: [2],
+    hide: "figure",
+    wrong: [/\b24 hours - measure serum paracetamol\b/],
+  },
+  {
+    about: "Torsades algorithm: immediate cardioversion for a long QT, where the page gives it to patients who aren't stable",
+    document: /db7bad4d/,
+    mustBeNamed: true,
+    pages: [1],
+    hide: "figure",
+    wrong: [/\b600 ms\? yes → immediate\b/],
+  },
+  {
+    about: "Alcohol withdrawal algorithm, page 3: severe from a score of 10 for 20, and a benzodiazepine infusion the page doesn't link to a score",
+    document: /fcf7732b/,
+    mustBeNamed: true,
+    pages: [3],
+    hide: "figure",
+    wrong: [/\buse ciwa-ar score 10 to assess\b/, /\bif aws score (?:6-9|≥ ?10|≤ ?5)/, /\bdeoxymethylidine\b/],
+  },
+  {
+    about: "Fiona Stanley child agitation chart, page 2: droperidol after accepting tablets, where the page gives it only when they are refused",
+    document: /17c752fd/,
+    mustBeNamed: true,
+    pages: [2],
+    hide: "figure",
+    wrong: [/\baccepts oral sedation and sat score ≥ ?2 then oral lorazepam\b/, /\bd -- e\[sat score ≥ ?2\] e -- f\[droperidol: 0\.1/],
+  },
+  {
+    about: "The same guideline's adult chart, page 3: a patient who has settled is led on to sedation",
+    document: /17c752fd/,
+    mustBeNamed: true,
+    pages: [3],
+    hide: "figure",
+    wrong: [/\bb -- c\[patient accepts oral sedation\]/, /\bd -- e\[sat score ≥ ?2\] e -- f\[droperidol: 5/],
+  },
+  {
+    about: "Agitation algorithms, page 19: a patient who has settled is led on to sedation, and a failed injection back to tablets",
+    document: /6ae66e29/,
+    mustBeNamed: true,
+    pages: [19],
+    hide: "figure",
+    wrong: [/\bb -- c\{patient accepts oral sedation\?\}/, /\bg -- h\[diazepam 5-20 ?mg po\b/],
+  },
+  {
+    about: "Peel severe behavioural disturbance guideline, page 14, children: yes and no both repeat droperidol, where the page repeats it only if the child hasn't settled",
+    document: /547923d4/,
+    mustBeNamed: true,
+    pages: [14],
+    hide: "figure",
+    wrong: [/\byes → repeat as above to maximum dose of 10 ?mg\b/],
+  },
+  {
+    about: "Behavioural disturbance guideline, page 24: 'no, keep de-escalating' leads to droperidol 10 mg",
+    document: /b40315cb/,
+    mustBeNamed: true,
+    pages: [24],
+    hide: "figure",
+    wrong: [/\bif yes then notify the most senior ed doctor else consider retrieval\b/, /\btechniques\] d -- e\[sedation assessment tool \+2 or \+3\]/],
+  },
+  {
+    about: "Psychiatric diagnoses study notes, page 2: paliperidone's injection doses given to aripiprazole, and haloperidol's name missing",
+    document: /ffeff000/,
+    mustBeNamed: true,
+    pages: [2],
+    hide: "figure",
+    wrong: [/\baripiprazole lai 150 ?mg\b/, /\bdose value\W{1,4}5 ?mg im \+ promethazine\b/],
+  },
+  {
+    about: "Child and adolescent deterioration flowchart, page 14: 'yes' leads to 'continue to monitor', where the page says act and escalate",
+    document: /e69a09e1/,
+    mustBeNamed: true,
+    pages: [14],
+    hide: "figure",
+    wrong: [/\byes → continue to monitor\b/],
+  },
+  {
+    about: "Peel deteriorating patient flowchart, page 12: compromised care leads to 'document and monitor', which is the page's answer for no",
+    document: /82ad0fe3/,
+    mustBeNamed: true,
+    pages: [12],
+    hide: "figure",
+    wrong: [/\bif patient'?s care is compromised then document findings\b/, /\binitiate code black response\. yes -- aggression\b/],
+  },
+  {
+    about: "Peel anaphylaxis flowchart, page 7: a patient who improves goes to intensive care, where the page sends those who don't",
+    document: /0c112f88/,
+    mustBeNamed: true,
+    pages: [7],
+    hide: "figure",
+    wrong: [/\bac -- ad\[yes\] ad -- ae\[external transfer to icu\]/, /\bhospital day unit ?\/ ?intensive care unit then external transfer\b/],
+  },
+  {
+    about: "Psychotic depression algorithm: 'try one combination' for someone avoiding antipsychotics, where the page says try one",
+    document: /d9a92b1b/,
+    mustBeNamed: true,
+    pages: [1],
+    hide: "figure",
+    wrong: [/\bno - try one combination\b/],
+  },
+  {
+    about: "Maudsley guidelines, page 260, lithium with clozapine: lithium for a white cell count in range, where the page gives it when the count is borderline or low",
+    document: /3825450d/,
+    mustBeNamed: true,
+    pages: [260],
+    hide: "figure",
+    wrong: [/\bif wcc in right range then prescribe lithium\b/, /\bif borderline ?\/ ?low wcc then refer to haematologist\b/],
+  },
+  {
+    about: "Serotonin syndrome, page 17 criteria: spontaneous clonus needs other signs too, where on the page it is enough alone",
+    document: /d6d032dc/,
+    mustBeNamed: true,
+    pages: [17],
+    hide: "figure",
+    wrong: [/\bspontaneous clonus → yes → agitation\b/],
+  },
 ];
 
 /** The same passages by id, for routes that give one (the last two are the online library's own ids): a short piece may not hold any of the words above. */
@@ -887,7 +1063,7 @@ function hideByPage(rule: PassageRule, isWrong: (text: string) => boolean, lines
 /** Whether a search row or an opened table comes from a page that is hidden, going by its own page number or table name. */
 export function isWithheldRow(row: Record<string, unknown>, named: string): boolean {
   const names = plain(named);
-  const rules = PASSAGE_RULES.filter((rule) => rule.pages && rule.document?.test(names));
+  const rules = PASSAGE_RULES.filter((rule) => (rule.pages || rule.tables) && rule.document?.test(names));
   if (rules.length === 0) return false;
   const table = typeof row.table_id === "string" ? row.table_id.toLowerCase() : "";
   // A bare "pages" can be how many pages the document has, so it counts only as a list.
