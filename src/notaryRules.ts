@@ -42,13 +42,31 @@ export function ownerOnly(texts: unknown[], idents: unknown[] = []): boolean {
   return idents.some((i) => OWNER_ONLY_FUSED.some((f) => norm(i).replace(/ /g, "").includes(f)));
 }
 
-const YES_RE = /^(yes|yep|yeah|y|ok|okay|approve[ds]?|approved|go ahead|go|do it|proceed|confirmed?|sure|please do)\b/;
+const BARE_YES_RE = /^(?:yes|yep|yeah|y|ok|okay|sure)$/;
+const YES_RE = /^(?:(?:i )?approve[ds]?|yes|yep|yeah|y|ok|okay|go ahead|go|do it|proceed|confirmed?|sure|please do|please (?:merge|approve|go ahead|proceed))\b/;
+const SAFE_IDIOM_RE = /\bno need to ask(?: me)? again\b|\bdon t need to ask(?: me)? again\b/g;
 const NO_RE = /\b(no|nope|nah|not|dont|wont|cant|[0-9a-z_]+n t|do not|never|stop|wait|hold|cancel|decline|reject|later|maybe|unsure|undo)\b/;
+const CONDITIONAL_RE = /\b(if|once|when|unless|assuming|provided|pending|after|until|but not|not yet)\b/;
+const QUESTION_LEAD_RE = /^(?:should|shall|could|would|can|may|is|are|do|does|did|will|what|which|when|where|why|how)\b/;
+const QUOTE_RE = /^\s*(?:>|"|\u201c|'|\u2018)|\b(?:josh|he|she|they|owner|agent|user)\s+(?:said|wrote|replied|approved|quoted)\b|"[^"]{2,}"|\u201c[^\u201d]{2,}\u201d/iu;
+const PR_NUM_RE = /\bpr[\s#-]*(\d+)\b/giu;
+
+function isQuestion(raw: string, n: string): boolean {
+  return raw.includes("?") || QUESTION_LEAD_RE.test(n);
+}
+
+export function isBareAffirmative(text: string): boolean {
+  const t = (text || "").trim();
+  if (!t || t.includes("?") || QUOTE_RE.test(t)) return false;
+  return BARE_YES_RE.test(norm(t));
+}
 
 export function affirmative(text: string): boolean {
   const t = (text || "").trim();
   const n = norm(t);
-  return n.length > 0 && t.length <= 400 && YES_RE.test(n) && !NO_RE.test(n);
+  if (!n || t.length > 400 || isQuestion(t, n) || QUOTE_RE.test(t)) return false;
+  const cleaned = n.replace(SAFE_IDIOM_RE, " ").replace(/\s+/g, " ").trim();
+  return cleaned.length > 0 && YES_RE.test(cleaned) && !NO_RE.test(cleaned) && !CONDITIONAL_RE.test(cleaned);
 }
 
 const HARD_HINTS: [string, RegExp][] = [
@@ -65,8 +83,16 @@ will okay sure approve approved approval about into them then than there here wh
 make need needs like right today thanks thank yes yeah agree agreed fine good great allow allowed you are
 were been being does done doing able going happy request requested action step`.split(/\s+/));
 
+function prNums(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const m of (text || "").matchAll(PR_NUM_RE)) out.add(`pr${m[1]}`);
+  return out;
+}
+
 function words(text: string): Set<string> {
-  return new Set(((text || "").toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((w) => w.length >= 4 && !FILLER.has(w)));
+  const base = new Set(((text || "").toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((w) => w.length >= 4 && !FILLER.has(w)));
+  for (const p of prNums(text)) base.add(p);
+  return base;
 }
 
 export interface Ask {
@@ -78,6 +104,10 @@ export interface Ask {
   question: string;
   askedBy: string;
   hardLine: string | null;
+  expiresAtMs?: number;
+  pendingCount?: number;
+  actionDigest?: string;
+  expectedDigest?: string;
 }
 
 export interface OwnerEvent {
@@ -90,6 +120,8 @@ export interface OwnerEvent {
   forwarded: boolean;
   viaBot: boolean;
   edited: boolean;
+  inbound?: boolean;
+  replyTo?: string;
 }
 
 export function hardLineOf(ask: Pick<Ask, "hardLine" | "target" | "step" | "question">): string | null {
@@ -101,6 +133,9 @@ export function hardLineOf(ask: Pick<Ask, "hardLine" | "target" | "step" | "ques
 }
 
 function namesTheAction(text: string, ask: Ask): boolean {
+  const saidPrs = prNums(text);
+  const targetPrs = prNums(`${ask.target} ${ask.question}`);
+  if (saidPrs.size && ![...saidPrs].some((p) => targetPrs.has(p))) return false;
   const said = words(text);
   for (const whole of [ask.target, ask.step]) {
     const parts = words(whole);
@@ -118,6 +153,7 @@ export class Declined extends Error {
 
 /** check_event for Telegram. Returns "low" | "hard_line" or throws Declined. */
 export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<string>, nowMs: number): "low" | "hard_line" {
+  if (ev.inbound === false) throw new Declined("not-inbound");
   if (ev.forwarded) throw new Declined("forwarded");
   if (ev.viaBot) throw new Declined("bot-author");
   if (ev.edited) throw new Declined("edited");
@@ -125,17 +161,29 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
   if (!/^\d{3,20}$/.test(ev.senderId) || !ownerIds.has(ev.senderId)) throw new Declined("sender-not-allowlisted");
   if (ev.chatId !== ev.senderId) throw new Declined("not-private-chat");
   if (ev.chatId !== ask.chatId) throw new Declined("wrong-chat");
+  if (ev.replyTo && ev.replyTo !== ask.requestId) throw new Declined("reply-to-mismatch");
   if (!Number.isFinite(ev.sentAtMs) || !Number.isFinite(ask.askedAtMs)) throw new Declined("bad-time");
   // Telegram dates are whole seconds; the ask time is the ask message's own Telegram date, so compare like for like.
   if (ev.sentAtMs <= ask.askedAtMs) throw new Declined("before-request");
   if (ev.sentAtMs > nowMs + SKEW_MS) throw new Declined("bad-time");
   if (nowMs - ev.sentAtMs > MAX_ANSWER_AGE_MS) throw new Declined("stale-answer");
+  if (ask.expiresAtMs !== undefined && (!Number.isFinite(ask.expiresAtMs) || nowMs > ask.expiresAtMs)) {
+    throw new Declined("request-expired");
+  }
+  if ((ask.actionDigest || ask.expectedDigest) && ask.actionDigest !== ask.expectedDigest) {
+    throw new Declined("request-changed");
+  }
   if (ESTOP_RE.test(ev.text) || ask.step === "estop-release" ||
       ownerOnly([ev.text, ask.question], [ask.target, ask.step])) throw new Declined("estop-josh-only");
   const hard = hardLineOf(ask);
   if (hard && !HARD_LINES.has(hard)) throw new Declined("unknown-hard-line");
   if (!affirmative(ev.text)) throw new Declined("not-affirmative");
-  if (hard && !namesTheAction(ev.text, ask)) throw new Declined("hard-line-needs-explicit-words");
+  const directReply = Boolean(ev.replyTo && ev.replyTo === ask.requestId);
+  const named = namesTheAction(ev.text, ask);
+  if (hard && !named) throw new Declined("hard-line-needs-explicit-words");
+  if ((ask.pendingCount ?? 1) > 1 && !directReply && !named) throw new Declined("ambiguous-pending");
+  if (isBareAffirmative(ev.text) && !directReply) throw new Declined("bare-without-reply");
+  if (!directReply && !named) throw new Declined("not-linked-to-request");
   return hard ? "hard_line" : "low";
 }
 

@@ -297,6 +297,7 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
   const ask: Ask = {
     requestId: `telegram:${botId}:${chatId}:${bound.message_id}`, chatId, askedAtMs: Number(bound.asked_at_ms),
     target: bound.target, step: bound.step, question: bound.question, askedBy: bound.asked_by, hardLine: bound.hard_line,
+    expiresAtMs: Number(bound.expires_at_ms),
   };
   const ev: OwnerEvent = {
     chatId, chatType: String(msg?.chat?.type ?? ""), senderId: String(msg?.from?.id ?? ""), messageId: String(messageId),
@@ -304,6 +305,8 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     forwarded: Boolean(msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_date || msg.forward_sender_name),
     viaBot: Boolean(msg.via_bot || msg?.from?.is_bot || msg.sender_business_bot || msg.business_connection_id),
     edited: Boolean(edited || msg.edit_date),
+    inbound: true,
+    replyTo: ask.requestId,
   };
   let risk: "low" | "hard_line";
   try {
