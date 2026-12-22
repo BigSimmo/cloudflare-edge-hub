@@ -150,10 +150,10 @@ function prRefs(text: string): PrRef[] {
   return out;
 }
 
-function explicitTargetConflict(text: string, ask: Pick<Ask, "target" | "question">): boolean {
+function explicitTargetConflict(text: string, ask: Pick<Ask, "target">): boolean {
   const said = prRefs(text);
   if (!said.length) return false;
-  const known = prRefs(`${ask.target} ${ask.question}`);
+  const known = prRefs(ask.target);
   for (const s of said) {
     const matched = known.some((k) => {
       if (s.num !== k.num) return false;
@@ -223,7 +223,7 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
   return hard ? "hard_line" : "low";
 }
 
-const REF_RE = /^[ \t]*Approval ref:[ \t]*target=([A-Za-z0-9_.:/-]{1,120})[ \t]+step=([A-Za-z0-9_.:/-]{1,120})(?:[ \t]+hard=([a-z-]{1,40}))?[ \t]*$/gm;
+const REF_RE = /^[ \t]*Approval ref:[ \t]*target=([A-Za-z0-9_.:/#-]{1,120})[ \t]+step=([A-Za-z0-9_.:/-]{1,120})(?:[ \t]+hard=([a-z-]{1,40}))?[ \t]*$/gm;
 
 /** Parse an agent's ask message. The question is the message as the owner saw it, minus the ref line. */
 // Characters that can hide or reorder what the owner sees: controls other than newline, format characters (bidi

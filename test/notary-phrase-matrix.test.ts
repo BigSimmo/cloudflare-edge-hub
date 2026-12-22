@@ -122,7 +122,7 @@ it("drives named-without-reply, unlinked refusal, and direct-reply target-mismat
         await res.text();
         await Promise.all(pending.splice(0));
       };
-      const target = String(c.target ?? base.target).replace(/#/g, "-pr-");
+      const target = String(c.target ?? base.target);
       const step = c.step ?? base.step;
       const question = c.question ?? base.question;
       const askMsg = {
@@ -159,6 +159,47 @@ it("drives named-without-reply, unlinked refusal, and direct-reply target-mismat
         assert.equal(rows.length, 0, c.id);
       }
     }
+    // Free-text PR mention inside question must NOT authorize replying for that PR when authoritative target differs.
+    const db = new DatabaseSync(":memory:");
+    const env: NotaryEnv = {
+      OPS_DB: makeD1(db),
+      NOTARY_SIGNING_KEY: seed,
+      NOTARY_KEY_ID: "notary-matrix",
+      NOTARY_BOTS: JSON.stringify({ [bot]: "hermes-cloud" }),
+      NOTARY_OWNER_TELEGRAM_IDS: String(owner),
+    };
+    const pending: Promise<unknown>[] = [];
+    const ctx = { waitUntil(p: Promise<unknown>) { pending.push(p); }, passThroughOnException() {} } as unknown as ExecutionContext;
+    let nextReply: unknown = { ok: true, result: [] };
+    globalThis.fetch = (async () => new Response(JSON.stringify(nextReply), {
+      status: 200, headers: { "content-type": "application/json", "content-length": "1" },
+    })) as typeof fetch;
+    const call = async (method: string, reply: unknown) => {
+      nextReply = reply;
+      const res = await worker.fetch(new Request(`https://notary.example/bot${token}/${method}`, { method: "POST", body: "{}" }), env, ctx);
+      await res.text();
+      await Promise.all(pending.splice(0));
+    };
+    const askMsg = {
+      message_id: 20,
+      date: Math.floor((NOW_MS - 120_000) / 1000),
+      chat: { id: owner, type: "private" },
+      from: { id: Number(bot), is_bot: true },
+      text: "Merge BigSimmo/ai-rules#12 (not BigSimmo/other#99)?\nApproval ref: target=BigSimmo/ai-rules#12 step=merge",
+    };
+    await call("sendMessage", { ok: true, result: askMsg });
+    await call("getUpdates", { ok: true, result: [{
+      update_id: 999,
+      message: {
+        message_id: 99,
+        date: Math.floor((NOW_MS - 60_000) / 1000),
+        chat: { id: owner, type: "private" },
+        from: { id: owner, is_bot: false },
+        text: "yes, merge BigSimmo/other#99",
+        reply_to_message: askMsg,
+      },
+    }] });
+    assert.equal((db.prepare("SELECT record_json FROM approvals").all() as unknown[]).length, 0);
   } finally {
     globalThis.fetch = realFetch;
   }
