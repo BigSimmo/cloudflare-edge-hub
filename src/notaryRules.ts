@@ -50,8 +50,27 @@ const CONDITIONAL_RE = /\b(if|once|when|unless|assuming|provided|pending|after|u
 const QUESTION_LEAD_RE = /^(?:should|shall|could|would|can|may|is|are|do|does|did|will|what|which|when|where|why|how)\b/;
 const QUOTE_RE = /^\s*(?:>|"|\u201c|'|\u2018)|\b(?:josh|he|she|they|owner|agent|user)\s+(?:said|wrote|replied|approved|quoted)\b|"[^"]{2,}"|\u201c[^\u201d]{2,}\u201d/iu;
 const PR_NUM_RE = /\bpr[\s#-]*(\d+)\b/giu;
-const REPO_PR_RE = /(?<![A-Za-z0-9._/-])(?:([A-Za-z0-9._-]+)\/)?([A-Za-z0-9._-]+)#(\d+)\b/giu;
-const PR_URL_RE = /https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/pull\/(\d+)(?=[/?#.,;)>\]\}!:"'`\s]|$)/giu;
+// Fail-closed PR reference parsing (mirrors ai-rules channel_approval.py): anything PR-, repo- or link-shaped
+// is either parsed exactly and compared with ask.target, or marks the reply ambiguous (refused).
+const LINK_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|www\.|(?<![\w.-])[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\/)[^\s<>()\[\]{}"'`|,]*/giu;
+const PR_URL_FULL_RE = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/(?:pull|issues)\/(\d+)(?:[/?#][A-Za-z0-9._/?#=&+-]*)?$/iu;
+const REPO_PR_RE = /(?<![A-Za-z0-9._/#-])(?:([A-Za-z0-9._-]+)\/)?([A-Za-z0-9._-]+)#(\d+)(?![A-Za-z0-9_])/giu;
+const PR_WORD = "(?:prs?|pull[\\s-]*requests?|pulls?|issues?)";
+const PR_WORD_FULL_RE = new RegExp(`^${PR_WORD}$`, "iu");
+const KEYWORD_PR_RE = new RegExp(
+  `(?:\\b${PR_WORD}(?![A-Za-z])[\\s#:.-]*(?:(?:number|num|no\\.?)[\\s#]*)?|#)\\d+(?![A-Za-z0-9_])` +
+  `(?:\\s*(?:,|/|&|\\+|\\band\\b|\\bor\\b)\\s*#?\\d+(?![A-Za-z0-9_]))*`,
+  "giu",
+);
+const SLASH_RE = /(?<![A-Za-z0-9._/-])[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/gu;
+const REPO_NAME_BEFORE_RE = new RegExp(`(?<![A-Za-z0-9._/-])([A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+)[\\s:]+(?=#\\d|${PR_WORD}(?![A-Za-z]))`, "giu");
+const VAGUE_PR_RE = new RegExp(
+  `\\b(?:other|another|different|next|previous|second)\\s+${PR_WORD}\\b|\\b${PR_WORD}\\s+(?:number\\s+)?` +
+  `(?:zero|one\\b(?!\\s+(?:is|now))|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\\w+teen|` +
+  `twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)\\b`,
+  "iu",
+);
+const AMBIG_TRAILING_PR_RE = new RegExp(`(?:\\b${PR_WORD}(?![A-Za-z])[\\s#:.-]*|#)\\d`, "iu");
 
 function isQuestion(raw: string, n: string): boolean {
   if (raw.includes("?")) return true;
@@ -136,39 +155,64 @@ export function hardLineOf(ask: Pick<Ask, "hardLine" | "target" | "step" | "ques
   return null;
 }
 
-interface PrRef { owner: string | null; repo: string | null; num: string; }
+interface PrRef { owner: string | null; repo: string | null; num: number; }
 
-function prRefs(text: string): PrRef[] {
-  const out: PrRef[] = [];
-  for (const m of (text || "").matchAll(REPO_PR_RE)) {
-    const repo = m[2].toLowerCase();
-    if (repo === "pr" && !m[1]) continue;
-    out.push({ owner: m[1] ? m[1].toLowerCase() : null, repo, num: m[3] });
-  }
-  for (const m of (text || "").matchAll(PR_URL_RE)) {
-    out.push({ owner: m[1].toLowerCase(), repo: m[2].toLowerCase(), num: m[3] });
-  }
-  for (const m of (text || "").matchAll(PR_NUM_RE)) {
-    out.push({ owner: null, repo: null, num: m[1] });
-  }
-  return out;
+function cleanRefText(text: string): string {
+  return String(text ?? "")
+    .normalize("NFKC")
+    .replace(/\p{Cf}/gu, "")
+    .replace(/\\(?=[#/_*.-])|\*+|~~|`/gu, "");
 }
 
-function explicitTargetConflict(text: string, ask: Pick<Ask, "target">): boolean {
-  const said = prRefs(text);
-  if (!said.length) return false;
-  const known = prRefs(ask.target);
+function prRefs(text: string): { refs: PrRef[]; rest: string; ambiguous: boolean } {
+  const refs: PrRef[] = [];
+  let ambiguous = false;
+  let rest = cleanRefText(text).replace(LINK_RE, (raw) => {
+    const cleaned = raw.replace(/[.;:!?_]+$/, "");
+    const m = PR_URL_FULL_RE.exec(cleaned);
+    if (m) refs.push({ owner: m[1].toLowerCase(), repo: m[2].toLowerCase(), num: Number(m[3]) });
+    else ambiguous = true;
+    return " ";
+  });
+  rest = rest.replace(REPO_PR_RE, (full, owner: string | undefined, repo: string, num: string) => {
+    const lowRepo = repo.toLowerCase();
+    if (!owner && PR_WORD_FULL_RE.test(lowRepo)) return full;
+    refs.push({ owner: owner ? owner.toLowerCase() : null, repo: lowRepo, num: Number(num) });
+    return " ";
+  });
+  if (VAGUE_PR_RE.test(rest)) ambiguous = true;
+  rest = rest.replace(KEYWORD_PR_RE, (chunk) => {
+    for (const d of chunk.match(/\d+/g) ?? []) refs.push({ owner: null, repo: null, num: Number(d) });
+    return " ";
+  });
+  if (AMBIG_TRAILING_PR_RE.test(rest)) ambiguous = true;
+  return { refs, rest, ambiguous };
+}
+
+export function explicitTargetConflict(text: string, ask: Pick<Ask, "target" | "step">): boolean {
+  const { refs: said, rest, ambiguous } = prRefs(text);
+  if (ambiguous) return true;
+  const known = prRefs(ask.target).refs;
   for (const s of said) {
-    const matched = known.some((k) => {
-      if (s.num !== k.num) return false;
-      if (s.repo === null) return true;
-      if (k.repo === null || s.repo !== k.repo) return false;
-      if (s.owner !== null && (k.owner === null || s.owner !== k.owner)) return false;
-      return true;
-    });
+    const matched = known.some((k) =>
+      s.num === k.num
+      && (s.repo === null || s.repo === k.repo)
+      && (s.owner === null || s.owner === k.owner),
+    );
     if (!matched) return true;
   }
-  return false;
+  if (!said.length && !known.length) return false;
+  const repos = new Set(known.filter((k) => k.owner && k.repo).map((k) => `${k.owner}/${k.repo}`));
+  for (const m of rest.matchAll(SLASH_RE)) {
+    if (!repos.has(m[0].replace(/\.+$/, "").toLowerCase())) return true;
+  }
+  const names = new Set(known.filter((k) => k.repo).map((k) => k.repo as string));
+  for (const m of cleanRefText(text).matchAll(REPO_NAME_BEFORE_RE)) {
+    if (!names.has(m[1].toLowerCase())) return true;
+  }
+  const allowed = new Set(known.map((k) => k.num));
+  for (const d of (ask.step || "").match(/\d+/g) ?? []) allowed.add(Number(d));
+  return known.length > 0 && (rest.match(/\d+/g) ?? []).some((d) => !allowed.has(Number(d)));
 }
 
 export function namesTheAction(text: string, ask: Pick<Ask, "target" | "step" | "question">, allowStepOnly = true): boolean {

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { it } from "node:test";
-import { checkTelegramEvent, Declined, type Ask, type OwnerEvent } from "../src/notaryRules.ts";
+import { checkTelegramEvent, Declined, explicitTargetConflict, type Ask, type OwnerEvent } from "../src/notaryRules.ts";
 import worker, { type NotaryEnv } from "../src/notaryWorker.ts";
 
 const MATRIX = JSON.parse(readFileSync(new URL("./fixtures/approval-phrase-matrix.json", import.meta.url), "utf8"));
@@ -101,6 +101,11 @@ it("drives named-without-reply, unlinked refusal, and direct-reply target-mismat
     "refuse-direct-reply-wrong-pr-url-number",
     "refuse-direct-reply-autolink-wrong-pr",
     "accept-direct-reply-autolink-matching-pr",
+    "accept-direct-reply-schemeless-pr-url",
+    "refuse-direct-reply-schemeless-wrong-pr",
+    "refuse-direct-reply-schemeless-wrong-repo",
+    "refuse-direct-reply-ambiguous-link",
+    "refuse-direct-reply-ambiguous-pr-word",
   ]);
   const realFetch = globalThis.fetch;
   try {
@@ -208,4 +213,28 @@ it("drives named-without-reply, unlinked refusal, and direct-reply target-mismat
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+it("matches ai-rules fail-closed PR reference table (including scheme-less and ambiguous links)", () => {
+  const ask = { target: "BigSimmo/ai-rules#12", step: "merge" };
+  const url = "https://github.com/BigSimmo/ai-rules/pull/";
+  const same = [
+    "PR 12", "PR #12", "pr-12", "#12", "12", "ai-rules#12", "BigSimmo/ai-rules#12", "BigSimmo/ai-rules PR 12",
+    "pull request 12", url + "12", "<" + url + "12>", "[PR 12](" + url + "12)", url + "12/files#diff-1",
+    "github.com/BigSimmo/ai-rules/pull/12.", "**" + url + "12**", "in BigSimmo/ai-rules",
+  ];
+  const other = [
+    "PR 99", "PR#99", "#99", "99", "**PR** 99", "PR\u200b99", "PR \uff19\uff19", "PR \\#99",
+    "pull request number 99", "pull/99", "PRs 12 and 99", "#12, #99", "PR 12 and 99", "PR 12-99", "PR 12a",
+    "PR twelve", "the other PR", "other#12", "Someone/ai-rules#12", "BigSimmo/other PR 12",
+    "hermes-agent PR 12", "BigSimmo/other", "BigSimmo/other/pull/12",
+    "<" + url + "99>", "<" + url.replace("ai-rules", "other") + "12>", "[PR 12](" + url + "99)",
+    "[" + url + "12](" + url + "99)", "(" + url + "99)", "`" + url + "99`", url + "99|PR 12",
+    "HTTPS://GitHub.com/BigSimmo/ai-rules/pull/99", "github.com/BigSimmo/ai-rules/pull/99",
+    "https://api.github.com/repos/BigSimmo/ai-rules/pulls/12", url.replace("/pull/", "/pull%2F") + "12",
+    "https://github.com@evil.example/BigSimmo/ai-rules/pull/12", "https://github.com/BigSimmo/ai-rules",
+    "https://bit.ly/abc", "bit.ly/abc", url + "12..99", url + "12abc",
+  ];
+  for (const text of same) assert.equal(explicitTargetConflict(`yes, merge ${text}`, ask), false, text);
+  for (const text of other) assert.equal(explicitTargetConflict(`yes, merge ${text}`, ask), true, text);
 });
