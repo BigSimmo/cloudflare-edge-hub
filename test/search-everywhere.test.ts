@@ -252,6 +252,36 @@ describe("search_everywhere: filtering", () => {
     assert.ok(!JSON.stringify(out).includes("address the illness"));
   });
 
+  it("never returns the two private example forms from any source, and keeps blank forms", async () => {
+    const { env } = createEnv();
+    const text = "Made-up form text.";
+    const fakeEnv = {
+      ...env,
+      PUBLIC_RAG_SEARCH: {
+        search: async () => ({
+          chunks: [
+            { text, item: { key: "library__b1__SAT_Application_Example.md" } },
+            { text, item: { key: "opaque.md", metadata: { title: "HECS Referral Form Example v2" } } },
+            { text: "Made-up blank form.", item: { key: "forms/HECS Referral Form.pdf" } },
+          ],
+        }),
+      },
+    } as unknown as Env;
+    const { adapters } = buildCloudSearchAdapters(fakeEnv);
+    const drive: SearchAdapter = async () => [
+      { title: "Copy of SAT Application Example.pdf", snippet: text },
+      { title: "scan.pdf", path: "Forms/HECS_Referral_Form_Example_4e5f6a7b.pdf", snippet: text },
+      { title: "Roster", snippet: "Made-up roster." },
+    ];
+    const out = await runSearchEverywhere(
+      fakeEnv,
+      { query: "form", sources: ["clinical_rag", "drive"] },
+      { client: "openclaw", adapters: { ...adapters, drive }, isEstopOn: noEstop, audit: () => {} },
+    );
+    assert.deepEqual(out.results.map((r) => r.title).sort(), ["Roster", "forms/HECS Referral Form.pdf"]);
+    assert.ok(!JSON.stringify(out).includes(text));
+  });
+
   it("never calls cloud-excluded sources, even when named and even if an adapter exists", async () => {
     const { env } = createEnv();
     let called = 0;
