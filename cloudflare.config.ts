@@ -59,6 +59,9 @@ export default defineConfig({
       OPS_DB: bindings.d1({ id: "fc69c9a3-d747-49cc-a134-f20b766b6829" }),
       AI: bindings.ai(),
       PUBLIC_RAG_SEARCH: bindings.aiSearch({ name: "josh-public-rag" }),
+      // josh, 22 Dec 2026, 20:54 AWST: /rag writes no answers until the wrong-patient-group dose fault is fixed.
+      // Turning this back on needs his own typed approval.
+      RAG_WRITTEN_ANSWERS: bindings.text("off"),
       PAPERCLIP_SERVICE: bindings.worker({ worker: "paperclip-hub" }),
       TAIL_MONITOR: bindings.worker({ worker: "josh-tail-monitor" }),
       EDGE_HUB_TOKEN: bindings.secret(),

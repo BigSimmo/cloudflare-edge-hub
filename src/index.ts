@@ -9,6 +9,8 @@ import { HUB_PUBLIC_ASSET_PATHS, servePwaAsset } from "./hubPwa";
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
 import { bridgeInboxAlerts } from "./alertBridge";
 import { flushAlertDigest } from "./alertBudget";
+import { reportEndedSilences, serverAlertSettings } from "./alertSettings";
+import { sendTelegramMessage } from "./telegram";
 import { collectHealth } from "./health";
 import { resolvePaperclipKeySource } from "./paperclipKey";
 import {
@@ -208,6 +210,11 @@ export default {
       throw new Error("Synthetic tail-monitor verification error (POST /api/test-tail-error)");
     }
 
+    // The Paperclip server's copy of Josh's alert choices, so they still apply when the hub is unreachable.
+    if (method === "GET" && path === "/api/alert-settings") {
+      const settings = await serverAlertSettings(env).catch(() => null);
+      return jsonResponse(settings ?? { error: "settings_unavailable" }, settings ? 200 : 503, { "cache-control": "no-store" });
+    }
     if (method === "POST" && path === "/api/checkin") {
       return await handleCheckinPost(request, env);
     }
@@ -910,6 +917,7 @@ export default {
               outcome: "exception",
             });
           });
+          await reportEndedSilences(env, async (text) => (await sendTelegramMessage(env, text)).ok, Date.now());
           const cycle = await runMonitorCycle(env, { flushInboxIfHealthy, notifyOnTransition: true, repairThenAlert: true });
           if (cycle.inboxDrain && cycle.githubArchived !== null) {
             await env.OAUTH_KV?.put(INBOX_DRAIN_PULSE_KEY, new Date().toISOString());

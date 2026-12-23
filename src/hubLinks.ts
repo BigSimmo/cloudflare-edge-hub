@@ -4,6 +4,7 @@
  * Static https URLs only: no tokens, no query strings, no machine (MCP) endpoints.
  */
 export const QUICK_LINKS: ReadonlyArray<readonly [label: string, note: string, url: string]> = [
+  ["Alert settings", "Silence alerts and choose how they reach you", "https://hub.joshsimpson.me/alerts"],
   ["ESTOP backup switch", "Stop-only page for when the hub is broken", "https://edge.joshsimpson.me/dashboard/estop"],
   ["Paperclip", "Agent tasks and approvals", "https://paperclip.joshsimpson.me/"],
   ["Windows desktop", "Your PC in the browser", "https://desktop.joshsimpson.me/"],

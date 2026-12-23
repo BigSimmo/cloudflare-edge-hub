@@ -238,6 +238,8 @@ export async function ingestStructuredEmail(env: Env, input: EmailIngestInput): 
       {
         category,
         digestText: `${priority === "critical" ? "Critical" : "High-priority"} inbound email queued in inbox`,
+        // The subject above is cut at 200 characters; protected wording anywhere in it still counts.
+        fullText: `${subject ?? ""} ${triage.summary}`,
       },
     );
   }
