@@ -207,19 +207,23 @@ const reviewedPatch = (path, patch) => {
 // `modes` holds the Git file modes on each side ({ before, after }, path -> mode). A patch does not show a mode change,
 // such as a file made executable, so each reviewed file's modes must be readable and are part of the signature.
 const MODE_RE = /^(100644|100755|120000|160000)$/;
+// Owner-words files (ESTOP, PHI, secret scanner, approval rules; Josh, 23 Dec 2026) are never left out and keep their
+// whole patch, tests and comments included: any change to one between two heads ends a carried-over approval.
 export const diffSignature = (files, config, modes = null) => {
   if (!Array.isArray(files) || files.length >= 300) return null;
+  const owned = (f) => Boolean(config) && ownerWordsPaths([f.filename, f.previous_filename].filter(Boolean), config).length > 0;
   const exempt = (path) => Boolean(config) && neverReviewed(path, config);
-  const code = files.filter((f) => !(exempt(f.filename) && (!f.previous_filename || exempt(f.previous_filename))));
+  const code = files.filter((f) => owned(f) || !(exempt(f.filename) && (!f.previous_filename || exempt(f.previous_filename))));
   const rows = [];
   for (const f of code) {
     if (typeof f.patch !== 'string' && f.status !== 'removed' && !(f.status === 'renamed' && f.changes === 0)) return null;
-    const patch = typeof f.patch === 'string' ? reviewedPatch(f.filename, f.patch) : '';
+    const strict = owned(f);
+    const patch = typeof f.patch === 'string' ? (strict ? f.patch.replace(/\r/g, '').trimEnd() : reviewedPatch(f.filename, f.patch)) : '';
     const was = modes?.before.get(f.previous_filename || f.filename) || '';
     const now = modes?.after.get(f.filename) || '';
     if (modes && ((f.status !== 'added' && !MODE_RE.test(was)) || (f.status !== 'removed' && !MODE_RE.test(now)))) return null;
-    if (f.status === 'modified' && f.patch && !patch && was === now) continue; // only comments changed in this file
-    rows.push([f.filename, f.previous_filename || '', f.status, was, now, patch].join('\u0000'));
+    if (!strict && f.status === 'modified' && f.patch && !patch && was === now) continue; // only comments changed in this file
+    rows.push([strict ? 'owner-words' : '', f.filename, f.previous_filename || '', f.status, was, now, patch].join('\u0000'));
   }
   // Never empty: a PR with nothing to review has one fixed signature, so editing its documents changes nothing here.
   return ['reviewed part', ...rows.sort()].join('\u0001');
@@ -234,22 +238,52 @@ export function trustedCommenter(c) {
   return TRUSTED_ASSOCIATIONS.has(c?.author_association);
 }
 
+// camelCase-aware tokens, so estopState.test.ts reads as estop + state and notaryWorker.ts as notary + worker. Used
+// beside pathTokens (never instead), so a one-token entry such as "notaryrules" still matches notaryRules.ts.
+export const camelTokens = (path) => pathTokens(String(path).replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+  .replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2').toLowerCase());
+// The file a test is named after: paperclip-upload-scan.test.mjs, test_phi.py and phi_test.py give their subject's stem.
+const TEST_NAME = [/^(.+)\.(?:test|spec|e2e)\.[a-z0-9]+$/, /^test[-_](.+)\.[a-z0-9]+$/, /^(.+)_test\.py$/];
+export const testSubject = (path) => {
+  const base = String(path).toLowerCase().split('/').pop();
+  for (const re of TEST_NAME) { const m = re.exec(base); if (m) return m[1].replace(/_/g, '-'); }
+  return null;
+};
+const stemOf = (path) => String(path).toLowerCase().split('/').pop().replace(/\.[a-z0-9]+$/, '').replace(/_/g, '-');
+
 // Paths touching ESTOP, patient filter, secret scanner, or approval rules require JOSH-WORDS alongside agent approval.
+// Owner rule (Josh, 23 Dec 2026): every changed file on these paths counts, tests and comment-only edits included. Words
+// match whole tokens of the plain or camelCase-split path, never substrings, and a test named after an explicitly listed
+// file (paperclip-upload-scan.test.mjs for paperclip-upload-scan.mjs) counts as that file.
 export function ownerWordsPaths(files, config) {
   const explicit = new Set((config.ownerWordsPaths || []).map((p) => p.toLowerCase()));
   const bases = new Set((config.ownerWordsBasenames || []).map((b) => b.toLowerCase()));
   const words = (config.ownerWordsWords || []).map((w) => w.toLowerCase());
+  const stems = new Set([...explicit, ...bases].map(stemOf).filter(Boolean));
   return files.filter((f) => {
     const low = f.toLowerCase();
     const base = low.split('/').pop();
     const isDoc = /\.(md|txt|rst)$/.test(low);
     const tokens = pathTokens(low);
-    return explicit.has(low) || bases.has(base)
-      || (!isDoc && (words.some((w) => hasPhrase(tokens, w))
+    const camel = camelTokens(f);
+    const subject = testSubject(f);
+    return explicit.has(low) || bases.has(base) || (Boolean(subject) && stems.has(subject))
+      || (!isDoc && (words.some((w) => hasPhrase(tokens, w) || hasPhrase(camel, w))
         || (config.phiBasenameWord && /(^|[^a-z])phi([^a-z]|$)/.test(base))));
   }).sort();
 }
 
+// Josh's words on an owner-words path must carry a real date, no later than the comment or review that quotes them, and
+// must not read as a refusal or a question ("no", "do not merge", "wait?"). The words are still copied in, not proven.
+const REFUSAL_RE = /\?|\b(?:no|not|nope|don'?t|dont|never|stop|wait|hold|reject|refuse|cancel|revoke)\b/i;
+const ownerWordsLine = (ls, postedAt) => ls.some((l) => {
+  const m = JOSH_WORDS_RE.exec(l);
+  if (!m || REFUSAL_RE.test(m[1])) return false;
+  const spoken = spokenAt(m);
+  if (Number.isNaN(spoken)) return false;
+  const posted = Date.parse(postedAt || '');
+  return Number.isNaN(posted) || spoken <= posted;
+});
 export function hasOwnerWords(comments, reviews, head, cutoff = '') {
   if (typeof head !== 'string' || !/^[0-9a-f]{40}$/i.test(head)) return false;
   // Owner authorization on hard safety paths must come directly from a human repository OWNER
@@ -266,7 +300,7 @@ export function hasOwnerWords(comments, reviews, head, cutoff = '') {
     if (requestsChanges(c.body)) return false;
     if (cutoff && !(effectiveAt(c) > cutoff)) return false;
     const ls = lines(c.body);
-    if (!ls.some((l) => JOSH_WORDS_RE.test(l))) return false;
+    if (!ownerWordsLine(ls, c.created_at)) return false;
     return ls.some((l) => {
       const m = OWNER_APPROVAL_RE.exec(l) || APPROVE_RE.exec(l);
       return Boolean(m) && shaMatches(m[1].toLowerCase(), head);
@@ -280,7 +314,7 @@ export function hasOwnerWords(comments, reviews, head, cutoff = '') {
     if (cutoff && !((r.submitted_at || '') > cutoff)) return false;
     if (r.commit_id && !shaMatches(r.commit_id.toLowerCase(), head)) return false;
     const ls = lines(r.body);
-    if (!ls.some((l) => JOSH_WORDS_RE.test(l))) return false;
+    if (!ownerWordsLine(ls, r.submitted_at)) return false;
     if (r.state === 'APPROVED' && shaMatches((r.commit_id || '').toLowerCase(), head)) return true;
     return ls.some((l) => {
       const m = OWNER_APPROVAL_RE.exec(l) || APPROVE_RE.exec(l);
@@ -331,22 +365,38 @@ export function selfReviewed(comments, head, author, authorAgent) {
 
 // Verdicts from someone other than the author, oldest first, as { at, changes, sha }. A changes verdict that names no
 // commit still holds the PR (see changesCutoff) but has an empty sha, so it never uses up a round.
+// The bigsimmo-agents[bot] App speaks for every agent, so its verdicts count as rounds like a MEMBER's only when they
+// declare a REVIEWER other than the AUTHOR-AGENT; without that its REVIEW: CHANGES still holds the PR (changesCutoff).
+const agentsBot = (x) => x?.user?.type === 'Bot' && TRUSTED_REVIEWER_BOTS.has((x.user.login || '').toLowerCase()) && trustedCommenter(x);
+const distinctAgent = (body, authorAgent) => {
+  const reviewer = declared(body, REVIEWER_RE);
+  return Boolean(authorAgent && reviewer && reviewer !== authorAgent);
+};
 export function independentVerdicts(comments, reviews, author, authorAgent) {
   const me = (author || '').toLowerCase();
   const out = [];
   for (const c of comments) {
-    if (!TRUSTED_ASSOCIATIONS.has(c.author_association) || c.user?.login === 'github-actions[bot]') continue;
+    const bot = agentsBot(c);
+    if (!bot && (!TRUSTED_ASSOCIATIONS.has(c.author_association) || c.user?.login === 'github-actions[bot]')) continue;
     const changes = requestsChanges(c.body);
     const approved = parseApproval(c.body);
     if (!changes && !approved) continue;
     const login = (c.user?.login || '').toLowerCase();
-    const reviewer = declared(c.body, REVIEWER_RE);
-    if ((!me || !login || login === me) && (!authorAgent || !reviewer || reviewer === authorAgent)) continue;
+    if (bot) {
+      if (!distinctAgent(c.body, authorAgent)) continue;
+    } else if ((!me || !login || login === me) && !distinctAgent(c.body, authorAgent)) continue;
     const named = changes ? lines(c.body).map((l) => CHANGES_SHA_RE.exec(l)).find(Boolean)?.[1] : approved;
     out.push({ at: effectiveAt(c), changes, sha: (named || '').toLowerCase() });
   }
   for (const r of reviews) {
     const login = (r.user?.login || '').toLowerCase();
+    if (agentsBot(r)) {
+      if (r.state === 'PENDING' || r.state === 'DISMISSED' || !distinctAgent(r.body, authorAgent)) continue;
+      const changes = r.state === 'CHANGES_REQUESTED' || requestsChanges(r.body);
+      if (!changes && r.state !== 'APPROVED' && !parseApproval(r.body)) continue;
+      out.push({ at: r.submitted_at || '', changes, sha: (r.commit_id || '').toLowerCase() });
+      continue;
+    }
     if (!TRUSTED_ASSOCIATIONS.has(r.author_association) || !me || !login || login === me) continue;
     if (r.state !== 'APPROVED' && r.state !== 'CHANGES_REQUESTED') continue;
     out.push({ at: r.submitted_at || '', changes: r.state === 'CHANGES_REQUESTED', sha: (r.commit_id || '').toLowerCase() });
@@ -455,7 +505,7 @@ export function codexClean(comments, head) {
   return true;
 }
 
-// Risk-based review (21 Dec 2026): a column-0 `RISK: high` line in the PR body or any trusted comment
+// Risk-based review (21 Dec 2026): a column-0 `RISK: high` line in the PR body or any trusted comment or review
 // (author or reviewer) makes the PR need an independent approval even when no guard path matched.
 // Path lists miss behaviour risk (deleting branches, live reassignment); nothing lowers a PR's risk.
 const RISK_HIGH_RE = /^RISK:[ \t]*high\b/i;
@@ -602,8 +652,10 @@ export function evaluate({ pr, files, comments, reviews, config, sameDiff = [], 
   // Owner-words paths are judged on every changed file (not only `risky`): a comment-only or test-named edit to an
   // ESTOP, PHI, secret-scanner or approval-rule file still needs Josh's words.
   const needsOwnerWords = ownerWordsPaths(files, config);
-  const topLevel = top.length > 0 || needsOwnerWords.length > 0 || declaredTopRisk(pr.body, comments);
-  const flagged = !guards.length && (topLevel || declaredHighRisk(pr.body, comments));
+  // RISK lines also count in submitted review bodies, so the formal-review route cannot skip the escalation.
+  const riskSources = [...comments, ...reviews.filter((r) => r.state !== 'PENDING')];
+  const topLevel = top.length > 0 || needsOwnerWords.length > 0 || declaredTopRisk(pr.body, riskSources);
+  const flagged = !guards.length && (topLevel || declaredHighRisk(pr.body, riskSources));
   const lowRisk = !guards.length && !flagged;
   const author = pr.user?.login || '';
   const authorAgent = authorAgentOf(pr.body);

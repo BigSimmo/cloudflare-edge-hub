@@ -95,6 +95,7 @@
   "topCodeWords": [
     "guard"
   ],
+  "_ownerWords": "Owner rule (Josh, 23 Dec 2026): on these paths every changed file, tests and comment-only edits included, needs an independent approval of the exact head plus a human OWNER's dated JOSH-WORDS. Words match whole tokens of the plain or camelCase-split path (estopState, notaryWorker); a test named after a listed file counts as that file. Carry-over ends when any owner-words file differs between the approved head and the current one.",
   "ownerWordsPaths": [
     "scripts/guard-review/guard-review.mjs",
     "scripts/guard-review/guard-review.config.json",
@@ -103,6 +104,9 @@
     "src/approvals.ts",
     "src/notaryRules.ts",
     "src/notaryWorker.ts",
+    "test/estopState.test.ts",
+    "test/notary.test.ts",
+    "test/notary-race.test.ts",
     "src/vendor/patient-filter.mjs",
     "src/vendor/sensitive-patterns.json"
   ],
@@ -129,6 +133,7 @@
     "guard-review",
     "agent-approved-merge",
     "notaryrules",
+    "notary",
     "channel-approval",
     "approval-record"
   ]

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads, compareHeads, topPaths, neverReviewed, harmlessPatch, hasOwnerWords } from './guard-review.mjs';
+import { evaluate, guardPaths, loadConfig, parseApproval, processPr, main, paged, diffSignature, sameDiffHeads, compareHeads, topPaths, neverReviewed, harmlessPatch, hasOwnerWords, ownerWordsPaths, independentVerdicts, camelTokens } from './guard-review.mjs';
 
 const config = loadConfig();
 const HEAD = 'a'.repeat(40);
@@ -591,7 +591,7 @@ test('processPr passes patches on, and a file with no patch stays flagged', quie
 }));
 test('carry-over survives document, test and comment edits, but not code or rule-file edits', () => {
   const sig = (files) => diffSignature(files, config);
-  const code = { filename: 'vm/services/paperclip-phi.mjs', status: 'modified', patch: '@@ -1,2 +1,2 @@ f()\n-x\n+y\n z' };
+  const code = { filename: 'src/security.ts', status: 'modified', patch: '@@ -1,2 +1,2 @@ f()\n-x\n+y\n z' };
   const base = sig([code]);
   const md = { filename: 'docs/a.md', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b' };
   assert.equal(sig([code, md, { ...md, filename: 'a.test.mjs' }]), base);
@@ -961,4 +961,83 @@ test('the notary worker holds the approval signing key, so it needs an approval 
   assert.equal(run({ files, comments: [approve] }).state, 'failure', 'approval alone');
   const words = comment(`OWNER-APPROVAL: ${HEAD}\n${WORDS}`);
   assert.equal(run({ files, comments: [approve, words] }).state, 'success');
+});
+
+// ---- Review fixes, 23 Dec 2026 (owner rule: every changed file on an owner-words path needs approval + JOSH-WORDS) ----
+const OWNER_LOGIN = { user: { login: 'BigSimmo', type: 'User' }, author_association: 'OWNER' };
+const APPROVE_HEAD = () => comment(`REVIEW: APPROVE ${HEAD}\nREVIEWER: agent-two`);
+test('fix 1: an owner-words file edited between S and H, even a test or comment, ends carry-over; a clean base merge keeps it', () => {
+  const sig = (files) => diffSignature(files, config);
+  const estop = { filename: 'src/estop.ts', status: 'modified', patch: '@@ -1,2 +1,2 @@ f()\n-x\n+y\n z' };
+  const base = sig([estop]);
+  assert.notEqual(sig([{ ...estop, patch: '@@ -1,2 +1,3 @@ f()\n+// why\n-x\n+y\n z' }]), base, 'comment in the ESTOP file');
+  for (const filename of ['test/estopState.test.ts', 'test/notary.test.ts', 'test/notary-race.test.ts']) {
+    assert.notEqual(sig([estop, { filename, status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b' }]), base, filename);
+  }
+  assert.equal(sig([estop, { filename: 'HUB.md', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b' }, { filename: 'test/hub.test.ts', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b' }]), base, 'clean base merge');
+  const f = ['src/estop.ts'];
+  const oldApprove = comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`);
+  const words = comment(`OWNER-APPROVAL: ${HEAD}\n${WORDS}`, OWNER_LOGIN);
+  assert.equal(run({ files: f, comments: [oldApprove, words], sameDiff: [] }).state, 'failure');
+  assert.equal(run({ files: f, comments: [oldApprove, words], sameDiff: [OLD] }).state, 'success');
+});
+test('fix 1: compareHeads drops S when only the ESTOP test changed', async () => {
+  const estop = { filename: 'src/estop.ts', status: 'modified', patch: '@@ -1 +1 @@\n-x\n+p' };
+  const t = { filename: 'test/estopState.test.ts', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b' };
+  const files = { [HEAD]: [estop, { ...t, patch: '@@ -1 +1 @@\n-a\n+c' }], [OLD]: [estop, t] };
+  const api = { async call(_m, path) {
+    if (path.includes('/git/trees/')) return tree([estop.filename, t.filename]);
+    return withBase(files[/compare\/base1\.\.\.([0-9a-f]{40})$/.exec(path)[1]]);
+  } };
+  const got = await compareHeads({ repo: 'o/r', token: 't', api, pr: { ...pr(), base: { sha: 'base1' } }, comments: [comment(`REVIEW: APPROVE ${OLD}\nREVIEWER: agent-two`)], config });
+  assert.deepEqual(got, { same: [], changed: [OLD] });
+});
+test('fix 2: estopState, notary and notary-race tests are owner-words paths; unrelated names are not', () => {
+  assert.deepEqual(camelTokens('test/estopState.test.ts'), ['test', 'estop', 'state', 'test', 'ts']);
+  for (const f of ['test/estopState.test.ts', 'test/notary.test.ts', 'test/notary-race.test.ts', 'test/notaryWorker.test.ts',
+    'test/approvals.test.ts', 'test/canonical-patient-filter.test.ts', 'test/vendored-filter-prose-secrets.test.ts', 'src/notaryWorker.ts']) {
+    assert.deepEqual(ownerWordsPaths([f], config), [f], f);
+    assert.equal(run({ files: [f], comments: [APPROVE_HEAD()] }).state, 'failure', `${f}: needs JOSH-WORDS`);
+    assert.equal(run({ files: [f], comments: [APPROVE_HEAD(), comment(`OWNER-APPROVAL: ${HEAD}\n${WORDS}`, OWNER_LOGIN)] }).state, 'success', f);
+  }
+  for (const f of ['test/hub.test.ts', 'test/restopper.test.ts', 'src/notarize.ts', 'test/secretary.test.ts', 'src/graphite.ts', 'docs/notary.md']) {
+    assert.deepEqual(ownerWordsPaths([f], config), [], f);
+  }
+});
+test('fix 3: bigsimmo-agents[bot] verdicts with a distinct REVIEWER count as rounds, so MUST-FIX-CLOSED clears a non-owner-words PR', () => {
+  const bot = (word, sha, n, who = 'agent-two') => botComment(`REVIEW: ${word} ${sha}\nREVIEWER: ${who}`, AGENTS_BOT, at(n));
+  const two = [bot('CHANGES', OLD, 1), bot('CHANGES', THIRD, 2)];
+  assert.equal(independentVerdicts(two, [], 'shared-login', 'agent-one').length, 2);
+  assert.equal(go2({ comments: two }).state, 'failure');
+  assert.equal(go2({ comments: [...two, closed(HEAD, 3)] }).state, 'success');
+  assert.equal(go2({ comments: [bot('CHANGES', OLD, 1), closed(HEAD, 3)] }).state, 'failure', 'one round');
+  for (const who of ['agent-one', '']) {
+    const own = [OLD, THIRD].map((sha, i) => botComment(`REVIEW: CHANGES ${sha}${who ? `\nREVIEWER: ${who}` : ''}`, AGENTS_BOT, at(i + 1)));
+    assert.equal(go2({ comments: [...own, closed(HEAD, 3)] }).state, 'failure', `reviewer "${who}"`);
+  }
+  const rev = (sha, n) => botComment(`REVIEW: CHANGES ${sha}\nREVIEWER: agent-two`, AGENTS_BOT, { state: 'COMMENTED', commit_id: sha, submitted_at: `2026-12-22T0${n}:00:00Z` });
+  assert.equal(go2({ reviews: [rev(OLD, 1), rev(THIRD, 2)], comments: [closed(HEAD, 3)] }).state, 'success', 'formal bot reviews');
+  const f = ['src/estop.ts'];
+  assert.equal(go2({ files: f, comments: [...two, closed(HEAD, 3)] }).state, 'failure', 'owner-words path');
+  assert.equal(go2({ files: f, comments: [...two, bot('APPROVE', HEAD, 4), comment(`OWNER-APPROVAL: ${HEAD}\n${WORDS}`, { ...OWNER_LOGIN, ...at(5) })] }).state, 'success');
+});
+test('minor: RISK lines in a trusted bot review body escalate; pending and untrusted reviews do not', () => {
+  const PLAIN_EDGE = ['src/hub.ts'];
+  const rev = (body, over = {}) => botComment(body, AGENTS_BOT, { state: 'COMMENTED', commit_id: HEAD, ...over });
+  assert.equal(run({ files: PLAIN_EDGE }).state, 'success');
+  for (const line of ['RISK: high', 'RISK: top']) {
+    assert.equal(run({ files: PLAIN_EDGE, reviews: [rev(line)] }).state, 'failure', line);
+    assert.equal(run({ files: PLAIN_EDGE, reviews: [rev(line, { state: 'PENDING' })] }).state, 'success', `${line} pending`);
+    assert.equal(run({ files: PLAIN_EDGE, reviews: [rev(line, { author_association: 'NONE' })] }).state, 'success', `${line} untrusted`);
+  }
+});
+test('minor: JOSH-WORDS needs a real date no later than its post, and refuses refusals and questions', () => {
+  const f = ['src/estop.ts'];
+  const words = (text, when = '22 Dec 2026 08:30', over = {}) => comment(`OWNER-APPROVAL: ${HEAD}\nJOSH-WORDS: "${text}" (${when} AWST)`, { ...OWNER_LOGIN, ...over });
+  assert.equal(run({ files: f, comments: [APPROVE_HEAD(), words('yes, merge PR 7')] }).state, 'success');
+  assert.equal(run({ files: f, comments: [APPROVE_HEAD(), words('yes, merge PR 7', '31 Feb 2026 08:30')] }).state, 'failure', 'not a real date');
+  assert.equal(run({ files: f, comments: [APPROVE_HEAD(), words('yes, merge PR 7', '22 Dec 2026 10:30', { created_at: '2026-12-22T01:00:00Z' })] }).state, 'failure', 'spoken after posting');
+  for (const no of ['no', 'Do not merge PR 7', "don't merge", 'not yet', 'merge PR 7?', 'hold PR 7']) {
+    assert.equal(run({ files: f, comments: [APPROVE_HEAD(), words(no)] }).state, 'failure', no);
+  }
 });
