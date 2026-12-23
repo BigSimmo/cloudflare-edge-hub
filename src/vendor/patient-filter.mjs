@@ -1,5 +1,4 @@
-// Vendored from BigSimmo/ai-rules main @ f8cacca30c1ffc8f71165d6f023498dfc6fde312
-// LOCAL PATCH (pending upstream BigSimmo/ai-rules): PIN/passcode keys in serialised JSON (plain or escaped quotes) are detected in CORE_PASSCODE_PIN_RE and passcodePinSpans. Password and other secret keys (CORE_ASSIGN_TAIL_RE) also accept escaped-quote JSON. Re-apply or drop when re-vendoring.
+// Vendored from BigSimmo/ai-rules main @ 0a9319a7c9959a8f25105a06d1623bc3928c7de4
 // Companion policy file: ./sensitive-patterns.json (same source sha)
 // Do not edit locally; sync from BigSimmo/ai-rules.
 // Shared zero-dependency two-tier patient data filter (Phase A4, S1a-calibrated).
@@ -24,9 +23,9 @@ const EMBEDDED_FALLBACK_SPEC = Object.freeze({
   schema_version: '2.0.0',
   s1a_umrn_slot: {
     s1a_calibrated: true,
-    umrn_regex: '\\b(?:UMRN\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?)?(?:[G-Z]\\d{7}\\b|[A-F]\\d{7}\\b(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b))',
+    umrn_regex: '\\b(?:UMRN\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?)?(?:[G-Z]\\d{7}\\b|[A-F]\\d{7}\\b(?!-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b)|(?<![0-9A-Za-z]-)(?!S-1-\\d{1,2}-)[A-Z](?:[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]{1,3}(?!\\d[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]\\d{3}[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]\\d{3}\\b)\\d(?:[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]?\\d){6}|\\d{3}[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]\\d{4})\\b(?![ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]?\\d|-[0-9A-Fa-f]{4}))',
     umrn_flags: 'i',
-    labelled_umrn_regex: '\\b(?:UMRN|MRN|URN)\\s*(?:(?:no\\.?|number|#)\\s*)?(?:[:#-]\\s*)?[A-Z]?\\d{6,8}\\b',
+    labelled_umrn_regex: '\\b(?:UMRN|MRN|URN|hospital[\\s_]{0,3}(?:number|num|no|id)\\b(?!\\D{0,8}(?:0\\d\\)?[ -]?)?\\d{4}[ -]\\d{4}\\b))(?:\\\\?["\'])?\\s*(?:(?:no\\.?|number|#)\\s*)?(?:\\.\\s*)?(?:is\\s+)?(?:[:#-]\\s*(?:\\\\?["\'])?)?(?:[A-Z][ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]{0,3})?(?!\\d{4}[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]{1,3}\\d{2}[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]{1,3}\\d{2}\\b)\\d(?:[ \\t\\u00a0\\u2000-\\u200a\\u202f\\u2010-\\u2013-]{0,3}\\d){5,7}\\b',
     labelled_umrn_flags: 'i',
     patient_name_regex:
       '(?:\\b(?:[Pp]atient|PATIENT|[Pp]t|PT)\\s+[A-Z][a-z\'’-]{1,24}(?:\\s+[A-Z][a-z\'’-]{1,24}){1,2}\\b|\\b(?:[Pp]atient|PATIENT|[Pp]t|PT|[Nn]ame|NAME|[Cc]lient|CLIENT|[Ss]urname|SURNAME|[Gg]iven\\s+[Nn]ame|GIVEN\\s+NAME|[Rr]e|RE)\\s*[:#-]\\s*[A-Z][a-z\'’-]{1,24}(?:\\s+[A-Z][a-z\'’-]{1,24}){1,2}\\b|\\b(?!(?:CRP|ECG|EEG|EMG|FBC|CBC|LFT|TSH|ANC|WBC|WCC|RBC|ESR|CK|BNP|INR|BMI|GFR|AST|ALT|GGT|LDH|PSA|CT|MRI|PET|MHA|ECT|TMS|NMS|DVT|PE|MI|AF|OSA|COPD|CKD|AKI|UTI|ICU|ED|GP|IV|IM|PO|SC|PRN|BD|TDS|QID|OD|BP|HR|RR|ULN|GCS|UEC|WA|AU|UK|US|USA|NSW|VIC|QLD|SA|NT|ACT|TAS|SOP|PBS|TGA|RANZCP|NMHS|EMHS|SMHS|WACHS|CAHS|RPH|FSH|SCGH|KEMH|PCH|AKG)\\s*,\\s*(?:Echo|Echocardiogram|Troponin|Baseline|Weekly|Monthly|Daily|Repeat|Monitor|Monitoring|Check|Review|Start|Stop|Table|Figure|Appendix|Section|Form|Clozapine|Lithium|Olanzapine|Risperidone|Quetiapine|Haloperidol|Sodium|Potassium|Glucose|Creatinine|Magnesium|Prolactin|Neutrophils|Platelets|Lipids|Thyroid|Renal|Liver|Blood|Pulse|Temp|Temperature|Weight|Height|Oral|Chest|Urine|Serum|Fasting|Metabolic|Physical|Vital)\\b)[A-Z]{2,20},\\s*[A-Z][a-z\'’-]{1,20}\\b)',
@@ -124,6 +123,9 @@ const EMBEDDED_FALLBACK_SPEC = Object.freeze({
 
 const EXPLICIT_CLINICAL_KEY_RE =
   /^(?:patient(?:[_. ]?(?:name|dob|id|umrn|mrn))?|surname|given[_. ]?name|(?:client|pt)[_. ]?(?:name|dob|id|umrn|mrn)|umrn|mrn|urn|dob|date_?of_?birth|medicare(?:_?number)?|ihi|ndis|dva|mha(?:_?(?:ref|order|id|no|number))?)$/i;
+// Number fields the core filter reads by label ({ tfn: "..." }); medicare and medicare_number are labelled above.
+const TFN_KEY_RE = /^(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))$/i;
+const MEDICARE_CARD_KEY_RE = /^medicare(?:[ _-]?card(?:[ _-]?(?:number|num|no|id))?|[ _-]?(?:number|num|no|id))$/i;
 const PATIENT_SCOPED_NAME_RE = /^(?:full[_. ]?)?name$/i;
 const SYNTHETIC_FIXTURE_PATH = String.raw`(?:\.test\.[^/.\s]+$|(?:^|/)(?:tests|fixtures)/[^/].*)`;
 
@@ -133,6 +135,8 @@ function formatClinicalLeaf(keyPath, key, value) {
   if (typeof key === 'string' && SECRET_KEY_RE.test(key)) return `${key}=${JSON.stringify(String(value))}\n${value}`;
   const patientScope = keyPath.slice(0, -1).some(part => /^(?:patients?|client|pt)$/i.test(part));
   if (patientScope && PATIENT_SCOPED_NAME_RE.test(key)) return `patient name: ${value}`;
+  if (TFN_KEY_RE.test(key)) return `TFN: ${value.trim()}`;
+  if (MEDICARE_CARD_KEY_RE.test(key)) return `medicare: ${value.trim()}`;
   if (!EXPLICIT_CLINICAL_KEY_RE.test(key)) return value;
   const label = key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_.]/g, ' ');
   return `${label}: ${value}`;
@@ -345,6 +349,8 @@ const CORE_URL_PASSWORD_TAIL_RE = /:\/\/[^\s/@:<>"'`]*:([^\s/@<>"'`]+)@/g;
 // start). assignMatches below gives the same matches as the old pattern:
 // /\b((?:[A-Za-z][A-Za-z0-9]*[_-])*(?:<secret word>))["']?\s*[:=]\s*(<value>)/gi
 const CORE_ASSIGN_WORD_RE = /^(?:api[_-]?key|access[_-]?key[_-]?id|secret[_-]?access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|password|pass[_-]?phrase|passwd|pwd|secret|client[_-]?secret|private[_-]?key)$/i;
+// How every one of those words ends: one quick look that rules out ordinary words.
+const CORE_ASSIGN_WORD_END_RE = /(?:key|id|token|word|phrase|wd|secret)$/i;
 const CORE_ASSIGN_WORD_MAX = 17; // the longest secret word ("secret_access_key")
 const CORE_ASSIGN_NAME_RUN_RE = /[A-Za-z0-9_-]+/g;
 const CORE_ASSIGN_TAIL_RE = /(?:\\?["'])?\s*[:=]\s*(\\"[^"\\\n]*\\"|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>]+)/y;
@@ -354,6 +360,9 @@ const CORE_PASSCODE_PIN_PREFIX_RE = /\b(?:[A-Za-z][A-Za-z0-9]{0,31}[_-]){1,4}$/;
 const CORE_CLI_SECRET_RE = /--(?:password|pass[-_]?phrase|passwd|token|api[-_]?key|access[-_]?token|auth[-_]?token|secret|client[-_]?secret|private[-_]?key)(?:\s*=\s*|\s+)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\[[^\]\r\n]{1,64}\](?=[.,;:?)\]]*(?:[\s"'`<>]|$))|[^\s\u00a0\u2000-\u200a\u202f\u3000,;"'`<>]+)/gi;
 // Common English predicate words that follow "password is ..." in ordinary prose without disclosing a secret.
 const CORE_PROSE_NOT_SECRET_RE = /^(?:required|optional|mandatory|incorrect|correct|invalid|valid|expired|expiring|missing|empty|blank|hidden|masked|redacted|encrypted|decrypted|hashed|salted|stored|saved|cached|loaded|changed|unchanged|updated|rotated|reset|deleted|removed|cleared|created|checked|verified|validated|accepted|rejected|blocked|allowed|disabled|enabled|locked|unlocked|active|inactive|forgotten|compromised|deprecated|supported|unsupported|configured|unconfigured|generated|protected|unprotected|provided|supplied|specified|expected|received|returned|selected|attached|included|excluded|replaced|restored|remembered|recognized|recognised|documented|restricted|recommended|established|maintained|accessible|acceptable|available|unavailable|different|identical|forbidden|permitted|submitted|confirmed|completed|cancelled|canceled|processed|displayed|preserved|overridden|inherited|associated|registered|provisioned|authorized|authorised|authenticated|automatically|currently|previously|temporary|permanent|sensitive|confidential|plaintext|cleartext|something|everything|anything|nothing|neither|another|already|default|present|visible|readable|writable|undefined|unknown|hardcoded|working|failing|running|waiting|loading|pending|passing|testing|checking|matching|blocking|masking|sending|storing|reading|writing|leaking|sharing|keeping|holding|setting|getting|broken|failed|leaked|copied|pasted|public|private|static|manual|normal|simple|unique|custom|global|remote|secure|unsafe|strong|medium|always|before|behind|within|inside|without|through|between|against|because|instead|needed|wanted|shared|synced|logged|passed|1password|case-sensitive|read-only|one-time|non-empty|auto-generated|user-defined|pre-shared|hard-coded|two-factor|multi-factor|client-side|server-side|short-lived|long-lived|single-use|self-service|well-formed|\d+-(?:bit|char|character|digit|word|byte|day|hour|min|minute|month|year)s?)$/i;
+// Hyphenated descriptions ("user-supplied", "bcrypt-hashed", "operator-only"): a known describing word on each side.
+// Read only in an unquoted "password is ..." sentence, never after ":" or "=". Any other hyphenated value is a secret.
+const CORE_PROSE_COMPOUND_RE = /^(?:user|client|server|system|admin|operator|owner|developer|vendor|customer|tenant|staff|team|host|app|application|service|platform|machine|browser|device|account|environment|session|project|site|vault|keychain|auto|automatically|randomly|pre|well|self|securely|externally|internally|centrally|manually|previously|properly|poorly|non|bcrypt|scrypt|argon2(?:id|i|d)?|pbkdf2|sha-?\d{1,3}|md5)-(?:hashed|salted|encrypted|protected|generated|supplied|provided|defined|specified|configured|managed|controlled|stored|rotated|issued|assigned|chosen|created|derived|dependent|specific|only)$/;
 // Cursor and page tokens are not secrets.
 const CORE_NOT_SECRET_NAME_RE = /(?:^|[_-])(?:page|next|prev|previous|cursor|continuation|sync|resume|csrf|xsrf|max|min|num|count)[_-]?token$/i;
 const CORE_CARD_RE = /(?<![\w.-])(?:(?:4\d{3}|5[1-5]\d{2}|2[2-7]\d{2}|6011)(?:[ -]?\d{4}){3}|3[47]\d{2}[ -]?\d{6}[ -]?\d{5})(?![\w-]|\.\d)/g;
@@ -362,6 +371,16 @@ const CORE_ACCOUNT_RE = /\b(?:bank\s+)?(?:account|acct|a\/c)\s*(?:no\.?|num(?:be
 const CORE_IBAN_RE = /\bIBAN\s*(?:[:#-]\s*)?[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b/gi;
 const CORE_TFN_RE = /\b(?:TFN|tax\s+file\s+(?:no\.?|num(?:ber)?|#))\s*(?:is\s+)?(?:[:#-]\s*)?\d{3}[ -]?\d{3}[ -]?\d{2,3}\b/gi;
 const CORE_MEDICARE_RE = /\bmedicare(?:\s*(?:card|no\.?|num(?:ber)?|#|id))*\s*(?:is\s+)?(?:[:#-]\s*)?[2-6]\d{3}[ -]?\d{5}[ -]?\d(?:[ /-]?\d)?\b/gi;
+// The same two numbers as a JSON key and value (`"tfn":"..."`, `"medicareNumber": 2...`), plain or escaped. Whole keys
+// only, so ids, counts and item codes under other names (`medicare_item`, `tfn_valid`) pass. The key's two quotes must
+// be the same kind, and both plain or both escaped: in `"note \"tfn":` the first belongs to another key's text. A list is taken whole
+// when any item is such a number, so masking it leaves nothing behind.
+const CORE_TFN_JSON_RE = /(?:(?<=")(?<!\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))"|(?<=')(?<!\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))'|(?<=\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\"|(?<=\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\')\s*:\s*(?:\\?["'][\s\u00a0]*)?\d{3}[ -]?\d{3}[ -]?\d{2,3}(?![\dA-Za-z.-])/gi;
+const CORE_MEDICARE_JSON_RE = /(?:(?<=")(?<!\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?"|(?<=')(?<!\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?'|(?<=\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\"|(?<=\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\')\s*:\s*(?:\\?["'][\s\u00a0]*)?[2-6]\d{3}[ -]?\d{5}[ -]?\d(?:[ /-]?\d)?(?![\dA-Za-z.-])/gi;
+const CORE_TFN_JSON_LIST_RE = /(?:(?<=")(?<!\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))"|(?<=')(?<!\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))'|(?<=\\")(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\"|(?<=\\')(?:tfn|tax[ _-]?file[ _-]?(?:number|num|no))\\')\s*:\s*\[/gi;
+const CORE_MEDICARE_JSON_LIST_RE = /(?:(?<=")(?<!\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?"|(?<=')(?<!\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?'|(?<=\\")medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\"|(?<=\\')medicare(?:[ _-]?card)?(?:[ _-]?(?:number|num|no|id))?\\')\s*:\s*\[/gi;
+const CORE_TFN_ITEM_RE = /[\[,]\s*(?:\\?["'][\s\u00a0]*)?\d{3}[ -]?\d{3}[ -]?\d{2,3}(?![\dA-Za-z.-])/i;
+const CORE_MEDICARE_ITEM_RE = /[\[,]\s*(?:\\?["'][\s\u00a0]*)?[2-6]\d{3}[ -]?\d{5}[ -]?\d(?:[ /-]?\d)?(?![\dA-Za-z.-])/i;
 const CORE_PASSPORT_RE = /\bpassport(?:\s*(?:no\.?|num(?:ber)?|#|id))*\s*(?:is\s+)?(?:[:#-]\s*)?[A-Z]{1,2}\d{6,8}\b/gi;
 
 function unquote(raw) {
@@ -393,6 +412,7 @@ function isProsePasswordValue(hasDelim, rawVal) {
   const clean = stripTrailingProsePunct(unquote(rawVal), quoted);
   if (!isSecretValue(clean, 6) || CORE_PROSE_NOT_SECRET_RE.exec(clean)) return false;
   if (hasDelim || quoted) return true;
+  if (CORE_PROSE_COMPOUND_RE.test(clean)) return false;
   return /[^A-Za-z]/.test(clean) || /[a-z][A-Z]/.test(clean);
 }
 
@@ -423,6 +443,58 @@ function matchAllSpans(re, text, keep = () => true) {
   for (const m of text.matchAll(re)) if (keep(m)) out.push([m.index, m.index + m[0].length]);
   return out;
 }
+
+// Where a JSON list ends: at its own closing bracket, past any nested list or object, reading only outside a quoted string. A string closes at the same kind of
+// quote at the same level of escaping. One with no end (a stray apostrophe in prose), or a very long one, is not
+// treated as a string, so the list then ends at the first bracket or brace of any kind.
+const CORE_LIST_TOKEN_RE = /(\\*)(["'])|[\[\]{}]/g;
+const CORE_LIST_STRING_MAX = 10000;
+function jsonListEnd(text, from) {
+  const re = new RegExp(CORE_LIST_TOKEN_RE);
+  let quote = '';
+  let level = 0;
+  let opened = 0;
+  let firstBracket = -1;
+  let depth = 0;
+  re.lastIndex = from;
+  for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+    if (quote && m.index - opened > CORE_LIST_STRING_MAX) break;
+    if (!m[2]) {
+      if (quote) {
+        if (firstBracket < 0) firstBracket = m.index;
+      } else if (m[0] === '[' || m[0] === '{') {
+        depth += 1;
+      } else if (depth) {
+        depth -= 1;
+      } else {
+        return m.index;
+      }
+    } else if (!quote) {
+      quote = m[2];
+      level = m[1].length;
+      opened = m.index;
+      firstBracket = -1;
+    } else if (m[2] === quote && m[1].length % (2 * (level + 1)) === level) {
+      quote = '';
+    }
+  }
+  return quote && firstBracket >= 0 ? firstBracket : text.length;
+}
+
+function jsonListSpans(keyRe, itemRe, text) {
+  const out = [];
+  const re = new RegExp(keyRe);
+  for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+    const end = jsonListEnd(text, re.lastIndex);
+    if (itemRe.test(text.slice(re.lastIndex - 1, end))) out.push([m.index, end]);
+    re.lastIndex = end;
+  }
+  return out;
+}
+
+// Every pattern below needs one of these words, so text without them is not searched.
+const CORE_TFN_WORD_RE = /tfn|tax/i;
+const CORE_MEDICARE_WORD_RE = /medicare/i;
 
 const isAsciiLetter = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
 const isAsciiDigit = (c) => c >= 48 && c <= 57;
@@ -470,6 +542,7 @@ function assignMatches(text) {
   while ((run = runRe.exec(text)) !== null) {
     const r = run.index;
     const e = r + run[0].length;
+    if (!CORE_ASSIGN_WORD_END_RE.test(text.slice(Math.max(r, e - CORE_ASSIGN_WORD_MAX), e))) continue;
     // Where the secret word could start (it must end the run).
     const wordStarts = [];
     for (let q = Math.max(r, e - CORE_ASSIGN_WORD_MAX); q < e; q += 1) {
@@ -571,8 +644,14 @@ export function findCoreSpans(text) {
   ]);
   add(CORE_REASONS.card, matchAllSpans(CORE_CARD_RE, text, m => luhnOk(m[0].replace(/\D/g, ''))));
   add(CORE_REASONS.bank, [...matchAllSpans(CORE_BSB_RE, text), ...matchAllSpans(CORE_ACCOUNT_RE, text), ...matchAllSpans(CORE_IBAN_RE, text)]);
-  add(CORE_REASONS.tfn, matchAllSpans(CORE_TFN_RE, text));
-  add(CORE_REASONS.medicare, matchAllSpans(CORE_MEDICARE_RE, text));
+  if (CORE_TFN_WORD_RE.test(text)) {
+    add(CORE_REASONS.tfn, [...matchAllSpans(CORE_TFN_RE, text), ...matchAllSpans(CORE_TFN_JSON_RE, text),
+      ...jsonListSpans(CORE_TFN_JSON_LIST_RE, CORE_TFN_ITEM_RE, text)]);
+  }
+  if (CORE_MEDICARE_WORD_RE.test(text)) {
+    add(CORE_REASONS.medicare, [...matchAllSpans(CORE_MEDICARE_RE, text), ...matchAllSpans(CORE_MEDICARE_JSON_RE, text),
+      ...jsonListSpans(CORE_MEDICARE_JSON_LIST_RE, CORE_MEDICARE_ITEM_RE, text)]);
+  }
   add(CORE_REASONS.passport, matchAllSpans(CORE_PASSPORT_RE, text));
   return out;
 }
@@ -688,7 +767,7 @@ const PAPERCLIP_CAPS_WORD_RE = new RegExp(PP_CAPS_WORD, 'g');
 const PAPERCLIP_NAME_STOPLIST = new Set(
   (
     // hospital / health-system words
-    'Royal Perth Hospital Fiona Stanley Charles Gairdner Sir Graylands Bentley Armadale Rockingham Joondalup ' +
+    'Royal Perth Hospital Number ID Fiona Stanley Charles Gairdner Sir Graylands Bentley Armadale Rockingham Joondalup ' +
     'Fremantle Midland Health Service Services Mental Emergency Department Ward Clinic Unit Team Community ' +
     'East North South West Metropolitan Western Australia Australian WA Kalamunda Peel Osborne Park Swan ' +
     'Kimberley Pilbara Goldfields Wheatbelt Bunbury Albany Geraldton Kalgoorlie Broome Hospitals Centre ' +
@@ -746,13 +825,13 @@ function paperclipViews(text) {
   let changed = false;
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
-    if (PAPERCLIP_ZERO_WIDTH_RE.test(ch)) {
+    if (text.charCodeAt(i) >= 0x200b && PAPERCLIP_ZERO_WIDTH_RE.test(ch)) {
       changed = true;
       continue;
     }
     if (
       ch === '_' ||
-      (ch === '-' && !uuidHyphens.has(i) && /[A-Za-z]/.test(text[i - 1] || '') && /[A-Za-z]/.test(text[i + 1] || ''))
+      (ch === '-' && !uuidHyphens.has(i) && isAsciiLetter(text.charCodeAt(i - 1)) && isAsciiLetter(text.charCodeAt(i + 1)))
     ) {
       chars.push(' ');
       changed = true;
@@ -892,11 +971,12 @@ function evaluateText(text, tier, spec) {
   // Josh, 19 Dec 2026 13:51 AWST: 'store_send' is the core filter unless HARDSTOPS_STRICT=1 (then the older store_send patterns).
   const legacyStoreSend = normalizedTier === 'store_send' && coreFilterStrict();
   const coreTier = normalizedTier !== 'read';
+  let views = null; // built once, when a check below first needs it
   if (normalizedTier === PAPERCLIP_WRITE_TIER || (normalizedTier === 'store_send' && !legacyStoreSend)) {
     // A bare identifier is allowed; an identifier with digits near a likely person name is not. This also covers
     // everything the read tier blocks, so it never allows what the read tier would refuse.
     const prox = [];
-    for (const view of paperclipViews(text)) {
+    for (const view of (views ??= paperclipViews(text))) {
       const vt = view.text;
       const umrnSpans = [
         ...findSpans(c.umrnRe, vt),
@@ -943,7 +1023,7 @@ function evaluateText(text, tier, spec) {
         // counts only with an upper-case start (lower-case hex such as a short git commit id is not a UMRN); a
         // labelled UMRN/MRN/URN counts in any case. A bare UMRN with no likely name nearby still shows.
         const prox = [...findProximitySpans(umrnSpans, nameSpans, c.proximityChars)];
-        for (const view of paperclipViews(text)) {
+        for (const view of (views ??= paperclipViews(text))) {
           const vt = view.text;
           const viewUmrns = [
             ...findSpans(c.umrnRe, vt).filter(([st]) => /[A-Z]/.test(vt[st])),
@@ -1230,7 +1310,7 @@ export function redactObjectPatientData(value, { tier = PATIENT_WRITE_TIER, spec
     // Pass 2: the name and number sit in different fields (title and body, or `name` and `umrn` keys): mask the
     // numbers, and any field that holds the name outright. A name left in free text with no number beside it is
     // allowed by the shared rule (a name alone passes).
-    out = mapStrings(out, (s, key) => (IDENTIFIER_KEY_RE.test(key) && /\d{5,}/.test(s)) || (NAME_KEY_RE.test(key) && s.trim())
+    out = mapStrings(out, (s, key) => (IDENTIFIER_KEY_RE.test(key) && /\d(?:[ \t\u00a0\u2000-\u200a\u202f\u2010-\u2013-]?\d){4,}/.test(s)) || (NAME_KEY_RE.test(key) && s.trim())
       ? replacement
       : maskIdentifiers(s, c, replacement));
     res = checkObjectPatientData(out, { tier, spec: resolvedSpec });

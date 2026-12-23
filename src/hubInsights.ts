@@ -24,8 +24,8 @@ export function reasonFor(i: NeedItem): string {
     case "estop": return i.title.includes("unavailable") ? "ESTOP rule: the hub could not read the ESTOP state" : "ESTOP rule: the safety switch is on";
     case "fault": return `Check-in rule: ${clean(i.id.replace(/^(agent|cn-checkin)-/, ""), 40)} reported a failure${since ? ` on ${since}` : ""}`;
     case "stale": return `Heartbeat rule: check-in overdue${since ? `, last seen ${since}` : ""}`;
-    case "waiting_you": return i.id === "waiting-unknown" ? "Paperclip assignment read failed; the hub cannot tell what waits on you" : `Paperclip task assigned to you and not closed${since ? `, waiting since ${since}` : ""}`;
-    case "prompt": return i.id === "prompts-unknown" ? "Paperclip approvals read failed; the hub cannot tell what waits on you" : `Paperclip approval pending${since ? ` since ${since}` : ""}`;
+    case "waiting_you": return i.id === "waiting-unknown" ? "No current Paperclip copy; the hub cannot tell what waits on you" : `Paperclip task assigned to you and not closed${since ? `, waiting since ${since}` : ""}`;
+    case "prompt": return i.id === "prompts-unknown" ? "No current Paperclip approvals; the hub cannot tell what waits on you" : `Paperclip approval pending${since ? ` since ${since}` : ""}`;
     case "rules": return "Rules check: an agent's rule files differ from the canonical set";
     case "backup": return "Backup rule: newest backup is missing or older than 36 h";
     default: return `source: ${clean(i.kind || i.id, 40) || "unknown"}`;
