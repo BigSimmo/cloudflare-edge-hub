@@ -88,3 +88,18 @@ test("global stop, corrupt record, broken listing or unavailable storage all sto
   const broken = { OAUTH_KV: { get: async () => null, list: async () => { throw Error(); } } };
   assert.equal((await status(broken as unknown as Env)).global, true);
 });
+
+test("a failed watchdog check stays off the external crash reporter", async t => {
+  t.mock.method(hub.default, "scheduled", async () => {});
+  const reports: string[] = [];
+  const env = {
+    BACKUPS_R2: { get: async () => { throw new Error("synthetic R2 failure"); } },
+    TAIL_MONITOR: { fetch: async (_url: string, init: { body: string }) => { reports.push(init.body); return new Response(); } },
+  } as unknown as Env;
+  const pending: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (work: Promise<unknown>) => pending.push(work) } as unknown as ExecutionContext;
+  await entry.default.scheduled({ cron: "*/5 * * * *", scheduledTime: Date.now() } as ScheduledController, env, ctx);
+  await Promise.all(pending);
+  assert.equal(pending.length, 1);
+  assert.equal(reports.length, 0);
+});

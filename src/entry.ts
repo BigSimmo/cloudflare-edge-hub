@@ -9,7 +9,10 @@ export default {
   ...hub,
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     if (controller.cron === "*/5 * * * *") {
-      ctx.waitUntil(checkSwitchboardHeartbeat(env, controller.scheduledTime).then(() => undefined));
+      // Panel-only by design: a failed check must not reach the external crash reporter.
+      ctx.waitUntil(checkSwitchboardHeartbeat(env, controller.scheduledTime).then(() => undefined, () => {
+        console.log("switchboard_watchdog_check_failed");
+      }));
     }
     return hub.scheduled(controller, env, ctx);
   },

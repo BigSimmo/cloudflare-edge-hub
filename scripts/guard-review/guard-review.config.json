@@ -32,6 +32,8 @@
     "src/vendor/patient-filter.d.mts",
     "src/vendor/sensitive-patterns.json",
     "a13-c115/c115-portal/policy.ts",
+    "src/switchboardStops.ts",
+    "src/entry.ts",
     "src/notaryRules.ts",
     "src/notaryWorker.ts",
     "notary/wrangler.jsonc"

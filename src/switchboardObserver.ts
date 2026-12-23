@@ -1,5 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { recordSwitchboardHeartbeat } from "./switchboardMonitor";
+import {
+  recordSwitchboardHeartbeat, switchboardBackupKey, switchboardBackupVerified, switchboardBackupVerifiedKey,
+} from "./switchboardMonitor";
 import type { Env } from "./types";
 
 const base = "https://switchboard.internal";
@@ -9,10 +11,6 @@ const maxReceipts = 4096;
 const roles = new Set(["openclaw-cloud", "hermes-local"]);
 const statuses = new Set(["answered", "unresolved", "cancelled"]);
 const receiptId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-
-function backupKey(timeMs: number): string {
-  return `switchboard/receipts/${new Date(timeMs).toISOString().slice(0, 10)}.json`;
-}
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -72,6 +70,22 @@ function snapshot(text: string, nowMs: number): { asOfMs: number; count: number 
   return text === JSON.stringify({ version: 1, asOfMs, cutoffMs, count, receipts }) ? { asOfMs, count } : null;
 }
 
+// Null: nothing stored. False: stored content differs from the accepted snapshot.
+async function restoredMatches(bucket: R2Bucket, key: string, input: string): Promise<boolean | null> {
+  const restored = await bucket.get(key);
+  if (!restored) return null;
+  if (restored.size > maxBytes) {
+    void restored.body.cancel().catch(() => {});
+    return false;
+  }
+  return await readBounded(restored.body, maxBytes) === input;
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
 // Export the WorkerEntrypoint only through the hub's private service binding.
 export class SwitchboardObserver extends WorkerEntrypoint<Env> {
   async fetch(request: Request): Promise<Response> {
@@ -86,8 +100,8 @@ export class SwitchboardObserver extends WorkerEntrypoint<Env> {
       if (!bucket) return new Response(null, { status: 503 });
       try {
         await recordSwitchboardHeartbeat(this.env, nowMs);
-        const backup = await bucket.head(backupKey(nowMs));
-        return new Response(null, { status: backup ? 204 : 202 });
+        // Only a backup that passed readback counts. An unverified object is requested again.
+        return new Response(null, { status: await switchboardBackupVerified(bucket, nowMs) === null ? 202 : 204 });
       } catch {
         return new Response(null, { status: 503 });
       }
@@ -106,17 +120,30 @@ export class SwitchboardObserver extends WorkerEntrypoint<Env> {
     if (!bucket) return new Response(null, { status: 503 });
 
     const { asOfMs, count } = accepted;
-    const key = backupKey(asOfMs);
     try {
+      // The key is the snapshot's own hash, so every write to it carries these exact bytes. Two
+      // requests for one day with different snapshots write different objects and cannot replace
+      // each other; the create-only marker below is the single point where one of them wins.
+      const key = switchboardBackupKey(asOfMs, await sha256Hex(input));
+      const verifiedKey = switchboardBackupVerifiedKey(asOfMs);
+      const committed = await switchboardBackupVerified(bucket, asOfMs);
+      // A verified backup is never replaced: another snapshot for that day is refused untouched.
+      if (committed !== null && committed !== key) return new Response(null, { status: 409 });
+
       const created = await bucket.put(key, input, { onlyIf: { etagDoesNotMatch: "*" } });
-      const restored = await bucket.get(key);
-      if (!restored) return new Response(null, { status: 503 });
-      if (restored.size > maxBytes) {
-        void restored.body.cancel().catch(() => {});
-        return new Response(null, { status: created ? 503 : 409 });
+      let restored = await restoredMatches(bucket, key, input);
+      if (restored === false && !created) {
+        // An earlier write under this hash did not store these bytes. Writing them again can only
+        // repair it, whoever else is writing, because nothing else is ever stored under this key.
+        await bucket.put(key, input);
+        restored = await restoredMatches(bucket, key, input);
       }
-      if (await readBounded(restored.body, maxBytes) !== input)
-        return new Response(null, { status: created ? 503 : 409 });
+      if (!restored) return new Response(null, { status: 503 });
+
+      if (committed === null && !(await bucket.put(verifiedKey, "", { onlyIf: { etagDoesNotMatch: "*" }, customMetadata: { key } }))) {
+        // An overlapping request committed first. Only its snapshot is the day's backup.
+        if (await switchboardBackupVerified(bucket, asOfMs) !== key) return new Response(null, { status: 409 });
+      }
       return Response.json({ ok: true, count, asOfMs });
     } catch {
       return new Response(null, { status: 503 });

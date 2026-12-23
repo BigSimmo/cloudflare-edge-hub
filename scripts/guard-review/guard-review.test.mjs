@@ -200,7 +200,8 @@ test('guard list catches the real guard files', () => {
     '.github/CODEOWNERS', 'scripts/guard-review/guard-review.mjs', 'scripts/guard-review/guard-review.config.json',
     'src/notaryRules.ts', 'src/notaryWorker.ts', 'notary/wrangler.jsonc',
     'src/checkinKeys.ts', 'src/vendor/patient-filter.mjs', 'src/vendor/patient-filter.d.mts', 'src/vendor/sensitive-patterns.json',
-    'a13-c115/c115-portal/policy.ts', 'recovered-workers/josh-mcp-gateway/src-from-sourcemap/src/oauth.ts',
+    'a13-c115/c115-portal/policy.ts', 'src/switchboardStops.ts', 'src/entry.ts',
+    'recovered-workers/josh-mcp-gateway/src-from-sourcemap/src/oauth.ts',
   ];
   assert.deepEqual(guardPaths(files, config), [...files].sort());
   assert.deepEqual(guardPaths(['docs/graphics.md', 'src/dashboard.ts', 'README.md', 'src/hub.ts'], config), []);
