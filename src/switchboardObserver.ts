@@ -2,13 +2,14 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import {
   recordSwitchboardHeartbeat, switchboardBackupKey, switchboardBackupVerified, switchboardBackupVerifiedKey,
 } from "./switchboardMonitor";
+import { SWITCHBOARD_AGENTS } from "./switchboardStops";
 import type { Env } from "./types";
 
 const base = "https://switchboard.internal";
 const dayMs = 86_400_000;
 const maxBytes = 1024 * 1024;
 const maxReceipts = 4096;
-const roles = new Set(["openclaw-cloud", "hermes-local"]);
+const roles = new Set<string>(SWITCHBOARD_AGENTS);
 const statuses = new Set(["answered", "unresolved", "cancelled"]);
 const receiptId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 

@@ -264,3 +264,12 @@ test("second and third heartbeats replace the stored pulse against its ETag", as
   }
   assert.deepEqual(writes, [heartbeatKey, heartbeatKey, heartbeatKey]);
 });
+
+test("backup accepts a receipt between any two board agents", async t => {
+  t.mock.method(Date, "now", () => asOfMs + 10);
+  const { send } = fixture();
+  const other = { ...row, from: "dot", to: "codex", by: "codex" };
+  const result = await send("/backup", exported([other]));
+  assert.equal(result.status, 200);
+  assert.equal((await send("/backup", exported([{ ...other, from: "stranger" }]))).status >= 400, true);
+});

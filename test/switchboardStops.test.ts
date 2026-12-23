@@ -130,3 +130,12 @@ test("each agent gets its own stop and unreadable storage stops every agent", as
   assert.equal(pair.global, true);
   assert.ok(Object.values(agents).every(v => v === true));
 });
+
+test("short hub names grok and claude stop their agents", async () => {
+  for (const [name, id] of [["grok", "grok-bot"], ["claude", "claude-cli"]]) {
+    const { env } = fixture();
+    assert.ok((await stopAgent(env, { agent: name, reason: "internal fixture", setBy: "test" })).ok, name);
+    const { agents } = await status(env);
+    assert.equal(agents[id], true, name);
+  }
+});
