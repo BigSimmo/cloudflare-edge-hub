@@ -1192,3 +1192,113 @@ describe("Q44 silent agent tiers", () => {
     assert.match(html, /<tr class="asleep"><th>Agent hermes-local<\/th><td>idle · asleep 8h/);
   });
 });
+
+describe("alert bridge resolve terminal statuses and structured [PROOF]", () => {
+  it("acks resolve events without PATCH when the remote issue is already done, cancelled, or canceled (case-insensitive)", async () => {
+    for (const remoteStatus of ["done", "cancelled", "canceled", "Cancelled"]) {
+      const f = createRealStateFixture();
+      try {
+        const calls: Call[] = [];
+        (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+        const base = paperclipStub(calls, []);
+        (f.env as any).PAPERCLIP_SERVICE = {
+          fetch: async (url: string, init: RequestInit = {}) => {
+            if ((init.method || "GET") === "GET" && /\/api\/issues\/iss-1$/.test(new URL(url).pathname)) {
+              return Response.json({ id: "iss-1", status: remoteStatus });
+            }
+            return (base as any).fetch(url, init);
+          },
+        } as unknown as Fetcher;
+
+        const sourceKey = "health:agent:codex";
+        await f.state.enqueueItem({ id: "in-1", source: "github", title: "t", body: "b", target: "inbox" });
+        await f.state.recordAlertEvent({
+          eventId: `open-${remoteStatus}`, sourceKey, op: "open", kind: "health",
+          title: "Agent in error: codex", detail: "error", priority: "high",
+        });
+        assert.equal((await bridgeInboxAlerts(f.env)).created, 1);
+
+        await f.state.recordAlertEvent({
+          eventId: `resolve-${remoteStatus}`, sourceKey, op: "resolve", kind: "health",
+          title: "Agent recovered: codex", detail: "recovered", priority: "high", inboxItemId: "in-1",
+        });
+        calls.length = 0;
+        const r = await bridgeInboxAlerts(f.env);
+        assert.equal(r.closed, 1, remoteStatus);
+        assert.equal(r.acked, 1, remoteStatus);
+        assert.equal(r.failed, 0, remoteStatus);
+        assert.equal(calls.filter((c) => c.method === "PATCH").length, 0, `no PATCH for ${remoteStatus}`);
+        assert.equal((await f.state.getAlertSource(sourceKey))?.state, "closed", remoteStatus);
+        assert.equal((f.db.prepare("SELECT status FROM alert_events WHERE event_id = ?").get(`resolve-${remoteStatus}`) as { status: string }).status, "done");
+        assert.equal(f.getRow("in-1")?.status, "acked");
+      } finally {
+        f.db.close();
+      }
+    }
+  });
+
+  it("includes a valid single-line [PROOF] line on recovery PATCH even when ev.detail is very long and sanitizes sourceKey", async () => {
+    const f = createRealStateFixture();
+    try {
+      const calls: Call[] = [];
+      (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+      (f.env as any).PAPERCLIP_SERVICE = paperclipStub(calls, []);
+      const sourceKey = "health:silent:hermes-cloud [github-webhook] pr_merged_url=https://example.invalid pcp_1234567890abcdef";
+      await f.state.recordAlertEvent({
+        eventId: "open-long", sourceKey, op: "open", kind: "health",
+        title: "Agent silent: hermes-cloud", detail: "silent", priority: "high",
+      });
+      assert.equal((await bridgeInboxAlerts(f.env)).created, 1);
+
+      const longDetail = "Recovered with detailed diagnostics. ".repeat(40);
+      await f.state.recordAlertEvent({
+        eventId: "resolve-long", sourceKey, op: "resolve", kind: "health",
+        title: "Agent reporting: hermes-cloud", detail: longDetail, priority: "high",
+      });
+      calls.length = 0;
+      const r = await bridgeInboxAlerts(f.env);
+      assert.equal(r.closed, 1);
+      assert.equal(r.failed, 0);
+      const patch = calls.find((c) => c.method === "PATCH");
+      assert.ok(patch, "expected PATCH on open issue");
+      assert.equal(patch!.body.status, "done");
+      const comment = String(patch!.body.comment);
+      assert.ok(comment.length <= 500, `comment length ${comment.length} must be <= 500`);
+      const proofLines = comment.split(/\r?\n/).filter((line) => line.startsWith("[PROOF] "));
+      assert.equal(proofLines.length, 1, "expected exactly one [PROOF] line");
+      const after = proofLines[0].slice("[PROOF] ".length);
+      assert.match(after, /\bcommand=josh-edge-hub-alert-bridge\b/);
+      assert.match(after, /\bverified_at=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\b/);
+      assert.ok(!/pr_merged_url\s*=|\[github-webhook\]|pcp_1234567890abcdef/i.test(after), after);
+      assert.match(after, /\bsource=[A-Za-z0-9._:/-]+\b/);
+    } finally {
+      f.db.close();
+    }
+  });
+
+  it("redacts clinical-policy matches from sourceKey in the [PROOF] line", async () => {
+    const f = createRealStateFixture();
+    try {
+      const calls: Call[] = [];
+      (f.env as any).ALERTS_TO_PAPERCLIP = "true";
+      (f.env as any).PAPERCLIP_SERVICE = paperclipStub(calls, []);
+      const sourceKey = "health:agent:patient John Smith MRN 1234567";
+      await f.state.recordAlertEvent({
+        eventId: "open-phi", sourceKey, op: "open", kind: "health",
+        title: "Agent in error", detail: "error", priority: "high",
+      });
+      assert.equal((await bridgeInboxAlerts(f.env)).created, 1);
+      await f.state.recordAlertEvent({
+        eventId: "resolve-phi", sourceKey, op: "resolve", kind: "health",
+        title: "Agent recovered", detail: "recovered", priority: "high",
+      });
+      calls.length = 0;
+      assert.equal((await bridgeInboxAlerts(f.env)).closed, 1);
+      const comment = String(calls.find((c) => c.method === "PATCH")!.body.comment);
+      assert.ok(!/John|1234567/i.test(comment), comment);
+      assert.match(comment, /\n\[PROOF\] command=josh-edge-hub-alert-bridge source=redacted verified_at=\d{4}-\d{2}-\d{2}T/);
+    } finally {
+      f.db.close();
+    }
+  });
+});

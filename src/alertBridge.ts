@@ -1,5 +1,5 @@
 import type { Env } from "./types";
-import { resolveSecret } from "./security";
+import { matchesClinicalPolicy, resolveSecret } from "./security";
 import { fetchTarget } from "./monitor";
 import { getHubState } from "./state";
 import {
@@ -100,6 +100,19 @@ async function buildCtx(env: Env): Promise<PaperclipCtx | { error: string }> {
 }
 
 const MARKER_PREFIX = "alertbridge-intent:";
+const TERMINAL_STATUSES = new Set(["done", "cancelled", "canceled"]);
+
+/** Format a recovery comment whose single-line [PROOF] trailer is never truncated by the 500-char cap. */
+function buildResolveComment(sourceKey: string, detail: string, verifiedAt: string): string {
+  const cleanedSource = cleanText(sourceKey, 120);
+  const safeSource = matchesClinicalPolicy(cleanedSource)
+    ? "redacted"
+    : cleanedSource.replace(/[^A-Za-z0-9._:/-]/g, "_") || "unknown";
+  const proofLine = `[PROOF] command=josh-edge-hub-alert-bridge source=${safeSource} verified_at=${verifiedAt}`;
+  const summaryBudget = Math.max(0, 500 - proofLine.length - 1);
+  const summary = cleanText(`Recovered: ${detail}`, summaryBudget);
+  return summary ? `${summary}\n${proofLine}` : proofLine;
+}
 
 /** Agent error/silent alerts carry their own proof (status + heartbeat held 30 min), so the bridge may close them. */
 const AGENT_ALERT_RE = /^(cloud-health:)?health:(agent|silent):/;
@@ -213,13 +226,13 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
       let alreadyDone = false;
       if (cur.ok) {
         const j = (await cur.json().catch(() => null)) as { status?: unknown } | null;
-        alreadyDone = j?.status === "done";
+        alreadyDone = TERMINAL_STATUSES.has(String(j?.status ?? "").trim().toLowerCase());
       } else await drop(cur);
       if (!alreadyDone) {
         if (!(await state.renewAlertSource(ev.sourceKey, token, LEASE_TTL_MS))) return { outcome: "error", error: "lease_lost" };
         const resp = await pcFetch(ctx, `/api/issues/${encodeURIComponent(src.issueId)}`, {
           method: "PATCH",
-          body: JSON.stringify({ status: "done", comment: cleanText(`Recovered: ${ev.detail}`, 500) }),
+          body: JSON.stringify({ status: "done", comment: buildResolveComment(ev.sourceKey, ev.detail, now) }),
         });
         if (!resp.ok) {
           await drop(resp);
