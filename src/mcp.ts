@@ -401,20 +401,6 @@ const MCP_TOOLS = [
     },
   },
   {
-    name: "mail_outlook_read",
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    description: "Read an Outlook mail item via mail-mcp (allowlisted clients only; store/send patient filter applied).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        id: { type: "string", description: "Message ID" },
-        mailbox: { type: "string", description: "Optional mailbox identifier" },
-      },
-      required: ["id"],
-      additionalProperties: false,
-    },
-  },
-  {
     name: "mail_outlook_search",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     description: "Search Outlook mail headers/summaries via mail-mcp (allowlisted clients only; store/send patient filter applied).",
@@ -425,21 +411,6 @@ const MCP_TOOLS = [
         limit: { type: "integer", minimum: 1, maximum: 25, description: "Max results (1-25)" },
       },
       required: ["query"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "mail_outlook_draft",
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    description: "Create a Draft-Only Outlook message via mail-mcp (never sends; allowlisted clients only).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        to: { type: "string", description: "Recipient address" },
-        subject: { type: "string", description: "Draft subject" },
-        body: { type: "string", description: "Draft body text" },
-      },
-      required: ["to", "subject", "body"],
       additionalProperties: false,
     },
   },
@@ -476,7 +447,6 @@ const ESTOP_GATED_MCP_TOOLS = new Set([
   "edge_pc_cmd_enqueue",
   "edge_pc_readonly_cmd",
   "edge_share_create",
-  "mail_outlook_draft",
 ]);
 
 function buildWorkflowParams(args: Record<string, unknown>): JobPayload {
@@ -673,9 +643,7 @@ async function executeTool(
       return { ok: true, id, summary, unresolved };
     }
 
-    case "mail_outlook_read":
-    case "mail_outlook_search":
-    case "mail_outlook_draft": {
+    case "mail_outlook_search": {
       const auth = await resolveAccessAndBridgeAuth(env);
       if (!auth.mailMcpToken) {
         throw new Error("MAIL_MCP_TOKEN not configured");
@@ -687,13 +655,8 @@ async function executeTool(
       };
       if (auth.accessClientId) headers["CF-Access-Client-Id"] = auth.accessClientId;
       if (auth.accessClientSecret) headers["CF-Access-Client-Secret"] = auth.accessClientSecret;
-      const endpoint =
-        name === "mail_outlook_read"
-          ? "/api/mail/read"
-          : name === "mail_outlook_search"
-            ? "/api/mail/search"
-            : "/api/mail/draft";
-      const resp = await fetch(`${baseUrl}${endpoint}`, {
+      // The mail server serves only search to the hub; reading and drafting go through the Josh Mail gateway.
+      const resp = await fetch(`${baseUrl}/api/mail/search`, {
         method: "POST",
         redirect: "manual",
         headers,

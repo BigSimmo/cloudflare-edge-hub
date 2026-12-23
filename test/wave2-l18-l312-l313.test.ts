@@ -187,10 +187,10 @@ describe("Wave 2 L1.8: Per-client tool allow-lists, readonly PC cmd, and Grok-bo
       assert.equal(httpResp.status, 403);
     }
 
-    // Dot gets Draft-Only mail_outlook_* tools (no send tool exists)
-    assert.equal(isToolAllowedForClient("dot", "mail_outlook_read", env), true);
+    // Dot gets mail search only (no read, draft or send tool exists here)
+    assert.equal(isToolAllowedForClient("dot", "mail_outlook_read", env), false);
     assert.equal(isToolAllowedForClient("dot", "mail_outlook_search", env), true);
-    assert.equal(isToolAllowedForClient("dot", "mail_outlook_draft", env), true);
+    assert.equal(isToolAllowedForClient("dot", "mail_outlook_draft", env), false);
     assert.equal(isToolAllowedForClient("dot", "mail_outlook_send", env), false);
     assert.equal(isToolAllowedForClient("dot", "edge_pc_cmd_enqueue", env), false);
   });

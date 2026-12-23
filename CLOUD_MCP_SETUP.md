@@ -2,7 +2,7 @@
 
 This guide wires `https://edge.joshsimpson.me/mcp` into **Hermes Cloud** and **OpenClaw Cloud** using `${EDGE_HUB_TOKEN}` without storing any plaintext secrets in config files.
 
-Every caller must also send the `x-edge-client-id` header. The hub uses that header to pick a client profile (`resolveClientProfile` in `src/clientPolicy.ts`). If the header is missing, blank, or not a known profile id, the caller is treated as `anonymous`. That fallback is silent: the request still authenticates with the bearer token, but `tools/list` and `tools/call` use the anonymous allow-list, so tools such as `search_everywhere`, Outlook drafts, and `edge_pc_readonly_cmd` disappear.
+Every caller must also send the `x-edge-client-id` header. The hub uses that header to pick a client profile (`resolveClientProfile` in `src/clientPolicy.ts`). If the header is missing, blank, or not a known profile id, the caller is treated as `anonymous`. That fallback is silent: the request still authenticates with the bearer token, but `tools/list` and `tools/call` use the anonymous allow-list, so tools such as `search_everywhere`, `mail_outlook_search`, and `edge_pc_readonly_cmd` disappear.
 
 `x-edge-client-id` is a profile label. Keep `EDGE_HUB_TOKEN` in the environment; never commit tokens.
 
@@ -36,7 +36,7 @@ Accepted aliases (same profile as the canonical id): `cloud-hermes` → `hermes-
 
 Cloud profiles (`hermes-cloud`, `openclaw`, `grok`, `dot`, the four `*-search` labels, and `anonymous`) never receive `patient_lookup` or `edge_pc_cmd_enqueue`. Do not set a local profile id (`pc-operator`, `hermes-local`, `antigravity-local`, `claude-local`, `codex-local`) on a cloud host. Those local ids are the only profiles that can see those two tools.
 
-A missing or unknown header still authenticates with the bearer token and silently scopes the caller as `anonymous`. After wiring a client, confirm `tools/list` includes the tools that profile is meant to have (for Hermes Cloud and OpenClaw Cloud: `search_everywhere`, the Outlook draft tools, and `edge_pc_readonly_cmd` when that command is enabled).
+A missing or unknown header still authenticates with the bearer token and silently scopes the caller as `anonymous`. After wiring a client, confirm `tools/list` includes the tools that profile is meant to have (for Hermes Cloud and OpenClaw Cloud: `search_everywhere`, `mail_outlook_search`, and `edge_pc_readonly_cmd` when that command is enabled). The hub has no mail read or draft tool: cloud agents read and draft mail through the Josh Mail MCP (`https://mcp.joshsimpson.me/mail/mcp`).
 
 ## Pre-flight Status (Hermes Cloud Read-Only Check)
 

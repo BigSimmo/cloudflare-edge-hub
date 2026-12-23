@@ -143,9 +143,7 @@ const EXPECTED: Record<string, [boolean, boolean, boolean, boolean]> = {
   edge_share_create: [false, false, false, false],
   edge_share_revoke: [false, true, true, false],
   edge_webhook_effect_status: [true, false, true, false],
-  mail_outlook_read: [true, false, true, true],
   mail_outlook_search: [true, false, true, true],
-  mail_outlook_draft: [false, false, false, true],
   search_everywhere: [true, false, true, true],
   patient_lookup: [true, false, true, false],
 };
