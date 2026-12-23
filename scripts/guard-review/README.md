@@ -16,6 +16,9 @@ Posts the `guard-review` commit status on every PR head. The rules are the same 
 - **An approval survives** a clean update from the base branch and edits only to documents, named tests or top-of-file comments. A changed file mode (for example, a file made executable) on a reviewed file ends it, and a comment-only edit with a changed mode needs a review.
 - **Josh's override** needs, in one comment, `OWNER-OVERRIDE: <full head sha>` and `JOSH-WORDS: "<his words>" (22 Dec 2026 23:56 AWST)`, plus the author's `SELF-REVIEW: PASS <full head sha>` with `REVIEWER: <the AUTHOR-AGENT name>`. His words must be a plain instruction naming this PR, such as "Yes, override and merge PR 7"; a question, a refusal or a condition doesn't count. The time he said them and the time the comment was first posted must both be after the last verdict, so editing an old comment doesn't work. If changes were asked for, two rounds must have been used.
 
+- **Owner-words paths** (ESTOP, patient filter, secret scanner, approval rules, the notary; `ownerWords*` in the config): every changed file counts, tests and comment-only edits included (Josh, 23 Dec 2026), so `test/estopState.test.ts` and `test/notary.test.ts` count. They need an independent approval of the exact head plus a human OWNER's `JOSH-WORDS` with a real date and no refusal or question in it. Carry-over ends when any owner-words file differs between the approved head and the current one.
+- **`bigsimmo-agents[bot]` verdicts** count as rounds when they declare a `REVIEWER` other than `AUTHOR-AGENT`; `RISK:` lines in formal review bodies count too.
+
 This replaces the earlier review cap, so `FOLLOW-UP:` and `SAFETY:` lines no longer do anything. A reviewer who finds a safety fault writes `REVIEW: CHANGES <full head sha>`, which holds the PR.
 
 Agents share one GitHub login, so names are declared, not verified: this guards against accidents, not forgery.
