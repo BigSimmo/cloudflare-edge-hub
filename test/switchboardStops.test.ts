@@ -89,16 +89,23 @@ test("global stop, corrupt record, broken listing or unavailable storage all sto
   const clear = await status(env);
   assert.deepEqual(clear.pair, { global: false, openclaw: false, hermes: false });
   assert.ok(Object.values(clear.agents).every(v => v === false));
+  // Each failure must stop the whole board, not only the pair flag.
+  const allStopped = async (e: Env) => {
+    const { pair, agents } = await status(e);
+    assert.equal(pair.global, true);
+    assert.deepEqual(Object.keys(agents).sort(), [...SWITCHBOARD_AGENTS].sort());
+    assert.ok(Object.values(agents).every(v => v === true));
+  };
   await setGlobalEstop(env, { reason: "internal fixture", setBy: "test", source: "edge-api" });
-  assert.equal((await status(env)).pair.global, true);
+  await allStopped(env);
   values.set(ESTOP_KV_KEY, "{");
-  assert.equal((await status(env)).pair.global, true);
+  await allStopped(env);
   const other = fixture();
   other.values.set(AGENT_STOP_KEY_PREFIX + "hermes-local", "{");
-  assert.equal((await status(other.env)).pair.global, true);
-  assert.equal((await status({} as Env)).pair.global, true);
+  await allStopped(other.env);
+  await allStopped({} as Env);
   const broken = { OAUTH_KV: { get: async () => null, list: async () => { throw Error(); } } };
-  assert.equal((await status(broken as unknown as Env)).pair.global, true);
+  await allStopped(broken as unknown as Env);
 });
 
 test("a failed watchdog check stays off the external crash reporter", async t => {
@@ -132,10 +139,11 @@ test("each agent gets its own stop and unreadable storage stops every agent", as
 });
 
 test("short hub names grok and claude stop their agents", async () => {
-  for (const [name, id] of [["grok", "grok-bot"], ["claude", "claude-cli"]]) {
+  for (const [name, id] of [["grok", "grok-bot"], ["claude", "claude-cli"], ["grokbot", "grok-bot"], ["antigravity-local", "antigravity"]]) {
     const { env } = fixture();
     assert.ok((await stopAgent(env, { agent: name, reason: "internal fixture", setBy: "test" })).ok, name);
-    const { agents } = await status(env);
-    assert.equal(agents[id], true, name);
+    const { pair, agents } = await status(env);
+    assert.equal(pair.global, false, name);
+    for (const known of SWITCHBOARD_AGENTS) assert.equal(agents[known], known === id, `${name} -> ${known}`);
   }
 });

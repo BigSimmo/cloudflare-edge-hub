@@ -27,8 +27,10 @@ export class SwitchboardStops extends WorkerEntrypoint<Env> {
       // The older short names still stop their family's agents.
       if (ids.has("openclaw")) agents["openclaw-cloud"] = agents["openclaw-local"] = true;
       if (ids.has("hermes")) agents["hermes-cloud"] = agents["hermes-local"] = true;
-      if (ids.has("grok")) agents["grok-bot"] = true;
+      if (ids.has("grok") || ids.has("grokbot")) agents["grok-bot"] = true;
       if (ids.has("claude")) agents["claude-cli"] = true;
+      // Names the hub page and client list also use for these agents (hubPlan.ts, clientPolicy.ts).
+      if (ids.has("antigravity-local")) agents.antigravity = true;
       // The hub represents a damaged individual record as a stopped placeholder.
       flags.global = state.ok !== true || state.stopped !== false || state.corrupt !== false ||
         list.ok !== true || list.corrupt !== false ||
