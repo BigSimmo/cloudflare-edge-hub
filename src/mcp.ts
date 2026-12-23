@@ -21,7 +21,7 @@ import { checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { runReadOnlyOpsQuery } from "./opsDb";
 import { checkWatchers, listWatchers } from "./watchers";
 import { createShareLink, revokeShareLink } from "./shares";
-import { readEstopState } from "./estop";
+import { readStopGate } from "./estop";
 import {
   authenticateCheckinMcpToken,
   authenticateSearchToken,
@@ -460,7 +460,7 @@ async function executeTool(
   client: string = "anonymous",
 ): Promise<unknown> {
   if (ESTOP_GATED_MCP_TOOLS.has(name)) {
-    const estop = await readEstopState(env);
+    const estop = await readStopGate(env);
     if (estop.stopped || estop.corrupt) {
       const code = estop.corrupt ? "estop_corrupt_stop" : "estop_active";
       const detail = estop.corrupt

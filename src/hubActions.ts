@@ -1,5 +1,5 @@
 import { verifyOwnerHubAuth } from "./dashboard";
-import { readEstopState } from "./estop";
+import { readStopGate } from "./estop";
 import { fetchTarget } from "./monitor";
 import { jsonResponse, parseBoundedJsonObject, redactSecrets, resolveSecret } from "./security";
 import type { Env } from "./types";
@@ -119,7 +119,7 @@ export async function handleHubAction(request: Request, env: Env, summaryFn: (en
   }
   if (!id || !Object.hasOwn(ACTION_VERBS, verb)) return jsonResponse({ ok: false, error: "invalid_body" }, 400, headers);
 
-  const estop = await readEstopState(env, Date.now()).catch(() => null);
+  const estop = await readStopGate(env, Date.now()).catch(() => null);
   if (!estop || estop.stopped || estop.corrupt) return jsonResponse({ ok: false, error: "estop_active" }, 423, headers);
   const kv = env.OAUTH_KV;
   if (!kv) return jsonResponse({ ok: false, error: "dedupe_store_unavailable" }, 503, headers);

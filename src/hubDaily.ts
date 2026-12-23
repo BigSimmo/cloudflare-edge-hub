@@ -1,5 +1,5 @@
 import type { CheckinView } from "./hub";
-import { readEstopState } from "./estop";
+import { readStopGate } from "./estop";
 import { runLibraryDaily } from "./libraryDaily";
 import { resolveAccessAndBridgeAuth } from "./monitor";
 import { buildCloudSearchAdapters } from "./searchEverywhere";
@@ -123,7 +123,7 @@ export async function runHubDailyChecks(env: Env, loadCheckins: () => Promise<Ch
   // Runs first: it needs no registry checks. If it cannot record, its check-in goes stale.
   await runLibraryDaily(env, nowMs).catch(() => console.error("library_daily_not_recorded"));
   if (!env.HUB_REGISTRY_CHECKS || !env.OAUTH_KV) return;
-  const estop = await readEstopState(env, nowMs);
+  const estop = await readStopGate(env, nowMs);
   if (estop.stopped || estop.corrupt) return;
   const registry = registryChecks(env.HUB_REGISTRY_CHECKS);
   const day = perthDay(nowMs);
@@ -176,7 +176,7 @@ export async function runHubDailyChecks(env: Env, loadCheckins: () => Promise<Ch
   for (const task of new Map(tasks.map((item) => [item.key, item])).values()) {
     const receipt = `hub-daily:task:${task.key}`;
     if (await env.OAUTH_KV.get(receipt)) continue;
-    const state = await readEstopState(env);
+    const state = await readStopGate(env);
     if (state.stopped || state.corrupt) return;
     try {
       if (!pc) throw new Error("paperclip_write_unavailable");

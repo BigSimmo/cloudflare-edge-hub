@@ -248,9 +248,9 @@ if ($SetEdgeApprovalWebhook -and $currentWebhookUrl -and ($currentWebhookUrl -ne
 
 $webhookSecret = $null
 if ($SetEdgeApprovalWebhook) {
-  $webhookSecret = [EdgeTg.WinCred]::ReadUtf8OrUtf16('HermesSecrets/CLOUDFLARE_EDGE_WEBHOOK_SECRET')
+  $webhookSecret = [EdgeTg.WinCred]::ReadUtf8OrUtf16('HermesSecrets/CLOUDFLARE_EDGE_TELEGRAM_WEBHOOK_SECRET')
   if (-not $webhookSecret) {
-    throw 'Missing HermesSecrets/CLOUDFLARE_EDGE_WEBHOOK_SECRET in Windows Credential Manager.'
+    throw 'Missing HermesSecrets/CLOUDFLARE_EDGE_TELEGRAM_WEBHOOK_SECRET in Windows Credential Manager.'
   }
 }
 
@@ -317,8 +317,6 @@ if ($SetBotCommands) {
   $cmdsPayload = @{
     commands = @(
       @{ command = 'status'; description = 'Edge services, kill switch, queue, 24h alerts' },
-      @{ command = 'stop'; description = 'Emergency stop for all agents (confirmation)' },
-      @{ command = 'go'; description = 'Clear the emergency stop (confirmation)' },
       @{ command = 'rag'; description = 'Ask public clinical guidelines (non-patient)' },
       @{ command = 'pc'; description = 'Trigger Draft-Only PC Outlook/mail actions' },
       @{ command = 'kill'; description = 'Pause remote PC bridge (confirmation)' },
@@ -330,7 +328,7 @@ if ($SetBotCommands) {
   if (-not $cmdResp.ok) {
     throw 'Telegram setMyCommands failed.'
   }
-  $commandsResult = 'configured:8'
+  $commandsResult = 'configured:6'
 }
 
 [pscustomobject]@{

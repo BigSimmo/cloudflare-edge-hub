@@ -70,6 +70,8 @@ export default defineConfig({
       WEBHOOK_SECRET: bindings.secret(),
       CF_WEBHOOK_AUTH_SECRET: bindings.secret(),
       TELEGRAM_BOT_TOKEN: bindings.secret(),
+      // Secret token Telegram sends with each update to the hub stop bot. Bound live; webhooks.ts has no fallback.
+      TELEGRAM_WEBHOOK_SECRET: bindings.secret(),
       PAPERCLIP_API_KEY: bindings.secret(),
       PAPERCLIP_COMPANY_ID: bindings.secret(),
       CF_ACCESS_CLIENT_ID: bindings.secret(),

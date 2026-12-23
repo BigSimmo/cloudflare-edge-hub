@@ -43,6 +43,10 @@ function createWave2Env(overrides: Record<string, unknown> = {}) {
   const queued: unknown[] = [];
 
   const stateStub = {
+    async noteStop(_tag: string, until: number | null = null) { return until; },
+    async recentStop() { return null; },
+    async forgetStop() {},
+    async requeueUnsentGithubWorkflow() {},
     async enqueueItem(input: Record<string, unknown>) {
       return {
         id: String(input.id || "item-1"),

@@ -146,7 +146,21 @@ function createFakeEnv(overrides: Partial<Env> = {}) {
   const createdWorkflows: Array<{ id: string; params: unknown }> = [];
   const queuedIntake: unknown[] = [];
 
+  let lastStop: { tag: string; at: number; until: number | null } | null = null;
   const stateStub = {
+    async noteStop(tag: string, until: number | null = null) {
+      const standing = lastStop && Date.now() - lastStop.at < 5 * 60_000 ? lastStop.until : until;
+      const longest = until === null || standing === null ? null : Math.max(until, standing);
+      lastStop = { tag, at: Date.now(), until: longest };
+      return longest;
+    },
+    async recentStop() {
+      return lastStop && Date.now() - lastStop.at < 5 * 60_000 ? lastStop.tag : null;
+    },
+    async forgetStop(tag: string) {
+      if (lastStop?.tag === tag) lastStop = null;
+    },
+    async requeueUnsentGithubWorkflow() {},
     async enqueueItem(input: Partial<InboxItem> & { id: string; source: string; title: string; body: string }) {
       const target =
         input.target === "paperclip" || input.target === "pc-mail-cmd" ? input.target : "inbox";
@@ -284,6 +298,7 @@ function createFakeEnv(overrides: Partial<Env> = {}) {
     OAUTH_KV: createMemoryKV(),
     EDGE_HUB_TOKEN: "test-edge-hub-token",
     WEBHOOK_SECRET: "test-webhook-secret",
+    TELEGRAM_WEBHOOK_SECRET: "test-webhook-secret",
     TELEGRAM_BOT_TOKEN: "123456:TEST_BOT_TOKEN",
     PAPERCLIP_API_KEY: "pcp_test_key",
     PAPERCLIP_COMPANY_ID: "comp-1",
@@ -1589,13 +1604,16 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       );
       assert.equal(goPrompt.status, 200);
 
+      const goMarkup = tgCalls.at(-1)?.body.reply_markup as { inline_keyboard?: Array<Array<{ callback_data?: string }>> } | undefined;
+      const goConfirmData = goMarkup?.inline_keyboard?.[0]?.[0]?.callback_data as string;
+      assert.match(goConfirmData, /^bot:estop:go:confirm:[a-z0-9]{1,24}$/);
       const goConfirm = await handleTelegramWebhook(
         tgReq({
           callback_query: {
             id: "cb-estop-go",
             from: { id: 7094862245, username: "JoshuaSimpson99" },
             message: { message_id: 101, chat: { id: 7094862245 } },
-            data: "bot:estop:go:confirm",
+            data: goConfirmData,
           },
         }),
         env,
@@ -1708,12 +1726,13 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       assert.match(String(tgCalls[0].text), /Global ESTOP Reminder/);
       assert.match(JSON.stringify(tgCalls[0].reply_markup), /bot:estop:go:confirm/);
 
-      // Verify state is STILL valid & active after last_reminded_at update (digest unaffected)
+      // Verify state is STILL valid & active and reminder timestamp is stored separately (estop:global untouched)
       const evAfterReminder = await readEstopState(env, t0 + ESTOP_REMINDER_MS + 60_000);
       assert.equal(evAfterReminder.ok, true);
       assert.equal(evAfterReminder.stopped, true);
       assert.equal(evAfterReminder.corrupt, false);
-      assert.equal(evAfterReminder.state?.last_reminded_at, new Date(t0 + ESTOP_REMINDER_MS).toISOString());
+      const reminded = JSON.parse((await oauthKv.get("estop:last-reminder"))!);
+      assert.equal(reminded.at, new Date(t0 + ESTOP_REMINDER_MS).toISOString());
 
       // T0 + 18h: only 6h since last reminder -> no duplicate
       const r18h = await checkEstopReminderAndExpiry(env, t0 + 18 * 3600 * 1000);
@@ -1740,7 +1759,13 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       assert.equal(stillActive.state?.released_by, null);
 
       // Only the owner's release clears it
-      const released = await releaseGlobalEstop(env, { releasedBy: "josh", source: "telegram", nowMs: t0 + 400 * 24 * 3600 * 1000 });
+      const { estopResumeTag } = await import("../src/estop.ts");
+      const released = await releaseGlobalEstop(env, {
+        releasedBy: "josh",
+        source: "telegram",
+        expectTag: await estopResumeTag(stillActive),
+        nowMs: t0 + 400 * 24 * 3600 * 1000,
+      });
       assert.equal(released.ok, true);
       assert.equal((await readEstopState(env, t0 + 401 * 24 * 3600 * 1000)).stopped, false);
     } finally {
@@ -1884,7 +1909,12 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
     assert.equal(retried, 1);
 
     // After human release, /api/workflows/run succeeds again (202)
-    await releaseGlobalEstop(env, { releasedBy: "josh:telegram:7094862245", source: "telegram" });
+    const { estopResumeTag } = await import("../src/estop.ts");
+    await releaseGlobalEstop(env, {
+      releasedBy: "josh:telegram:7094862245",
+      source: "telegram",
+      expectTag: await estopResumeTag(await readEstopState(env)),
+    });
     const afterRelease = await worker.fetch(
       new Request("https://edge.joshsimpson.me/api/workflows/run", {
         method: "POST",

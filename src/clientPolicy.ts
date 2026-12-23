@@ -6,7 +6,7 @@ import {
   resolveSecret,
   timingSafeEqualStr,
 } from "./security";
-import { readEstopState } from "./estop";
+import { readStopGate } from "./estop";
 import { resolveAccessAndBridgeAuth } from "./monitor";
 import { parseCheckinKeys, sha256Hex } from "./checkinKeys";
 
@@ -340,7 +340,7 @@ export async function executeReadonlyPcCommand(
   cmd: ReadonlyPcCommandName,
   options: { route?: "primary" | "grok-box"; fetcher?: typeof fetch } = {},
 ): Promise<ReadonlyPcCommandResult> {
-  const estop = await readEstopState(env);
+  const estop = await readStopGate(env);
   if (estop.stopped || estop.corrupt) {
     throw new Error(
       estop.corrupt

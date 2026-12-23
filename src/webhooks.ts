@@ -290,9 +290,8 @@ function classifyWebhook(
 }
 
 export async function handleTelegramWebhook(request: Request, env: Env): Promise<Response> {
-  const expectedSecret =
-    (await resolveSecret(env.TELEGRAM_WEBHOOK_SECRET, env.SS_TELEGRAM_WEBHOOK_SECRET)) ||
-    (await resolveSecret(env.WEBHOOK_SECRET, env.SS_WEBHOOK_SECRET));
+  // Telegram has its own secret. There is no fallback to the shared WEBHOOK_SECRET: these buttons can stop and resume agents.
+  const expectedSecret = await resolveSecret(env.TELEGRAM_WEBHOOK_SECRET, env.SS_TELEGRAM_WEBHOOK_SECRET);
   if (!expectedSecret) {
     return jsonResponse({ error: "server_misconfigured", detail: "Telegram webhook secret not configured" }, 500);
   }
