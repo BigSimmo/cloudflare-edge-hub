@@ -33,6 +33,7 @@ export const NEVER_HOLD_CATEGORIES: ReadonlySet<string> = new Set([
   "owner-reply",
   // edge-platform alertBudget.ts INSTANT categories (fail-safe: never hold)
   "outage",
+  "dead_man",
   "guard_trip",
   "phi_stop",
   "secret_leak",

@@ -195,7 +195,7 @@ export async function runDependencyWatchIfDue(
             digestText: `Major version: ${pkg} ${from} -> ${to}`.slice(0, 120),
             nowMs,
           }).catch(() => null);
-          if (res && (res.sent || res.queued)) delete cur.pending_notice; // else kept; retried next hour
+          if (res && (res.sent || res.queued || res.heldBySettings)) delete cur.pending_notice; // else kept; retried next hour
         }
       }),
     ]);

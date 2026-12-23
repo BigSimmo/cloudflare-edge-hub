@@ -31,6 +31,7 @@ import { listBackups } from "./backups";
 import { readPaperclipIssueCache } from "./paperclipIssueCache";
 import type { DashboardAuthResult } from "./dashboard";
 import { handleHubSearch } from "./hubSearch";
+import { ALERTS_API_PATH, ALERTS_PAGE_PATH, handleAlertSettingsRoute } from "./hubAlerts";
 import { readHubDailyReport } from "./hubDaily";
 import { HUB_CSS, HUB_JS } from "./hubPage";
 import { readAgentTalk } from "./agentTalk";
@@ -709,6 +710,7 @@ export async function handleRulesRefreshPost(env: Env): Promise<Response> {
 
 /** On the hub hostname only the hub page, its read-only JSON routes, the PWA assets and /health are served. */
 export function hubHostRouteAllowed(method: string, path: string): boolean {
+  if (path === ALERTS_API_PATH && method === "POST") return true;
   if (path === "/hub-api/search" || path === "/hub-api/action") return method === "POST";
   if (method !== "GET" && method !== "HEAD") return false;
   return (
@@ -717,6 +719,8 @@ export function hubHostRouteAllowed(method: string, path: string): boolean {
     path === "/hub-api/summary" ||
     path === "/hub-api/v3" ||
     path === "/hub-api/ledger" ||
+    path === ALERTS_PAGE_PATH ||
+    path === ALERTS_API_PATH ||
     path === "/hub-api/catalogue" ||
     path === "/hub-api/agent-talk" ||
     path === "/hub-api/ask" ||
@@ -733,6 +737,7 @@ export function hubHostRouteAllowed(method: string, path: string): boolean {
 
 export async function handleHubRoute(request: Request, env: Env, url: URL, auth: DashboardAuthResult): Promise<Response> {
   if (url.pathname === "/hub-api/search") return handleHubSearch(request, env);
+  if (url.pathname === ALERTS_PAGE_PATH || url.pathname === ALERTS_API_PATH) return handleAlertSettingsRoute(request, env, url.pathname);
   if (url.pathname === "/hub-api/action") return handleHubAction(request, env, (e) => buildHubSummary(e) as Promise<Record<string, any>>);
   if (url.pathname === "/hub-api/ask" && (request.method === "GET" || request.method === "HEAD")) {
     return request.method === "HEAD" ? new Response(null, { headers: { "cache-control": "no-store" } }) : askResponse((await buildHubSummary(env)) as Record<string, any>, url.searchParams.get("q"));
