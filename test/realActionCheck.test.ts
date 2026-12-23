@@ -225,9 +225,13 @@ function createCycleFixture() {
     } as unknown as Fetcher,
   } as unknown as Env;
 
+  const kvStorage = new Map<string, unknown>();
   const ctx = {
     blockConcurrencyWhile(fn: () => Promise<void>) { return fn(); },
     storage: {
+      async get(key: string) { return kvStorage.get(key); },
+      async put(key: string, val: unknown) { kvStorage.set(key, val); },
+      async delete(key: string) { kvStorage.delete(key); },
       sql: {
         exec(query: string, ...args: (string | number | null)[]) {
           if (!args.length && /CREATE TABLE/.test(query)) {

@@ -66,7 +66,7 @@ import { runDependencyWatchIfDue } from "./dependencyWatch";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
 import { handleBackupGatePost } from "./backupGate";
 import { handleRegistryStatusPost } from "./registryStatus";
-import { checkEstopReminderAndExpiry, readAgentStops, readEstopState, setGlobalEstop } from "./estop";
+import { checkEstopHttpGate, checkEstopReminderAndExpiry, readAgentStops, readEstopState, readStopGate, setGlobalEstop } from "./estop";
 import { pingOutsideWatch } from "./outsideWatch";
 
 export { EdgeHubState, EdgeJobWorkflow };
@@ -79,23 +79,6 @@ function parseJsonObject(request: Request, maxBytes = 131072): Promise<Record<st
 
 /** The hub replaced the old Edge Hub dashboard page; /dashboard and / on the edge host redirect here. */
 const HUB_URL = "https://hub.joshsimpson.me";
-
-async function checkEstopHttpGate(env: Env): Promise<Response | null> {
-  const estop = await readEstopState(env);
-  if (estop.stopped || estop.corrupt) {
-    return jsonResponse(
-      {
-        error: estop.corrupt ? "estop_corrupt_stop" : "estop_active",
-        detail: estop.corrupt
-          ? "Global ESTOP state is corrupt/unavailable (fail-closed STOP)"
-          : `Global ESTOP is active: ${estop.reason || "Manual emergency stop"}`,
-        estop: { stopped: estop.stopped, corrupt: estop.corrupt, effective_expiry: estop.effective_expiry },
-      },
-      423,
-    );
-  }
-  return null;
-}
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -297,6 +280,8 @@ export default {
 
     const browserMatch = /^\/api\/browser\/(markdown|content|screenshot|pdf|links)$/.exec(path);
     if (browserMatch && method === "POST") {
+      const estopBlocked = await checkEstopHttpGate(env);
+      if (estopBlocked) return estopBlocked;
       const body = await parseJsonObject(request);
       if (!body || typeof body.url !== "string" || !body.url.trim()) {
         return jsonResponse({ error: "invalid_request", detail: "JSON body with non-empty url is required" }, 400);
@@ -419,7 +404,7 @@ export default {
           403,
         );
       }
-      const estop = await readEstopState(env);
+      const estop = await readStopGate(env);
       if (estop.stopped || estop.corrupt) {
         return jsonResponse(
           {
@@ -544,7 +529,7 @@ export default {
     }
 
     if (method === "POST" && path === "/api/pc-cmd/flush") {
-      const estop = await readEstopState(env);
+      const estop = await readStopGate(env);
       if (estop.stopped || estop.corrupt) {
         return jsonResponse(
           {
@@ -615,7 +600,7 @@ export default {
     }
 
     if (method === "POST" && path === "/api/workflows/run") {
-      const estop = await readEstopState(env);
+      const estop = await readStopGate(env);
       if (estop.stopped || estop.corrupt) {
         return jsonResponse(
           {
@@ -776,6 +761,8 @@ export default {
     }
 
     if (method === "POST" && path === "/api/share/create") {
+      const estopBlocked = await checkEstopHttpGate(env);
+      if (estopBlocked) return estopBlocked;
       const body = await parseJsonObject(request, 7_500_000);
       if (!body) {
         return jsonResponse({ error: "invalid_request", detail: "Valid JSON object required" }, 400);
@@ -903,7 +890,7 @@ export default {
           throw err;
         }),
         (async () => {
-          const estop = await readEstopState(env);
+          const estop = await readStopGate(env);
           const flushInboxIfHealthy = !(estop.stopped || estop.corrupt);
           if (!flushInboxIfHealthy) {
             console.log(
@@ -950,7 +937,7 @@ export default {
 
   async queue(batch: MessageBatch<IntakeMessage>, env: Env, ctx: ExecutionContext): Promise<void> {
     const state = getHubState(env);
-    const estop = await readEstopState(env);
+    const estop = await readStopGate(env);
     for (const msg of batch.messages) {
       try {
         if ((estop.stopped || estop.corrupt) && !msg.body.dryRun) {

@@ -22,6 +22,9 @@ import { readRulesToken } from "./hubRules";
 const RULES_MANIFEST_CACHE = "rules-manifest";
 const RULES_MANIFEST_TTL_MS = 10 * 60_000;
 const RULES_MANIFEST_STALE_MS = 60 * 60_000;
+const LAST_STOP = "estop-last-stop";
+/** Well past the minute or so that KV may keep serving an older emergency stop state in another location. */
+const RECENT_STOP_MS = 5 * 60_000;
 
 /** Titles the webhook producer gives queued GitHub failure and security notices (`[github] <event>.<detail> on <repo>`). */
 const LEGACY_GITHUB_ALERT_TITLE_SQL = [
@@ -61,6 +64,28 @@ function toSourceRow(r: Record<string, SqlStorageValue>): AlertSourceRow {
 
 export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc {
   private rulesManifestRead?: Promise<string | null>;
+
+  /** KV can serve an old stop state for a minute; this object can't. It remembers which stop is the newest, and the latest end
+   * (null = no end) of the stops pressed in the last few minutes, which it returns: a shorter stop must not replace a longer one. */
+  async noteStop(tag: string, until: number | null = null): Promise<number | null> {
+    const last = await this.ctx.storage.get<{ tag: string; at: number; until?: number | null }>(LAST_STOP);
+    const standing = last && Date.now() - last.at < RECENT_STOP_MS ? (last.until ?? null) : until;
+    const longest = until === null || standing === null ? null : Math.max(until, standing);
+    await this.ctx.storage.put(LAST_STOP, { tag, at: Date.now(), until: longest });
+    return longest;
+  }
+
+  /** The newest stop's tag if it was pressed in the last few minutes and hasn't been lifted, else null. */
+  async recentStop(): Promise<string | null> {
+    const last = await this.ctx.storage.get<{ tag: string; at: number }>(LAST_STOP);
+    return last && Date.now() - last.at < RECENT_STOP_MS ? last.tag : null;
+  }
+
+  /** Forgets a stop once it is lifted. A newer stop is kept. */
+  async forgetStop(tag: string): Promise<void> {
+    const last = await this.ctx.storage.get<{ tag: string }>(LAST_STOP);
+    if (last?.tag === tag) await this.ctx.storage.delete(LAST_STOP);
+  }
 
   async paperclipKeyRejected(source: PaperclipReadSource): Promise<boolean> {
     return this.ctx.storage.sql.exec(
@@ -1017,6 +1042,19 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
         message.githubWorkflowAlert ? "pending" : "not_required", Date.now(), id,
       );
       return true;
+    });
+  }
+
+  /** Undoes a Paperclip claim whose request was never sent, because a stop was pressed first. */
+  async requeueUnsentGithubWorkflow(id: string, token: string): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      const rows = this.ctx.storage.sql.exec<{ id: string }>(
+        `UPDATE github_workflow_effects SET status = 'pending', token = NULL, queue_lease_until = NULL, updated_at_ms = ?
+         WHERE id = ? AND effect = 'paperclip' AND token = ? AND status = 'sending' RETURNING id`, Date.now(), id, token,
+      ).toArray();
+      if (rows.length) this.ctx.storage.sql.exec(
+        "UPDATE inbox_items SET status = 'queued', last_error = NULL WHERE id = ? AND status = 'acked' AND last_error = 'paperclip_delivery_unconfirmed'", id,
+      );
     });
   }
 

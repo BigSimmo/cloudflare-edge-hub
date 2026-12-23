@@ -30,6 +30,7 @@ describe("Hub daily checks", () => {
     const config = {
       HUB_REGISTRY_CHECKS: JSON.stringify({ agents: [], connections: ["outlook-local"], expiries: [] }),
       OAUTH_KV: { get: () => null, put: t.mock.fn() },
+      HUB_STATE: { idFromName: () => "primary", get: () => ({ recentStop: async () => null }) },
       MAIL_MCP_URL: "https://mail.example.test",
       MAIL_MCP_TOKEN: "fixture",
       CF_ACCESS_CLIENT_ID: "fixture",
@@ -71,6 +72,7 @@ describe("Hub daily checks", () => {
         },
         put(key: string, value: string) { stored.set(key, value); },
       },
+      HUB_STATE: { idFromName: () => "primary", get: () => ({ recentStop: async () => null }) },
       PAPERCLIP_API_KEY: "shared-fixture",
       PAPERCLIP_ALERTS_API_KEY: "dedicated-fixture",
       PAPERCLIP_PUBLIC_URL: "https://paperclip.example.test",
