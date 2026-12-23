@@ -370,11 +370,11 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
       const page = async () => {
         // The Telegram pager route is kept (josh 18:05): one ping per alert, after the idempotent task, best effort,
         // so a failed send is never retried into a second ping.
-        try { await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(pagerDetail, 300)}`, { category: "outage" }); } catch { /* task already holds the alert */ }
+        try { await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(pagerDetail, 300)}`, { category: "outage", fullText: `${title} ${pagerDetail}` }); } catch { /* task already holds the alert */ }
       };
       if (!viaPaperclip) {
         // Telegram is the only route here: a failed send throws so the alert stays pending and is retried next cycle.
-        if (!(await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(pagerDetail, 300)}`, { category: "outage" }))) throw new Error("telegram send failed");
+        if (!(await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(pagerDetail, 300)}`, { category: "outage", fullText: `${title} ${pagerDetail}` }))) throw new Error("telegram send failed");
         return;
       }
       const ev: AlertEventInput = {
@@ -388,7 +388,7 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
     },
     async recovered(inc) {
       if (!viaPaperclip) {
-        if (!(await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage" }))) throw new Error("telegram send failed");
+        if (!(await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage", fullText: inc.key }))) throw new Error("telegram send failed");
         return;
       }
       // Always resolve: the engine can alert after a single failed cron probe (re-probe in the same cycle), before the
@@ -401,12 +401,12 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
         title: cleanText(`Connection recovered: ${inc.key}`, 140),
         detail: cleanText(`${inc.key} is reachable again.`, 200),
       });
-      try { await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage" }); } catch { /* best effort */ }
+      try { await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage", fullText: inc.key }); } catch { /* best effort */ }
     },
     async flapResolved(inc) {
       const text = `OK: ${cleanText(inc.key, 80)} stable again.`;
       if (!viaPaperclip) {
-        if (!(await sendTelegramAlert(env, text, { category: "outage" }))) throw new Error("telegram send failed");
+        if (!(await sendTelegramAlert(env, text, { category: "outage", fullText: inc.key }))) throw new Error("telegram send failed");
         return;
       }
       const flapAt = inc.flap_resolve_pending_at ?? inc.flap_alerted_at ?? inc.opened_at;
@@ -417,7 +417,7 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
         title: cleanText(`Connection stable again: ${inc.key}`, 140),
         detail: cleanText(`${inc.key} has had no new incidents for 24 hours.`, 200),
       });
-      try { await sendTelegramAlert(env, text, { category: "outage" }); } catch { /* best effort */ }
+      try { await sendTelegramAlert(env, text, { category: "outage", fullText: inc.key }); } catch { /* best effort */ }
     },
   };
 }

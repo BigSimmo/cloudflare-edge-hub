@@ -11,6 +11,7 @@ import {
 import { getHubState } from "./state";
 import { ensureOpsSchema } from "./opsDb";
 import { shouldHold } from "./quietHours";
+import { decideHubAlert, keepHeldAlert, noteHubAlert } from "./alertSettings";
 
 /**
  * Alert budget (B11 F22, JOSA-1070). The digest queue and the sent-date marker live in D1 OPS_DB
@@ -19,7 +20,7 @@ import { shouldHold } from "./quietHours";
  * Keeps ALL Telegram routes; changes timing only.
  *
  * - INSTANT (sent immediately, exactly as today):
- *   outage, estop, guard_trip, phi_stop, secret_leak, failed_backup, failed_restore,
+ *   outage, dead_man, estop, guard_trip, phi_stop, secret_leak, failed_backup, failed_restore,
  *   plus any unclear/unrecognised type (fail-safe to INSTANT).
  * - ROUTINE (stored in D1 alert_digest_queue as short fixed text with no payloads):
  *   guideline_update, health_audit, url_research, email_notice, routine_notice.
@@ -38,6 +39,7 @@ export type AlertUrgency = "INSTANT" | "ROUTINE";
 
 export type InstantAlertType =
   | "outage"
+  | "dead_man"
   | "estop"
   | "guard_trip"
   | "phi_stop"
@@ -57,6 +59,7 @@ export type AlertCategory = InstantAlertType | RoutineAlertType;
 
 const INSTANT_CATEGORIES = new Set<string>([
   "outage",
+  "dead_man",
   "estop",
   "guard_trip",
   "phi_stop",
@@ -81,14 +84,18 @@ export interface AlertBudgetOptions {
   digestText?: string;
   /** Optional clock override for deterministic tests. */
   nowMs?: number;
+  /** The untruncated source when `text` was shortened. Only checked for protected wording; never sent or stored. */
+  fullText?: string;
 }
 
 export interface AlertDispatchResult {
   urgency: AlertUrgency;
   category: AlertCategory;
-  action: "sent_instant" | "sent_estop" | "queued_digest" | "failed";
+  action: "sent_instant" | "sent_estop" | "queued_digest" | "silenced" | "page_only" | "failed";
   sent: boolean;
   queued: boolean;
+  /** Josh's own settings kept this off his phone. It is recorded, and must not be retried as a failed send. */
+  heldBySettings?: boolean;
   error?: string;
 }
 
@@ -268,12 +275,53 @@ async function queueRoutineDigestItem(
  * - ROUTINE under active/corrupt ESTOP sends immediately as today.
  * - ROUTINE otherwise inserts short fixed text into D1 for the 07:30 AWST daily digest.
  * - ROUTINE with D1 unavailable sends immediately (fail-safe).
+ * - Josh's own settings (alertSettings.ts) come first, except while the emergency stop is on. They can never hold a
+ *   safety, emergency stop or security alert.
  */
 export async function dispatchTelegramAlert(
   env: Env,
   text: string,
   options: AlertBudgetOptions = {},
 ): Promise<AlertDispatchResult> {
+  const nowMs = options.nowMs ?? Date.now();
+  const category = normalizeCategory(options.category);
+  const res = (await applyAlertSettings(env, text, category, options.digestText, nowMs, options.fullText)) ?? (await dispatchByBudget(env, text, options));
+  await noteHubAlert(env, category, res.action, nowMs);
+  return res;
+}
+
+/** Returns null when the settings leave this alert as it was. */
+async function applyAlertSettings(
+  env: Env,
+  text: string,
+  category: AlertCategory,
+  digestText: string | undefined,
+  nowMs: number,
+  fullText?: string,
+): Promise<AlertDispatchResult | null> {
+  if (!env.OPS_DB) return null;
+  const { decision, name } = await decideHubAlert(env, category, text, nowMs, async () => {
+    const stop = await readEstopState(env, nowMs).catch(() => null);
+    return !stop || stop.stopped || Boolean(stop.corrupt);
+  }, fullText);
+  if (decision === "default") return null;
+  const urgency = classifyAlert(category);
+  // Same patient and secret filter as the brief. What it withholds stays withheld; the alert's name still shows.
+  const kept = decision !== "send" && (await keepHeldAlert(env, category, formatRoutineDigestText("routine_notice", text), nowMs));
+  if (decision === "page" && !kept) return null; // nowhere to show it, so it goes out as it did before
+  if (decision === "silenced" || decision === "page") {
+    return { urgency, category, action: decision === "page" ? "page_only" : "silenced", sent: false, queued: false, heldBySettings: true };
+  }
+  if (decision === "brief") {
+    // Urgent text can quote an upstream system, so the brief gives the alert's fixed name unless the caller gave fixed text. The page has the detail.
+    const queued = await queueRoutineDigestItem(env, urgency === "ROUTINE" ? (category as RoutineAlertType) : "routine_notice", digestText ?? name, nowMs);
+    if (queued) return { urgency, category, action: "queued_digest", sent: false, queued: true, heldBySettings: true };
+  }
+  const res = await sendTelegramMessage(env, text);
+  return { urgency, category, action: res.ok ? "sent_instant" : "failed", sent: res.ok, queued: false, ...(res.error ? { error: res.error } : {}) };
+}
+
+async function dispatchByBudget(env: Env, text: string, options: AlertBudgetOptions): Promise<AlertDispatchResult> {
   const category = normalizeCategory(options.category);
   const urgency = classifyAlert(category);
   const nowMs = options.nowMs ?? Date.now();

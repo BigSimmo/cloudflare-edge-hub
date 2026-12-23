@@ -484,7 +484,7 @@ export async function evaluateCloudDeadManAlarm(
   if (options.notify !== false && !parsed.alerted) {
     const mins = Math.round(staleMs / 60000);
     const msg = `RED: Cloud dead-man alarm triggered. No heartbeat recorded for ${mins}m (last_seen=${parsed.last_seen_at}, source=${parsed.source}).`;
-    alerted = await sendTelegramAlert(env, msg, { category: "outage", nowMs });
+    alerted = await sendTelegramAlert(env, msg, { category: "dead_man", nowMs });
     if (alerted && typeof env.OAUTH_KV.put === "function") {
       await env.OAUTH_KV.put(
         DEADMAN_KV_KEY,
@@ -508,7 +508,7 @@ export async function sendTelegramAlert(
   options?: AlertBudgetOptions,
 ): Promise<boolean> {
   const res = await dispatchTelegramAlert(env, text, options);
-  return res.sent;
+  return res.sent || res.heldBySettings === true; // held by Josh's settings counts as handled, so callers don't retry
 }
 
 export async function notifyGithubWorkflow(env: Env, id: string, alertText: string): Promise<string> {
