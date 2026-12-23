@@ -353,3 +353,40 @@ it("notaryWorker passes true open pending count and requires exact target for ha
     globalThis.fetch = realFetch;
   }
 });
+
+it("refuses look-alike targets, extra wording, contrary words, look-alike letters and another recipient (review 23 Dec 2026)", () => {
+  const owner = String(MATRIX.synthetic_owner_id);
+  const owners = new Set([owner]);
+  const ask = (over: Partial<Ask>): Ask => ({
+    requestId: "req1", chatId: owner, askedAtMs: NOW_MS - 120_000, target: "pr-12", step: "merge",
+    question: "Merge PR 12?", askedBy: "hermes-cloud", hardLine: null, ...over,
+  });
+  const ev = (text: string): OwnerEvent => ({
+    chatId: owner, chatType: "private", senderId: owner, messageId: "m", text, sentAtMs: NOW_MS - 60_000,
+    forwarded: false, viaBot: false, edited: false, inbound: true, replyTo: "req1",
+  });
+  const code = (text: string, a: Ask): string => {
+    try { checkTelegramEvent(ev(text), a, owners, NOW_MS); } catch (err) { if (err instanceof Declined) return err.code; throw err; }
+    return "accepted";
+  };
+  const db = ask({ target: "prod-db", step: "delete", question: "Delete prod-db?", hardLine: "unrecoverable-delete" });
+  for (const t of ["approve delete prod-db-backup", "approve delete old-prod-db", "approve delete prod-db-2",
+    "approve delete the backup of prod-db", "ok, keeping prod-db, delete the logs", "approve delete staging-db, forget prod-db",
+    "ok veto delete prod-db", "yes, d\u043e n\u043et delete prod-db", "yeah right, delete prod-db", "yes delete prod-db /s"]) {
+    assert.ok(["hard-line-needs-explicit-words", "not-affirmative", "target-mismatch"].includes(code(t, db)), t);
+  }
+  assert.equal(checkTelegramEvent(ev("approve delete prod-db"), db, owners, NOW_MS), "hard_line");
+  for (const t of ["yes, forget it", "ok, scratch that", "ok, keeping it", "ok, aborting", "yes, denied", "ok \u{1F44E}",
+    "yeah right", "ok /s", "y\u0435s, go ahead"]) {
+    assert.equal(code(t, ask({})), "not-affirmative", t);
+  }
+  assert.equal(checkTelegramEvent(ev("yes"), ask({}), owners, NOW_MS), "low");
+  const logs = ask({ target: "bucket-logs", step: "delete", question: "Delete old files in bucket-logs?" });
+  assert.ok(["not-affirmative", "target-mismatch"].includes(code("yes, delete staging-logs", logs)));
+  assert.equal(checkTelegramEvent(ev("yes, delete bucket-logs"), logs, owners, NOW_MS), "low");
+  for (const hardLine of [null, "patient-data"]) {
+    const ds = ask({ target: "discharge-summary", step: "send", question: "Send discharge-summary to Dr Smith?", hardLine });
+    assert.equal(code("yes send discharge-summary to Dr Jones", ds), "target-mismatch");
+    assert.equal(checkTelegramEvent(ev("yes send discharge-summary to Dr Smith"), ds, owners, NOW_MS), hardLine ? "hard_line" : "low");
+  }
+});

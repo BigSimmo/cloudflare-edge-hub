@@ -262,7 +262,14 @@ it("a hard line needs typed words naming the action and lasts 30 minutes", async
   n = setup();
   try {
     const id = await n.ask(hard);
+    // The exact target as typed (as Hermes): "paperclip api key" is not "paperclip-api-key".
     await n.owner("yes rotate the paperclip api key", n.replyTo(id));
+    assert.equal(n.records().length, 0);
+  } finally { n.restore(); }
+  n = setup();
+  try {
+    const id = await n.ask(hard);
+    await n.owner("yes rotate paperclip-api-key", n.replyTo(id));
     const [rec] = n.records();
     assert.equal(rec.risk, "hard_line");
     assert.equal(Date.parse(rec.expires_at) - Date.parse(rec.said_at), 30 * 60_000);

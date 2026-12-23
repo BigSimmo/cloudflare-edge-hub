@@ -48,7 +48,13 @@ const SAFE_IDIOM_RE = /\bno need to ask(?: me)? again\b|\bdon t need to ask(?: m
 const NO_RE = /\b(no|nope|nah|not|dont|wont|cant|[0-9a-z_]+n t|do not|never|stop|wait|hold|cancel|decline|reject|later|maybe|unsure|undo)\b/;
 // Words that turn a yes into its opposite ("yes, keep the backup bucket" answering "delete it?"). One counts as plain
 // wording only when the asked target or step itself uses it (step "keep-logs"), never because the question does.
-const CONTRARY_RE = /\b(abort|nothing|none|neither|nor|cannot|refuse|avoid|skip|keep|leave|retain|preserve|except|without|instead)\b/g;
+const CONTRARY_RE = new RegExp(
+  String.raw`\b(abort|aborts|aborted|aborting|nothing|none|neither|nor|cannot|refuse|avoid|skip|keep|keeping|kept` +
+  String.raw`|leave|retain|preserve|except|without|instead|veto|vetoed|forget|scratch|deny|denies|denied` +
+  String.raw`|disregard|nevermind|revoke|retract|halt)\b`, "g");
+// Read on the raw text, because norm() drops them: thumbs-down and other "no" emoji, and sarcasm markers.
+const NEG_EMOJI_RE = /[\u{1F44E}\u{1F645}\u274C\u274E\u2716\u{1F6D1}\u26D4\u{1F6AB}\u270B\u{1F621}\u{1F620}\u{1F92C}\u{1F644}\u{1F612}\u{1F928}]/u;
+const SARCASM_RE = /(?<!\S)\/s(?![\w/])|\byeah,?\s+right\b|\byea,?\s+right\b/iu;
 const CONDITIONAL_RE = /\b(if|once|when|unless|assuming|provided|pending|after|until|but not|not yet)\b/;
 const QUESTION_LEAD_RE = /^(?:should|shall|could|would|can|may|is|are|do|does|did|will|what|which|when|where|why|how)\b/;
 const QUOTE_RE = /^\s*(?:>|"|\u201c|'|\u2018)|\b(?:josh|he|she|they|owner|agent|user)\s+(?:said|wrote|replied|approved|quoted)\b|"[^"]{2,}"|\u201c[^\u201d]{2,}\u201d/iu;
@@ -87,11 +93,32 @@ export function isBareAffirmative(text: string): boolean {
   return BARE_YES_RE.test(norm(t));
 }
 
+/** True when any word mixes Latin letters with look-alike letters of another script (a Cyrillic "о" in "dо"). */
+export function mixedScript(text: string): boolean {
+  for (const word of String(text ?? "").normalize("NFKC").match(/[\p{L}\p{N}_]+/gu) ?? []) {
+    let latin = false;
+    let other = false;
+    for (const ch of word) {
+      if (!/\p{L}/u.test(ch)) continue;
+      if (/\p{Script=Latin}/u.test(ch)) latin = true;
+      else other = true;
+    }
+    if (latin && other) return true;
+  }
+  return false;
+}
+
+/** True when, after NFKC, any letter is outside ASCII (hard lines accept plain ASCII words only). */
+export function nonAsciiLetters(text: string): boolean {
+  return /[^\x00-\x7f]/u.test((String(text ?? "").normalize("NFKC").match(/\p{L}/gu) ?? []).join(""));
+}
+
 /** `action` is the asked target and step; see CONTRARY_RE. */
 export function affirmative(text: string, action = ""): boolean {
   const t = (text || "").trim();
   const n = norm(t);
   if (!n || t.length > 400 || isQuestion(t, n) || QUOTE_RE.test(t)) return false;
+  if (mixedScript(t) || NEG_EMOJI_RE.test(t) || SARCASM_RE.test(t)) return false;
   const cleaned = n.replace(SAFE_IDIOM_RE, " ").replace(/\s+/g, " ").trim();
   const asked = new Set(norm(action).split(" "));
   return cleaned.length > 0 && YES_RE.test(cleaned) && !NO_RE.test(cleaned) && !CONDITIONAL_RE.test(cleaned) &&
@@ -258,12 +285,72 @@ function exactTargetMatch(
   ) {
     return { matched: false, rest: "" };
   }
-  const phrase = ` ${targetParts.join(" ")} `;
-  let padded = ` ${norm(text)} `;
-  if (!padded.includes(phrase)) return { matched: false, rest: "" };
-  // Strip ALL occurrences of the target phrase so repeating it cannot lend a verb token to step.
-  while (padded.includes(phrase)) padded = padded.replace(phrase, " ");
-  return { matched: true, rest: padded.trim() };
+  // The whole target as typed (as Hermes): never a piece of a longer name such as "prod-db-backup".
+  const cleaned = cleanRefText(text);
+  if (!exactTargetRe(ask.target).test(cleaned)) return { matched: false, rest: "" };
+  // Strip ALL occurrences of the target so repeating it cannot lend a verb token to step.
+  return { matched: true, rest: norm(cleaned.replace(exactTargetRe(ask.target, "g"), " ")) };
+}
+
+/** The whole target as typed: never a piece of a longer name such as `prod-db-backup` (Hermes _exact_target_re). */
+export function exactTargetRe(target: string, flags = ""): RegExp {
+  const esc = (part: string) => part.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+  const body = String(target ?? "").trim().split(/\s+/).filter(Boolean).map(esc).join("\\s+");
+  // Delimited only by space or ordinary punctuation, so U+2011 and other look-alike joiners never split a name.
+  return new RegExp(`(?<![^\\s(\\[<\`'",:;!])${body}(?![./:]\\w)(?![^\\s,.!?:;)\\]>\`'"])`, `iu${flags}`);
+}
+
+// A named recipient: a titled name ("Dr Smith") or an email address. One named in the reply must be one the ask named.
+const TITLES: Record<string, string> = { dr: "dr", doctor: "dr", prof: "prof", professor: "prof", mr: "mr", mrs: "mrs",
+  ms: "ms", mx: "mx", miss: "miss" };
+const RECIPIENT_RE = /\b(doctor|professor|dr|prof|mrs|mr|ms|mx|miss)\.?\s+([a-z][a-z'-]*)/gu;
+const EMAIL_RE = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/gu;
+const TO_RECIPIENT_RE = /\bto\s+((doctor|professor|dr|prof|mrs|mr|ms|mx|miss)\.?\s+([a-z][a-z'-]*))/gu;
+
+function recipients(text: string): Set<string> {
+  const t = cleanRefText(text).toLowerCase();
+  const out = new Set<string>();
+  for (const m of t.matchAll(RECIPIENT_RE)) out.add(`${TITLES[m[1]]} ${m[2]}`);
+  for (const m of t.matchAll(EMAIL_RE)) out.add(m[0].replace(/\.+$/, ""));
+  return out;
+}
+
+/** True when the reply names a recipient the ask did not ("to Dr Jones" for "to Dr Smith?"). */
+export function recipientConflict(text: string, ask: Pick<Ask, "target" | "question">): boolean {
+  const asked = recipients(`${ask.question} ${ask.target}`);
+  return [...recipients(text)].some((r) => !asked.has(r));
+}
+
+const NO_ASK_AGAIN_RE = /\b(?:no need to|don['\u2019]?t need to) ask(?: me)? again\b/giu;
+const STRICT_FILLER = new Set(("yes yeah yep yup y ok okay sure i approve approved confirm confirmed go ahead do it please proceed " +
+  "the a an this that these those it them for to of now").split(" "));
+
+/** Affirmation, operation and exact target, with nothing else of substance (ported from Hermes, every step).
+ * A named recipient is dropped only when it is the asked one. */
+export function isPlainApproval(text: string, ask: Pick<Ask, "target" | "step" | "question">, requireTarget = false): boolean {
+  let rest = cleanRefText(text).replace(NO_ASK_AGAIN_RE, " ").toLowerCase();
+  const target = String(ask.target ?? "").trim();
+  const known = new Set(prRefs(target).refs.map((r) => r.num));
+  let named = Boolean(target) && exactTargetRe(target).test(rest);
+  if (named) rest = rest.replace(exactTargetRe(target, "g"), " ");
+  if (known.size > 0) {
+    const said = prRefs(rest);
+    if ([...known].every((n) => said.refs.some((r) => r.num === n))) {
+      named = true;
+      rest = said.rest.replace(/<\s*>|\(\s*\)/g, " ");
+    }
+  }
+  if (requireTarget && !named) return false;
+  // The question's own words are allowed only when repeated whole and in order.
+  const q = String(ask.question ?? "").toLowerCase();
+  const asked: string[] = (target ? q.replace(exactTargetRe(target, "g"), " ") : q).match(/[a-z0-9]+/g) ?? [];
+  if (asked.length >= 2) rest = rest.replace(new RegExp(`(?<![\\w-])${asked.join("\\s+")}(?![\\w-])`, "g"), " ");
+  const allowed = recipients(`${ask.question} ${target}`);
+  rest = rest.replace(TO_RECIPIENT_RE, (full, _r: string, title: string, name: string) =>
+    allowed.has(`${TITLES[title]} ${name}`) ? " " : full);
+  const step: string[] = String(ask.step ?? "").toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  return rest.split(/\s+/).map((w) => w.replace(/^[,.!:;]+|[,.!:;]+$/g, ""))
+    .every((w) => !w || STRICT_FILLER.has(w) || step.includes(w) || (step.length > 1 && w === step.join("-")));
 }
 
 /** Hard lines require BOTH an explicit matching operation (ask.step) AND the exact target (ask.target). */
@@ -301,9 +388,11 @@ export function namesTheAction(
     const saidNums = new Set(prRefs(text).refs.map((r) => r.num));
     if ([...known].every((n) => saidNums.has(n))) return true;
   }
+  const target = String(ask.target ?? "").trim();
+  if (target && !GENERIC_NAMES.has(target.toLowerCase()) && exactTargetRe(target).test(cleanRefText(text))) return true;
   const saidTokens = (text || "").toLowerCase().match(/[a-z0-9]+/g) ?? [];
   const said = ` ${saidTokens.join(" ")} `;
-  const wholes = [ask.target];
+  const wholes: string[] = [];
   if (allowStepOnly) {
     wholes.push(ask.step);
   }
@@ -348,7 +437,9 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
   const hard = hardLineOf(ask);
   if (hard && !HARD_LINES.has(hard)) throw new Declined("unknown-hard-line");
   if (!affirmative(ev.text, `${ask.target} ${ask.step}`)) throw new Declined("not-affirmative");
-  if (explicitTargetConflict(ev.text, ask)) throw new Declined("target-mismatch");
+  if (explicitTargetConflict(ev.text, ask) || recipientConflict(ev.text, ask)) throw new Declined("target-mismatch");
+  if (hard && nonAsciiLetters(ev.text)) throw new Declined("hard-line-needs-explicit-words");
+  if (!isPlainApproval(ev.text, ask, Boolean(hard))) throw new Declined(hard ? "hard-line-needs-explicit-words" : "not-affirmative");
   const directReply = Boolean(ev.replyTo && ev.replyTo === ask.requestId);
   const pendingCount = ask.pendingCount ?? 1;
   const named = hard ? namesHardLineAction(ev.text, ask) : namesTheAction(ev.text, ask, pendingCount === 1);
