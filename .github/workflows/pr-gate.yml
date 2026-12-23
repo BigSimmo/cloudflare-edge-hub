@@ -1,0 +1,21 @@
+name: pr-gate
+# Keeps the PR labels up to date. The rules, script and on/off list live once, in BigSimmo/agent-estate (docs/pr-labels.md).
+# It never checks out or runs code from a PR.
+on:
+  workflow_run:
+    workflows: ["PR gate ping"]
+    types: [requested]
+  issue_comment:
+    types: [created, edited, deleted]
+  schedule:
+    - cron: '7,37 * * * *'
+permissions: {}
+jobs:
+  gate:
+    permissions:
+      contents: read
+      checks: read
+      statuses: write
+      issues: write
+      pull-requests: write
+    uses: BigSimmo/agent-estate/.github/workflows/pr-gate.yml@review-base

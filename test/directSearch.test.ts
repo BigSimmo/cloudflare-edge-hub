@@ -1,0 +1,258 @@
+// search_everywhere direct cloud routes (PC off). All data below is made up; no real mail, clinical or patient data.
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { generateKeyPairSync, verify } from "node:crypto";
+import { setGlobalEstop } from "../src/estop.ts";
+import { buildCloudSearchAdapters, runSearchEverywhere } from "../src/searchEverywhere.ts";
+import type { Env } from "../src/types.ts";
+
+const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const SA_KEY = JSON.stringify({
+  client_email: "search@example.test",
+  private_key: privateKey.export({ type: "pkcs8", format: "pem" }),
+});
+const ROOT = "1zPC7wt0BMqbJRE-SekxEaxUrNMnS_ckq";
+const SOURCES = ["drive", "notion"];
+const KEYS = { NOTION_SEARCH_TOKEN: "notion-test", DRIVE_SEARCH_SA_KEY: SA_KEY };
+
+function makeEnv(overrides: Record<string, unknown> = {}): Env {
+  const store = new Map<string, string>();
+  return {
+    OAUTH_KV: {
+      get: async (k: string) => store.get(k) ?? null,
+      put: async (k: string, v: string) => void store.set(k, v),
+      delete: async (k: string) => void store.delete(k),
+      list: async () => ({ keys: [], list_complete: true, cursor: "" }),
+    },
+    MAIL_MCP_URL: "https://pc.example.test",
+    MAIL_MCP_TOKEN: "pc-test",
+    ...KEYS,
+    ...overrides,
+  } as unknown as Env;
+}
+
+const file = (name: string, parent?: string) => ({
+  id: `id-${name}`, name, modifiedTime: "2026-12-20T00:00:00Z", webViewLink: `https://drive.google.com/file/d/${encodeURIComponent(name)}/view`,
+  ...(parent ? { parents: [parent] } : {}),
+});
+const page = (title: string, extra: object = {}) => ({
+  object: "page", id: "p", url: "https://www.notion.so/p", last_edited_time: "2026-12-20T00:00:00Z",
+  properties: { Name: { type: "title", title: [{ plain_text: title }] } }, ...extra,
+});
+interface World {
+  pc?: (url: string) => Response | Promise<Response>;
+  files?: object[];
+  folders?: object[];
+  pages?: object[];
+  notion?: () => Response;
+}
+interface Call { url: string; init?: RequestInit }
+
+async function search(env: Env, world: World = {}, args: Record<string, unknown> = {}, hubOwner = false) {
+  const calls: Call[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push({ url, init });
+    if (url.startsWith("https://pc.example.test/")) return (world.pc ?? (() => new Response("tunnel down", { status: 530 })))(url);
+    if (url === "https://oauth2.googleapis.com/token") return Response.json({ access_token: "drive-test" });
+    if (url.startsWith("https://www.googleapis.com/drive/v3/files?")) {
+      const q = new URL(url).searchParams.get("q") ?? "";
+      return Response.json({ files: q.startsWith("mimeType =") ? world.folders ?? [] : world.files ?? [] });
+    }
+    if (url === "https://api.notion.com/v1/search") return world.notion?.() ?? Response.json({ results: world.pages ?? [] });
+    throw new Error(`unexpected request ${url}`);
+  }) as typeof fetch;
+  try {
+    const out = await runSearchEverywhere(env, { query: "lithium monitoring", sources: SOURCES, ...args },
+      { client: "dot-search", audit: () => {}, ...buildCloudSearchAdapters(env, { hubOwner }) });
+    return { out, calls, titles: (source: string) => out.results.filter((r) => r.source === source).map((r) => r.title).sort() };
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+const direct = (calls: Call[]) => calls.filter((c) => !c.url.startsWith("https://pc.example.test/"));
+
+describe("search_everywhere direct routes: PC off", () => {
+  it("finds the item in Drive and Notion", async () => {
+    const { out, calls, titles } = await search(makeEnv(), {
+      files: [file("PC-off test: lithium monitoring", ROOT)],
+      pages: [page("PC-off test: lithium monitoring"), page("binned", { in_trash: true })],
+    });
+    for (const s of SOURCES) {
+      assert.deepEqual(out.sources[s], { status: "ok", count: 1 }, s);
+      assert.deepEqual(titles(s), ["PC-off test: lithium monitoring"], s);
+    }
+    // Drive asks for names only, with a metadata-only read scope and a correctly signed assertion.
+    const token = calls.find((c) => c.url.includes("oauth2"))!;
+    const [head, claims, sig] = new URLSearchParams(String(token.init?.body)).get("assertion")!.split(".");
+    assert.ok(verify("sha256", Buffer.from(`${head}.${claims}`), publicKey, Buffer.from(sig, "base64url")));
+    assert.equal(JSON.parse(Buffer.from(claims, "base64url").toString()).scope, "https://www.googleapis.com/auth/drive.metadata.readonly");
+    const listed = calls.filter((c) => c.url.includes("/drive/v3/files"));
+    assert.ok(listed.every((c) => (c.init?.method ?? "GET") === "GET" && !c.url.includes("fullText")));
+  });
+
+  it("also covers an unreachable PC and one that never answers", async (t) => {
+    const world = { pages: [page("Lithium")] };
+    const down = await search(makeEnv(), { ...world, pc: () => Promise.reject(new TypeError("fetch failed")) }, { sources: ["notion"] });
+    assert.equal(down.out.sources.notion.status, "ok");
+
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const pending = search(makeEnv(), { ...world, pc: () => new Promise<Response>(() => {}) }, { sources: ["notion"] });
+    for (let i = 0; i < 20; i += 1) await new Promise((r) => setImmediate(r));
+    t.mock.timers.tick(14_000);
+    assert.equal((await pending).out.sources.notion.status, "ok");
+  });
+
+  it("waits out the PC's own 12 s deadline before going direct", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let answer!: (r: Response) => void;
+    const pending = search(makeEnv(), { pc: () => new Promise<Response>((r) => { answer = r; }) }, { sources: ["notion"] });
+    for (let i = 0; i < 20; i += 1) await new Promise((r) => setImmediate(r));
+    t.mock.timers.tick(13_000);
+    answer(Response.json({ results: [{ source: "notion", title: "From the PC" }] }));
+    const { calls, titles } = await pending;
+    assert.deepEqual(titles("notion"), ["From the PC"]);
+    assert.deepEqual(direct(calls), []);
+  });
+
+  it("a network error that names the request never reaches the reason", async () => {
+    const realText = "lithium-secret-url-text";
+    const { out } = await search(makeEnv(), {
+      notion: () => { throw new TypeError(`fetch failed: https://api.notion.com/?q=${realText}`); },
+    }, { sources: ["notion"] });
+    assert.deepEqual(out.sources.notion, { status: "error", reason: "Notion unreachable" });
+  });
+
+  it("reports a source without its key as unavailable and not configured, and contacts nothing for it", async () => {
+    const { out, calls } = await search(makeEnv({ NOTION_SEARCH_TOKEN: undefined, DRIVE_SEARCH_SA_KEY: " " }));
+    for (const s of SOURCES) {
+      assert.equal(out.sources[s].status, "unavailable", s);
+      assert.match(out.sources[s].reason ?? "", /not configured/, s);
+    }
+    assert.deepEqual(direct(calls), []);
+  });
+
+  it("one failing route does not affect the others, and no upstream text reaches the reason", async () => {
+    const world = { files: [file("Lithium", ROOT)] };
+    for (const notion of [() => new Response("secret upstream text", { status: 500 }), () => new Response("secret upstream text")]) {
+      const { out } = await search(makeEnv(), { ...world, notion });
+      assert.equal(out.sources.notion.status, "error");
+      assert.ok(!JSON.stringify(out).includes("secret upstream"));
+      assert.equal(out.sources.drive.count, 1);
+    }
+    const badKey = await search(makeEnv({ DRIVE_SEARCH_SA_KEY: "not-a-key-value" }), world, { sources: ["drive"] });
+    assert.equal(badKey.out.sources.drive.status, "error");
+    assert.ok(!JSON.stringify(badKey.out).includes("not-a-key-value"));
+  });
+});
+
+describe("search_everywhere direct routes: PC on", () => {
+  it("uses the PC alone when it answers, including when it finds nothing", async () => {
+    const pc = (url: string) => Response.json({
+      results: [{ source: "drive", title: "From the PC" }], sources: {},
+    });
+    const { out, calls, titles } = await search(makeEnv(), { pc });
+    assert.deepEqual(titles("drive"), ["From the PC"]);
+    assert.equal(out.sources.notion.count, 0);
+    assert.deepEqual(direct(calls), []);
+  });
+
+  it("a refusal by the PC stays a refusal", async () => {
+    for (const status of [302, 400, 401, 403]) {
+      const { out, calls } = await search(makeEnv(), { pc: () => new Response(null, { status }) });
+      for (const s of SOURCES) assert.equal(out.sources[s].status, "error", `${s} ${status}`);
+      assert.deepEqual(direct(calls), []);
+    }
+  });
+});
+
+describe("search_everywhere direct routes: mail stays PC only", () => {
+  it("has no direct route for personal mail, so a PC that is off is still an error", async () => {
+    for (const hubOwner of [false, true]) {
+      for (const pc of [() => new Response("down", { status: 530 }), () => Promise.reject(new TypeError("fetch failed"))]) {
+        const { out, calls } = await search(makeEnv(), { pc }, { sources: ["mail_personal"] }, hubOwner);
+        assert.equal(out.sources.mail_personal.status, "error");
+        assert.match(out.sources.mail_personal.reason ?? "", /pc bridge HTTP 530|fetch failed/);
+        assert.deepEqual(direct(calls), []);
+      }
+    }
+  });
+});
+
+describe("search_everywhere direct routes: safeguards", () => {
+  it("ESTOP on: nothing is contacted, also when it is set during the PC wait", async () => {
+    const stopped = makeEnv();
+    await setGlobalEstop(stopped, { setBy: "test", source: "cli" });
+    const first = await search(stopped);
+    assert.equal(first.out.estop, true);
+    assert.deepEqual(first.calls, []);
+
+    const env = makeEnv();
+    const late = await search(env, {
+      pc: async () => {
+        await setGlobalEstop(env, { setBy: "test", source: "cli" });
+        return new Response(null, { status: 530 });
+      },
+    });
+    assert.deepEqual(direct(late.calls), []);
+    assert.deepEqual(late.out.results, []);
+  });
+
+  it("never sends a query that carries patient details", async () => {
+    const { calls } = await search(makeEnv(), {}, { query: "Jane Citizen UMRN A1234567" });
+    assert.deepEqual(direct(calls), []);
+  });
+
+  it("drops and counts results with patient details on every route", async () => {
+    const { out } = await search(makeEnv(), {
+      files: [file("Jane Citizen UMRN A1234567", ROOT)],
+      pages: [page("Jane Citizen UMRN A1234567")],
+    });
+    assert.deepEqual(out.results, []);
+    assert.equal(out.dropped.patient, 2);
+  });
+
+  it("Drive keeps to AI-Agent-Storage and drops excluded subfolders", async () => {
+    const folders = [
+      { id: "notes", name: "Notes", parents: [ROOT] },
+      { id: "ocr", name: "Clinical-OCR-batch1", parents: ["notes"] },
+      { id: "deep", name: "pages", parents: ["ocr"] },
+      { id: "elsewhere", name: "Emails", parents: ["my-drive"] },
+      { id: "loop", name: "Loop", parents: ["loop"] },
+    ];
+    const { out, titles } = await search(makeEnv(), {
+      folders,
+      files: [file("ok", "notes"), file("ocr page", "deep"), file("other folder", "elsewhere"), file("unknown parent", "gone"),
+        file("shared alone"), file("looped", "loop"), file("server.pem", "notes")],
+    }, { sources: ["drive"] });
+    assert.deepEqual(titles("drive"), ["ok"]);
+    assert.equal(out.dropped.excluded_path, 2);
+  });
+
+  it("cannot bring back a hidden flowchart, by name, folder or link", async () => {
+    const names = [
+      "Depression_Algorithm.md", "MDD Episode Algorithm - 2026.pdf", "Depression Algorithms.pdf",
+      "library__b1__Depression_Algorithm.pdf", "Depression Algorithm (RANZCP).docx", "guide fec425ba4140.pdf",
+    ];
+    const notion = (title: string, url = "https://www.notion.so/p") => page(title, { url });
+    const { out, titles } = await search(makeEnv(), {
+      folders: [{ id: "chart", name: "Depression Algorithm", parents: [ROOT] }],
+      files: [...names.map((n) => file(n, ROOT)), file("page 1.png", "chart"), file("Lithium.pdf", ROOT)],
+      pages: [
+        ...names.map((n) => notion(n)),
+        notion("Untitled", "https://www.notion.so/Depression-Algorithm-0123456789abcdef"),
+        notion("Lithium"),
+      ],
+    });
+    assert.deepEqual(titles("drive"), ["Lithium.pdf"]);
+    assert.deepEqual(titles("notion"), ["Lithium"]);
+    assert.ok(!/algorithm|fec425/i.test(JSON.stringify(out.results)));
+  });
+
+  it("escapes the Drive query, so search text cannot add a clause", async () => {
+    const { calls } = await search(makeEnv(), {}, { query: "x' or name contains 'y \\", sources: ["drive"] });
+    const q = calls.map((c) => new URL(c.url).searchParams.get("q") ?? "").find((v) => v.startsWith("name"))!;
+    assert.equal(q.replace(/'(?:[^'\\]|\\.)*'/g, "S"), "name contains S and name contains S and name contains S and name contains S and name contains S and name contains S and trashed = false and mimeType != S and mimeType != S");
+  });
+});

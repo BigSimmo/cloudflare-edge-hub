@@ -275,11 +275,13 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
   const replied = msg?.reply_to_message;
   if (replied && typeof replied === "object") {
     // A negative reply to an ask he already approved withdraws that approval.
-    const used = await db.prepare(`SELECT record_id FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
-      AND status IN ('used', 'revoked')`).bind(botId, chatId, String(replied.message_id)).first<string>("record_id");
+    const asked = await db.prepare(`SELECT record_id, target, step FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
+      AND status IN ('used', 'revoked')`).bind(botId, chatId, String(replied.message_id))
+      .first<{ record_id: string; target: string; step: string }>();
+    const used = asked?.record_id;
     if (used) {
       const n = (typeof msg.text === "string" ? msg.text : "");
-      if (!affirmative(n)) await revoke(db, botId, used, "revoked-by-reply", nowMs);
+      if (!affirmative(n, `${asked.target} ${asked.step}`)) await revoke(db, botId, used, "revoked-by-reply", nowMs);
       else await logEvent(db, botId, "ask-already-used", nowMs);
       return;
     }

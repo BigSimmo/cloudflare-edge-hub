@@ -1,0 +1,305 @@
+import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { beforeEach, test } from "node:test";
+import worker, { Relay } from "../src/index.ts";
+import { allowedCallback, allowedRedirect, hmac, makeReplyToken, readReplyToken, splitText } from "../src/core.ts";
+
+const SECRET = "s".repeat(48);
+const OWNER = "111222333";
+const SUB_SECRET = "whsec_" + Buffer.alloc(32, 7).toString("base64");
+type Call = { url: string; init: any; body: any };
+let calls: Call[];
+let handlers: Record<string, (c: Call) => Response>;
+let stop: () => Response;
+let env: any;
+let boxes: Map<string, any>;
+let update = 1;
+
+function makeBox(name: string) {
+  const db = new DatabaseSync(":memory:");
+  const ctx: any = {
+    alarm: null,
+    storage: {
+      sql: {
+        exec(q: string, ...a: any[]) {
+          if (q.trim().includes(";\n")) return db.exec(q), { toArray: () => [] };
+          const rows = db.prepare(q).all(...a);
+          return { toArray: () => rows };
+        },
+      },
+      getAlarm: async () => ctx.alarm,
+      setAlarm: async (t: number) => void (ctx.alarm = t),
+    },
+  };
+  const box: any = new (Relay as any)(ctx, env);
+  box.db = db;
+  box.testCtx = ctx;
+  return box;
+}
+
+beforeEach(() => {
+  calls = [];
+  stop = () => Response.json({ stopped: false, corrupt: false });
+  boxes = new Map();
+  handlers = {};
+  env = {
+    OWNER_ID: OWNER, PUBLIC_ORIGIN: "https://bots.example.test", RELAY_SECRET: SECRET,
+    GROK_BOT_TOKEN: "1:g", DOT_BOT_TOKEN: "2:d", CLAUDE_BOT_TOKEN: "3:c",
+    GROK_WAKE_URL: "https://hooks.grok.com/r/1", GROK_WAKE_KEY: "gk",
+    CLAUDE_FIRE_URL: "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire", CLAUDE_FIRE_TOKEN: "ck",
+    STOP_URL: "https://hub.example.test/api/estop/state",
+    RELAY: { idFromName: (n: string) => n, get: (n: string) => boxes.get(n) ?? (boxes.set(n, makeBox(n)), boxes.get(n)) },
+  };
+  globalThis.fetch = (async (input: any, init: any) => {
+    if (String(input).includes("/estop/state")) return stop();
+    const c = { url: String(input), init, body: JSON.parse(init.body) };
+    calls.push(c);
+    for (const [part, h] of Object.entries(handlers)) if (c.url.includes(part)) return h(c);
+    if (c.url.includes("getWebhookInfo")) return Response.json({ ok: true, result: { url: "" } });
+    return Response.json({ ok: true, result: {} });
+  }) as any;
+});
+
+const to = (part: string) => calls.filter((c) => c.url.includes(part));
+const says = () => to("sendMessage").map((c) => c.body.text);
+const call = (path: string, init: any = {}) => worker.fetch(new Request("https://bots.example.test" + path, init), env);
+async function send(bot: string, text: string | undefined, over: any = {}, secret?: string) {
+  const { id, ...msg } = over;
+  return call("/tg/" + bot, {
+    method: "POST",
+    headers: { "x-telegram-bot-api-secret-token": secret ?? (await hmac(SECRET, "webhook:" + bot)) },
+    body: JSON.stringify({ update_id: id ?? update++, message: { message_id: 50, text, from: { id: Number(OWNER) }, chat: { id: Number(OWNER), type: "private" }, ...msg } }),
+  });
+}
+const reply = (token: string, body: any) => call("/reply", { method: "POST", headers: { authorization: "Bearer " + token }, body: JSON.stringify(body) });
+
+test("a wrong or another bot's webhook secret is refused", async () => {
+  assert.equal((await send("grok", "hi", {}, "x")).status, 401);
+  assert.equal((await send("grok", "hi", {}, await hmac(SECRET, "webhook:dot"))).status, 401);
+  assert.equal(calls.length, 0);
+});
+
+test("strangers, groups and bots get silence", async () => {
+  await send("grok", "hi", { from: { id: 999 } });
+  await send("grok", "hi", { chat: { id: -5, type: "group" } });
+  await send("grok", "hi", { from: { id: Number(OWNER), is_bot: true } });
+  assert.equal(calls.length, 0);
+});
+
+test("Grok is woken with the message and can answer once", async () => {
+  await send("grok", "What is on today?");
+  const wake = to("hooks.grok.com")[0];
+  assert.equal(wake.init.headers.authorization, "Bearer gk");
+  assert.equal(wake.body.message, "What is on today?");
+  assert.equal(to("setMessageReaction").length, 1);
+  assert.equal((await reply(wake.body.reply_token, { text: "Two meetings." })).status, 200);
+  assert.equal((await (await reply(wake.body.reply_token, { text: "Two meetings." })).json() as any).note, "Already sent.");
+  assert.equal((await reply(wake.body.reply_token, { text: "Another" })).status, 409);
+  assert.deepEqual(says(), ["Two meetings."]);
+  assert.equal(to("sendMessage")[0].body.chat_id, OWNER);
+  await send("grok", "And tomorrow?");
+  assert.deepEqual(to("hooks.grok.com")[1].body.earlier_messages, [{ from: "Josh", text: "What is on today?" }, { from: "you", text: "Two meetings." }]);
+});
+
+test("Claude routine gets the documented call", async () => {
+  await send("claude", "Hello");
+  const c = to("api.anthropic.com")[0];
+  assert.equal(c.init.headers["anthropic-version"], "2026-10-21");
+  assert.equal(JSON.parse(c.body.text).message, "Hello");
+});
+
+test("a repeated Telegram update wakes only once", async () => {
+  await send("grok", "one", { id: 9001 });
+  await send("grok", "one", { id: 9001 });
+  assert.equal(to("hooks.grok.com").length, 1);
+});
+
+test("a key is never sent to an unexpected site", async () => {
+  env.GROK_WAKE_URL = "https://grok.com.evil.test/x";
+  await send("grok", "hi");
+  assert.equal(to("evil").length, 0);
+  assert.match(says()[0], /address looks wrong/);
+});
+
+test("refusals are explained in plain words", async () => {
+  handlers["hooks.grok.com"] = () => new Response("", { status: 402 });
+  await send("grok", "hi");
+  assert.match(says()[0], /out of credit/);
+});
+
+test("emergency stop blocks both directions, and an unreadable stop counts as on", async () => {
+  await send("grok", "hi");
+  const t = to("hooks.grok.com")[0].body.reply_token;
+  stop = () => Response.json({ stopped: true, corrupt: false });
+  assert.equal((await reply(t, { text: "late" })).status, 409);
+  await send("grok", "again");
+  assert.equal(to("hooks.grok.com").length, 1);
+  assert.match(says().at(-1)!, /emergency stop is on/);
+  for (const bad of [() => { throw new Error("down"); }, () => new Response("<html>"), () => Response.json({}), () => Response.json({ stopped: false, corrupt: true })]) {
+    stop = bad as any;
+    await send("grok", "again");
+  }
+  await send("grok", "again");
+  assert.equal(to("hooks.grok.com").length, 1);
+});
+
+test("a name with a record number is held in both directions", async () => {
+  const risky = "Patient Jane Citizen UMRN A1234567 needs review";
+  await send("grok", risky);
+  assert.equal(to("hooks.grok.com").length, 0);
+  assert.match(says()[0], /Not sent/);
+  await send("grok", "hi");
+  assert.equal((await reply(to("hooks.grok.com")[0].body.reply_token, { text: risky })).status, 409);
+});
+
+test("reply tokens can't be altered, reused elsewhere or used late", async () => {
+  const t = await makeReplyToken(SECRET, "grok", 5, Date.now() + 1000);
+  assert.deepEqual(await readReplyToken(SECRET, t), { bot: "grok", messageId: 5 });
+  assert.equal(await readReplyToken(SECRET, t.replace("grok", "dot")), null);
+  assert.equal(await readReplyToken(SECRET, t, Date.now() + 2000), null);
+  assert.equal(await readReplyToken("z".repeat(48), t), null);
+});
+
+test("overlapping answers post only once", async () => {
+  await send("grok", "hi");
+  const t = to("hooks.grok.com")[0].body.reply_token;
+  const same = await Promise.all([reply(t, { text: "A" }), reply(t, { text: "A" }), reply(t, { text: "B" })]);
+  assert.equal(says().length, 1);
+  assert.equal(same.filter((r) => r.status === 409).length, 1);
+});
+
+test("a failed Telegram send can be retried", async () => {
+  await send("grok", "hi");
+  const t = to("hooks.grok.com")[0].body.reply_token;
+  handlers.sendMessage = () => Response.json({ ok: false });
+  assert.equal((await reply(t, { text: "A" })).status, 409);
+  delete handlers.sendMessage;
+  assert.equal((await reply(t, { text: "A" })).status, 200);
+});
+
+test("no answer after ten minutes is reported once, and a late answer still posts", async () => {
+  await send("grok", "hi");
+  const box = boxes.get("grok");
+  assert.ok(box.testCtx.alarm);
+  box.db.exec("UPDATE messages SET created=created-700000");
+  await box.alarm();
+  await box.alarm();
+  assert.equal(says().filter((s) => /hasn't answered/.test(s)).length, 1);
+  assert.equal((await reply(to("hooks.grok.com")[0].body.reply_token, { text: "Sorry" })).status, 200);
+});
+
+test("linking never takes over a bot something else is using", async () => {
+  handlers["bot1:g/getWebhookInfo"] = () => Response.json({ ok: true, result: { url: "https://other.test" } });
+  await worker.scheduled({} as any, env);
+  assert.equal(to("bot1:g/setWebhook").length, 0);
+  const set = to("bot2:d/setWebhook")[0].body;
+  assert.equal(set.url, "https://bots.example.test/tg/dot");
+  assert.deepEqual(set.allowed_updates, ["message"]);
+  assert.equal(set.secret_token, await hmac(SECRET, "webhook:dot"));
+});
+
+test("with no bot codes, nothing is contacted", async () => {
+  env.GROK_BOT_TOKEN = env.DOT_BOT_TOKEN = env.CLAUDE_BOT_TOKEN = undefined;
+  await worker.scheduled({} as any, env);
+  assert.equal(calls.length, 0);
+});
+
+async function signIn(bot = "dot", redirect = "https://chatgpt.com/connector/oauth/abc") {
+  const reg: any = await (await call(`/${bot}/register`, { method: "POST", body: JSON.stringify({ redirect_uris: [redirect] }) })).json();
+  const verifier = "v".repeat(50);
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  const q = new URLSearchParams({ response_type: "code", client_id: reg.client_id, redirect_uri: redirect, code_challenge: challenge, code_challenge_method: "S256", state: "st" });
+  const html = await (await call(`/${bot}/authorize?${q}`)).text();
+  const r = /name="r" value="([^"]+)"/.exec(html)![1];
+  const code = /Sign-in code: (\d{8})/.exec(says().at(-1)!)![1];
+  return { reg, verifier, redirect, r, code };
+}
+const post = (path: string, f: any) => call(path, { method: "POST", body: new URLSearchParams(f) });
+
+async function connect() {
+  const s = await signIn();
+  const done = await post("/dot/authorize", { r: s.r, code: s.code });
+  const loc = new URL(done.headers.get("location")!);
+  assert.equal(loc.searchParams.get("state"), "st");
+  const form = { grant_type: "authorization_code", code: loc.searchParams.get("code")!, client_id: s.reg.client_id, redirect_uri: s.redirect, code_verifier: s.verifier };
+  const tok: any = await (await post("/dot/token", form)).json();
+  return { ...s, form, tok };
+}
+const rpc = async (token: string, method: string, params: any = {}, bot = "dot") =>
+  (await call(`/${bot}/mcp`, { method: "POST", headers: { authorization: "Bearer " + token }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) })).json() as any;
+
+test("sign-in needs the code from Telegram, works once, and stays with its bot", async () => {
+  assert.equal((await call("/dot/mcp", { method: "POST", body: "{}" })).status, 401);
+  assert.equal((await call("/dot/register", { method: "POST", body: JSON.stringify({ redirect_uris: ["https://evil.test/cb"] }) })).status, 400);
+  const c = await connect();
+  assert.ok(c.tok.access_token);
+  assert.equal((await post("/dot/authorize", { r: c.r, code: c.code })).status, 400);
+  assert.equal((await post("/dot/token", c.form)).status, 400);
+  assert.equal((await rpc(c.tok.access_token, "tools/list")).result.tools.length, 2);
+  assert.equal((await rpc(c.tok.access_token, "tools/list", {}, "claude")).error, "unauthorized");
+  const again: any = await (await post("/dot/token", { grant_type: "refresh_token", refresh_token: c.tok.refresh_token, client_id: c.reg.client_id })).json();
+  assert.ok(again.access_token);
+});
+
+test("sign-in codes can't be guessed: five tries, three requests", async () => {
+  const s = await signIn();
+  for (let i = 0; i < 5; i++) assert.equal((await post("/dot/authorize", { r: s.r, code: "x" })).status, 400);
+  assert.equal((await post("/dot/authorize", { r: s.r, code: s.code })).status, 400);
+  await signIn();
+  await signIn();
+  await assert.rejects(signIn());
+});
+
+test("the wrong code verifier gets no access", async () => {
+  const s = await signIn();
+  const loc = new URL((await post("/dot/authorize", { r: s.r, code: s.code })).headers.get("location")!);
+  assert.equal((await post("/dot/token", { grant_type: "authorization_code", code: loc.searchParams.get("code")!, client_id: s.reg.client_id, redirect_uri: s.redirect, code_verifier: "wrong" })).status, 400);
+});
+
+test("Dot subscribes, is woken with a valid signature, and answers", async () => {
+  const { tok } = await connect();
+  const p = { name: "telegram.message", arguments: {}, delivery: { mode: "webhook", url: "https://hooks.openai.com/e/1", secret: SUB_SECRET }, ttlMs: null };
+  handlers["hooks.openai.com"] = () => Response.json({ challenge: "no" });
+  assert.equal((await rpc(tok.access_token, "events/subscribe", p)).error.code, -32015);
+  await send("dot", "early");
+  assert.match(says().at(-1)!, /isn't connected yet/);
+  handlers["hooks.openai.com"] = (c) => Response.json(c.body.type === "verification" ? { challenge: c.body.challenge } : {});
+  assert.match((await rpc(tok.access_token, "events/subscribe", p)).result.id, /^sub_/);
+  calls = [];
+  await send("dot", "hello Dot");
+  const d = to("hooks.openai.com")[0];
+  const h = d.init.headers;
+  const want = createHmac("sha256", Buffer.alloc(32, 7)).update(`${h["webhook-id"]}.${h["webhook-timestamp"]}.${d.init.body}`).digest("base64");
+  assert.equal(h["webhook-signature"], "v1," + want);
+  assert.equal(d.body.data.message, "hello Dot");
+  assert.equal(JSON.stringify(d.body).includes("reply_token"), false);
+  const id = d.body.data.message_id;
+  const r = await rpc(tok.access_token, "tools/call", { name: "telegram_reply", arguments: { message_id: id, text: "Hi Josh" } });
+  assert.equal(r.result.isError, false);
+  assert.deepEqual(says(), ["Hi Josh"]);
+});
+
+test("callback and redirect addresses are limited to the right companies", () => {
+  for (const bad of ["http://chatgpt.com/x", "https://chatgpt.com.evil.test", "https://evilchatgpt.com", "https://a@chatgpt.com/", "https://chatgpt.com:8443/"]) {
+    assert.equal(allowedCallback(bad), null, bad);
+    assert.equal(allowedRedirect("dot", bad), null, bad);
+  }
+  assert.ok(allowedRedirect("claude", "https://claude.ai/api/mcp/auth_callback"));
+  assert.equal(allowedRedirect("claude", "https://chatgpt.com/x"), null);
+});
+
+test("long answers split under Telegram's limit without losing words", () => {
+  const text = Array.from({ length: 3000 }, (_, i) => "word" + i).join(" ");
+  const parts = splitText(text);
+  assert.ok(parts.every((p) => p.length <= 4000));
+  assert.equal(parts.join(" "), text);
+});
+
+test("commands and unsupported messages don't wake anyone", async () => {
+  await send("grok", "/status");
+  await send("grok", undefined, { photo: [{}] });
+  await send("grok", "/new");
+  assert.equal(to("hooks.grok.com").length, 0);
+  assert.equal(says().length, 3);
+});

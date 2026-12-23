@@ -23,7 +23,7 @@ export function buildAgentBrief(summary: Summary, health: Pick<HealthReport, "ok
   const all = t.agents.items;
   const notable = all.filter((a) => a.observed === "stale" || a.observed === "fail");
   const agents = cap(notable.map((a) => ({ id: s(a.agent, 48), observed: a.observed, age_min: a.age_min, lane: s(a.lane, 16) })));
-  const needs = cap(summary.needs_you.items.map((n) => ({ title: n.kind === "waiting_you" ? "Task waiting on you" : s(n.title, 80), kind: n.kind, sev: n.sev, since: n.since })));
+  const needs = cap(summary.needs_you.items.map((n) => ({ title: n.kind === "waiting_you" && n.id !== "waiting-unknown" ? "Task waiting on you" : s(n.title, 80), kind: n.kind, sev: n.sev, since: n.since })));
   const problems = cap(health.problems.map((p) => s(p, 120)));
   const kinds = cap(t.backups.kinds.map((k) => ({ kind: s(k.kind, 40), age_hours: k.age_hours })));
   const rules = t.rules;

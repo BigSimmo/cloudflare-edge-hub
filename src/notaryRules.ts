@@ -46,6 +46,9 @@ const BARE_YES_RE = /^(?:yes|yep|yeah|y|ok|okay|sure)$/;
 const YES_RE = /^(?:(?:i )?approve[ds]?|yes|yep|yeah|y|ok|okay|go ahead|go|do it|proceed|confirmed?|sure|please do|please (?:merge|approve|go ahead|proceed))\b/;
 const SAFE_IDIOM_RE = /\bno need to ask(?: me)? again\b|\bdon t need to ask(?: me)? again\b/g;
 const NO_RE = /\b(no|nope|nah|not|dont|wont|cant|[0-9a-z_]+n t|do not|never|stop|wait|hold|cancel|decline|reject|later|maybe|unsure|undo)\b/;
+// Words that turn a yes into its opposite ("yes, keep the backup bucket" answering "delete it?"). One counts as plain
+// wording only when the asked target or step itself uses it (step "keep-logs"), never because the question does.
+const CONTRARY_RE = /\b(abort|nothing|none|neither|nor|cannot|refuse|avoid|skip|keep|leave|retain|preserve|except|without|instead)\b/g;
 const CONDITIONAL_RE = /\b(if|once|when|unless|assuming|provided|pending|after|until|but not|not yet)\b/;
 const QUESTION_LEAD_RE = /^(?:should|shall|could|would|can|may|is|are|do|does|did|will|what|which|when|where|why|how)\b/;
 const QUOTE_RE = /^\s*(?:>|"|\u201c|'|\u2018)|\b(?:josh|he|she|they|owner|agent|user)\s+(?:said|wrote|replied|approved|quoted)\b|"[^"]{2,}"|\u201c[^\u201d]{2,}\u201d/iu;
@@ -84,12 +87,15 @@ export function isBareAffirmative(text: string): boolean {
   return BARE_YES_RE.test(norm(t));
 }
 
-export function affirmative(text: string): boolean {
+/** `action` is the asked target and step; see CONTRARY_RE. */
+export function affirmative(text: string, action = ""): boolean {
   const t = (text || "").trim();
   const n = norm(t);
   if (!n || t.length > 400 || isQuestion(t, n) || QUOTE_RE.test(t)) return false;
   const cleaned = n.replace(SAFE_IDIOM_RE, " ").replace(/\s+/g, " ").trim();
-  return cleaned.length > 0 && YES_RE.test(cleaned) && !NO_RE.test(cleaned) && !CONDITIONAL_RE.test(cleaned);
+  const asked = new Set(norm(action).split(" "));
+  return cleaned.length > 0 && YES_RE.test(cleaned) && !NO_RE.test(cleaned) && !CONDITIONAL_RE.test(cleaned) &&
+    (n.match(CONTRARY_RE) ?? []).every((w) => asked.has(w));
 }
 
 const HARD_HINTS: [string, RegExp][] = [
@@ -341,7 +347,7 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
       ownerOnly([ev.text, ask.question], [ask.target, ask.step])) throw new Declined("estop-josh-only");
   const hard = hardLineOf(ask);
   if (hard && !HARD_LINES.has(hard)) throw new Declined("unknown-hard-line");
-  if (!affirmative(ev.text)) throw new Declined("not-affirmative");
+  if (!affirmative(ev.text, `${ask.target} ${ask.step}`)) throw new Declined("not-affirmative");
   if (explicitTargetConflict(ev.text, ask)) throw new Declined("target-mismatch");
   const directReply = Boolean(ev.replyTo && ev.replyTo === ask.requestId);
   const pendingCount = ask.pendingCount ?? 1;

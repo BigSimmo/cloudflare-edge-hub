@@ -1,0 +1,717 @@
+// Private Telegram relay: one bot per assistant (cloud Grok Bot, Dot, Claude on Josh's second account).
+//
+// Telegram -> /tg/<bot>            only OWNER_ID, private chat, secret header
+// relay    -> assistant            Grok webhook routine / Claude routine / MCP Event for Dot
+// assistant -> /reply or MCP tool  one message, one short-lived token
+//
+// Obeys the hub's overall emergency stop (read from its public status page, fail closed) and the shared patient filter.
+// It does not see stops set for one assistant only: that list isn't public. Block the bot in Telegram for that.
+import { DurableObject } from "cloudflare:workers";
+import { checkCorePatientData, readBoundedBytes, redactSecrets } from "../../src/security.ts";
+import {
+  allowedCallback,
+  allowedRedirect,
+  type BotId,
+  BOT_IDS,
+  decodeWebhookSecret,
+  hmac,
+  isBotId,
+  LABELS,
+  makeReplyToken,
+  randomToken,
+  readReplyToken,
+  safeEqual,
+  sha256,
+  signedHeaders,
+  splitText,
+} from "./core.ts";
+
+export interface Env {
+  RELAY: DurableObjectNamespace<Relay>;
+  /** The hub's public, read-only emergency stop page. */
+  STOP_URL: string;
+  OWNER_ID: string;
+  PUBLIC_ORIGIN: string;
+  RELAY_SECRET: string;
+  GROK_BOT_TOKEN?: string;
+  DOT_BOT_TOKEN?: string;
+  CLAUDE_BOT_TOKEN?: string;
+  GROK_WAKE_URL?: string;
+  GROK_WAKE_KEY?: string;
+  CLAUDE_FIRE_URL?: string;
+  CLAUDE_FIRE_TOKEN?: string;
+}
+
+const REPLY_TTL_MS = 2 * 3600_000;
+const NO_ANSWER_MS = 10 * 60_000;
+const ACCESS_TTL_MS = 8 * 3600_000;
+const REFRESH_TTL_MS = 180 * 86400_000;
+const SUB_KEEP_MS = 90 * 86400_000;
+const HISTORY = 12;
+const MAX_REPLIES = 8;
+const EVENT_NAME = "telegram.message";
+
+const json = (data: unknown, status = 200, headers: Record<string, string> = {}) =>
+  Response.json(data, { status, headers: { "cache-control": "no-store", ...headers } });
+
+const token = (env: Env, bot: BotId) =>
+  ({ grok: env.GROK_BOT_TOKEN, dot: env.DOT_BOT_TOKEN, claude: env.CLAUDE_BOT_TOKEN })[bot]?.trim() || "";
+
+const stub = (env: Env, bot: BotId) => env.RELAY.get(env.RELAY.idFromName(bot));
+
+/** The hub's overall emergency stop. Anything but a clear "not stopped" counts as stopped. */
+async function stopped(env: Env): Promise<boolean> {
+  try {
+    const r = await fetch(env.STOP_URL, { redirect: "manual", signal: AbortSignal.timeout(5000), headers: { "cache-control": "no-cache" } });
+    const v = (await r.json()) as { stopped?: unknown; corrupt?: unknown };
+    return !(r.ok && v?.stopped === false && v.corrupt === false);
+  } catch {
+    return true;
+  }
+}
+
+async function telegram(env: Env, bot: BotId, method: string, body: unknown): Promise<any> {
+  const t = token(env, bot);
+  if (!t) return { ok: false, description: "no bot code" };
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${t}/${method}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+    return await r.json();
+  } catch {
+    // Never surface the error text: the address holds the bot's code.
+    return { ok: false, description: "telegram unreachable" };
+  }
+}
+
+async function readJson(request: Request, max: number): Promise<any | null> {
+  try {
+    const v = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(await readBoundedBytes(request, max)));
+    return v && typeof v === "object" && !Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+const bearer = (request: Request) => /^Bearer (\S{1,400})$/.exec(request.headers.get("authorization") ?? "")?.[1] ?? "";
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    if (request.method === "GET" && path === "/health") return json({ ok: true });
+
+    const tg = /^\/tg\/(\w+)$/.exec(path);
+    if (tg && isBotId(tg[1]) && request.method === "POST") {
+      const bot = tg[1];
+      const given = request.headers.get("x-telegram-bot-api-secret-token") ?? "";
+      if (!safeEqual(given, await hmac(env.RELAY_SECRET, "webhook:" + bot))) return json({ ok: false }, 401);
+      const update = await readJson(request, 262_144);
+      if (update) await stub(env, bot).onUpdate(bot, update);
+      return json({ ok: true });
+    }
+
+    if (path === "/reply" && request.method === "POST") {
+      const who = await readReplyToken(env.RELAY_SECRET, bearer(request));
+      if (!who) return json({ ok: false, error: "This reply token is wrong or has expired." }, 401);
+      const body = await readJson(request, 262_144);
+      if (!body || typeof body.text !== "string") return json({ ok: false, error: "Send JSON with a text field." }, 400);
+      const r = await stub(env, who.bot).reply(who.bot, who.messageId, body.text, body.final !== false);
+      return json(r, r.ok ? 200 : 409);
+    }
+
+    const meta = /^\/\.well-known\/oauth-(protected-resource|authorization-server)\/(\w+)(\/mcp)?$/.exec(path);
+    if (meta && isBotId(meta[2]) && request.method === "GET") {
+      const base = `${env.PUBLIC_ORIGIN}/${meta[2]}`;
+      if (meta[1] === "protected-resource") {
+        return json({ resource: `${base}/mcp`, authorization_servers: [base], bearer_methods_supported: ["header"] });
+      }
+      return json({
+        issuer: base,
+        authorization_endpoint: `${base}/authorize`,
+        token_endpoint: `${base}/token`,
+        registration_endpoint: `${base}/register`,
+        response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"],
+        token_endpoint_auth_methods_supported: ["none"],
+      });
+    }
+
+    const m = /^\/(\w+)\/(mcp|register|authorize|token)$/.exec(path);
+    if (m && isBotId(m[1])) return handleBot(request, env, m[1], m[2], url);
+    return json({ error: "not_found" }, 404);
+  },
+
+  /** Links any bot whose code has been added. Never replaces a connection that something else owns. */
+  async scheduled(_c: ScheduledController, env: Env): Promise<void> {
+    for (const bot of BOT_IDS) if (token(env, bot)) await stub(env, bot).link(bot);
+  },
+};
+
+async function handleBot(request: Request, env: Env, bot: BotId, action: string, url: URL): Promise<Response> {
+  const box = stub(env, bot);
+  if (action === "mcp") {
+    const challenge = {
+      "www-authenticate": `Bearer resource_metadata="${env.PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/${bot}/mcp"`,
+    };
+    const t = bearer(request);
+    if (!t || !(await box.checkAccess(t))) return json({ error: "unauthorized" }, 401, challenge);
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    const rpc = await readJson(request, 262_144);
+    if (!rpc || rpc.jsonrpc !== "2.0" || typeof rpc.method !== "string") {
+      return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }, 400);
+    }
+    if (rpc.id === undefined) return new Response(null, { status: 202 });
+    return json({ jsonrpc: "2.0", id: rpc.id, ...((await box.rpc(bot, rpc.method, rpc.params ?? {})) as object) });
+  }
+  if (action === "register" && request.method === "POST") {
+    const body = await readJson(request, 16_384);
+    const uris = Array.isArray(body?.redirect_uris) ? body.redirect_uris : [];
+    if (!uris.length || uris.length > 5 || !uris.every((u: unknown) => allowedRedirect(bot, u))) {
+      return json({ error: "invalid_redirect_uri" }, 400);
+    }
+    const id = await box.register(uris);
+    if (!id) return json({ error: "temporarily_unavailable" }, 429);
+    return json(
+      {
+        client_id: id,
+        redirect_uris: uris,
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+      },
+      201,
+    );
+  }
+  if (action === "authorize" && request.method === "GET") {
+    const q = url.searchParams;
+    const redirect = q.get("redirect_uri") ?? "";
+    const challenge = q.get("code_challenge") ?? "";
+    if (
+      q.get("response_type") !== "code" ||
+      q.get("code_challenge_method") !== "S256" ||
+      !/^[A-Za-z0-9_-]{43}$/.test(challenge) ||
+      !(await box.knowsClient(q.get("client_id") ?? "", redirect))
+    ) {
+      return page("This sign-in request isn't valid. Go back and start the connection again.", 400);
+    }
+    const r = await box.startSignIn(bot, q.get("client_id")!, redirect, challenge, (q.get("state") ?? "").slice(0, 1024));
+    if (!r.ok) return page(r.error!, 429);
+    return page(
+      `<p>I've sent a code to your <b>${LABELS[bot]}</b> chat in Telegram. Type it here to connect ${LABELS[bot]}.</p>
+<form method="post"><input type="hidden" name="r" value="${r.id}">
+<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{8}" maxlength="8" required autofocus>
+<button>Connect</button></form>`,
+      200,
+      new URL(redirect).origin,
+    );
+  }
+  if (action === "authorize" && request.method === "POST") {
+    // The page is only ever submitted by itself.
+    const origin = request.headers.get("origin");
+    if (origin && origin !== env.PUBLIC_ORIGIN) return page("This sign-in request isn't valid.", 400);
+    let form: URLSearchParams;
+    try {
+      form = new URLSearchParams(new TextDecoder().decode(await readBoundedBytes(request, 4096)));
+    } catch {
+      return page("This sign-in request isn't valid.", 400);
+    }
+    const to = await box.finishSignIn(form.get("r") ?? "", form.get("code") ?? "");
+    if (!to) return page("That code is wrong or has expired. Go back and start the connection again.", 400);
+    return new Response(null, { status: 302, headers: { location: to, "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+  }
+  if (action === "token" && request.method === "POST") {
+    let f: URLSearchParams;
+    try {
+      f = new URLSearchParams(new TextDecoder().decode(await readBoundedBytes(request, 8192)));
+    } catch {
+      return json({ error: "invalid_request" }, 400);
+    }
+    const r = await box.exchange(Object.fromEntries(f));
+    return r ? json(r) : json({ error: "invalid_grant" }, 400);
+  }
+  return json({ error: "method_not_allowed" }, 405);
+}
+
+function page(inner: string, status = 200, formTarget = ""): Response {
+  return new Response(
+    `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Connect Telegram bot</title>
+<style>body{font:18px system-ui;max-width:26rem;margin:12vh auto;padding:0 1rem}input,button{font:inherit;padding:.6rem;margin:.4rem 0;width:100%;box-sizing:border-box}</style>${inner}`,
+    {
+      status,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "referrer-policy": "same-origin",
+        "x-frame-options": "DENY",
+        "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${formTarget}; frame-ancestors 'none'; base-uri 'none'`,
+      },
+    },
+  );
+}
+
+type Rpc = { result: unknown } | { error: { code: number; message: string; data?: unknown } };
+
+export class Relay extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER UNIQUE, tg_id INTEGER, role TEXT NOT NULL,
+        text TEXT NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL, replies INTEGER NOT NULL DEFAULT 0, answers TEXT);
+      CREATE TABLE IF NOT EXISTS subs(id TEXT PRIMARY KEY, url TEXT NOT NULL, secret TEXT NOT NULL, expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, uris TEXT NOT NULL, created INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS signins(id TEXT PRIMARY KEY, client TEXT, redirect TEXT, challenge TEXT, state TEXT, code TEXT, tries INTEGER NOT NULL DEFAULT 0, expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS grants(hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client TEXT, redirect TEXT, challenge TEXT, expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);`);
+  }
+
+  private rows<T = any>(q: string, ...a: any[]): T[] {
+    return this.ctx.storage.sql.exec(q, ...a).toArray() as T[];
+  }
+  private put(k: string, v: string) {
+    this.rows("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", k, v);
+  }
+  private say(bot: BotId, text: string, replyTo?: number) {
+    return telegram(this.env, bot, "sendMessage", {
+      chat_id: this.env.OWNER_ID,
+      text,
+      link_preview_options: { is_disabled: true },
+      ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
+    });
+  }
+
+  // ---- Linking -------------------------------------------------------------------------------------------------
+
+  async link(bot: BotId): Promise<string> {
+    const want = `${this.env.PUBLIC_ORIGIN}/tg/${bot}`;
+    const info = await telegram(this.env, bot, "getWebhookInfo", {});
+    if (!info.ok) return "unreachable";
+    if (info.result.url === want) return "linked";
+    if (info.result.url) {
+      console.warn(`${bot}: another service already owns this bot; left alone`);
+      return "owned_elsewhere";
+    }
+    const r = await telegram(this.env, bot, "setWebhook", {
+      url: want,
+      secret_token: await hmac(this.env.RELAY_SECRET, "webhook:" + bot),
+      allowed_updates: ["message"],
+      drop_pending_updates: true,
+      max_connections: 5,
+    });
+    if (!r.ok) return "failed";
+    await telegram(this.env, bot, "setMyCommands", {
+      commands: [
+        { command: "status", description: "Check the connection" },
+        { command: "new", description: "Start a fresh conversation" },
+      ],
+    });
+    console.log(`${bot}: linked`);
+    return "linked";
+  }
+
+  // ---- Telegram to assistant -------------------------------------------------------------------------------------
+
+  async onUpdate(bot: BotId, update: any): Promise<void> {
+    const m = update?.message;
+    // Checked on the sender, not the chat. Anyone else gets silence.
+    if (!m || m.chat?.type !== "private" || m.from?.is_bot || String(m.from?.id) !== this.env.OWNER_ID) return;
+    if (!Number.isSafeInteger(update.update_id)) return;
+    const now = Date.now();
+    if (this.rows("SELECT 1 FROM messages WHERE update_id=?", update.update_id).length) return;
+
+    this.put("bot", bot);
+    const text = (typeof m.text === "string" ? m.text : "").trim();
+    const note = (state: string, stored = "") =>
+      this.rows("INSERT INTO messages(update_id,tg_id,role,text,created,state) VALUES(?,?,'note',?,?,?)", update.update_id, m.message_id, stored, now, state);
+
+    if (text === "/start" || text === "/status") {
+      note("command");
+      await this.say(bot, await this.describe(bot));
+      return;
+    }
+    if (text === "/new") {
+      this.rows("DELETE FROM messages WHERE role!='note'");
+      note("command");
+      await this.say(bot, "Fresh start. I've cleared this chat's earlier messages.");
+      return;
+    }
+    if (!text) {
+      note("unsupported");
+      await this.say(bot, "I can only pass on typed messages for now, not photos, files or voice notes.", m.message_id);
+      return;
+    }
+    if (await stopped(this.env)) {
+      note("stopped");
+      await this.say(bot, "The emergency stop is on, or I couldn't check it, so I haven't passed this on.", m.message_id);
+      return;
+    }
+    if (checkCorePatientData(text).blocked) {
+      note("patient_filter");
+      await this.say(bot, "Not sent: this looks like it has a patient's name with their record number. Take one out and send it again.", m.message_id);
+      return;
+    }
+
+    const id = this.rows<{ id: number }>(
+      "INSERT INTO messages(update_id,tg_id,role,text,created,state) VALUES(?,?,'user',?,?,'waiting') RETURNING id",
+      update.update_id, m.message_id, text, now,
+    )[0].id;
+    const problem = await this.wake(bot, id, text);
+    if (problem) {
+      this.rows("UPDATE messages SET state='failed' WHERE id=?", id);
+      await this.say(bot, problem, m.message_id);
+      return;
+    }
+    await telegram(this.env, bot, "setMessageReaction", {
+      chat_id: this.env.OWNER_ID, message_id: m.message_id, reaction: [{ type: "emoji", emoji: "👀" }],
+    });
+    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(now + NO_ANSWER_MS);
+  }
+
+  private async describe(bot: BotId): Promise<string> {
+    const lines = [`This chat goes to ${LABELS[bot]}. Only you can use it.`];
+    if (!this.connected(bot)) lines.push(`${LABELS[bot]} isn't connected yet.`);
+    if (await stopped(this.env)) lines.push("The emergency stop is on, or I can't check it.");
+    const last = this.rows<{ created: number }>("SELECT created FROM messages WHERE role='assistant' ORDER BY id DESC LIMIT 1")[0];
+    if (last) lines.push(`Last answer: ${Math.round((Date.now() - last.created) / 60000)} minutes ago.`);
+    return lines.join("\n");
+  }
+
+  private connected(bot: BotId): boolean {
+    if (bot === "grok") return !!(this.env.GROK_WAKE_URL && this.env.GROK_WAKE_KEY);
+    if (bot === "claude") return !!(this.env.CLAUDE_FIRE_URL && this.env.CLAUDE_FIRE_TOKEN);
+    return this.rows("SELECT 1 FROM subs WHERE expires>?", Date.now()).length > 0;
+  }
+
+  private history(before: number) {
+    return this.rows<{ role: string; text: string }>(
+      "SELECT role,text FROM (SELECT id,role,text FROM messages WHERE id<? AND role IN('user','assistant') AND state!='failed' ORDER BY id DESC LIMIT ?) ORDER BY id",
+      before, HISTORY,
+    ).map((r) => ({ from: r.role === "user" ? "Josh" : "you", text: r.text.slice(0, 3000) }));
+  }
+
+  /** Returns null when the assistant accepted the message, or a plain sentence for Josh. */
+  private async wake(bot: BotId, id: number, text: string): Promise<string | null> {
+    const who = LABELS[bot];
+    if (!this.connected(bot)) return `${who} isn't connected yet, so I haven't passed this on.`;
+    const packet = {
+      message_id: id,
+      message: text,
+      earlier_messages: this.history(id),
+      reply_url: `${this.env.PUBLIC_ORIGIN}/reply`,
+      reply_token: await makeReplyToken(this.env.RELAY_SECRET, bot, id, Date.now() + REPLY_TTL_MS),
+    };
+    try {
+      if (bot === "dot") return (await this.emit(id, packet)) ? null : `${who} didn't accept this. Please send it again in a few minutes.`;
+      const grok = bot === "grok";
+      const target = new URL(grok ? this.env.GROK_WAKE_URL! : this.env.CLAUDE_FIRE_URL!);
+      const hosts = grok ? ["x.ai", "grok.com"] : ["api.anthropic.com"];
+      if (target.protocol !== "https:" || !hosts.some((h) => target.hostname === h || target.hostname.endsWith("." + h))) {
+        console.warn(`${bot}: wake address is not on the expected site (${target.hostname})`);
+        return `${who}'s connection address looks wrong, so I haven't passed this on.`;
+      }
+      const r = await fetch(target, {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          authorization: `Bearer ${grok ? this.env.GROK_WAKE_KEY : this.env.CLAUDE_FIRE_TOKEN}`,
+          "content-type": "application/json",
+          ...(grok ? {} : { "anthropic-version": "2026-10-21" }),
+        },
+        body: JSON.stringify(grok ? packet : { text: JSON.stringify(packet) }),
+        signal: AbortSignal.timeout(25000),
+      });
+      await r.body?.cancel();
+      if (r.ok) return null;
+      console.warn(`${bot}: wake refused with ${r.status}`);
+      if (r.status === 429) return `${who} has reached its limit for now. Please try again later.`;
+      if (r.status === 402) return `${who} is out of credit, so it can't answer.`;
+      if (r.status === 401 || r.status === 403) return `${who} refused my key, so I couldn't pass this on.`;
+      return `${who} couldn't take this message (error ${r.status}).`;
+    } catch {
+      return `I couldn't reach ${who}. Please send it again in a few minutes.`;
+    }
+  }
+
+  async alarm(): Promise<void> {
+    const cut = Date.now() - NO_ANSWER_MS;
+    const bot = this.rows<{ v: string }>("SELECT v FROM kv WHERE k='bot'")[0]?.v;
+    const late = this.rows<{ id: number; tg_id: number }>("SELECT id,tg_id FROM messages WHERE role='user' AND state='waiting' AND created<=?", cut);
+    for (const m of late) {
+      this.rows("UPDATE messages SET state='late' WHERE id=?", m.id);
+      if (isBotId(bot)) await this.say(bot, `${LABELS[bot]} took this 10 minutes ago but hasn't answered. If an answer comes, I'll still post it.`, m.tg_id);
+    }
+    const next = this.rows<{ c: number | null }>("SELECT MIN(created) c FROM messages WHERE role='user' AND state='waiting'")[0]?.c;
+    if (next) await this.ctx.storage.setAlarm(next + NO_ANSWER_MS);
+    this.rows("DELETE FROM messages WHERE created<?", Date.now() - 30 * 86400_000);
+    for (const t of ["subs", "signins", "grants"]) this.rows(`DELETE FROM ${t} WHERE expires<?`, Date.now());
+  }
+
+  // ---- Assistant to Telegram -------------------------------------------------------------------------------------
+
+  async reply(bot: BotId, id: number, raw: string, final: boolean): Promise<{ ok: boolean; error?: string; note?: string }> {
+    const text = redactSecrets(raw).trim();
+    if (!text || text.length > 40_000) return { ok: false, error: "The text must be 1 to 40,000 characters." };
+    if (await stopped(this.env)) return { ok: false, error: "The emergency stop is on. Stop work." };
+    if (checkCorePatientData(text).blocked) {
+      return { ok: false, error: "Not sent: it has a patient's name with their record number. Remove one and send again." };
+    }
+    const hash = await sha256(text);
+    // No await between reading the message and claiming it, so overlapping calls can't both send.
+    const msg = this.rows<{ tg_id: number; state: string; replies: number; answers: string | null }>(
+      "SELECT tg_id,state,replies,answers FROM messages WHERE id=? AND role='user'", id,
+    )[0];
+    if (!msg) return { ok: false, error: "That message no longer exists." };
+    const seen: string[] = msg.answers ? JSON.parse(msg.answers) : [];
+    if (seen.includes(hash)) return { ok: true, note: "Already sent." };
+    if (msg.state === "answered") return { ok: false, error: "This message already has its final answer." };
+    if (msg.replies >= MAX_REPLIES) return { ok: false, error: "Too many replies to one message." };
+    // Recorded before sending, so a retry can't post it twice.
+    this.rows("UPDATE messages SET answers=?, replies=replies+1, state=? WHERE id=?", JSON.stringify([...seen, hash]), final ? "answered" : msg.state, id);
+    let first = true;
+    for (const part of splitText(text)) {
+      const r = await this.say(bot, part, first ? msg.tg_id : undefined);
+      if (!r.ok) {
+        if (first) this.rows("UPDATE messages SET answers=?, state=? WHERE id=?", JSON.stringify(seen), msg.state, id);
+        return { ok: false, error: first ? "Telegram didn't accept it. Try once more." : "Only part of it was delivered. Don't resend it." };
+      }
+      first = false;
+    }
+    this.rows("INSERT INTO messages(role,text,created,state) VALUES('assistant',?,?,'sent')", text, Date.now());
+    return { ok: true };
+  }
+
+  // ---- MCP: reply tool for every assistant, plus the wake-up event that Dot subscribes to ------------------------
+
+  async rpc(bot: BotId, method: string, p: any): Promise<Rpc> {
+    const tools = [
+      {
+        name: "telegram_reply",
+        description:
+          "Send your answer to Josh's Telegram message. Use the message_id from the telegram.message event. Plain text, no Markdown. Set final to false only for a short progress note on long work.",
+        inputSchema: {
+          type: "object",
+          properties: { message_id: { type: "integer" }, text: { type: "string", maxLength: 40000 }, final: { type: "boolean" } },
+          required: ["message_id", "text"],
+          additionalProperties: false,
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      {
+        name: "telegram_waiting",
+        description: "List Josh's Telegram messages from the last day that still have no final answer.",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      },
+    ];
+    const event = {
+      name: EVENT_NAME,
+      description: "Josh sent a private Telegram message to this assistant. Answer it with telegram_reply.",
+      delivery: ["webhook"],
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      payloadSchema: {
+        type: "object",
+        properties: { message_id: { type: "integer" }, message: { type: "string" }, earlier_messages: { type: "array", items: { type: "object" } } },
+        required: ["message_id", "message"],
+      },
+    };
+    const capabilities = { tools: {}, ...(bot === "dot" ? { events: {} } : {}) };
+    switch (method) {
+      case "initialize":
+        return { result: { protocolVersion: typeof p.protocolVersion === "string" ? p.protocolVersion : "2025-06-18", capabilities, serverInfo: { name: "josh-telegram", version: "1.0.0" } } };
+      case "server/discover":
+        return { result: { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities } };
+      case "ping":
+        return { result: {} };
+      case "tools/list":
+        return { result: { tools } };
+      case "tools/call": {
+        const done = (r: unknown, isError = false) => ({ result: { content: [{ type: "text", text: JSON.stringify(r) }], isError } });
+        const a = p.arguments ?? {};
+        if (p.name === "telegram_waiting") {
+          if (await stopped(this.env)) return done({ error: "The emergency stop is on. Stop work." }, true);
+          const list = this.rows("SELECT id AS message_id, text AS message FROM messages WHERE role='user' AND state IN('waiting','late') AND created>? ORDER BY id LIMIT 20", Date.now() - 86400_000);
+          return done({ waiting: list });
+        }
+        if (p.name === "telegram_reply") {
+          if (!Number.isSafeInteger(a.message_id) || typeof a.text !== "string") return done({ error: "message_id and text are needed." }, true);
+          const r = await this.reply(bot, a.message_id, a.text, a.final !== false);
+          return done(r, !r.ok);
+        }
+        return { error: { code: -32602, message: "Unknown tool" } };
+      }
+      case "events/list":
+        return { result: { events: bot === "dot" ? [event] : [] } };
+      case "events/subscribe":
+        return bot === "dot" ? this.subscribe(p) : { error: { code: -32601, message: "Method not found" } };
+      case "events/unsubscribe": {
+        const url = p?.delivery?.url;
+        const id = typeof url === "string" ? "sub_" + (await sha256(url)) : String(p?.id ?? p?.subscriptionId ?? "");
+        this.rows("DELETE FROM subs WHERE id=?", id);
+        return { result: {} };
+      }
+      default:
+        return { error: { code: -32601, message: "Method not found" } };
+    }
+  }
+
+  private async subscribe(p: any): Promise<Rpc> {
+    if (p?.name !== EVENT_NAME || p?.delivery?.mode !== "webhook" || Object.keys(p.arguments ?? {}).length) {
+      return { error: { code: -32602, message: "Invalid subscription" } };
+    }
+    const ttl = p.ttlMs;
+    if (ttl != null && (!Number.isSafeInteger(ttl) || ttl < 10_000)) return { error: { code: -32602, message: "Invalid ttlMs" } };
+    const failed: Rpc = { error: { code: -32015, message: "Callback verification did not complete.", data: { reason: "challenge_failed" } } };
+    const url = allowedCallback(p.delivery.url);
+    if (!url || !decodeWebhookSecret(p.delivery.secret)) {
+      try {
+        console.warn("dot: callback refused, host " + new URL(String(p.delivery.url)).hostname);
+      } catch {
+        console.warn("dot: callback refused");
+      }
+      return failed;
+    }
+    const id = "sub_" + (await sha256(p.delivery.url));
+    const challenge = randomToken(24);
+    const answer = await this.post(url.href, p.delivery.secret, id, "msg_verification_" + randomToken(12), { type: "verification", challenge });
+    let echoed: unknown;
+    try {
+      echoed = answer.ok ? JSON.parse(answer.body)?.challenge : null;
+    } catch {
+      echoed = null;
+    }
+    if (typeof echoed !== "string" || !safeEqual(echoed, challenge)) return failed;
+    const now = Date.now();
+    // Kept past the renewal date we state, because missed renewals have silently cut Dot off before.
+    this.rows(
+      "INSERT INTO subs(id,url,secret,expires) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET secret=excluded.secret, expires=excluded.expires",
+      id, url.href, p.delivery.secret, now + SUB_KEEP_MS,
+    );
+    return { result: { id, refreshBefore: new Date(now + Math.min(ttl ?? SUB_KEEP_MS, SUB_KEEP_MS)).toISOString(), cursor: null, truncated: false } };
+  }
+
+  private async post(url: string, secret: string, subId: string, eventId: string, data: unknown): Promise<{ ok: boolean; status: number; body: string }> {
+    const body = JSON.stringify(data);
+    try {
+      const r = await fetch(url, {
+        method: "POST", redirect: "manual", body,
+        headers: await signedHeaders(secret, subId, eventId, body),
+        signal: AbortSignal.timeout(8000),
+      });
+      const text = r.ok ? (await r.text()).slice(0, 4096) : "";
+      return { ok: r.ok, status: r.status, body: text };
+    } catch {
+      return { ok: false, status: 0, body: "" };
+    }
+  }
+
+  private async emit(id: number, packet: { message_id: number; message: string; earlier_messages: unknown }): Promise<boolean> {
+    const eventId = `msg_telegram_${id}`;
+    const data = {
+      eventId, name: EVENT_NAME, timestamp: new Date().toISOString(), cursor: null,
+      data: { message_id: packet.message_id, message: packet.message, earlier_messages: packet.earlier_messages },
+    };
+    // Newest subscription first, and only one delivery, so Dot doesn't answer twice.
+    for (const s of this.rows<{ id: string; url: string; secret: string }>("SELECT id,url,secret FROM subs WHERE expires>? ORDER BY expires DESC", Date.now())) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const r = await this.post(s.url, s.secret, s.id, eventId, data);
+        if (r.ok) return true;
+        if (r.status === 410) this.rows("DELETE FROM subs WHERE id=?", s.id);
+        if (r.status >= 400 && r.status < 500 && r.status !== 429) break;
+        await new Promise((f) => setTimeout(f, 500 * 2 ** attempt));
+      }
+    }
+    return false;
+  }
+
+  // ---- Sign-in for connectors: proven by a code sent to Josh's own Telegram --------------------------------------
+
+  register(uris: string[]): string | null {
+    const now = Date.now();
+    this.rows("DELETE FROM clients WHERE created<? AND id NOT IN(SELECT client FROM grants)", now - 86400_000);
+    if (this.rows<{ n: number }>("SELECT COUNT(*) n FROM clients")[0].n >= 50) return null;
+    const id = randomToken(16);
+    this.rows("INSERT INTO clients(id,uris,created) VALUES(?,?,?)", id, JSON.stringify(uris), now);
+    return id;
+  }
+
+  knowsClient(id: string, redirect: string): boolean {
+    const c = this.rows<{ uris: string }>("SELECT uris FROM clients WHERE id=?", id)[0];
+    return !!c && (JSON.parse(c.uris) as string[]).includes(redirect);
+  }
+
+  async startSignIn(bot: BotId, client: string, redirect: string, challenge: string, state: string): Promise<{ ok: boolean; id?: string; error?: string }> {
+    const now = Date.now();
+    this.rows("DELETE FROM signins WHERE expires<?", now);
+    if (this.rows<{ n: number }>("SELECT COUNT(*) n FROM signins")[0].n >= 3) {
+      return { ok: false, error: "Too many sign-in attempts. Wait 10 minutes, then try again." };
+    }
+    const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 100_000_000).padStart(8, "0");
+    const id = randomToken(24);
+    this.rows(
+      "INSERT INTO signins(id,client,redirect,challenge,state,code,expires) VALUES(?,?,?,?,?,?,?)",
+      id, client, redirect, challenge, state, await sha256(id + code), now + 600_000,
+    );
+    const sent = await this.say(bot, `Sign-in code: ${code}\nIt connects ${new URL(redirect).hostname} to this chat. If you didn't just start this, ignore it.`);
+    if (!sent.ok) {
+      this.rows("DELETE FROM signins WHERE id=?", id);
+      return { ok: false, error: "I couldn't send the code. Open the bot in Telegram, press Start, then try again." };
+    }
+    return { ok: true, id };
+  }
+
+  async finishSignIn(id: string, code: string): Promise<string | null> {
+    this.rows("UPDATE signins SET tries=tries+1 WHERE id=?", id);
+    const s = this.rows("SELECT * FROM signins WHERE id=?", id)[0];
+    if (!s || s.expires < Date.now() || s.tries > 5) return null;
+    if (!safeEqual(s.code, await sha256(id + code.trim()))) return null;
+    // Used once: whoever deletes the row wins.
+    if (!this.rows("DELETE FROM signins WHERE id=? RETURNING id", id).length) return null;
+    const grant = randomToken();
+    this.rows(
+      "INSERT INTO grants(hash,kind,client,redirect,challenge,expires) VALUES(?,'code',?,?,?,?)",
+      await sha256(grant), s.client, s.redirect, s.challenge, Date.now() + 120_000,
+    );
+    const to = new URL(s.redirect);
+    to.searchParams.set("code", grant);
+    if (s.state) to.searchParams.set("state", s.state);
+    return to.href;
+  }
+
+  async exchange(f: Record<string, string>): Promise<Record<string, unknown> | null> {
+    const now = Date.now();
+    if (f.grant_type === "authorization_code") {
+      const g = this.rows("DELETE FROM grants WHERE hash=? AND kind='code' RETURNING *", await sha256(f.code ?? ""))[0];
+      if (!g || g.expires < now || g.client !== f.client_id || g.redirect !== f.redirect_uri) return null;
+      if (!safeEqual(g.challenge, await sha256(f.code_verifier ?? ""))) return null;
+    } else if (f.grant_type === "refresh_token") {
+      // Not rotated, so a lost response can't lock an assistant out. Each use extends it.
+      const h = await sha256(f.refresh_token ?? "");
+      const g = this.rows("SELECT * FROM grants WHERE hash=? AND kind='refresh'", h)[0];
+      if (!g || g.expires < now || g.client !== f.client_id) return null;
+      this.rows("UPDATE grants SET expires=? WHERE hash=?", now + REFRESH_TTL_MS, h);
+      return { access_token: await this.issue("access", f.client_id, ACCESS_TTL_MS), token_type: "Bearer", expires_in: ACCESS_TTL_MS / 1000, refresh_token: f.refresh_token };
+    } else return null;
+    return {
+      access_token: await this.issue("access", f.client_id, ACCESS_TTL_MS),
+      token_type: "Bearer",
+      expires_in: ACCESS_TTL_MS / 1000,
+      refresh_token: await this.issue("refresh", f.client_id, REFRESH_TTL_MS),
+    };
+  }
+
+  private async issue(kind: string, client: string, ttl: number): Promise<string> {
+    const t = randomToken();
+    this.rows("DELETE FROM grants WHERE expires<?", Date.now());
+    this.rows("INSERT INTO grants(hash,kind,client,expires) VALUES(?,?,?,?)", await sha256(t), kind, client, Date.now() + ttl);
+    return t;
+  }
+
+  async checkAccess(t: string): Promise<boolean> {
+    return this.rows("SELECT 1 FROM grants WHERE hash=? AND kind='access' AND expires>?", await sha256(t), Date.now()).length > 0;
+  }
+}
