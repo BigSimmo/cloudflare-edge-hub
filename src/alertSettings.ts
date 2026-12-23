@@ -6,11 +6,16 @@ import { shouldHold } from "./quietHours";
  *
  * Rules that live here, not on the page:
  * - Every silence has an end date, at most MAX_SILENCE_DAYS away.
- * - Locked alerts (emergency stop, safety, serious security, the dead-man alarm, failed backups, anything unrecognised) can't be silenced or moved.
+ * - Moving an alert that normally reaches the phone to the page or the brief is a silence too: it ends after
+ *   DEFAULT_ROUTE_HOLD_DAYS unless Josh picks up to MAX_ROUTE_HOLD_DAYS, and normal delivery then resumes by itself.
+ * - Locked alerts (emergency stop, safety, serious security, the dead-man and outside-watcher alarms, failed backups or
+ *   restores, anything unrecognised) can't be silenced or moved. Backup, restore and check-in wording is protected too.
  * - Any doubt sends the alert: no row, a bad value, or D1 being unavailable all mean today's behaviour.
  * - A silenced alert is counted, and Josh gets one message when the silence ends.
  */
 export const MAX_SILENCE_DAYS = 90;
+export const DEFAULT_ROUTE_HOLD_DAYS = 1;
+export const MAX_ROUTE_HOLD_DAYS = 7;
 const DAY_MS = 86_400_000;
 const AWST_OFFSET_MS = 8 * 3_600_000;
 
@@ -51,7 +56,7 @@ export const ALERTS: readonly AlertDef[] = [
   server("disk-check", "Server can't read its disks", "A disk could fill without a warning.", "both"),
   server("telegram", "Telegram not working", "Alerts sent only by Telegram may not reach you.", "both"),
   server("pushover", "Pushover not working", "Your second alert route is down.", "telegram"),
-  server("watcher", "Outside watcher not hearing the server", "Nothing outside would notice if the server died.", "telegram"),
+  { ...server("watcher", "Outside watcher not hearing the server", "Nothing outside would notice if the server died.", "telegram"), hours: "any", locked: LOCK },
   hub("guideline_update", "Guideline update", "A public guideline page changed.", "brief"),
   hub("health_audit", "Health check finished", "A routine check passed.", "brief"),
   hub("url_research", "Research finished", "A web research job finished.", "brief"),
@@ -61,10 +66,11 @@ export const ALERTS: readonly AlertDef[] = [
 const BY_ID = new Map(ALERTS.map((a) => [a.id, a]));
 
 export interface AlertPref { route: AlertRoute; hours: AlertHours; silencedUntil: number | null }
-interface PrefRow { alert: string; route: string | null; hours: string | null; silenced_until: number | null; held: number }
+interface PrefRow { alert: string; route: string | null; hours: string | null; silenced_until: number | null; held: number; route_until?: number | null; end_notice?: number | null }
+const PREF_COLUMNS = "alert, route, hours, silenced_until, held, route_until, end_notice";
 
 const SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS alert_prefs (alert TEXT PRIMARY KEY, route TEXT, hours TEXT, silenced_until INTEGER, held INTEGER NOT NULL DEFAULT 0)`,
+  `CREATE TABLE IF NOT EXISTS alert_prefs (alert TEXT PRIMARY KEY, route TEXT, hours TEXT, silenced_until INTEGER, held INTEGER NOT NULL DEFAULT 0, route_until INTEGER, end_notice INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS alert_prefs_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, alert TEXT NOT NULL, change TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS alert_activity (alert TEXT PRIMARY KEY, last_at INTEGER NOT NULL, action TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS alert_held (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, alert TEXT NOT NULL, text TEXT NOT NULL)`,
@@ -76,36 +82,59 @@ async function prefsDb(env: Env): Promise<D1Database | null> {
   if (!db) return null;
   if (readyDb !== db) {
     await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
+    // A table made before these columns existed gets them; on a new table the ALTER fails harmlessly.
+    for (const column of ["route_until INTEGER", "end_notice INTEGER NOT NULL DEFAULT 0"]) {
+      await db.prepare(`ALTER TABLE alert_prefs ADD COLUMN ${column}`).run().catch(() => undefined);
+    }
     readyDb = db;
   }
   return db;
 }
 
-/** A stored value that isn't valid for this alert falls back to the alert's default. */
-function toPref(def: AlertDef, row: PrefRow | null | undefined): AlertPref {
+const quietRoute = (route: AlertRoute) => route === "page" || route === "brief";
+/** True when this route keeps an alert that normally reaches the phone off it, so the choice must end. */
+export function routeNeedsEnd(def: AlertDef, route: AlertRoute): boolean {
+  return quietRoute(route) && !quietRoute(def.route);
+}
+
+/** A stored value that isn't valid for this alert falls back to the alert's default, and so does an ended off-phone route. */
+function toPref(def: AlertDef, row: PrefRow | null | undefined, nowMs: number): AlertPref {
   if (!row || def.locked) return { route: def.route, hours: def.hours, silencedUntil: null };
+  let route = def.routes.includes(row.route as AlertRoute) ? (row.route as AlertRoute) : def.route;
+  if (routeNeedsEnd(def, route) && !(Number.isFinite(row.route_until) && (row.route_until as number) > nowMs)) route = def.route;
   return {
-    route: def.routes.includes(row.route as AlertRoute) ? (row.route as AlertRoute) : def.route,
+    route,
     hours: row.hours === "any" || row.hours === "day" ? row.hours : def.hours,
     silencedUntil: Number.isFinite(row.silenced_until) ? row.silenced_until : null,
   };
 }
 
-/** Wording that must never be held back, whatever category the sender gave it. */
-const PROTECTED = /\b(e-?stop|emergency stop|guard\w*|safety|patient\w*|phi|secrets?|passwords?|credentials?|tokens?|security|breach\w*|leak\w*)\b/i;
+/**
+ * Wording that must never be held back, whatever category the sender gave it. Separators are made spaces first, so
+ * "E stop", "e-stop", "e_stop" and "x_guard" all match. Backup, restore, check-in and heartbeat wording is protected
+ * because a missed check-in or a failed backup can arrive under another category. "Restored" is not, so an ordinary
+ * "service restored" message can still be held.
+ */
+const PROTECTED = /\b(e ?stop|emergency stop|guard\w*|safety|patient\w*|phi|secrets?|passwords?|credentials?|tokens?|security|breach\w*|leak\w*|backups?|restores?|heartbeats?|dead ?man|check ?ins?)\b/i;
+export function hasProtectedWording(...texts: Array<string | undefined>): boolean {
+  return texts.some((t) => typeof t === "string" && PROTECTED.test(t.replace(/[\s_\-./:\\]+/g, " ")));
+}
 
 export type HubDecision = "default" | "send" | "brief" | "page" | "silenced";
 
-/** What the hub should do with one of its own alerts. "default" means exactly what it did before settings existed. */
-export async function decideHubAlert(env: Env, category: string, text: string, nowMs: number, stopIsOn: () => Promise<boolean>): Promise<{ decision: HubDecision; name: string }> {
+/**
+ * What the hub should do with one of its own alerts. "default" means exactly what it did before settings existed.
+ * `fullText` is the untruncated source (title, detail, subject) when the sent text was shortened; it is only checked.
+ */
+export async function decideHubAlert(env: Env, category: string, text: string, nowMs: number, stopIsOn: () => Promise<boolean>, fullText?: string): Promise<{ decision: HubDecision; name: string }> {
   const def = BY_ID.get(`hub:${category}`);
   const asBefore = { decision: "default" as const, name: def?.name ?? "" };
-  if (!def || def.locked || PROTECTED.test(text)) return asBefore;
+  if (!def || def.locked || hasProtectedWording(text, fullText)) return asBefore;
   try {
     const db = await prefsDb(env);
-    const row = await db?.prepare("SELECT alert, route, hours, silenced_until, held FROM alert_prefs WHERE alert = ?").bind(def.id).first<PrefRow>();
+    const row = await db?.prepare(`SELECT ${PREF_COLUMNS} FROM alert_prefs WHERE alert = ?`).bind(def.id).first<PrefRow>();
     if (!db || !row || (await stopIsOn())) return asBefore;
-    const pref = toPref(def, row);
+    const pref = toPref(def, row, nowMs);
     if (pref.silencedUntil !== null && pref.silencedUntil > nowMs) {
       await db.prepare("UPDATE alert_prefs SET held = held + 1 WHERE alert = ?").bind(def.id).run();
       return { decision: "silenced", name: def.name };
@@ -148,7 +177,7 @@ export async function keepHeldAlert(env: Env, category: string, safeText: string
 export async function listAlertSettings(env: Env, nowMs = Date.now()): Promise<Record<string, unknown> | null> {
   const db = await prefsDb(env);
   if (!db) return null;
-  const rows = new Map(((await db.prepare("SELECT alert, route, hours, silenced_until, held FROM alert_prefs").all<PrefRow>()).results ?? []).map((r) => [r.alert, r]));
+  const rows = new Map(((await db.prepare(`SELECT ${PREF_COLUMNS} FROM alert_prefs`).all<PrefRow>()).results ?? []).map((r) => [r.alert, r]));
   const seen = new Map(((await db.prepare("SELECT alert, last_at FROM alert_activity").all<{ alert: string; last_at: number }>()).results ?? []).map((r) => [r.alert, r.last_at]));
   const log = (await db.prepare("SELECT at, alert, change FROM alert_prefs_log ORDER BY id DESC LIMIT 20").all<{ at: number; alert: string; change: string }>()).results ?? [];
   const held = (await db.prepare("SELECT at, alert, text FROM alert_held WHERE at >= ? ORDER BY id DESC LIMIT 50").bind(nowMs - HELD_DAYS * DAY_MS).all<{ at: number; alert: string; text: string }>()).results ?? [];
@@ -156,13 +185,16 @@ export async function listAlertSettings(env: Env, nowMs = Date.now()): Promise<R
   return {
     now: nowMs,
     max_silence_days: MAX_SILENCE_DAYS,
+    max_route_days: MAX_ROUTE_HOLD_DAYS,
     server_read_at: read?.at ?? null,
     alerts: ALERTS.map((def) => {
-      const pref = toPref(def, rows.get(def.id));
+      const row = rows.get(def.id);
+      const pref = toPref(def, row, nowMs);
       const silenced = pref.silencedUntil !== null && pref.silencedUntil > nowMs;
       return {
         id: def.id, name: def.name, about: def.about, source: def.source, locked: def.locked ?? null, routes: def.routes,
-        route: pref.route, hours: pref.hours, silenced_until: silenced ? pref.silencedUntil : null,
+        default_route: def.route, route: pref.route, hours: pref.hours, silenced_until: silenced ? pref.silencedUntil : null,
+        route_until: routeNeedsEnd(def, pref.route) ? row?.route_until ?? null : null,
         held: silenced ? rows.get(def.id)?.held ?? 0 : 0, last_at: seen.get(def.id) ?? null,
       };
     }),
@@ -175,11 +207,11 @@ export async function listAlertSettings(env: Env, nowMs = Date.now()): Promise<R
 export async function serverAlertSettings(env: Env, nowMs = Date.now()): Promise<Record<string, unknown> | null> {
   const db = await prefsDb(env);
   if (!db) return null;
-  const rows = (await db.prepare("SELECT alert, route, hours, silenced_until, held FROM alert_prefs WHERE alert LIKE 'server:%'").all<PrefRow>()).results ?? [];
+  const rows = (await db.prepare(`SELECT ${PREF_COLUMNS} FROM alert_prefs WHERE alert LIKE 'server:%'`).all<PrefRow>()).results ?? [];
   const alerts: Record<string, AlertPref> = {};
   for (const row of rows) {
     const def = BY_ID.get(row.alert);
-    if (def && !def.locked) alerts[row.alert.slice("server:".length)] = toPref(def, row);
+    if (def && !def.locked) alerts[row.alert.slice("server:".length)] = toPref(def, row, nowMs);
   }
   await db.prepare("INSERT INTO alert_prefs_reads (reader, at) VALUES ('server', ?) ON CONFLICT(reader) DO UPDATE SET at = excluded.at").bind(nowMs).run();
   return { version: 1, generated_at: nowMs, alerts };
@@ -192,6 +224,7 @@ function perthMorning(date: string): number | null {
   return Number.isFinite(ms) && new Date(ms + AWST_OFFSET_MS).toISOString().slice(0, 10) === date ? ms : null;
 }
 
+const awst = (ms: number) => `${new Date(ms + AWST_OFFSET_MS).toISOString().slice(0, 16).replace("T", " ")} AWST`;
 const ROUTE_WORDS: Record<AlertRoute, string> = { telegram: "Telegram", pushover: "Pushover", both: "Telegram and Pushover", brief: "the 07:30 brief", page: "this page only" };
 
 /** Applies one change from the page. Throws Error("<code>") for anything not allowed. */
@@ -199,28 +232,40 @@ export async function changeAlertSetting(env: Env, body: Record<string, unknown>
   const def = typeof body.alert === "string" ? BY_ID.get(body.alert) : undefined;
   if (!def) throw new Error("unknown_alert");
   if (def.locked) throw new Error("alert_locked");
-  let column: "route" | "hours" | "silenced_until";
-  let value: string | number | null;
+  const set: Record<string, string | number | null> = {};
   let change: string;
   if (body.action === "silence") {
     const until = body.days === 1 || body.days === 7 || body.days === 14 ? nowMs + body.days * DAY_MS
       : typeof body.until === "string" ? perthMorning(body.until) : null;
     if (until === null || until <= nowMs) throw new Error("end_date_required");
     if (until > nowMs + MAX_SILENCE_DAYS * DAY_MS) throw new Error("end_date_too_far");
-    column = "silenced_until"; value = until;
-    change = `Silenced until ${new Date(until + AWST_OFFSET_MS).toISOString().slice(0, 16).replace("T", " ")} AWST`;
+    set.silenced_until = until;
+    // The server holds its own alerts, so the hub can't count them; it says when the silence is over instead.
+    if (def.source === "server") set.end_notice = 1;
+    change = `Silenced until ${awst(until)}`;
   } else if (body.action === "unsilence") {
-    // Ends now rather than being cleared, so endedSilences() still reports anything held back.
-    column = "silenced_until"; value = nowMs; change = "Silence ended";
+    // Ends now rather than being cleared, so endedSilences() still reports anything held back. Josh turned it back
+    // on himself, so a server alert needs no "ended" message.
+    set.silenced_until = nowMs; change = "Silence ended";
+    if (def.source === "server") set.end_notice = 0;
   } else if (body.action === "route" && def.routes.includes(body.value as AlertRoute)) {
-    column = "route"; value = body.value as AlertRoute; change = `Sent by ${ROUTE_WORDS[value as AlertRoute]}`;
+    const route = body.value as AlertRoute;
+    set.route = route; change = `Sent by ${ROUTE_WORDS[route]}`;
+    if (routeNeedsEnd(def, route)) {
+      const days = body.days === undefined ? DEFAULT_ROUTE_HOLD_DAYS : body.days;
+      if (typeof days !== "number" || !Number.isInteger(days) || days < 1) throw new Error("invalid_change");
+      if (days > MAX_ROUTE_HOLD_DAYS) throw new Error("hold_too_long");
+      set.route_until = nowMs + days * DAY_MS;
+      change += ` until ${awst(set.route_until)}`;
+    } else set.route_until = null;
   } else if (body.action === "hours" && (body.value === "any" || body.value === "day")) {
-    column = "hours"; value = body.value; change = value === "any" ? "Allowed at any hour" : "Daytime only";
+    set.hours = body.value; change = body.value === "any" ? "Allowed at any hour" : "Daytime only";
   } else throw new Error("invalid_change");
   const db = await prefsDb(env);
   if (!db) throw new Error("settings_unavailable");
+  const columns = Object.keys(set);
   await db.batch([
-    db.prepare(`INSERT INTO alert_prefs (alert, ${column}) VALUES (?, ?) ON CONFLICT(alert) DO UPDATE SET ${column} = excluded.${column}`).bind(def.id, value),
+    db.prepare(`INSERT INTO alert_prefs (alert, ${columns.join(", ")}) VALUES (?, ${columns.map(() => "?").join(", ")}) ON CONFLICT(alert) DO UPDATE SET ${columns.map((c) => `${c} = excluded.${c}`).join(", ")}`).bind(def.id, ...columns.map((c) => set[c])),
     db.prepare("INSERT INTO alert_prefs_log (at, alert, change) VALUES (?, ?, ?)").bind(nowMs, def.id, change),
   ]);
 }
@@ -234,8 +279,17 @@ export async function reportEndedSilences(env: Env, send: (text: string) => Prom
   try {
     const db = await prefsDb(env);
     if (!db) return 0;
-    const rows = (await db.prepare("SELECT alert, route, hours, silenced_until, held FROM alert_prefs WHERE held > 0 AND silenced_until <= ?").bind(nowMs).all<PrefRow>()).results ?? [];
+    const rows = (await db.prepare(`SELECT ${PREF_COLUMNS} FROM alert_prefs WHERE held > 0 AND silenced_until <= ?`).bind(nowMs).all<PrefRow>()).results ?? [];
     let told = 0;
+    const serverEnded = (await db.prepare(`SELECT ${PREF_COLUMNS} FROM alert_prefs WHERE end_notice = 1 AND silenced_until <= ? AND alert LIKE 'server:%'`).bind(nowMs).all<PrefRow>()).results ?? [];
+    for (const row of serverEnded) {
+      const claim = await db.prepare("UPDATE alert_prefs SET end_notice = 0 WHERE alert = ? AND end_notice = 1 AND silenced_until = ?").bind(row.alert, row.silenced_until).run();
+      if (!claim.meta.changes) continue;
+      const name = BY_ID.get(row.alert)?.name ?? "A server alert";
+      const ok = await send(`AMBER: Your silence on "${name}" has ended.\nWhat it means: the server sends this alert again once it next reads your settings, and a fault that began during the silence may still be there.\nYou need to: check the server if you're unsure: https://hub.joshsimpson.me/alerts`).catch(() => false);
+      if (ok) told++;
+      else await db.prepare("UPDATE alert_prefs SET end_notice = 1 WHERE alert = ? AND silenced_until = ?").bind(row.alert, row.silenced_until).run();
+    }
     for (const row of rows) {
       // Claimed before sending, so two overlapping cron runs can't both tell him. Given back if the send fails.
       const claim = await db.prepare("UPDATE alert_prefs SET held = held - ? WHERE alert = ? AND held >= ? AND silenced_until = ?").bind(row.held, row.alert, row.held, row.silenced_until).run();

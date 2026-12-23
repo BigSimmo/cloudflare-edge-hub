@@ -84,6 +84,8 @@ export interface AlertBudgetOptions {
   digestText?: string;
   /** Optional clock override for deterministic tests. */
   nowMs?: number;
+  /** The untruncated source when `text` was shortened. Only checked for protected wording; never sent or stored. */
+  fullText?: string;
 }
 
 export interface AlertDispatchResult {
@@ -283,7 +285,7 @@ export async function dispatchTelegramAlert(
 ): Promise<AlertDispatchResult> {
   const nowMs = options.nowMs ?? Date.now();
   const category = normalizeCategory(options.category);
-  const res = (await applyAlertSettings(env, text, category, options.digestText, nowMs)) ?? (await dispatchByBudget(env, text, options));
+  const res = (await applyAlertSettings(env, text, category, options.digestText, nowMs, options.fullText)) ?? (await dispatchByBudget(env, text, options));
   await noteHubAlert(env, category, res.action, nowMs);
   return res;
 }
@@ -295,12 +297,13 @@ async function applyAlertSettings(
   category: AlertCategory,
   digestText: string | undefined,
   nowMs: number,
+  fullText?: string,
 ): Promise<AlertDispatchResult | null> {
   if (!env.OPS_DB) return null;
   const { decision, name } = await decideHubAlert(env, category, text, nowMs, async () => {
     const stop = await readEstopState(env, nowMs).catch(() => null);
     return !stop || stop.stopped || Boolean(stop.corrupt);
-  });
+  }, fullText);
   if (decision === "default") return null;
   const urgency = classifyAlert(category);
   // Same patient and secret filter as the brief. What it withholds stays withheld; the alert's name still shows.

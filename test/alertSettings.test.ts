@@ -7,6 +7,7 @@ import { dispatchTelegramAlert } from "../src/alertBudget.ts";
 import { ALERTS, changeAlertSetting, listAlertSettings, reportEndedSilences, serverAlertSettings } from "../src/alertSettings.ts";
 import { ALERTS_JS } from "../src/hubAlerts.ts";
 import { DEADMAN_KV_KEY, evaluateCloudDeadManAlarm, sendTelegramAlert } from "../src/monitor.ts";
+import { createDefaultDeps } from "../src/incidents.ts";
 import { ESTOP_KV_KEY, setGlobalEstop } from "../src/estop.ts";
 import { observePaperclipAuth } from "../src/paperclipAuth.ts";
 import type { Env } from "../src/types.ts";
@@ -154,7 +155,7 @@ describe("alert settings: what can never be held back", () => {
   it("refuses every change to a locked alert, and ignores a row written some other way", async () => {
     const env = makeEnv(), sent = captureTelegram();
     const locked = ALERTS.filter((a) => a.locked).map((a) => a.id);
-    assert.deepEqual(locked, ["server:stop", "hub:estop", "hub:secret_leak", "hub:phi_stop", "hub:guard_trip", "hub:dead_man", "hub:failed_backup", "hub:failed_restore", "hub:unknown"]);
+    assert.deepEqual(locked, ["server:stop", "hub:estop", "hub:secret_leak", "hub:phi_stop", "hub:guard_trip", "hub:dead_man", "hub:failed_backup", "hub:failed_restore", "hub:unknown", "server:watcher"]);
     for (const alert of locked) {
       for (const change of [{ action: "silence", days: 1 }, { action: "route", value: "page" }, { action: "hours", value: "day" }]) {
         await assert.rejects(changeAlertSetting(env, { alert, ...change }, NOON), /alert_locked/);
@@ -273,5 +274,101 @@ describe("alert settings: who can use it", () => {
     const res = await go(env, url, { headers: { authorization: `Bearer ${TOKEN}` } });
     assert.deepEqual(((await res.json()) as any).alerts, { "main-disk": { route: "pushover", hours: "day", silencedUntil: null } });
     assert.ok((await listAlertSettings(env))!.server_read_at);
+  });
+});
+
+describe("alert settings: review fixes (23 Dec 2026)", () => {
+  it("moving Something is down to the page or the brief ends after a day by default, and shows when", async () => {
+    for (const value of ["page", "brief"]) {
+      const env = makeEnv(), sent = captureTelegram();
+      await changeAlertSetting(env, { alert: "hub:outage", action: "route", value }, NOON);
+      const shown = await view(env, "hub:outage");
+      assert.equal(shown.route, value);
+      assert.equal(shown.route_until, NOON + DAY);
+      assert.notEqual((await outage(env, NOON + DAY - 1)).action, "sent_instant", value);
+      assert.equal((await outage(env, NOON + DAY + 1)).action, "sent_instant", `${value}: normal delivery resumes`);
+      const after = await view(env, "hub:outage", NOON + DAY + 1);
+      assert.deepEqual([after.route, after.route_until], ["telegram", null]);
+      assert.equal(sent.length, 1);
+    }
+  });
+
+  it("lets Josh pick up to 7 days, never more, and a row with no end is treated as ended", async () => {
+    const env = makeEnv(), sent = captureTelegram();
+    const route = (extra: object) => changeAlertSetting(env, { alert: "hub:outage", action: "route", value: "page", ...extra }, NOON);
+    await assert.rejects(route({ days: 8 }), /hold_too_long/);
+    for (const bad of [0, -1, 1.5, "3"]) await assert.rejects(route({ days: bad }), /invalid_change/);
+    await route({ days: 7 });
+    assert.equal((await view(env, "hub:outage")).route_until, NOON + 7 * DAY);
+    assert.equal((await outage(env, NOON + 7 * DAY - 1)).action, "page_only");
+    assert.equal((await outage(env, NOON + 7 * DAY + 1)).action, "sent_instant");
+    await env.OPS_DB!.prepare("UPDATE alert_prefs SET route_until = NULL WHERE alert = 'hub:outage'").run();
+    assert.equal((await outage(env, NOON)).action, "sent_instant", "no end recorded means no hold");
+    await changeAlertSetting(env, { alert: "hub:routine_notice", action: "route", value: "page" }, NOON);
+    assert.equal((await view(env, "hub:routine_notice")).route_until, null, "routine alerts never reached the phone, so no end is needed");
+    assert.equal(sent.length, 2);
+  });
+
+  it("backup, restore and missed check-in wording gets through, whatever category it came under", async () => {
+    const env = makeEnv(), sent = captureTelegram();
+    await changeAlertSetting(env, { alert: "hub:outage", action: "silence", days: 14 }, NOON);
+    for (const text of ["Nightly backup job missed its check-in", "Restore test did not run", "No heartbeat from vm", "dead man switch tripped", "[EMAIL:HIGH] Backups overdue"]) {
+      assert.equal((await outage(env, NOON, text)).action, "sent_instant", text);
+    }
+    await changeAlertSetting(env, { alert: "hub:email_notice", action: "silence", days: 14 }, NOON);
+    assert.equal((await dispatchTelegramAlert(env, "[EMAIL:HIGH] Weekly backup report", { category: "email_notice", nowMs: NOON })).action, "queued_digest", "not silenced: it goes the way it did before settings");
+    assert.equal((await outage(env, NOON, "OK: mail-mcp service restored")).action, "silenced", "an ordinary recovery can still be held");
+    assert.equal(sent.length, 5);
+  });
+
+  it("normalises separators, and checks the full text when the sent text was cut short", async () => {
+    const env = makeEnv(), sent = captureTelegram();
+    await changeAlertSetting(env, { alert: "hub:outage", action: "silence", days: 14 }, NOON);
+    for (const text of ["E stop relay quiet", "e-stop relay quiet", "e_stop relay quiet", "RED: x_guard down", "RED: paperclip_guard_proxy down"]) {
+      assert.equal((await outage(env, NOON, text)).action, "sent_instant", text);
+    }
+    const cut = "RED: Connection down after one repair attempt: some-long-service";
+    assert.equal((await outage(env, NOON, cut)).action, "silenced");
+    assert.equal((await dispatchTelegramAlert(env, cut, { category: "outage", nowMs: NOON, fullText: `${cut}${"-x".repeat(80)}-estop-relay` })).action, "sent_instant");
+    assert.equal(sent.length, 6);
+  });
+
+  it("an incident whose key names a guard past the cut still pages while outages are silenced", async () => {
+    const env = makeEnv(), sent = captureTelegram();
+    await changeAlertSetting(env, { alert: "hub:outage", action: "silence", days: 14 }, Date.now());
+    const deps = createDefaultDeps(env, []);
+    const key = `${"long-service-name-".repeat(20)}e_stop_relay`;
+    await deps.alert({ key, opened_at: Date.now(), repair_result: "none" } as never, "down");
+    assert.equal(sent.length, 1);
+    assert.doesNotMatch(sent[0]!, /e_stop_relay/, "the sent text really was cut");
+  });
+
+  it("the outside watcher alarm is locked like the dead-man alarm", async () => {
+    const env = makeEnv();
+    for (const change of [{ action: "silence", days: 1 }, { action: "route", value: "telegram" }, { action: "hours", value: "day" }]) {
+      await assert.rejects(changeAlertSetting(env, { alert: "server:watcher", ...change }, NOON), /alert_locked/);
+    }
+    await listAlertSettings(env, NOON);
+    await env.OPS_DB!.prepare("INSERT INTO alert_prefs (alert, silenced_until) VALUES ('server:watcher', ?)").bind(NOON + DAY).run();
+    assert.equal(((await serverAlertSettings(env, NOON))!.alerts as Record<string, unknown>).watcher, undefined);
+  });
+
+  it("tells Josh once, in the daytime, when a server silence ends, and not when he ends it himself", async () => {
+    const env = makeEnv();
+    const told: string[] = [];
+    const send = async (t: string) => { told.push(t); return true; };
+    await changeAlertSetting(env, { alert: "server:main-disk", action: "silence", days: 1 }, NOON);
+    assert.equal(await reportEndedSilences(env, send, NOON + 1), 0, "still on");
+    assert.equal(await reportEndedSilences(env, send, NIGHT + DAY), 0, "night: waits for the day");
+    assert.equal(await reportEndedSilences(env, send, NOON + DAY + 1), 1);
+    assert.match(told[0]!, /Server main disk filling" has ended/);
+    assert.equal(await reportEndedSilences(env, send, NOON + DAY + 2), 0, "only once");
+    await changeAlertSetting(env, { alert: "server:data-disk", action: "silence", days: 1 }, NOON);
+    assert.equal(await reportEndedSilences(env, async () => false, NOON + DAY + 1), 0, "a failed send is given back");
+    assert.equal(await reportEndedSilences(env, send, NOON + DAY + 2), 1);
+    await changeAlertSetting(env, { alert: "server:telegram", action: "silence", days: 1 }, NOON);
+    await changeAlertSetting(env, { alert: "server:telegram", action: "unsilence" }, NOON + 5);
+    assert.equal(await reportEndedSilences(env, send, NOON + DAY + 3), 0);
+    assert.equal(told.length, 2);
   });
 });

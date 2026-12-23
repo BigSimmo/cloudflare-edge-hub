@@ -24,7 +24,7 @@ export async function handleAlertSettingsRoute(request: Request, env: Env, path:
       if (!body) throw new Error("invalid_change");
       await changeAlertSetting(env, body);
     } catch (err) {
-      const code = err instanceof Error && /^(unknown_alert|alert_locked|end_date_required|end_date_too_far|invalid_change)$/.test(err.message) ? err.message : null;
+      const code = err instanceof Error && /^(unknown_alert|alert_locked|end_date_required|end_date_too_far|hold_too_long|invalid_change)$/.test(err.message) ? err.message : null;
       return jsonResponse({ error: code ?? "settings_unavailable" }, code ? 400 : 503, NO_STORE);
     }
   }
@@ -53,8 +53,9 @@ const when=ms=>new Intl.DateTimeFormat('en-AU',{timeZone:'Australia/Perth',weekd
 const day=ms=>new Date(ms+288e5).toISOString().slice(0,10);
 const ROUTE={telegram:'Telegram',pushover:'Pushover',both:'Telegram and Pushover',brief:'The 07:30 brief',page:'This page only'};
 const HOURS={any:'Any hour',day:'Daytime only (7 am to 9 pm)'};
-const ERR={end_date_required:'Pick a date from tomorrow onwards.',end_date_too_far:'Pick a date within 90 days.',alert_locked:'That alert always gets through, so it can’t be changed.',unauthorized:'Sign in to the hub again, then retry.'};
+const ERR={end_date_required:'Pick a date from tomorrow onwards.',end_date_too_far:'Pick a date within 90 days.',hold_too_long:'Pick 7 days or fewer.',alert_locked:'That alert always gets through, so it can’t be changed.',unauthorized:'Sign in to the hub again, then retry.'};
 let data=null,busy=false;
+const quiet=(a,r)=>(r==='brief'||r==='page')&&a.default_route!=='brief'&&a.default_route!=='page';
 const say=t=>{$('msg').textContent=t};
 async function call(body){
   const r=await fetch(API,body?{method:'POST',headers:{'content-type':'application/json','x-hub-action':'1'},body:JSON.stringify(body)}:{});
@@ -74,13 +75,14 @@ function row(a){
     n.append(el('p',{className:'state off',textContent:'Silenced until '+when(a.silenced_until)+(a.held?'. '+a.held+' held back so far.':'.')}));
     n.append(el('div',{className:'ctl'},el('button',{type:'button',textContent:'Turn back on',onclick:()=>change(a,{action:'unsilence'},a.name+' is back on.')})));
     return n}
-  n.append(el('p',{className:'state',textContent:ROUTE[a.route]+(a.route==='brief'||a.route==='page'?'':', '+HOURS[a.hours].toLowerCase())}));
+  n.append(el('p',{className:a.route_until?'state off':'state',textContent:ROUTE[a.route]+(a.route==='brief'||a.route==='page'?'':', '+HOURS[a.hours].toLowerCase())+(a.route_until?' until '+when(a.route_until)+'. Then '+ROUTE[a.default_route]+' again.':'')}));
   n.append(el('p',{className:'mu',textContent:a.last_at?'Last happened '+when(a.last_at):a.source==='hub'?'Not seen since this page was added':''}));
   const date=el('input',{type:'date',min:day(data.now+864e5),max:day(data.now+(data.max_silence_days-1)*864e5)});
   const dateBox=el('label',{textContent:'Silence until 7 am on',hidden:true},date);
   date.onchange=()=>{if(date.value)change(a,{action:'silence',until:date.value},a.name+' is silenced.')};
   n.append(el('details',{},el('summary',{textContent:'Change or silence'}),el('div',{className:'ctl'},
-    pick('How it reaches you',a.routes.map(r=>[r,ROUTE[r]]),a.route,v=>change(a,{action:'route',value:v},'Saved. '+a.name+': '+ROUTE[v]+'.')),
+    pick('How it reaches you',a.routes.map(r=>[r,ROUTE[r]]),a.route,v=>change(a,{action:'route',value:v},'Saved. '+a.name+': '+ROUTE[v]+(quiet(a,v)?' for a day.':'.'))),
+    a.route_until?pick('For',[['','Keep the end time'],['1','A day from now'],['3','3 days from now'],['7','7 days from now']],'',v=>{if(v)change(a,{action:'route',value:a.route,days:Number(v)},'Saved. '+a.name+': '+ROUTE[a.route]+' for '+(v==='1'?'a day':v+' days')+'.')}):null,
     a.route==='brief'||a.route==='page'?null:pick('When',Object.entries(HOURS),a.hours,v=>change(a,{action:'hours',value:v},'Saved. '+a.name+': '+HOURS[v]+'.')),
     pick('Silence',[['','Not silenced'],['1','For a day'],['7','For a week'],['14','For 14 days'],['date','Until a date…']],'',v=>{
       if(v==='date'){dateBox.hidden=false;date.focus()}else if(v)change(a,{action:'silence',days:Number(v)},a.name+' is silenced.');else dateBox.hidden=true}),
@@ -108,7 +110,7 @@ export function renderAlertsPage(nonce: string): Response {
 <html lang="en-AU"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow"><title>Alert settings</title><link rel="icon" href="/icon.svg" type="image/svg+xml">
 <style nonce="${nonce}">${CSS}</style></head><body><main><a href="/">Back to the hub</a><h1>Alert settings</h1>
-<p class="mu">Silence an alert, or choose how and when it reaches you. Every silence ends by itself, and you get one message if anything was held back.</p>
+<p class="mu">Silence an alert, or choose how and when it reaches you. Every silence ends by itself, and so does moving an urgent alert to this page or the brief (after a day, or up to 7 days). You get a message when a silence you set ends with something held back, or when a server silence ends.</p>
 <div id="msg" role="status">Loading…</div><div id="view"></div><noscript>This page needs JavaScript.</noscript></main>
 <script nonce="${nonce}">${JS}</script></body></html>`;
   return new Response(html, {
