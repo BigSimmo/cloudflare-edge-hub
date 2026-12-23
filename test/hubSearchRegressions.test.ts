@@ -64,7 +64,7 @@ const libraryEnv = (searchFn: (p: any) => Promise<unknown>) => {
   const store = kv();
   return {
     rows,
-    env: { OPS_DB: { prepare: (s: string) => stmt(s), batch: async () => [], exec: async () => {} }, OAUTH_KV: { ...store, get: async (k: string) => (k === LIBRARY_DAILY_KEY ? { query: "quokka garden", title: "Quokka Guide" } : null) }, PUBLIC_RAG_SEARCH: { search: searchFn } } as unknown as Env,
+    env: { OPS_DB: { prepare: (s: string) => stmt(s), batch: async () => [], exec: async () => {} }, OAUTH_KV: { ...store, get: async (k: string) => (k === LIBRARY_DAILY_KEY ? { query: "quokka garden", title: "Quokka Guide" } : null) }, HUB_STATE: { idFromName: () => "primary", get: () => ({ recentStop: async () => null }) }, PUBLIC_RAG_SEARCH: { search: searchFn } } as unknown as Env,
   };
 };
 const hit = { chunks: [{ text: "x", item: { key: "k", metadata: { title: "Quokka Guide" } } }] };
