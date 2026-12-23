@@ -1041,3 +1041,22 @@ test('minor: JOSH-WORDS needs a real date no later than its post, and refuses re
     assert.equal(run({ files: f, comments: [APPROVE_HEAD(), words(no)] }).state, 'failure', no);
   }
 });
+test('review 2 must-fix 1: curly apostrophes and other refusals in JOSH-WORDS never count as approval', () => {
+  const f = ['src/estop.ts'];
+  const words = (text) => comment(`OWNER-APPROVAL: ${HEAD}\nJOSH-WORDS: "${text}" (22 Dec 2026 08:30 AWST)`, OWNER_LOGIN);
+  for (const no of ['don\u2019t merge', 'don\u02bct merge', "won't approve", 'won\u2019t approve', "can't approve", 'cannot merge',
+    'wont merge', 'cant merge', 'rejected', 'declined', 'holding PR 7', "shouldn't merge"]) {
+    assert.equal(hasOwnerWords([words(no)], [], HEAD), false, no);
+    assert.equal(run({ files: f, comments: [APPROVE_HEAD(), words(no)] }).state, 'failure', no);
+  }
+  for (const yes of ['yes, merge PR 7', 'approved, merge it', 'go ahead with PR 7']) {
+    assert.equal(run({ files: f, comments: [APPROVE_HEAD(), words(yes)] }).state, 'success', yes);
+  }
+});
+test('review 2 must-fix 2: agentStop, hub-filter-pins and the approval fixture generator are owner-words paths', () => {
+  for (const f of ['test/agentStop.test.ts', 'test/hub-filter-pins.test.ts', 'test/generate-approval-fixture.py']) {
+    assert.deepEqual(ownerWordsPaths([f], config), [f], f);
+    assert.equal(run({ files: [f], comments: [APPROVE_HEAD()] }).state, 'failure', `${f}: needs JOSH-WORDS`);
+    assert.equal(run({ files: [f], comments: [APPROVE_HEAD(), comment(`OWNER-APPROVAL: ${HEAD}\n${WORDS}`, OWNER_LOGIN)] }).state, 'success', f);
+  }
+});

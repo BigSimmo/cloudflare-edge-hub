@@ -107,6 +107,9 @@
     "test/estopState.test.ts",
     "test/notary.test.ts",
     "test/notary-race.test.ts",
+    "test/agentStop.test.ts",
+    "test/hub-filter-pins.test.ts",
+    "test/generate-approval-fixture.py",
     "src/vendor/patient-filter.mjs",
     "src/vendor/sensitive-patterns.json"
   ],

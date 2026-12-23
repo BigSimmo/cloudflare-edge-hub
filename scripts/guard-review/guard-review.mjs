@@ -275,10 +275,12 @@ export function ownerWordsPaths(files, config) {
 
 // Josh's words on an owner-words path must carry a real date, no later than the comment or review that quotes them, and
 // must not read as a refusal or a question ("no", "do not merge", "wait?"). The words are still copied in, not proven.
-const REFUSAL_RE = /\?|\b(?:no|not|nope|don'?t|dont|never|stop|wait|hold|reject|refuse|cancel|revoke)\b/i;
+// Curly and look-alike apostrophes are read as a plain one first, so "don’t merge" is a refusal, as is any "n't".
+const REFUSAL_RE = /\?|n't\b|\b(?:no|not|nope|dont|wont|cant|cannot|never|stop|wait|hold|holding|held|reject|rejected|refuse|refused|decline|declined|deny|denied|cancel|cancelled|canceled|revoke|revoked)\b/i;
+const plainQuotes = (text) => String(text).replace(/[\u2018\u2019\u201b\u02bc\u2032\uff07`\u00b4]/g, "'");
 const ownerWordsLine = (ls, postedAt) => ls.some((l) => {
   const m = JOSH_WORDS_RE.exec(l);
-  if (!m || REFUSAL_RE.test(m[1])) return false;
+  if (!m || REFUSAL_RE.test(plainQuotes(m[1]))) return false;
   const spoken = spokenAt(m);
   if (Number.isNaN(spoken)) return false;
   const posted = Date.parse(postedAt || '');
