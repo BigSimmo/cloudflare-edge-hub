@@ -70,7 +70,7 @@ test("private stop response is read-only, scoped and free of agent metadata", as
     const original = new Map(values);
     const { pair, agents } = await status(env);
     assert.deepEqual(pair, {
-      global: ["pc", "codex", "switchboard", "switchboard-pc"].includes(agent),
+      global: ["pc", "switchboard", "switchboard-pc"].includes(agent),
       openclaw: ["OpenClaw", "openclaw-cloud"].includes(agent),
       hermes: ["Hermes", "hermes-local"].includes(agent),
     }, agent);
@@ -128,9 +128,9 @@ test("each agent gets its own stop and unreadable storage stops every agent", as
     const { env } = fixture();
     assert.ok((await stopAgent(env, { agent, reason: "internal fixture", setBy: "test" })).ok, agent);
     const { agents } = await status(env);
-    // Stopping codex still stops the whole board, as it did in the two-agent design.
+    // Each agent's own stop, Codex included, stops only that agent.
     for (const other of SWITCHBOARD_AGENTS) {
-      assert.equal(agents[other], agent === "codex" || other === agent, `${agent} -> ${other}`);
+      assert.equal(agents[other], other === agent, `${agent} -> ${other}`);
     }
   }
   const { pair, agents } = await status({} as Env);
@@ -146,4 +146,23 @@ test("short hub names grok and claude stop their agents", async () => {
     assert.equal(pair.global, false, name);
     for (const known of SWITCHBOARD_AGENTS) assert.equal(agents[known], known === id, `${name} -> ${known}`);
   }
+});
+
+test("pausing Codex stops only Codex, and the main emergency stop still stops all nine", async () => {
+  const { env } = fixture();
+  assert.ok((await stopAgent(env, { agent: "codex", reason: "internal fixture", setBy: "test" })).ok);
+  const paused = await status(env);
+  assert.deepEqual(paused.pair, { global: false, openclaw: false, hermes: false });
+  for (const known of SWITCHBOARD_AGENTS) assert.equal(paused.agents[known], known === "codex", known);
+  // The main stop, pressed while Codex is paused, stops every agent.
+  await setGlobalEstop(env, { reason: "internal fixture", setBy: "test", source: "edge-api" });
+  const stopped = await status(env);
+  assert.equal(stopped.pair.global, true);
+  assert.equal(SWITCHBOARD_AGENTS.length, 9);
+  assert.ok(SWITCHBOARD_AGENTS.every(id => stopped.agents[id] === true));
+  // So does the main stop on its own.
+  const fresh = fixture();
+  await setGlobalEstop(fresh.env, { reason: "internal fixture", setBy: "test", source: "edge-api" });
+  const alone = await status(fresh.env);
+  assert.ok(alone.pair.global === true && SWITCHBOARD_AGENTS.every(id => alone.agents[id] === true));
 });
