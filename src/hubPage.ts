@@ -732,8 +732,8 @@ const whyLine=i=>h('small',{c:'need-why',t:'Why: '+whyOf(i)});
 const stDot=(st,w)=>h('span',{c:'sg '+st},h('i',{'aria-hidden':'true'}),w);
 function decide(){if(!D)return loading();const b=D.decisions&&typeof D.decisions==='object'?D.decisions:null;
 if(!b)return[h('div',{c:'card'},h('p',{c:'empty',t:'Decisions unavailable: this summary has no decision list.'}))];
-const it=arr(b.items);
-return[card('Decide in one sitting · '+it.length,0,[h('p',{c:'sm',t:'Open questions for you, oldest first. Answer them in Paperclip, then refresh.'}),listOf(it.map((i,n)=>h('button',{c:'row',type:'button','data-d':i.id},h('span',{c:'rm'},h('b',{t:(n+1)+'. '+i.title}),h('small',{t:i.since?'waiting since '+perthStamp(i.since):'waiting since unknown'}),whyLine(i),i.action?h('small',{c:'need-act',t:'Do this: '+i.action}):null),h('span',{c:'rt'},sg('need','you')),ico('chev'))),'No open questions for you.')])]}
+const it=arr(b.items),w=D.needs_you&&D.needs_you.waiting,blind=!(w&&w.known&&D.prompts&&D.prompts.known),unk='Unknown: this list may be incomplete. Check Paperclip directly.';
+return[card('Decide in one sitting · '+it.length,0,[h('p',{c:'sm',t:'Open questions for you, oldest first. Answer them in Paperclip, then refresh.'}),blind&&it.length?h('p',{c:'sm',t:unk}):null,listOf(it.map((i,n)=>h('button',{c:'row',type:'button','data-d':i.id},h('span',{c:'rm'},h('b',{t:(n+1)+'. '+i.title}),h('small',{t:i.since?'waiting since '+perthStamp(i.since):'waiting since unknown'}),whyLine(i),i.action?h('small',{c:'need-act',t:'Do this: '+i.action}):null),h('span',{c:'rt'},sg('need','you')),ico('chev'))),blind?unk:'No open questions for you.')])]}
 function pcTile(){if(!D)return loading();const p=D.pc_health&&typeof D.pc_health==='object'?D.pc_health:null;
 if(!p||!p.known)return[h('div',{c:'card'},h('p',{c:'empty',t:'PC not reported: no check-in names a PC host yet.'}))];
 const st=p.observed==='fail'||p.level==='bad'?'bad':p.observed==='ok'&&p.level!=='warn'?'ok':'warn',nr=arr(p.not_reported);

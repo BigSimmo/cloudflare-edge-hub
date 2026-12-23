@@ -517,17 +517,60 @@ describe("alert budget delivery rules", () => {
       },
     } as unknown as ExecutionContext;
 
-    await worker.scheduled(
-      { cron: "*/5 * * * *", scheduledTime: Date.parse("2026-12-19T23:30:00Z") } as ScheduledController,
-      f.env,
-      ctx,
-    );
-    await Promise.all(promises);
+    const scheduledTime = Date.parse("2026-12-19T23:30:00Z");
+    const origDateNow = Date.now;
+    Date.now = () => scheduledTime;
+    try {
+      await worker.scheduled(
+        { cron: "*/5 * * * *", scheduledTime } as ScheduledController,
+        f.env,
+        ctx,
+      );
+      await Promise.all(promises);
+    } finally {
+      Date.now = origDateNow;
+    }
 
     assert.equal(f.telegramPings.length, 1);
     assert.match(f.telegramPings[0], /Guideline update: NMBA/);
     assert.equal(f.paperclipCreates.length, 1);
     assert.match(f.paperclipCreates[0].title, /Daily Edge Hub alert digest \(2026-12-20\)/);
+  });
+
+  it("delays the digest when a pre-21:00 AWST cron executes after 21:00 AWST", async () => {
+    const f = createFixture();
+    await dispatchTelegramAlert(f.env, "Guideline update detected: NMBA", {
+      category: "guideline_update",
+      digestText: "Guideline update: NMBA",
+      nowMs: Date.parse("2026-12-22T08:00:00Z"), // 16:00 AWST
+    });
+    assert.equal(f.telegramPings.length, 0);
+
+    const promises: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil(p: Promise<unknown>) {
+        promises.push(p);
+      },
+    } as unknown as ExecutionContext;
+
+    const scheduledTime = Date.parse("2026-12-22T12:55:00Z"); // 20:55 AWST
+    const delayedExecutionTime = Date.parse("2026-12-22T13:01:00Z"); // 21:01 AWST
+    const origDateNow = Date.now;
+    Date.now = () => delayedExecutionTime;
+    try {
+      await worker.scheduled(
+        { cron: "*/5 * * * *", scheduledTime } as ScheduledController,
+        f.env,
+        ctx,
+      );
+      await Promise.all(promises);
+    } finally {
+      Date.now = origDateNow;
+    }
+
+    assert.equal(f.telegramPings.length, 0);
+    assert.equal(f.paperclipCreates.length, 0);
+    assert.equal((await queueRows(f.env)).length, 1);
   });
 
   it("classifier: breach and credential(s) are secret_leak; priority floor keeps critical INSTANT", () => {

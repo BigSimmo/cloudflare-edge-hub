@@ -39,6 +39,7 @@ import {
   runMonitorCycle,
 } from "./monitor";
 import {
+  authenticateCheckinMcpToken,
   executeReadonlyPcCommand,
   isGrokBoxRouteEnabled,
   isReadonlyPcCmdEnabled,
@@ -181,6 +182,10 @@ export default {
     if (authError) {
       // F10: a per-agent search bearer reaches only /mcp, where handleMcp re-checks it and allows only search_everywhere.
       if (authError.status === 401 && path === "/mcp" && (await authenticateSearchToken(request, env))) {
+        return await handleMcp(request, env);
+      }
+      // Item 17a: a per-agent HUB_CHECKIN_KEYS bearer for a heartbeat profile reaches /mcp strictly for its own edge_checkin.
+      if (authError.status === 401 && path === "/mcp" && (await authenticateCheckinMcpToken(request, env))) {
         return await handleMcp(request, env);
       }
       // A per-consumer check-in key is honoured only for POST /api/checkin; every other outcome is the original failure.
@@ -898,7 +903,7 @@ export default {
               `[estop] Scheduled monitor cycle running with flush disabled (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
             );
           }
-          await flushAlertDigest(env, controller.scheduledTime).catch(async (err) => {
+          await flushAlertDigest(env, controller.scheduledTime, Date.now()).catch(async (err) => {
             await reportWorkerCrash(env, "josh-edge-hub", err, {
               path: "scheduled:alert_digest",
               status: 500,

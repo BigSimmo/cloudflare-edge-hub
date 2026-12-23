@@ -8,6 +8,7 @@ import {
 } from "./security";
 import { readEstopState } from "./estop";
 import { resolveAccessAndBridgeAuth } from "./monitor";
+import { parseCheckinKeys, sha256Hex } from "./checkinKeys";
 
 export const READONLY_PC_CMD_TIMEOUT_MS = 20_000;
 
@@ -54,6 +55,9 @@ const MAIL_OUTLOOK_DRAFT_ONLY_TOOLS = [
 /** Read-only cross-source search (cloud door); allowed for the four cloud agent clients and their search-only labels only. */
 const CLOUD_SEARCH_TOOLS = ["search_everywhere"] as const;
 
+/** Heartbeat check-in tool; allowed only for signed-in agent profiles that send heartbeats (never anonymous, dot, or search-only). */
+const HEARTBEAT_TOOLS = ["edge_checkin"] as const;
+
 const LOCAL_ONLY_TOOLS = [
   "edge_pc_cmd_enqueue",
   "edge_pc_readonly_cmd",
@@ -71,18 +75,21 @@ export const CLIENT_TOOL_ALLOWLISTS: Record<ClientProfileId, ReadonlySet<string>
   dot: new Set<string>([...BASE_READ_TOOLS, ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS, ...CLOUD_SEARCH_TOOLS]),
   "hermes-cloud": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
   ]),
   openclaw: new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
   ]),
   grok: new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
@@ -96,26 +103,31 @@ export const CLIENT_TOOL_ALLOWLISTS: Record<ClientProfileId, ReadonlySet<string>
   "dot-search": new Set<string>([...BASE_READ_TOOLS, ...CLOUD_SEARCH_TOOLS]),
   "pc-operator": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "hermes-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "antigravity-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "claude-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "codex-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
+    ...HEARTBEAT_TOOLS,
     ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
@@ -154,6 +166,13 @@ const SEARCH_TOKEN_PROFILES = new Set<ClientProfileId>([
 /** Tools a search bearer may list or call. The bearer alone decides the profile; headers are ignored. */
 export const SEARCH_TOKEN_TOOLS: ReadonlySet<string> = new Set<string>(["search_everywhere"]);
 const searchTokenProfiles = new WeakMap<Request, ClientProfileId>();
+/** Tools a per-agent HUB_CHECKIN_KEYS bearer may list or call on /mcp. The bearer alone decides the agent and profile. */
+export const CHECKIN_TOKEN_TOOLS: ReadonlySet<string> = new Set<string>(HEARTBEAT_TOOLS);
+export interface VerifiedCheckinBinding {
+  agent: string;
+  profile: ClientProfileId;
+}
+const checkinTokenBindings = new WeakMap<Request, VerifiedCheckinBinding>();
 
 /**
  * F10: authenticate a per-agent search bearer from EDGE_CLIENT_TOKENS. Returns the bound search profile, or null.
@@ -196,9 +215,53 @@ export function isSearchTokenRequest(request: Request): boolean {
   return searchTokenProfiles.has(request);
 }
 
+/**
+ * Authenticate a per-agent HUB_CHECKIN_KEYS bearer for MCP `edge_checkin`.
+ * Only keys whose agent name maps to a heartbeat-allowlisted profile may bind on /mcp;
+ * headers never select the profile or the recorded agent name.
+ */
+export async function authenticateCheckinMcpToken(
+  request: Request,
+  env: Pick<Env, "HUB_CHECKIN_KEYS" | "EDGE_HUB_TOKEN" | "SS_EDGE_HUB_TOKEN" | "EDGE_HUB_TOKEN_NEXT">,
+): Promise<VerifiedCheckinBinding | null> {
+  const keys = parseCheckinKeys(env.HUB_CHECKIN_KEYS);
+  if (!keys) return null;
+  const bearer = /^Bearer\s+(.+)$/i.exec((request.headers.get("authorization") || "").trim())?.[1].trim() ?? "";
+  if (!bearer) return null;
+  const shared = await resolveSecret(env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN);
+  const next = (env.EDGE_HUB_TOKEN_NEXT || "").trim();
+  if ((shared && timingSafeEqualStr(bearer, shared)) || (next && timingSafeEqualStr(bearer, next))) {
+    return null;
+  }
+  const suppliedHash = await sha256Hex(bearer);
+  const seenHashes = new Set<string>();
+  const matchedAgents: string[] = [];
+  for (const [agent, expectedHash] of keys.entries()) {
+    // Fail closed if two configured agents share the same check-in key hash (ambiguous identity).
+    if (seenHashes.has(expectedHash)) return null;
+    seenHashes.add(expectedHash);
+    if (timingSafeEqualStr(suppliedHash, expectedHash)) matchedAgents.push(agent);
+  }
+  if (matchedAgents.length !== 1) return null;
+  const matchedAgent = matchedAgents[0];
+  const normalized = matchedAgent.trim().toLowerCase();
+  const profile = CLIENT_ALIASES[normalized];
+  if (!profile || !CLIENT_TOOL_ALLOWLISTS[profile].has("edge_checkin")) return null;
+  const binding: VerifiedCheckinBinding = { agent: normalized, profile };
+  checkinTokenBindings.set(request, binding);
+  return binding;
+}
+
+/** Returns the verified per-agent check-in binding for this request, or null for shared hub / search / unauthenticated requests. */
+export function getVerifiedCheckinBinding(request: Request): VerifiedCheckinBinding | null {
+  return checkinTokenBindings.get(request) ?? null;
+}
+
 export function resolveClientProfile(request: Request): ClientProfileId {
   const bound = searchTokenProfiles.get(request);
   if (bound) return bound;
+  const checkinBound = checkinTokenBindings.get(request);
+  if (checkinBound) return checkinBound.profile;
   const raw = (
     request.headers.get("x-edge-client-id") ||
     request.headers.get("x-client-id") ||

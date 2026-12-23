@@ -23,12 +23,15 @@ import { checkWatchers, listWatchers } from "./watchers";
 import { createShareLink, revokeShareLink } from "./shares";
 import { readEstopState } from "./estop";
 import {
+  authenticateCheckinMcpToken,
+  authenticateSearchToken,
+  CHECKIN_TOKEN_TOOLS,
   executeReadonlyPcCommand,
+  getVerifiedCheckinBinding,
   isReadonlyPcCmdEnabled,
+  isSearchTokenRequest,
   isToolAllowedForClient,
   resolveClientProfile,
-  authenticateSearchToken,
-  isSearchTokenRequest,
   SEARCH_TOKEN_TOOLS,
   validateReadonlyPcCommand,
 } from "./clientPolicy";
@@ -722,8 +725,14 @@ async function executeTool(
 
 export async function handleMcp(request: Request, env: Env): Promise<Response> {
   const authError = await requireResolvedBearerAuth(request, env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN, env.EDGE_HUB_TOKEN_NEXT);
-  if (authError && (authError.status !== 401 || !(await authenticateSearchToken(request, env)))) return authError;
+  if (authError) {
+    const searchAuth = authError.status === 401 && (await authenticateSearchToken(request, env));
+    const checkinAuth = !searchAuth && authError.status === 401 && (await authenticateCheckinMcpToken(request, env));
+    if (!searchAuth && !checkinAuth) return authError;
+  }
   const searchOnly = Boolean(authError) && isSearchTokenRequest(request);
+  const checkinBinding = Boolean(authError) ? getVerifiedCheckinBinding(request) : null;
+  const checkinOnly = Boolean(authError) && checkinBinding !== null;
 
   if (request.method !== "POST") {
     return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "POST" });
@@ -766,7 +775,10 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
 
   if (body.method === "tools/list") {
     const allowedTools = MCP_TOOLS.filter((t) =>
-      isToolAllowedForClient(clientProfile, t.name, env) && (!searchOnly || SEARCH_TOKEN_TOOLS.has(t.name)));
+      isToolAllowedForClient(clientProfile, t.name, env) &&
+      (!searchOnly || SEARCH_TOKEN_TOOLS.has(t.name)) &&
+      (!checkinOnly || CHECKIN_TOKEN_TOOLS.has(t.name)) &&
+      (t.name !== "edge_checkin" || checkinBinding !== null));
     return jsonResponse({
       jsonrpc: "2.0",
       id,
@@ -798,7 +810,11 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
       });
     }
 
-    if (!isToolAllowedForClient(clientProfile, toolName, env) || (searchOnly && !SEARCH_TOKEN_TOOLS.has(toolName))) {
+    if (
+      !isToolAllowedForClient(clientProfile, toolName, env) ||
+      (searchOnly && !SEARCH_TOKEN_TOOLS.has(toolName)) ||
+      (checkinOnly && !CHECKIN_TOKEN_TOOLS.has(toolName))
+    ) {
       const reason =
         toolName === "edge_pc_readonly_cmd" && !isReadonlyPcCmdEnabled(env)
           ? "readonly_pc_cmd_disabled_pending_s3_access"
@@ -810,8 +826,38 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
       });
     }
 
+    let effectiveArgs = args;
+    if (toolName === "edge_checkin") {
+      if (!checkinBinding) {
+        return jsonResponse({
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: -32003,
+            message: "checkin_verified_token_required: edge_checkin requires a per-agent HUB_CHECKIN_KEYS bearer bound to a heartbeat profile",
+          },
+        });
+      }
+      if (args.agent !== undefined && args.agent !== null) {
+        const requestedAgent = typeof args.agent === "string" ? args.agent.trim().toLowerCase() : "";
+        if (!requestedAgent || requestedAgent !== checkinBinding.agent) {
+          return jsonResponse({
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32003,
+              message: `checkin_agent_mismatch: bearer is bound to '${checkinBinding.agent}' and cannot check in as another agent`,
+            },
+          });
+        }
+        effectiveArgs = { ...args, agent: checkinBinding.agent };
+      } else {
+        effectiveArgs = { ...args, agent: checkinBinding.agent };
+      }
+    }
+
     try {
-      const output = await executeTool(env, toolName, args, clientProfile);
+      const output = await executeTool(env, toolName, effectiveArgs, clientProfile);
       const rawText = typeof output === "string" ? output : JSON.stringify(output, null, 2);
       const phiCheck =
         typeof output === "string"

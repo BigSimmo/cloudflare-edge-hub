@@ -1,0 +1,12 @@
+name: PR gate ping
+# Does nothing itself. It only wakes the default-branch "pr-gate" workflow when a PR is pushed, edited or relabelled.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review, converted_to_draft]
+permissions: {}
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo "pr-gate will check this PR."
