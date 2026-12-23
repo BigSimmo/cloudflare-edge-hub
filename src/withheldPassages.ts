@@ -1067,6 +1067,13 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
     ],
     hide: "page",
   },
+  {
+    about: "Fiona Stanley agitation guideline, page 6, 16 to 17 years: every IM medicine except olanzapine 'up to three times within 24 hours', where the page gives that limit to olanzapine only",
+    document: /7153f55e/,
+    mustBeNamed: true,
+    hide: "reading",
+    wrong: [/\bfor im doses except olanzapine\b/, /\brepeated every 20 minutes up to three times\b/],
+  },
 ];
 
 /** The same passages by id, for routes that give one (the last two are the online library's own ids): a short piece may not hold any of the words above. */
