@@ -52,7 +52,7 @@ import { buildDocsRegisterView, isDocsRegisterCheckin } from "./docsRegister";
 import { readBackupsOpen, readRealDrill } from "./backupGate";
 import { readRegistryStatus } from "./registryStatus";
 import { decisionBatch, pcHealth, systemMap, withReasons } from "./hubInsights";
-import { backupKinds, buildOpenWork, collectNeedsYou, truncateNeedsYou, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds, switchboardPanel } from "./hubPanels";
+import { backupKinds, buildOpenWork, collectNeedsYou, needsSnapshot, truncateNeedsYou, expiryRadar, mergeRegistryExpiry, pendingPrompts, rulesNeeds, switchboardPanel } from "./hubPanels";
 import { readSwitchboardWatch } from "./switchboardMonitor";
 import { parseMetrics, storeMetrics, validateMetrics, type PcMetrics } from "./pcMetrics";
 import { isRulesFingerprint, listRulesFingerprints, readCanaryReceipt, RULES_SOURCE_ID, storeRulesFingerprint, validateRulesFingerprint } from "./rulesCheckin";
@@ -450,11 +450,12 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const problems = Object.entries(tiles)
     .filter(([, t]) => !t.ok)
     .map(([k]) => k);
-  const prompts = pendingPrompts(cache.value?.approvals, nowMs);
+  const snapshot = needsSnapshot(cache.value ?? null, nowMs);
+  const prompts = pendingPrompts(snapshot.approvals, nowMs);
   const needs_full = collectNeedsYou({
     checkins: allCheckins,
-    issues: [...(cache.value?.issues ?? []), ...(cache.value?.owner_withheld ?? []).map((w) => ({ ...w, title: "", snippet: "", text: "" }))],
-    issuesKnown: cache.value !== null && cache.value.truncated !== true,
+    issues: snapshot.issues,
+    issuesKnown: snapshot.issuesKnown,
     prompts,
     backupAgeHours: backupAgeH === null ? null : Math.round(backupAgeH * 10) / 10,
     estopStopped: estop.value ? Boolean(estop.value.stopped || estop.value.corrupt) : null,

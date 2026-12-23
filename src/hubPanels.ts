@@ -3,7 +3,7 @@
  * Read-only; titles and counts only. Issue titles come from the Paperclip cache, which already withholds
  * patient-like text; they are trimmed and secret-redacted again here. No emails, no mail content.
  */
-import { CLOSED_STATUSES, openWorkId, PAPERCLIP_CACHE_MAX_AGE_MS, type CachedIssue, type PaperclipIssueCache, type PendingApprovals } from "./paperclipIssueCache";
+import { CLOSED_STATUSES, openWorkId, PAPERCLIP_CACHE_MAX_AGE_MS, PAPERCLIP_CACHE_REFRESH_MS, type CachedIssue, type PaperclipIssueCache, type PendingApprovals } from "./paperclipIssueCache";
 import type { CheckinView } from "./hub";
 import type { RulesReport } from "./hubRules";
 import type { BackupSnapshotMeta } from "./types";
@@ -143,7 +143,7 @@ export function pendingPrompts(a: PendingApprovals | null | undefined, nowMs: nu
 }
 
 const ACTION_FALLBACK = "Open the item to see what is needed";
-const ACTION_RETRY = "Nothing to do; the hub will retry";
+const ACTION_RETRY = "Check Paperclip directly; the hub will retry";
 /** Pure: fixed action line by item kind. `ref` = JOSA id, `type` = approval type; both already cleaned. */
 export function needAction(i: NeedItem, ref?: string, type?: string): string {
   if (i.id === "waiting-unknown" || i.id === "prompts-unknown") return ACTION_RETRY;
@@ -162,6 +162,17 @@ export function needAction(i: NeedItem, ref?: string, type?: string): string {
 /** Pure: the one list at the top of the page. Worst first; "waiting on you" before plain stale items. */
 export function buildNeedsYou(input: NeedsInput): NeedsYou {
   return truncateNeedsYou(collectNeedsYou(input));
+}
+
+/** Two refresh intervals plus one 5-minute cron step: one missed rebuild is tolerated, anything older may list closed or reassigned tasks. */
+export const NEEDS_YOU_MAX_AGE_MS = 2 * PAPERCLIP_CACHE_REFRESH_MS + 5 * 60_000;
+
+/** Pure: what Needs-you may trust from the cached Paperclip copy. Missing, cut off or old = unknown, never stale. */
+export function needsSnapshot(cache: PaperclipIssueCache | null, nowMs: number): { issues: CachedIssue[]; issuesKnown: boolean; approvals: PendingApprovals | undefined } {
+  const fresh = cache !== null && nowMs - cache.built_at <= NEEDS_YOU_MAX_AGE_MS;
+  const issuesKnown = fresh && cache.truncated !== true;
+  const issues = fresh ? [...cache.issues, ...(cache.owner_withheld ?? []).map((w) => ({ ...w, title: "", snippet: "", text: "" }))] : [];
+  return { issues, issuesKnown, approvals: fresh ? cache.approvals : undefined };
 }
 
 /** The full, sorted, untruncated list. Decide builds from this so the display limit never drops decisions. */
@@ -195,9 +206,9 @@ export function collectNeedsYou(input: NeedsInput): NeedsYouFull {
     const ref = clean(i.identifier ?? i.id, 24);
     items.push({ id: `task-${slug(ref)}`, kind: "waiting_you", sev: "need", title: `Paperclip task ${ref} is waiting on you`, detail: `Status: ${clean(String(i.status ?? "unknown"), 20).replace(/_/g, " ")}.`, since: i.updatedAt ?? null, action: needAction({ id: "", kind: "waiting_you", sev: "need", title: "", detail: "", since: null }, ref) });
   }
-  if (!known) items.push({ id: "waiting-unknown", kind: "waiting_you", sev: "warn", title: "Tasks waiting on you: unknown", detail: "The hub cannot read Paperclip's assignments yet. Check Paperclip directly.", since: null });
+  if (!known) items.push({ id: "waiting-unknown", kind: "waiting_you", sev: "warn", title: "Tasks waiting on you: unknown", detail: "The hub has no current copy of Paperclip's assignments. Tasks may be waiting. Check Paperclip directly.", since: null });
   if (input.prompts) {
-    if (!input.prompts.known) items.push({ id: "prompts-unknown", kind: "prompt", sev: "warn", title: "Pending prompts: unknown", detail: "The hub cannot read Paperclip approvals yet. Check Paperclip directly.", since: null });
+    if (!input.prompts.known) items.push({ id: "prompts-unknown", kind: "prompt", sev: "warn", title: "Pending prompts: unknown", detail: "The hub has no current copy of Paperclip approvals. Prompts may be waiting. Check Paperclip directly.", since: null });
     for (const p of input.prompts.items) items.push({ id: `prompt-${slug(p.id)}`, kind: "prompt", sev: "need", title: `${p.agent} is waiting for your approval`, detail: `${p.kind}${p.age_hours === null ? "" : `, ${p.age_hours} h old`}.`, since: p.since, action: needAction({ id: "", kind: "prompt", sev: "need", title: "", detail: "", since: null }, undefined, clean(p.kind, 40)) });
   }
   items.push(...rulesNeeds(input.rules));
@@ -205,7 +216,9 @@ export function collectNeedsYou(input: NeedsInput): NeedsYouFull {
     items.push({ id: "backups", kind: "backup", sev: input.backupAgeHours === null ? "bad" : "warn", title: input.backupAgeHours === null ? "No backup on record" : "Newest backup is old", detail: input.backupAgeHours === null ? "No backup record found." : `Newest backup is ${input.backupAgeHours} h old (limit ${BACKUP_MAX_AGE_H} h).`, since: null });
   }
   for (const it of items) if (!it.action) it.action = needAction(it);
-  items.sort((a, b) => SEV_RANK[a.sev] - SEV_RANK[b.sev] || (a.kind === b.kind ? 0 : a.kind < b.kind ? -1 : 1));
+  // "Unknown" rows rank with the items they stand in for, so a row limit cannot drop them first.
+  const rank = (i: NeedItem) => (i.id === "waiting-unknown" || i.id === "prompts-unknown" ? SEV_RANK.need - 0.5 : SEV_RANK[i.sev]);
+  items.sort((a, b) => rank(a) - rank(b) || (a.kind === b.kind ? 0 : a.kind < b.kind ? -1 : 1));
   return { items, waiting: { known, count: waiting.length, ids } };
 }
 

@@ -1,7 +1,7 @@
 // B11 gate (JOSA-1020): the Needs-you tile lists exactly the Paperclip tasks assigned to josh, with generic titles.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { buildNeedsYou } from "../src/hubPanels.ts";
+import { buildNeedsYou, NEEDS_YOU_MAX_AGE_MS, needsSnapshot, pendingPrompts } from "../src/hubPanels.ts";
 import { compactIssue } from "../src/paperclipIssueCache.ts";
 
 const base = { checkins: [], backupAgeHours: 1, estopStopped: false } as const;
@@ -82,5 +82,33 @@ describe("Paperclip cache keeps Needs-you exact", () => {
       const c = await buildPaperclipIssueCache(env, 0);
       assert.equal(c.truncated, true);
     });
+  });
+});
+
+describe("Needs-you never shows an old Paperclip copy as current", () => {
+  const now = Date.parse("2026-01-02T00:00:00Z");
+  const cache = (age: number, truncated = false) => ({
+    built_at: now - age, count: 1, withheld: 1, truncated,
+    issues: [iss(1, "todo", true)],
+    owner_withheld: [{ id: "u2", identifier: "JOSA-2", status: "todo", owner_waiting: true }],
+    approvals: { known: true, fetched_at: now - age, items: [{ id: "a1", type: "approval", agent: null, created_at: null }] },
+  });
+  it("uses a copy up to the age limit, including withheld owner tasks", () => {
+    const snap = needsSnapshot(cache(NEEDS_YOU_MAX_AGE_MS), now);
+    assert.deepEqual(buildNeedsYou({ ...base, ...snap }).waiting, { known: true, count: 2, ids: ["JOSA-1", "JOSA-2"] });
+    assert.equal(snap.approvals?.items.length, 1);
+  });
+  it("reports tasks and prompts as unknown once the copy is past the limit", () => {
+    const snap = needsSnapshot(cache(NEEDS_YOU_MAX_AGE_MS + 1), now);
+    const n = buildNeedsYou({ ...base, ...snap, prompts: pendingPrompts(snap.approvals, now) });
+    assert.deepEqual(n.waiting, { known: false, count: 0, ids: [] });
+    assert.ok(!n.items.some((i) => i.id.startsWith("task-") || i.id === "prompt-a1"));
+    assert.ok(n.items.some((i) => i.id === "waiting-unknown"));
+    assert.ok(n.items.some((i) => i.id === "prompts-unknown"));
+    for (const i of n.items.filter((x) => x.id.endsWith("-unknown"))) assert.match(`${i.detail} ${i.action}`, /may be waiting\. Check Paperclip directly\. Check Paperclip directly/);
+  });
+  it("is unknown with no copy or a truncated one", () => {
+    assert.equal(needsSnapshot(null, now).issuesKnown, false);
+    assert.equal(needsSnapshot(cache(0, true), now).issuesKnown, false);
   });
 });

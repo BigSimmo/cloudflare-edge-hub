@@ -1,5 +1,6 @@
 import type { CheckinView } from "./hub";
 import { readEstopState } from "./estop";
+import { runLibraryDaily } from "./libraryDaily";
 import { resolveAccessAndBridgeAuth } from "./monitor";
 import { buildCloudSearchAdapters } from "./searchEverywhere";
 import { redactSecrets, resolveSecret } from "./security";
@@ -119,6 +120,8 @@ export async function readHubDailyReport(env: Env) {
 
 // Daily schedule, generic traffic only. A missing real read stays unconfigured.
 export async function runHubDailyChecks(env: Env, loadCheckins: () => Promise<CheckinView[] | null>, nowMs: number) {
+  // Runs first: it needs no registry checks. If it cannot record, its check-in goes stale.
+  await runLibraryDaily(env, nowMs).catch(() => console.error("library_daily_not_recorded"));
   if (!env.HUB_REGISTRY_CHECKS || !env.OAUTH_KV) return;
   const estop = await readEstopState(env, nowMs);
   if (estop.stopped || estop.corrupt) return;

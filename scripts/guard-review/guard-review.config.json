@@ -1,5 +1,6 @@
 {
   "_comment": "Guard-file list for the guard-review status check. Edit here only; the script reads this file from the default branch. Matching is case-insensitive on repo-relative paths.",
+  "scope": "guard",
   "words": [
     "estop",
     "vital",
@@ -8,6 +9,7 @@
     "yolo"
   ],
   "phiBasenameWord": true,
+  "_neverReviewed": "Josh, 22 Dec 2026 22:36 AWST: judge what a change does, not which folder it is in. Documents and named test files never need an outside review; the script recognises them by name. An entry in paths or basenames always wins, so the agent rule files and the patient-filter files stay protected.",
   "prefixes": [
     ".github/workflows/"
   ],
@@ -27,7 +29,10 @@
     "src/vendor/sensitive-patterns.json",
     "a13-c115/c115-portal/policy.ts",
     "src/switchboardStops.ts",
-    "src/entry.ts"
+    "src/entry.ts",
+    "src/notaryRules.ts",
+    "src/notaryWorker.ts",
+    "notary/wrangler.jsonc"
   ],
   "basenames": [
     "security.ts",

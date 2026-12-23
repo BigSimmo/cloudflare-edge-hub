@@ -324,6 +324,30 @@ it("normalises like ai-rules: casefold, curly apostrophes and punctuation cannot
   assert.equal(affirmative("okay go ahead"), true);
 });
 
+it("a repeated yes to a keep request leaves the approval in place, and a no still withdraws it", async (t) => {
+  t.mock.method(Date, "now", () => T0 + 10_000);
+  const n = setup();
+  try {
+    const id = await n.ask("Keep the old logs?\nApproval ref: target=old-logs step=keep");
+    const yes = n.update("yes, keep them", n.replyTo(id));
+    await n.call("getUpdates", { ok: true, result: [yes] });
+    assert.equal(n.records().length, 1);
+    await n.call("getUpdates", { ok: true, result: [yes] });
+    await n.owner("yes, keep them", n.replyTo(id));
+    assert.equal(n.records().length, 1);
+    await n.owner("no, delete them", n.replyTo(id));
+    assert.equal(n.records().length, 0);
+  } finally { n.restore(); }
+});
+
+it("refuses a yes that names the opposite action", () => {
+  for (const text of ["yes, keep the backup bucket", "ok, leave it running", "yes, abort", "yes merge nothing", "yes, skip it"]) {
+    assert.equal(affirmative(text, "backup-bucket delete"), false, text);
+  }
+  assert.equal(affirmative("yes, delete the backup bucket", "backup-bucket delete"), true);
+  assert.equal(affirmative("yes, keep them", "old-logs keep"), true);
+});
+
 it("never uses an ask row changed in the database behind the notary", async (t) => {
   t.mock.method(Date, "now", () => T0 + 10_000);
   const n = setup();
