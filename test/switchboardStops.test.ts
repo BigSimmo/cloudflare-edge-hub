@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as hub from "../src/index.ts";
 import * as entry from "../src/entry.ts";
+import { SWITCHBOARD_AGENTS } from "../src/switchboardStops.ts";
 import { AGENT_STOP_KEY_PREFIX, ESTOP_KV_KEY, setGlobalEstop, stopAgent } from "../src/estop.ts";
 import type { Env } from "../src/types.ts";
 
@@ -29,8 +30,10 @@ async function status(env: Env) {
   assert.equal(res.headers.get("cache-control"), "no-store");
   const { at, ...flags } = await res.json() as Record<string, unknown>;
   assert.ok(typeof at === "number" && at >= before && at <= Date.now());
-  assert.deepEqual(Object.keys(flags).sort(), ["global", "hermes", "openclaw"]);
-  return flags;
+  assert.deepEqual(Object.keys(flags).sort(), ["agents", "global", "hermes", "openclaw"]);
+  const { agents, ...pair } = flags as { agents: Record<string, boolean> } & Record<string, unknown>;
+  assert.deepEqual(Object.keys(agents).sort(), [...SWITCHBOARD_AGENTS].sort());
+  return { pair, agents };
 }
 
 test("entry keeps public handlers and classes, adding only private stops, observer and scheduled check", async () => {
@@ -65,28 +68,37 @@ test("private stop response is read-only, scoped and free of agent metadata", as
     const { env, values } = fixture();
     assert.ok((await stopAgent(env, { agent, reason: "internal fixture", setBy: "test" })).ok, agent);
     const original = new Map(values);
-    assert.deepEqual(await status(env), {
+    const { pair, agents } = await status(env);
+    assert.deepEqual(pair, {
       global: ["pc", "codex", "switchboard", "switchboard-pc"].includes(agent),
       openclaw: ["OpenClaw", "openclaw-cloud"].includes(agent),
       hermes: ["Hermes", "hermes-local"].includes(agent),
     }, agent);
+    const id = agent.toLowerCase();
+    for (const known of SWITCHBOARD_AGENTS) {
+      if (pair.global) { assert.equal(agents[known], true, `${agent} -> ${known}`); continue; }
+      const family = (id === "openclaw" && known.startsWith("openclaw-")) || (id === "hermes" && known.startsWith("hermes-"));
+      assert.equal(agents[known], known === id || family, `${agent} -> ${known}`);
+    }
     assert.deepEqual(values, original);
   }
 });
 
 test("global stop, corrupt record, broken listing or unavailable storage all stop the pair", async () => {
   const { env, values } = fixture();
-  assert.deepEqual(await status(env), { global: false, openclaw: false, hermes: false });
+  const clear = await status(env);
+  assert.deepEqual(clear.pair, { global: false, openclaw: false, hermes: false });
+  assert.ok(Object.values(clear.agents).every(v => v === false));
   await setGlobalEstop(env, { reason: "internal fixture", setBy: "test", source: "edge-api" });
-  assert.equal((await status(env)).global, true);
+  assert.equal((await status(env)).pair.global, true);
   values.set(ESTOP_KV_KEY, "{");
-  assert.equal((await status(env)).global, true);
+  assert.equal((await status(env)).pair.global, true);
   const other = fixture();
   other.values.set(AGENT_STOP_KEY_PREFIX + "hermes-local", "{");
-  assert.equal((await status(other.env)).global, true);
-  assert.equal((await status({} as Env)).global, true);
+  assert.equal((await status(other.env)).pair.global, true);
+  assert.equal((await status({} as Env)).pair.global, true);
   const broken = { OAUTH_KV: { get: async () => null, list: async () => { throw Error(); } } };
-  assert.equal((await status(broken as unknown as Env)).global, true);
+  assert.equal((await status(broken as unknown as Env)).pair.global, true);
 });
 
 test("a failed watchdog check stays off the external crash reporter", async t => {
@@ -102,4 +114,19 @@ test("a failed watchdog check stays off the external crash reporter", async t =>
   await Promise.all(pending);
   assert.equal(pending.length, 1);
   assert.equal(reports.length, 0);
+});
+
+test("each agent gets its own stop and unreadable storage stops every agent", async () => {
+  for (const agent of SWITCHBOARD_AGENTS) {
+    const { env } = fixture();
+    assert.ok((await stopAgent(env, { agent, reason: "internal fixture", setBy: "test" })).ok, agent);
+    const { agents } = await status(env);
+    // Stopping codex still stops the whole board, as it did in the two-agent design.
+    for (const other of SWITCHBOARD_AGENTS) {
+      assert.equal(agents[other], agent === "codex" || other === agent, `${agent} -> ${other}`);
+    }
+  }
+  const { pair, agents } = await status({} as Env);
+  assert.equal(pair.global, true);
+  assert.ok(Object.values(agents).every(v => v === true));
 });
