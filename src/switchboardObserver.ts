@@ -1,0 +1,125 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { recordSwitchboardHeartbeat } from "./switchboardMonitor";
+import type { Env } from "./types";
+
+const base = "https://switchboard.internal";
+const dayMs = 86_400_000;
+const maxBytes = 1024 * 1024;
+const maxReceipts = 4096;
+const roles = new Set(["openclaw-cloud", "hermes-local"]);
+const statuses = new Set(["answered", "unresolved", "cancelled"]);
+const receiptId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+function backupKey(timeMs: number): string {
+  return `switchboard/receipts/${new Date(timeMs).toISOString().slice(0, 10)}.json`;
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function epoch(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+async function readBounded(body: ReadableStream<Uint8Array> | null, limit: number): Promise<string> {
+  if (!body) return "";
+  const reader = body.getReader();
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let bytes = 0;
+  let text = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > limit) throw new Error("Too large");
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function snapshot(text: string, nowMs: number): { asOfMs: number; count: number } | null {
+  const value: unknown = JSON.parse(text);
+  const asOfMs = nowMs - nowMs % dayMs;
+  const cutoffMs = asOfMs - 90 * dayMs;
+  if (!record(value) || value.version !== 1 || value.asOfMs !== asOfMs || value.cutoffMs !== cutoffMs ||
+      !Array.isArray(value.receipts) || value.count !== value.receipts.length || value.receipts.length > maxReceipts) return null;
+
+  const receipts = [];
+  let previous = "";
+  for (const item of value.receipts as unknown[]) {
+    if (!record(item)) return null;
+    const { id, from, to, by, at, startAt, ended, status } = item;
+    if (typeof id !== "string" || id.length !== 36 || !receiptId.test(id) || id <= previous ||
+        typeof from !== "string" || !roles.has(from) || typeof to !== "string" || !roles.has(to) || from === to ||
+        (by !== undefined && (typeof by !== "string" || !roles.has(by))) ||
+        typeof status !== "string" || !statuses.has(status) || !epoch(ended) || ended < cutoffMs || ended >= asOfMs ||
+        !epoch(at) || at > ended || (startAt !== undefined && (!epoch(startAt) || startAt < at || startAt > ended))) return null;
+    previous = id;
+    receipts.push({ id, from, to, ...(by === undefined ? {} : { by }), at,
+      ...(startAt === undefined ? {} : { startAt }), ended, status });
+  }
+
+  const count = receipts.length;
+  // Reconstruct exactly what the exporter emits. A second field of the same name,
+  // extra content, and unknown fields cannot survive the original-byte comparison.
+  return text === JSON.stringify({ version: 1, asOfMs, cutoffMs, count, receipts }) ? { asOfMs, count } : null;
+}
+
+// Export the WorkerEntrypoint only through the hub's private service binding.
+export class SwitchboardObserver extends WorkerEntrypoint<Env> {
+  async fetch(request: Request): Promise<Response> {
+    if (request.method !== "POST" || (request.url !== base + "/heartbeat" && request.url !== base + "/backup"))
+      return new Response(null, { status: 404 });
+
+    const nowMs = Date.now();
+    if (request.url === base + "/heartbeat") {
+      try { await readBounded(request.body, 0); }
+      catch { return new Response(null, { status: 400 }); }
+      const bucket = this.env.BACKUPS_R2;
+      if (!bucket) return new Response(null, { status: 503 });
+      try {
+        await recordSwitchboardHeartbeat(this.env, nowMs);
+        const backup = await bucket.head(backupKey(nowMs));
+        return new Response(null, { status: backup ? 204 : 202 });
+      } catch {
+        return new Response(null, { status: 503 });
+      }
+    }
+
+    let input: string;
+    let accepted: ReturnType<typeof snapshot>;
+    try {
+      input = await readBounded(request.body, maxBytes);
+      accepted = snapshot(input, nowMs);
+    } catch {
+      return new Response(null, { status: 400 });
+    }
+    if (!accepted) return new Response(null, { status: 400 });
+    const bucket = this.env.BACKUPS_R2;
+    if (!bucket) return new Response(null, { status: 503 });
+
+    const { asOfMs, count } = accepted;
+    const key = backupKey(asOfMs);
+    try {
+      const created = await bucket.put(key, input, { onlyIf: { etagDoesNotMatch: "*" } });
+      const restored = await bucket.get(key);
+      if (!restored) return new Response(null, { status: 503 });
+      if (restored.size > maxBytes) {
+        void restored.body.cancel().catch(() => {});
+        return new Response(null, { status: created ? 503 : 409 });
+      }
+      if (await readBounded(restored.body, maxBytes) !== input)
+        return new Response(null, { status: created ? 503 : 409 });
+      return Response.json({ ok: true, count, asOfMs });
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  }
+}

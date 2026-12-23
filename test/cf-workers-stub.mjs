@@ -11,3 +11,5 @@ export class WorkflowEntrypoint {
     this.env = env;
   }
 }
+
+export class WorkerEntrypoint extends WorkflowEntrypoint {}

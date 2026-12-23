@@ -1,5 +1,5 @@
 import { defineConfig, bindings, exports, triggers } from "cf/config";
-import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
+import * as entrypoint from "./src/entry.ts" with { type: "cf-worker" };
 import { resolveBuildInfo } from "./src/buildInfo.ts";
 
 /**
