@@ -1,7 +1,7 @@
 // F70 daily library test. One search of the public library through the hub's existing binding (no key).
 // The result goes out as a "service" check-in, so a failed run alerts and a missed run goes stale.
 // The check-in note carries counts and fixed words only: never the question, a title or result text.
-import { readEstopState } from "./estop";
+import { readStopGate } from "./estop";
 import { recordCheckin, validateCheckin } from "./hub";
 import { buildCloudSearchAdapters } from "./searchEverywhere";
 import type { Env } from "./types";
@@ -38,8 +38,9 @@ async function search(env: Env, timeoutMs: number): Promise<{ ok: boolean; note:
 }
 
 export async function runLibraryDaily(env: Env, nowMs: number, timeoutMs = TIMEOUT_MS): Promise<void> {
-  const estop = await readEstopState(env, nowMs);
-  // No check-in while stopped: the last one goes stale, so a skipped run never reads as a pass.
+  // The full stop gate, not the KV read alone: a stop pressed moments ago (or one that cannot be checked)
+  // must also hold the search. No check-in while stopped: the last one goes stale, so a skipped run never reads as a pass.
+  const estop = await readStopGate(env, nowMs);
   if (estop.stopped || estop.corrupt) return;
   const attempt = () => search(env, timeoutMs).catch(() => ({ ok: false, note: "test could not run" }));
   let result = await attempt();

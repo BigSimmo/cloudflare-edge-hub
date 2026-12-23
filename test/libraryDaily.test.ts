@@ -5,6 +5,7 @@ import { runLibraryDaily, LIBRARY_DAILY_ID, LIBRARY_DAILY_KEY } from "../src/lib
 import { runHubDailyChecks } from "../src/hubDaily.ts";
 import { listCheckins } from "../src/hub.ts";
 import { collectCheckinObservations } from "../src/incidents.ts";
+import { ESTOP_KV_KEY } from "../src/estop.ts";
 import type { Env } from "../src/types.ts";
 
 // Made-up data only.
@@ -24,10 +25,19 @@ function d1(db = new DatabaseSync(":memory:")) {
   return { prepare: (sql: string) => stmt(sql), batch: async (list: any[]) => Promise.all(list.map((s) => s.run())), exec: async (sql: string) => db.exec(sql) };
 }
 
-function harness(search: () => Promise<unknown>, expected: unknown = { query: QUERY, title: TITLE }) {
+function harness(
+  search: () => Promise<unknown>,
+  expected: unknown = { query: QUERY, title: TITLE },
+  stop: { kv?: string | null; recentStop?: () => Promise<string | null> } = {},
+) {
   return {
     OPS_DB: d1(),
-    OAUTH_KV: { get: async (key: string) => (key === LIBRARY_DAILY_KEY ? expected : null), put: async () => {} },
+    OAUTH_KV: {
+      get: async (key: string, type?: string) =>
+        key === LIBRARY_DAILY_KEY ? expected : key === ESTOP_KV_KEY && type !== "json" ? (stop.kv ?? null) : null,
+      put: async () => {},
+    },
+    HUB_STATE: { idFromName: () => "primary", get: () => ({ recentStop: stop.recentStop ?? (async () => null) }) },
     PUBLIC_RAG_SEARCH: { search },
   } as unknown as Env;
 }
@@ -82,4 +92,20 @@ describe("daily library test", () => {
     await runHubDailyChecks(env, async () => [], now);
     assert.equal((await outcome(env)).observed, "ok");
   });
+
+  const held: [string, { kv?: string | null; recentStop?: () => Promise<string | null> }][] = [
+    ["a stop was pressed moments ago and KV has not caught up", { recentStop: async () => "fresh-stop-tag" }],
+    ["the newest stop cannot be checked", { recentStop: async () => { throw new Error("state unavailable"); } }],
+    ["the stop record is unreadable", { kv: "{not json" }],
+  ];
+  for (const [name, stop] of held) {
+    it(`makes no search and records nothing when ${name}`, async () => {
+      let searches = 0;
+      const env = harness(async () => { searches += 1; return { chunks: [chunk(TITLE)] }; }, undefined, stop);
+      await runLibraryDaily(env, now);
+      await runHubDailyChecks(env, async () => [], now);
+      assert.equal(searches, 0);
+      assert.equal((await listCheckins(env, now))!.some((r) => r.agent === LIBRARY_DAILY_ID), false);
+    });
+  }
 });
