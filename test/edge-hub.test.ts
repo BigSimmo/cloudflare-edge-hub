@@ -1540,6 +1540,9 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       const stopKeyboard = (tgCalls[0].body.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }).inline_keyboard;
       const confirmData = stopKeyboard[0][0].callback_data;
       assert.match(confirmData, /^bot:estop:stop:confirm:[A-Za-z0-9_-]+$/);
+      // Telegram colours the risky choice red; Cancel keeps the default look.
+      assert.equal((stopKeyboard[0][0] as { style?: string }).style, "danger");
+      assert.equal((stopKeyboard[0][1] as { style?: string }).style, undefined);
 
       // 2. Tap Confirm Global STOP -> writes estop.v2 + disables remote_pc_bridge + writes 6-field audit
       const stopConfirm = await handleTelegramWebhook(

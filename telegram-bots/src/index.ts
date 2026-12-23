@@ -11,13 +11,16 @@ import { checkCorePatientData, readBoundedBytes, redactSecrets } from "../../src
 import {
   allowedCallback,
   allowedRedirect,
+  balanceFences,
   type BotId,
   BOT_IDS,
+  cleanButtons,
   decodeWebhookSecret,
   hmac,
   isBotId,
   LABELS,
   makeReplyToken,
+  markdownToTelegramHtml,
   randomToken,
   readReplyToken,
   safeEqual,
@@ -50,6 +53,17 @@ const SUB_KEEP_MS = 90 * 86400_000;
 const HISTORY = 12;
 const MAX_REPLIES = 8;
 const EVENT_NAME = "telegram.message";
+/** Bump when the command menu or the update types change, so linked bots pick it up on the next cron. */
+const MENU_VERSION = "2";
+const UPDATES = ["message", "callback_query"];
+const COMMANDS = [
+  { command: "status", description: "Check the connection" },
+  { command: "waiting", description: "Messages still waiting for an answer" },
+  { command: "new", description: "Start a fresh conversation" },
+  { command: "help", description: "What this chat can do" },
+];
+type Keyboard = { inline_keyboard: Array<Array<{ text: string; callback_data: string; style?: string }>> };
+type Format = "plain" | "markdown";
 
 const json = (data: unknown, status = 200, headers: Record<string, string> = {}) =>
   Response.json(data, { status, headers: { "cache-control": "no-store", ...headers } });
@@ -120,7 +134,10 @@ export default {
       if (!who) return json({ ok: false, error: "This reply token is wrong or has expired." }, 401);
       const body = await readJson(request, 262_144);
       if (!body || typeof body.text !== "string") return json({ ok: false, error: "Send JSON with a text field." }, 400);
-      const r = await stub(env, who.bot).reply(who.bot, who.messageId, body.text, body.final !== false);
+      const r = await stub(env, who.bot).reply(who.bot, who.messageId, body.text, body.final !== false, {
+        format: body.format,
+        buttons: body.buttons,
+      });
       return json(r, r.ok ? 200 : 409);
     }
 
@@ -268,6 +285,15 @@ export class Relay extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS signins(id TEXT PRIMARY KEY, client TEXT, redirect TEXT, challenge TEXT, state TEXT, code TEXT, tries INTEGER NOT NULL DEFAULT 0, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS grants(hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client TEXT, redirect TEXT, challenge TEXT, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);`);
+    // Added later. progress: the one message a long job's progress notes edit. buttons: quick replies on an answer.
+    // tapped: the message came from a button, so its tg_id is the bot's own message.
+    for (const col of ["progress INTEGER", "buttons TEXT", "tapped INTEGER"]) {
+      try {
+        ctx.storage.sql.exec(`ALTER TABLE messages ADD COLUMN ${col}`);
+      } catch {
+        // already there
+      }
+    }
   }
 
   private rows<T = any>(q: string, ...a: any[]): T[] {
@@ -276,13 +302,24 @@ export class Relay extends DurableObject<Env> {
   private put(k: string, v: string) {
     this.rows("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", k, v);
   }
-  private say(bot: BotId, text: string, replyTo?: number) {
+  private say(bot: BotId, text: string, replyTo?: number, extra: { html?: boolean; keyboard?: Keyboard } = {}) {
     return telegram(this.env, bot, "sendMessage", {
       chat_id: this.env.OWNER_ID,
       text,
       link_preview_options: { is_disabled: true },
+      ...(extra.html ? { parse_mode: "HTML" } : {}),
+      ...(extra.keyboard ? { reply_markup: extra.keyboard } : {}),
       ...(replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {}),
     });
+  }
+  private react(bot: BotId, messageId: number, emoji: string) {
+    return telegram(this.env, bot, "setMessageReaction", {
+      chat_id: this.env.OWNER_ID, message_id: messageId, reaction: emoji ? [{ type: "emoji", emoji }] : [],
+    });
+  }
+  /** Shows "typing…" for a few seconds, so Josh can see the answer is on its way. */
+  private typing(bot: BotId) {
+    return telegram(this.env, bot, "sendChatAction", { chat_id: this.env.OWNER_ID, action: "typing" });
   }
 
   // ---- Linking -------------------------------------------------------------------------------------------------
@@ -291,7 +328,20 @@ export class Relay extends DurableObject<Env> {
     const want = `${this.env.PUBLIC_ORIGIN}/tg/${bot}`;
     const info = await telegram(this.env, bot, "getWebhookInfo", {});
     if (!info.ok) return "unreachable";
-    if (info.result.url === want) return "linked";
+    if (info.result.url === want) {
+      // Ours already. Add button taps if an older link left them out, and refresh the menu once per version.
+      const types = info.result.allowed_updates;
+      if (Array.isArray(types) && !UPDATES.every((u) => types.includes(u))) {
+        await telegram(this.env, bot, "setWebhook", {
+          url: want,
+          secret_token: await hmac(this.env.RELAY_SECRET, "webhook:" + bot),
+          allowed_updates: UPDATES,
+          max_connections: 5,
+        });
+      }
+      await this.menu(bot);
+      return "linked";
+    }
     if (info.result.url) {
       console.warn(`${bot}: another service already owns this bot; left alone`);
       return "owned_elsewhere";
@@ -299,24 +349,26 @@ export class Relay extends DurableObject<Env> {
     const r = await telegram(this.env, bot, "setWebhook", {
       url: want,
       secret_token: await hmac(this.env.RELAY_SECRET, "webhook:" + bot),
-      allowed_updates: ["message"],
+      allowed_updates: UPDATES,
       drop_pending_updates: true,
       max_connections: 5,
     });
     if (!r.ok) return "failed";
-    await telegram(this.env, bot, "setMyCommands", {
-      commands: [
-        { command: "status", description: "Check the connection" },
-        { command: "new", description: "Start a fresh conversation" },
-      ],
-    });
+    await this.menu(bot);
     console.log(`${bot}: linked`);
     return "linked";
+  }
+
+  private async menu(bot: BotId): Promise<void> {
+    if (this.rows<{ v: string }>("SELECT v FROM kv WHERE k='menu'")[0]?.v === MENU_VERSION) return;
+    const r = await telegram(this.env, bot, "setMyCommands", { commands: COMMANDS });
+    if (r.ok) this.put("menu", MENU_VERSION);
   }
 
   // ---- Telegram to assistant -------------------------------------------------------------------------------------
 
   async onUpdate(bot: BotId, update: any): Promise<void> {
+    if (update?.callback_query) return this.onButton(bot, update);
     const m = update?.message;
     // Checked on the sender, not the chat. Anyone else gets silence.
     if (!m || m.chat?.type !== "private" || m.from?.is_bot || String(m.from?.id) !== this.env.OWNER_ID) return;
@@ -325,51 +377,174 @@ export class Relay extends DurableObject<Env> {
     if (this.rows("SELECT 1 FROM messages WHERE update_id=?", update.update_id).length) return;
 
     this.put("bot", bot);
-    const text = (typeof m.text === "string" ? m.text : "").trim();
+    const typed = (typeof m.text === "string" ? m.text : "").trim();
+    const caption = (typeof m.caption === "string" ? m.caption : "").trim();
     const note = (state: string, stored = "") =>
       this.rows("INSERT INTO messages(update_id,tg_id,role,text,created,state) VALUES(?,?,'note',?,?,?)", update.update_id, m.message_id, stored, now, state);
 
-    if (text === "/start" || text === "/status") {
+    const command = /^\/(\w+)(?:@\w+)?$/.exec(typed)?.[1];
+    if (command === "start" || command === "status") {
       note("command");
       await this.say(bot, await this.describe(bot));
       return;
     }
-    if (text === "/new") {
+    if (command === "new") {
       this.rows("DELETE FROM messages WHERE role!='note'");
       note("command");
       await this.say(bot, "Fresh start. I've cleared this chat's earlier messages.");
       return;
     }
-    if (!text) {
-      note("unsupported");
-      await this.say(bot, "I can only pass on typed messages for now, not photos, files or voice notes.", m.message_id);
+    if (command === "help") {
+      note("command");
+      await this.say(bot, this.help(bot));
       return;
     }
-    if (await stopped(this.env)) {
-      note("stopped");
-      await this.say(bot, "The emergency stop is on, or I couldn't check it, so I haven't passed this on.", m.message_id);
+    if (command === "waiting") {
+      note("command");
+      await this.say(bot, this.waitingList(bot));
       return;
+    }
+    if (!typed && !caption) {
+      note("unsupported");
+      await this.say(bot, "I can only pass on typed messages and captions for now, not the photo, file or voice note itself.", m.message_id);
+      return;
+    }
+    // A caption goes on with a note, so the assistant knows there was something it can't see.
+    const kind = m.photo ? "photo" : m.voice || m.audio ? "voice note" : m.video ? "video" : "file";
+    const text = typed || `${caption}\n\n(Josh also attached a ${kind}, which this chat can't pass on.)`;
+    await this.accept(bot, update.update_id, m.message_id, text);
+  }
+
+  /** Stop check, patient filter, then wake the assistant. Used for typed messages and button taps alike. */
+  private async accept(bot: BotId, updateId: number, tgId: number, text: string, viaButton = false): Promise<string | null> {
+    const now = Date.now();
+    const held = (state: string, why: string) => {
+      this.rows("INSERT INTO messages(update_id,tg_id,role,text,created,state) VALUES(?,?,'note','',?,?)", updateId, tgId, now, state);
+      return why;
+    };
+    if (await stopped(this.env)) {
+      const why = held("stopped", "The emergency stop is on, or I couldn't check it, so I haven't passed this on.");
+      if (!viaButton) await this.say(bot, why, tgId);
+      return why;
     }
     if (checkCorePatientData(text).blocked) {
-      note("patient_filter");
-      await this.say(bot, "Not sent: this looks like it has a patient's name with their record number. Take one out and send it again.", m.message_id);
-      return;
+      const why = held("patient_filter", "Not sent: this looks like it has a patient's name with their record number. Take one out and send it again.");
+      if (!viaButton) await this.say(bot, why, tgId);
+      return why;
     }
 
     const id = this.rows<{ id: number }>(
-      "INSERT INTO messages(update_id,tg_id,role,text,created,state) VALUES(?,?,'user',?,?,'waiting') RETURNING id",
-      update.update_id, m.message_id, text, now,
+      "INSERT INTO messages(update_id,tg_id,role,text,created,state,tapped) VALUES(?,?,'user',?,?,'waiting',?) RETURNING id",
+      updateId, tgId, text, now, viaButton ? 1 : 0,
     )[0].id;
     const problem = await this.wake(bot, id, text);
     if (problem) {
       this.rows("UPDATE messages SET state='failed' WHERE id=?", id);
-      await this.say(bot, problem, m.message_id);
+      await this.say(bot, problem, tgId, { keyboard: { inline_keyboard: [[{ text: "🔁 Try again", callback_data: `rt:${id}` }]] } });
+      return problem;
+    }
+    if (!viaButton) await this.react(bot, tgId, "👀");
+    await this.typing(bot);
+    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(now + NO_ANSWER_MS);
+    return null;
+  }
+
+  /** A tap on a quick reply or a Try again button. Only Josh, only in his private chat, each tap used once. */
+  private async onButton(bot: BotId, update: any): Promise<void> {
+    const q = update.callback_query;
+    const msg = q?.message;
+    if (String(q?.from?.id) !== this.env.OWNER_ID || q?.from?.is_bot) return;
+    if (msg?.chat?.type !== "private" || String(msg?.chat?.id) !== this.env.OWNER_ID) return;
+    if (!Number.isSafeInteger(update.update_id) || typeof q.id !== "string") return;
+    const toast = (text: string) => telegram(this.env, bot, "answerCallbackQuery", { callback_query_id: q.id, text: text.slice(0, 190) });
+    if (this.rows("SELECT 1 FROM messages WHERE update_id=?", update.update_id).length) return void (await toast(""));
+    this.put("bot", bot);
+    const data = typeof q.data === "string" ? q.data : "";
+    const done = (label: string) =>
+      telegram(this.env, bot, "editMessageReplyMarkup", {
+        chat_id: this.env.OWNER_ID, message_id: msg.message_id,
+        reply_markup: { inline_keyboard: label ? [[{ text: label, callback_data: "x" }]] : [] },
+      });
+
+    const pick = /^qr:(\d{1,12}):(\d)$/.exec(data);
+    if (pick) {
+      // Read and claimed with no await between, so a double tap can't send twice.
+      const row = this.rows<{ buttons: string | null }>(
+        "SELECT buttons FROM messages WHERE id=? AND role='assistant' AND buttons IS NOT NULL", Number(pick[1]),
+      )[0];
+      if (row) this.rows("UPDATE messages SET buttons=NULL WHERE id=?", Number(pick[1]));
+      const label = row?.buttons ? (JSON.parse(row.buttons) as string[])[Number(pick[2])] : undefined;
+      if (!label) {
+        this.rows("INSERT INTO messages(update_id,role,text,created,state) VALUES(?,'note','',?,'button_used')", update.update_id, Date.now());
+        await toast("That choice was already sent or has expired.");
+        return;
+      }
+      const why = await this.accept(bot, update.update_id, msg.message_id, label, true);
+      if (why && /^(The emergency stop|Not sent)/.test(why)) {
+        // Put the choices back, so Josh can tap again once it's safe.
+        this.rows("UPDATE messages SET buttons=? WHERE id=?", row!.buttons, Number(pick[1]));
+        await toast(why);
+        return;
+      }
+      await done(`✓ ${label}`);
+      await toast(why ? why : `Sent to ${LABELS[bot]}: ${label}`);
       return;
     }
-    await telegram(this.env, bot, "setMessageReaction", {
-      chat_id: this.env.OWNER_ID, message_id: m.message_id, reaction: [{ type: "emoji", emoji: "👀" }],
-    });
-    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(now + NO_ANSWER_MS);
+
+    const retry = /^rt:(\d{1,12})$/.exec(data);
+    if (retry) {
+      const id = Number(retry[1]);
+      const m = this.rows<{ text: string; tg_id: number; tapped: number | null }>(
+        "UPDATE messages SET state='waiting', created=? WHERE id=? AND role='user' AND state='failed' RETURNING text, tg_id, tapped", Date.now(), id,
+      )[0];
+      this.rows("INSERT INTO messages(update_id,role,text,created,state) VALUES(?,'note','',?,'retry')", update.update_id, Date.now());
+      if (!m) return void (await toast("Already sent or no longer here."));
+      if (await stopped(this.env)) {
+        this.rows("UPDATE messages SET state='failed' WHERE id=?", id);
+        return void (await toast("The emergency stop is on, or I couldn't check it."));
+      }
+      const problem = await this.wake(bot, id, m.text);
+      if (problem) {
+        this.rows("UPDATE messages SET state='failed' WHERE id=?", id);
+        return void (await toast(problem));
+      }
+      await done("");
+      if (!m.tapped) await this.react(bot, m.tg_id, "👀");
+      await this.typing(bot);
+      if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + NO_ANSWER_MS);
+      await toast(`Sent to ${LABELS[bot]}.`);
+      return;
+    }
+    await toast("");
+  }
+
+  private help(bot: BotId): string {
+    return [
+      `This chat goes to ${LABELS[bot]}, and only you can use it.`,
+      "",
+      "Type a message and I'll pass it on. 👀 means it was taken, and 👍 means the final answer is in.",
+      "Long jobs show their progress in one message that updates in place.",
+      "If an answer offers buttons, a tap sends that choice as your reply. You can always type instead.",
+      "A photo, file or voice note goes on as its caption only.",
+      "",
+      "/waiting  messages still waiting for an answer",
+      "/new  start a fresh conversation",
+      "/status  check the connection",
+    ].join("\n");
+  }
+
+  private waitingList(bot: BotId): string {
+    const rows = this.rows<{ text: string; created: number }>(
+      "SELECT text, created FROM messages WHERE role='user' AND state IN('waiting','late') AND created>? ORDER BY id LIMIT 10",
+      Date.now() - 86400_000,
+    );
+    if (!rows.length) return `Nothing is waiting. ${LABELS[bot]} has answered everything from the last day.`;
+    const ago = (t: number) => Math.max(1, Math.round((Date.now() - t) / 60000));
+    const line = (r: { text: string; created: number }) => {
+      const t = r.text.replace(/\s+/g, " ");
+      return `• ${t.length > 60 ? t.slice(0, 59) + "…" : t} (${ago(r.created)} min ago)`;
+    };
+    return [`${rows.length === 1 ? "1 message is" : rows.length + " messages are"} still waiting for ${LABELS[bot]}:`, ...rows.map(line)].join("\n");
   }
 
   private async describe(bot: BotId): Promise<string> {
@@ -453,17 +628,30 @@ export class Relay extends DurableObject<Env> {
 
   // ---- Assistant to Telegram -------------------------------------------------------------------------------------
 
-  async reply(bot: BotId, id: number, raw: string, final: boolean): Promise<{ ok: boolean; error?: string; note?: string }> {
+  async reply(
+    bot: BotId,
+    id: number,
+    raw: string,
+    final: boolean,
+    opts: { format?: unknown; buttons?: unknown } = {},
+  ): Promise<{ ok: boolean; error?: string; note?: string }> {
     const text = redactSecrets(raw).trim();
     if (!text || text.length > 40_000) return { ok: false, error: "The text must be 1 to 40,000 characters." };
+    const format: Format = opts.format === "markdown" ? "markdown" : "plain";
+    if (opts.format !== undefined && opts.format !== "plain" && opts.format !== "markdown") {
+      return { ok: false, error: 'format must be "plain" or "markdown".' };
+    }
+    const buttons = cleanButtons(opts.buttons);
+    if (!buttons) return { ok: false, error: "buttons must be 1 to 6 short labels (40 characters each, one line)." };
+    if (buttons.length && !final) return { ok: false, error: "Buttons go on a final answer, not on a progress note." };
     if (await stopped(this.env)) return { ok: false, error: "The emergency stop is on. Stop work." };
-    if (checkCorePatientData(text).blocked) {
+    if (checkCorePatientData(text).blocked || buttons.some((b) => checkCorePatientData(b).blocked)) {
       return { ok: false, error: "Not sent: it has a patient's name with their record number. Remove one and send again." };
     }
-    const hash = await sha256(text);
+    const hash = await sha256(JSON.stringify([text, format, buttons]));
     // No await between reading the message and claiming it, so overlapping calls can't both send.
-    const msg = this.rows<{ tg_id: number; state: string; replies: number; answers: string | null }>(
-      "SELECT tg_id,state,replies,answers FROM messages WHERE id=? AND role='user'", id,
+    const msg = this.rows<{ tg_id: number; state: string; replies: number; answers: string | null; progress: number | null; tapped: number | null }>(
+      "SELECT tg_id,state,replies,answers,progress,tapped FROM messages WHERE id=? AND role='user'", id,
     )[0];
     if (!msg) return { ok: false, error: "That message no longer exists." };
     const seen: string[] = msg.answers ? JSON.parse(msg.answers) : [];
@@ -472,16 +660,60 @@ export class Relay extends DurableObject<Env> {
     if (msg.replies >= MAX_REPLIES) return { ok: false, error: "Too many replies to one message." };
     // Recorded before sending, so a retry can't post it twice.
     this.rows("UPDATE messages SET answers=?, replies=replies+1, state=? WHERE id=?", JSON.stringify([...seen, hash]), final ? "answered" : msg.state, id);
-    let first = true;
-    for (const part of splitText(text)) {
-      const r = await this.say(bot, part, first ? msg.tg_id : undefined);
+    const undo = () => this.rows("UPDATE messages SET answers=?, replies=replies-1, state=? WHERE id=?", JSON.stringify(seen), msg.state, id);
+
+    if (!final) {
+      // Progress notes update one message in place instead of stacking up new ones.
+      const note = text.length > 4000 ? text.slice(0, 3999) + "…" : text;
+      if (msg.progress) {
+        const r = await telegram(this.env, bot, "editMessageText", {
+          chat_id: this.env.OWNER_ID, message_id: msg.progress, text: note, link_preview_options: { is_disabled: true },
+        });
+        if (r.ok || /not modified/i.test(String(r.description ?? ""))) {
+          await this.typing(bot);
+          return { ok: true };
+        }
+      }
+      const r = await this.say(bot, note, msg.tg_id);
       if (!r.ok) {
-        if (first) this.rows("UPDATE messages SET answers=?, state=? WHERE id=?", JSON.stringify(seen), msg.state, id);
+        undo();
+        return { ok: false, error: "Telegram didn't accept it. Try once more." };
+      }
+      if (Number.isSafeInteger(r.result?.message_id)) this.rows("UPDATE messages SET progress=? WHERE id=?", r.result.message_id, id);
+      await this.typing(bot);
+      return { ok: true };
+    }
+
+    const parts = format === "markdown" ? balanceFences(splitText(text, 3500)) : splitText(text);
+    const answerId = this.rows<{ id: number }>(
+      "INSERT INTO messages(role,text,created,state,buttons) VALUES('assistant',?,?,'sending',?) RETURNING id",
+      text, Date.now(), buttons.length ? JSON.stringify(buttons) : null,
+    )[0].id;
+    const keyboard: Keyboard | undefined = buttons.length
+      ? { inline_keyboard: buttons.map((b, i) => [{ text: b, callback_data: `qr:${answerId}:${i}` }]) }
+      : undefined;
+    for (let i = 0; i < parts.length; i++) {
+      const first = i === 0;
+      const extra = { keyboard: i === parts.length - 1 ? keyboard : undefined };
+      let r = format === "markdown"
+        ? await this.say(bot, markdownToTelegramHtml(parts[i]), first ? msg.tg_id : undefined, { ...extra, html: true })
+        : await this.say(bot, parts[i], first ? msg.tg_id : undefined, extra);
+      // Telegram refused the formatting: send that part as the plain text it came from.
+      if (!r.ok && format === "markdown" && /entit|parse|tag/i.test(String(r.description ?? ""))) {
+        r = await this.say(bot, parts[i], first ? msg.tg_id : undefined, extra);
+      }
+      if (!r.ok) {
+        if (first) {
+          undo();
+          this.rows("DELETE FROM messages WHERE id=?", answerId);
+        }
         return { ok: false, error: first ? "Telegram didn't accept it. Try once more." : "Only part of it was delivered. Don't resend it." };
       }
-      first = false;
     }
-    this.rows("INSERT INTO messages(role,text,created,state) VALUES('assistant',?,?,'sent')", text, Date.now());
+    this.rows("UPDATE messages SET state='sent' WHERE id=?", answerId);
+    // Tidy up: the progress message has done its job, and the 👀 becomes 👍.
+    if (msg.progress) await telegram(this.env, bot, "deleteMessage", { chat_id: this.env.OWNER_ID, message_id: msg.progress });
+    if (msg.tg_id && !msg.tapped) await this.react(bot, msg.tg_id, "👍");
     return { ok: true };
   }
 
@@ -492,10 +724,20 @@ export class Relay extends DurableObject<Env> {
       {
         name: "telegram_reply",
         description:
-          "Send your answer to Josh's Telegram message. Use the message_id from the telegram.message event. Plain text, no Markdown. Set final to false only for a short progress note on long work.",
+          "Send your answer to Josh's Telegram message. Use the message_id from the telegram.message event. " +
+          "Plain text by default. Set format to \"markdown\" to use bold, italics, inline code, code blocks, links, headings, bullets and > quotes. " +
+          "Set final to false for a short progress note on long work: each note replaces the last one in a single message, so send as many as help. " +
+          "On a final answer you may add buttons: up to 6 short quick replies (40 characters each). A tap sends that label back to you as Josh's next message. " +
+          "Buttons are optional shortcuts, never a required step: Josh can always type instead.",
         inputSchema: {
           type: "object",
-          properties: { message_id: { type: "integer" }, text: { type: "string", maxLength: 40000 }, final: { type: "boolean" } },
+          properties: {
+            message_id: { type: "integer" },
+            text: { type: "string", maxLength: 40000 },
+            final: { type: "boolean" },
+            format: { type: "string", enum: ["plain", "markdown"] },
+            buttons: { type: "array", items: { type: "string", maxLength: 40 }, maxItems: 6 },
+          },
           required: ["message_id", "text"],
           additionalProperties: false,
         },
@@ -539,7 +781,7 @@ export class Relay extends DurableObject<Env> {
         }
         if (p.name === "telegram_reply") {
           if (!Number.isSafeInteger(a.message_id) || typeof a.text !== "string") return done({ error: "message_id and text are needed." }, true);
-          const r = await this.reply(bot, a.message_id, a.text, a.final !== false);
+          const r = await this.reply(bot, a.message_id, a.text, a.final !== false, { format: a.format, buttons: a.buttons });
           return done(r, !r.ok);
         }
         return { error: { code: -32602, message: "Unknown tool" } };

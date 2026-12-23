@@ -22,6 +22,7 @@ import {
 } from "./monitor";
 import { ensureOpsSchema, logMonitorHistory, logWebhookAudit } from "./opsDb";
 import { transcribeAndStructureVoice } from "./voice";
+import { sendApprovalChatAction } from "./telegram";
 import { readEstopState, releaseGlobalEstop, setGlobalEstop } from "./estop";
 
 const MAX_TELEGRAM_AUDIO_BYTES = 8 * 1024 * 1024;
@@ -323,9 +324,12 @@ function formatRagAnswer(raw: Record<string, unknown>): string {
     if (sources.length >= 5) break;
   }
 
+  // The sources always fit: a long answer is shortened, not the list that lets Josh check it.
+  const sourcesBlock = sources.length > 0 ? `Sources:\n${sources.map((s) => `- ${s}`).join("\n")}` : "";
+  const budget = 3600 - (sourcesBlock ? sourcesBlock.length + 2 : 0);
   const parts: string[] = [];
   if (answerText) {
-    parts.push(answerText);
+    parts.push(answerText.length > budget ? `${answerText.slice(0, budget - 22).trimEnd()}… (answer shortened)` : answerText);
   } else if (chunks.length > 0) {
     const snippets = chunks
       .slice(0, 3)
@@ -336,9 +340,7 @@ function formatRagAnswer(raw: Record<string, unknown>): string {
     parts.push("No matching public guidelines found in josh-public-rag.");
   }
 
-  if (sources.length > 0) {
-    parts.push(`Sources:\n${sources.map((s) => `- ${s}`).join("\n")}`);
-  }
+  if (sourcesBlock) parts.push(sourcesBlock);
 
   return redactSecrets(parts.join("\n\n")).slice(0, 3600);
 }
@@ -391,6 +393,7 @@ async function handleRagCommand(env: Env, question: string): Promise<{ blocked?:
     return {};
   }
 
+  await sendApprovalChatAction(env);
   try {
     const retrieval = { max_num_results: 5, return_on_failure: true };
     const answersOff = (env.RAG_WRITTEN_ANSWERS ?? "").trim().toLowerCase() === "off";
@@ -503,6 +506,7 @@ async function handleVoiceMessage(
     return jsonResponse({ ok: true, handled: "voice_download_error" });
   }
 
+  await sendApprovalChatAction(env);
   const processed = await transcribeAndStructureVoice(env, audioBytes);
   if (!processed.ok) {
     if (processed.error === "blocked_clinical_policy") {
@@ -569,7 +573,7 @@ async function handleVoiceMessage(
     replyMarkup: {
       inline_keyboard: [
         [
-          { text: "📌 Send to Paperclip", callback_data: `bot:voice:paperclip:${draftId}` },
+          { text: "📌 Send to Paperclip", callback_data: `bot:voice:paperclip:${draftId}`, style: "primary" },
           { text: "📥 Save to Inbox", callback_data: `bot:voice:inbox:${draftId}` },
         ],
         [{ text: "🗑 Discard", callback_data: `bot:voice:discard:${draftId}` }],
@@ -644,7 +648,7 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
         replyMarkup: {
           inline_keyboard: [
             [
-              { text: "🛑 Confirm Global STOP", callback_data: confirmData },
+              { text: "🛑 Confirm Global STOP", callback_data: confirmData, style: "danger" },
               { text: "Cancel", callback_data: "bot:cancel" },
             ],
           ],
@@ -664,7 +668,7 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
         replyMarkup: {
           inline_keyboard: [
             [
-              { text: "✅ Confirm Resume (/go)", callback_data: "bot:estop:go:confirm" },
+              { text: "✅ Confirm Resume (/go)", callback_data: "bot:estop:go:confirm", style: "success" },
               { text: "Cancel", callback_data: "bot:cancel" },
             ],
           ],
@@ -682,8 +686,8 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
           : `Remote PC Bridge is currently ${currentLabel}.\nConfirm restoring remote PC bridge tool calls?`;
       const confirmBtn =
         cmd === "kill"
-          ? { text: "⚠️ Confirm Kill Switch", callback_data: "bot:kill:confirm" }
-          : { text: "✅ Confirm Restore", callback_data: "bot:restore:confirm" };
+          ? { text: "⚠️ Confirm Kill Switch", callback_data: "bot:kill:confirm", style: "danger" }
+          : { text: "✅ Confirm Restore", callback_data: "bot:restore:confirm", style: "success" };
       await sendApprovalTelegramMessage(env, prompt, {
         replyMarkup: { inline_keyboard: [[confirmBtn, { text: "Cancel", callback_data: "bot:cancel" }]] },
       });
