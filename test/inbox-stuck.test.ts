@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
-import { flushPaperclipInbox } from "../src/monitor.ts";
+import { flushPaperclipInbox, flushPcMailCommandQueue } from "../src/monitor.ts";
+import { setGlobalEstop } from "../src/estop.ts";
 import { buildHubSummary } from "../src/hub.ts";
 import { EdgeHubState } from "../src/state.ts";
 import type { Env } from "../src/types.ts";
@@ -163,6 +164,50 @@ describe("inbox stuck (JOSA-1109 / I23)", () => {
       assert.deepEqual(created.sort(), ["good-new", "good-old"]);
       assert.equal(f.getRow("poison-0")?.status, "queued");
     } finally { restore(); f.db.close(); }
+  });
+
+  it("a job already running sends nothing once a stop is pressed, and keeps it queued", async () => {
+    const f = createRealStateFixture();
+    const created: string[] = [];
+    let sent = 0;
+    const restore = stubPaperclip(new Set(), created);
+    const paperclipFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      sent++;
+      const res = await paperclipFetch(input as RequestInfo, init);
+      // The stop lands while the first item is on its way.
+      if (created.length === 1) await setGlobalEstop(f.env, { setBy: "test", source: "telegram" });
+      return res;
+    }) as typeof fetch;
+    try {
+      for (const id of ["a", "b", "c"]) await seed(f, id, "paperclip", 3 * HOUR);
+      await seed(f, "pc", "pc-mail-cmd", 3 * HOUR);
+      assert.equal((await flushPaperclipInbox(f.env)).delivered, 1);
+      const before = sent;
+      await flushPcMailCommandQueue(f.env);
+      await flushPaperclipInbox(f.env);
+      assert.equal(sent, before);
+      assert.equal(["a", "b", "c", "pc"].filter((id) => f.getRow(id)?.status === "queued").length, 3);
+    } finally { restore(); f.db.close(); }
+  });
+
+  it("sends nothing when the stop is pressed during the last lookups before sending", async () => {
+    const f = createRealStateFixture();
+    let sent = 0;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => { sent++; return Response.json({ id: "x" }); }) as typeof fetch;
+    const stop = async () => { await setGlobalEstop(f.env, { setBy: "test", source: "telegram" }); return "fixture"; };
+    try {
+      await seed(f, "p", "paperclip", 3 * HOUR);
+      await seed(f, "pc", "pc-mail-cmd", 3 * HOUR);
+      Object.assign(f.env, { PAPERCLIP_API_KEY: undefined, SS_PAPERCLIP_API_KEY: { get: stop } });
+      assert.equal((await flushPaperclipInbox(f.env)).delivered, 0);
+      await f.env.OAUTH_KV!.delete("estop:global");
+      Object.assign(f.env, { MAIL_MCP_TOKEN: undefined, SS_MAIL_MCP_TOKEN: { get: stop } });
+      assert.equal((await flushPcMailCommandQueue(f.env)).delivered, 0);
+      assert.equal(sent, 0);
+      for (const id of ["p", "pc"]) assert.deepEqual([f.getRow(id)?.status, f.getRow(id)?.attempts], ["queued", 0], id);
+    } finally { globalThis.fetch = realFetch; f.db.close(); }
   });
 
   it("getInboxStuck and /hub-api summary report count and oldest age only", async () => {
