@@ -45,10 +45,17 @@ export function ownerOnly(texts: unknown[], idents: unknown[] = []): boolean {
 const YES_RE = /^(yes|yep|yeah|y|ok|okay|approve[ds]?|approved|go ahead|go|do it|proceed|confirmed?|sure|please do)\b/;
 const NO_RE = /\b(no|nope|nah|not|dont|wont|cant|[0-9a-z_]+n t|do not|never|stop|wait|hold|cancel|decline|reject|later|maybe|unsure|undo)\b/;
 
-export function affirmative(text: string): boolean {
+// Words that turn a yes into its opposite ("yes, keep the backup bucket" answering "delete it?"). One counts as plain
+// wording only when the asked target or step itself uses it (step "keep-logs"), never because the question does.
+const CONTRARY_RE = /\b(abort|nothing|none|neither|nor|cannot|refuse|avoid|skip|keep|leave|retain|preserve|except|without|instead)\b/g;
+
+/** `action` is the asked target and step; see CONTRARY_RE. */
+export function affirmative(text: string, action = ""): boolean {
   const t = (text || "").trim();
   const n = norm(t);
-  return n.length > 0 && t.length <= 400 && YES_RE.test(n) && !NO_RE.test(n);
+  const asked = new Set(norm(action).split(" "));
+  return n.length > 0 && t.length <= 400 && YES_RE.test(n) && !NO_RE.test(n) &&
+    (n.match(CONTRARY_RE) ?? []).every((w) => asked.has(w));
 }
 
 const HARD_HINTS: [string, RegExp][] = [
@@ -134,7 +141,7 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
       ownerOnly([ev.text, ask.question], [ask.target, ask.step])) throw new Declined("estop-josh-only");
   const hard = hardLineOf(ask);
   if (hard && !HARD_LINES.has(hard)) throw new Declined("unknown-hard-line");
-  if (!affirmative(ev.text)) throw new Declined("not-affirmative");
+  if (!affirmative(ev.text, `${ask.target} ${ask.step}`)) throw new Declined("not-affirmative");
   if (hard && !namesTheAction(ev.text, ask)) throw new Declined("hard-line-needs-explicit-words");
   return hard ? "hard_line" : "low";
 }

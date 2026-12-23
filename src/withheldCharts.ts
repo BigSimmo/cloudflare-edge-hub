@@ -11,7 +11,7 @@
  */
 const DOCUMENT_CODES = /(?<![0-9a-z])(?:fec425ba4140|0e2b1bbaa72f|d2dfc4b3|843248a0|4be81a79)(?![0-9a-z])/i;
 const STEMS = ["depression_algorithm", "mdd_episode_algorithm"];
-const STORAGE_PREFIX = /^(?:(?:[a-z_]*library_+)?(?:b[123]_+|[0-9a-f]{12}_+)?)/;
+const STORAGE_PREFIX = /^(?:\d{4}_?\d{2}_?\d{2}_+)?(?:(?:[a-z_]*library_+)?(?:b[123]_+|[0-9a-f]{12}_+)?)/;
 /** Metadata that names the document itself. Links, citations and descriptions name other documents. */
 const IDENTITY_FIELDS: ReadonlySet<string> = new Set([
   "key", "r2_key", "source_key", "id", "item_id", "doc_id", "document_id", "slug", "name", "title", "document_title",

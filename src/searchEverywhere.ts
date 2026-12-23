@@ -19,6 +19,8 @@ import { checkStoreSendPatientData, matchesClinicalPolicy, redactSecrets as reda
 import { readEstopState } from "./estop";
 import { fetchTarget, resolveAccessAndBridgeAuth } from "./monitor";
 import { PAPERCLIP_CACHE_MAX_AGE_MS, readPaperclipIssueCache, searchCachedIssues } from "./paperclipIssueCache";
+import { searchDriveDirect, searchNotionDirect } from "./directSearch";
+import { isWithheldChart } from "./withheldCharts";
 import {
   ALL_SEARCH_SOURCES,
   EXCLUDED_PATH_RES,
@@ -64,6 +66,8 @@ export interface SearchAdapterArgs {
   until?: string | null;
   /** Every source this call runs, so a batched door (the PC door) asks only for these. */
   running?: readonly SearchSourceName[];
+  /** clinical_rag only: skip the library's own reply cache. */
+  live?: boolean;
 }
 
 export type SearchAdapter = ((args: SearchAdapterArgs) => Promise<RawSearchItem[]>) & { timeoutMs?: number };
@@ -229,6 +233,12 @@ class SearchTimeoutError extends Error {
   }
 }
 
+/** The PC did not answer (unreachable or a 5xx). A refusal (4xx) is not this: it must stay a refusal. */
+class PcDoorDownError extends Error {}
+
+/** No route to this source right now, reported as `unavailable` rather than `error`. */
+class SourceUnavailableError extends Error {}
+
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
@@ -315,7 +325,8 @@ export async function runSearchEverywhere(
       } catch (err) {
         return {
           name,
-          error: err instanceof SearchTimeoutError ? ("timeout" as const) : ("error" as const),
+          error: err instanceof SearchTimeoutError ? ("timeout" as const)
+            : err instanceof SourceUnavailableError ? ("unavailable" as const) : ("error" as const),
           why: redactSearchSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
         };
       }
@@ -492,6 +503,7 @@ function mailboxOf(o: Record<string, unknown>): string {
  * Builds the cloud adapters from upstreams the gateway already calls:
  * - mail: mail-mcp `/api/mail/search` (same route and auth as `mail_outlook_search`), one call shared by
  *   `mail_personal` and `mail_wa_health`, split by each record's mailbox field (unmarked records count as personal).
+ * - notion and drive: when the PC does not answer, a direct read-only cloud route (directSearch.ts).
  * - paperclip: Paperclip issues list on the same host and API key used for issue delivery (GET only).
  * - clinical_rag: the bound public RAG library (`PUBLIC_RAG_SEARCH.search`), i.e. the public tier only.
  */
@@ -499,8 +511,18 @@ function mailboxOf(o: Record<string, unknown>): string {
 export const PC_DOOR_SOURCES = ["notion", "drive", "onedrive_personal", "zotero", "notes", "crosswalk", "mail_archive", "supermemory", "github", "pc_files", "calendar_personal", "calendar_wa_health"] as const satisfies readonly SearchSourceName[];
 /** The PC answers slower than a cloud API (Outlook, several upstreams); 8 s cut most of them off. */
 export const PC_BRIDGE_TIMEOUT_MS = 20000;
+/**
+ * With a direct cloud route to fall back on: the PC's own 12 s search deadline, plus time for its reply to arrive, so
+ * one slow source there does not throw away the others' answers.
+ */
+export const PC_DOOR_WAIT_MS = 14000;
+/** PC wait plus the direct route; stays under the 30 s the MCP gateway allows a search. */
+export const PC_THEN_DIRECT_TIMEOUT_MS = 26000;
 /** Paperclip's issue search on its 4 GB server often takes longer than 8 s. */
 export const PAPERCLIP_TIMEOUT_MS = 20000;
+
+/** Sources whose results are documents, so a hidden flowchart could be one of them. */
+const FILE_SOURCES: ReadonlySet<SearchSourceName> = new Set(["notion", "drive", "onedrive_personal", "pc_files", "zotero"]);
 
 /** A GitHub result is allowed only when its link names a repository that is not excluded (case-insensitive). */
 export function isAllowedGithubResult(o: Record<string, unknown>): boolean {
@@ -533,7 +555,8 @@ export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean
 
   // Requests to the PC bridge (mail-mcp host): same route family, bearer token and Access service token as
   // `mail_outlook_search`. No new host or exposure.
-  const bridgePost = async (path: string, body: unknown): Promise<unknown> => {
+  // `pcDoor` marks "the PC did not answer", which only the PC search door needs to tell apart.
+  const bridgePost = async (path: string, body: unknown, pcDoor = false): Promise<unknown> => {
     const auth = await resolveAccessAndBridgeAuth(env);
     if (!auth.mailMcpToken) throw new Error("MAIL_MCP_TOKEN not configured");
     const baseUrl = (env.MAIL_MCP_URL || "").replace(/\/+$/, "");
@@ -549,9 +572,45 @@ export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean
       redirect: "manual",
       headers,
       body: JSON.stringify(body),
+    }).catch((err) => {
+      throw pcDoor ? new PcDoorDownError("pc bridge unreachable") : err;
     });
+    if (pcDoor && resp.status >= 500) throw new PcDoorDownError(`pc bridge HTTP ${resp.status}`);
     if (!resp.ok) throw new Error(`pc bridge HTTP ${resp.status}`);
-    return resp.json();
+    return resp.json().catch((err) => {
+      // A reply cut off part way is the PC going away; a complete reply that is not JSON is a real fault.
+      throw pcDoor && !(err instanceof SyntaxError) ? new PcDoorDownError("pc bridge dropped the reply") : err;
+    });
+  };
+
+  // Direct cloud routes for when the PC is off. Each is on only when its own read-only key is set.
+  const direct: Partial<Record<SearchSourceName, { keyName: string; key?: string; search: SearchAdapter }>> = {
+    notion: { keyName: "NOTION_SEARCH_TOKEN", key: env.NOTION_SEARCH_TOKEN, search: (args) => searchNotionDirect(env, args) },
+    drive: { keyName: "DRIVE_SEARCH_SA_KEY", key: env.DRIVE_SEARCH_SA_KEY, search: (args) => searchDriveDirect(env, args) },
+  };
+  /** PC first; the direct route only when the PC does not answer. Sources without a direct route keep the PC alone. */
+  const pcFirst = (source: SearchSourceName, askPc: SearchAdapter): SearchAdapter => {
+    // Hidden flowcharts stay hidden on both routes: by name, path, id or link, never by wording.
+    const visible = (rows: RawSearchItem[]) => FILE_SOURCES.has(source) ? rows.filter((r) => !isWithheldChart([r.title, r.path, r.id, r.link])) : rows;
+    const viaPc: SearchAdapter = async (args) => visible(await askPc(args));
+    const route = direct[source];
+    if (!route) return Object.assign(viaPc, { timeoutMs: PC_BRIDGE_TIMEOUT_MS });
+    const configured = Boolean(route.key?.trim());
+    return Object.assign(
+      async (args: SearchAdapterArgs) => {
+        try {
+          return await (configured ? withTimeout(viaPc(args), PC_DOOR_WAIT_MS) : viaPc(args));
+        } catch (err) {
+          if (!(err instanceof PcDoorDownError || err instanceof SearchTimeoutError)) throw err;
+          if (!configured) throw new SourceUnavailableError(`${err.message}; direct route not configured (${route.keyName})`);
+          // The PC wait can be long, so ESTOP is read again before anything new is contacted.
+          if (await isGatewayEstopOn(env)) throw new SourceUnavailableError("ESTOP is on");
+          if (matchesClinicalPolicy(args.query)) throw new Error("query not sent: direct routes take no patient details");
+          return visible(await route.search(args));
+        }
+      },
+      { timeoutMs: configured ? PC_THEN_DIRECT_TIMEOUT_MS : PC_BRIDGE_TIMEOUT_MS },
+    );
   };
 
   // Mail: one shared request per search call.
@@ -604,12 +663,13 @@ export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean
           since: args.since ?? undefined,
           until: args.until ?? undefined,
           sources,
-        });
+        }, true);
       }
       return pcCall;
     };
     for (const source of PC_DOOR_SOURCES) {
-      adapters[source] = Object.assign(
+      adapters[source] = pcFirst(
+        source,
         async (args: SearchAdapterArgs) => {
           const reply = await searchPc(args);
           if (options.hubOwner) {
@@ -623,7 +683,6 @@ export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean
             .filter((o) => source !== "github" || isAllowedGithubResult(o))
             .map(genericRecord);
         },
-        { timeoutMs: PC_BRIDGE_TIMEOUT_MS },
       );
       delete unavailable[source];
     }
@@ -670,13 +729,13 @@ export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean
   // entitlement the hub can verify (a client label is caller-supplied, so it can't gate B2; PR 25 review).
   const rag = env.PUBLIC_RAG_SEARCH;
   if (rag) {
-    adapters.clinical_rag = async ({ query, limit }) => {
+    adapters.clinical_rag = async ({ query, limit, live }) => {
       // Public RAG is outside Josh's own systems: never send it a query that looks like patient details,
       // matching the /rag bot command's input check.
       if (matchesClinicalPolicy(query)) throw new Error("query not sent: Public RAG takes no patient details");
       const res = await rag.search({
         query,
-        ai_search_options: { retrieval: { max_num_results: Math.min(limit, 25), return_on_failure: true } },
+        ai_search_options: { retrieval: { max_num_results: Math.min(limit, 25), return_on_failure: true }, ...(live ? { cache: { enabled: false } } : {}) },
       });
       const chunks = Array.isArray(res.chunks) ? (res.chunks as Array<Record<string, unknown>>) : [];
       return chunks.filter((c) => !isWithheldChunk(c)).map((c) => {
