@@ -35,7 +35,8 @@ export class SwitchboardStops extends WorkerEntrypoint<Env> {
       flags.global = state.ok !== true || state.stopped !== false || state.corrupt !== false ||
         list.ok !== true || list.corrupt !== false ||
         list.agents.some(entry => entry.reason === "corrupt_entry" && entry.set_by === "system") ||
-        ["pc", "codex", "switchboard", "switchboard-pc"].some(id => ids.has(id));
+        // Codex is one agent like the others: pausing it stops only Codex (Josh, 24 Dec 2026).
+        ["pc", "switchboard", "switchboard-pc"].some(id => ids.has(id));
     } catch {
       flags.global = true;
     }
