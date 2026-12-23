@@ -317,6 +317,8 @@ if ($SetBotCommands) {
   $cmdsPayload = @{
     commands = @(
       @{ command = 'status'; description = 'Edge services, kill switch, queue, 24h alerts' },
+      @{ command = 'stop'; description = 'Emergency stop for all agents (confirmation)' },
+      @{ command = 'go'; description = 'Clear the emergency stop (confirmation)' },
       @{ command = 'rag'; description = 'Ask public clinical guidelines (non-patient)' },
       @{ command = 'pc'; description = 'Trigger Draft-Only PC Outlook/mail actions' },
       @{ command = 'kill'; description = 'Pause remote PC bridge (confirmation)' },
@@ -328,7 +330,7 @@ if ($SetBotCommands) {
   if (-not $cmdResp.ok) {
     throw 'Telegram setMyCommands failed.'
   }
-  $commandsResult = 'configured:6'
+  $commandsResult = 'configured:8'
 }
 
 [pscustomobject]@{
