@@ -108,4 +108,14 @@ describe("daily library test", () => {
       assert.equal((await listCheckins(env, now))!.some((r) => r.agent === LIBRARY_DAILY_ID), false);
     });
   }
+
+  it("makes no retry and records nothing when a stop is pressed during the first attempt", async () => {
+    let searches = 0;
+    let recent: string | null = null;
+    const env = harness(async () => { searches += 1; recent = "stop-pressed-mid-run"; throw new Error("blip"); }, undefined,
+      { recentStop: async () => recent });
+    await runLibraryDaily(env, now, 20);
+    assert.equal(searches, 1);
+    assert.equal((await listCheckins(env, now))!.some((r) => r.agent === LIBRARY_DAILY_ID), false);
+  });
 });
