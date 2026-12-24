@@ -1,5 +1,6 @@
 import type { CheckinView } from "./hub";
 import { readStopGate } from "./estop";
+import { runFinishedTaskCopyCheck } from "./finishedTaskCopy";
 import { runLibraryDaily } from "./libraryDaily";
 import { resolveAccessAndBridgeAuth } from "./monitor";
 import { buildCloudSearchAdapters } from "./searchEverywhere";
@@ -136,8 +137,9 @@ export async function readHubDailyReport(env: Env) {
 
 // Daily schedule, generic traffic only. A missing real read stays unconfigured.
 export async function runHubDailyChecks(env: Env, loadCheckins: () => Promise<CheckinView[] | null>, nowMs: number) {
-  // Runs first: it needs no registry checks. If it cannot record, its check-in goes stale.
+  // These two run first: they need no registry checks. If the library test cannot record, its check-in goes stale.
   await runLibraryDaily(env, nowMs).catch(() => console.error("library_daily_not_recorded"));
+  await runFinishedTaskCopyCheck(env, nowMs).catch(() => console.error("finished_task_copy_not_checked"));
   if (!env.HUB_REGISTRY_CHECKS || !env.OAUTH_KV) return;
   const estop = await readStopGate(env, nowMs);
   if (estop.stopped || estop.corrupt) return;

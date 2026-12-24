@@ -1,5 +1,6 @@
 import type { Env, ShareLinkRow } from "./types";
 import { ensureOpsSchema } from "./opsDb";
+import { sharedDocumentWarning } from "./shareCheck";
 import { jsonResponse, matchesClinicalPolicy } from "./security";
 
 export const MAX_SHARE_BYTES = 5 * 1024 * 1024; // 5 MiB limit
@@ -140,8 +141,10 @@ export async function createShareLink(env: Env, input: CreateShareInput) {
     )
     .run();
 
+  const warning = await sharedDocumentWarning(env, bytes, safeFilename, contentType);
   return {
     ok: true,
+    ...(warning ? { warning } : {}),
     token,
     url: `https://edge.joshsimpson.me/s/${token}`,
     filename: safeFilename,
