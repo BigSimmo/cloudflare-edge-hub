@@ -423,6 +423,8 @@ export interface Env {
   HUB_ASK_KEYS?: string;
   /** Voice-only keys for POST /api/voice-note (src/checkinKeys.ts), same shape as HUB_CHECKIN_KEYS. */
   HUB_VOICE_KEYS?: string;
+  /** Optional secret, same shape. Keys read the brief and open incidents and press the emergency stop, nothing else. Never set in cloudflare.config.ts. */
+  HUB_TEXT_KEYS?: string;
   /** "on" = the hub closes its own outage tickets once the fault stays clear (src/alertBridge.ts). */
   HUB_ALERT_AUTOCLOSE?: string;
   /** Switch: exactly "true" enables the dashboard buttons that create a Paperclip task (POST /hub-api/action). Default off. */

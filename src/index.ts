@@ -1,5 +1,5 @@
 import { getAgentBrief } from "./agentBrief";
-import { authorizeAskKey, authorizeCheckinKey, authorizeVoiceKey } from "./checkinKeys";
+import { authorizeAskKey, authorizeCheckinKey, authorizeTextKey, authorizeVoiceKey } from "./checkinKeys";
 import { askResponse, cachedAskSummary } from "./hubAsk";
 import { handleAdminAuditGet } from "./adminAudit";
 import { approvalKeyStatus, handleApprovals, purgeExpiredApprovals } from "./approvals";
@@ -66,6 +66,7 @@ import { runDependencyWatchIfDue } from "./dependencyWatch";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
 import { handleBackupGatePost } from "./backupGate";
 import { handleRegistryStatusPost } from "./registryStatus";
+import { handleTextKey, incidentsResponse } from "./textKey";
 import { checkEstopHttpGate, checkEstopReminderAndExpiry, readAgentStops, readEstopState, readStopGate, setGlobalEstop } from "./estop";
 import { pingOutsideWatch } from "./outsideWatch";
 
@@ -185,6 +186,11 @@ export default {
         console.log(JSON.stringify({ event: "voice_key_used", device: voice.device }));
         return await handleVoiceNote(request, env, url, { phoneOnly: true });
       }
+      const texter = authError.status === 401 ? await authorizeTextKey(request, env, path) : null;
+      if (texter) {
+        console.log(JSON.stringify({ event: "text_key_used", agent: texter.agent, path }));
+        return await handleTextKey(env, path, texter.agent, ctx);
+      }
       const keyed = authError.status === 401 ? await authorizeCheckinKey(request, env, path) : null;
       if (!keyed) return authError;
       console.log(JSON.stringify({ event: "checkin_key_used", agent: keyed.agent }));
@@ -231,6 +237,8 @@ export default {
     if (method === "GET" && path === "/api/brief") {
       return jsonResponse(await getAgentBrief(env));
     }
+
+    if (method === "GET" && path === "/api/incidents") return await incidentsResponse(env);
 
     if (method === "GET" && path === "/api/estop") {
       const ev = await readEstopState(env);
