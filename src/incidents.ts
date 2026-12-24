@@ -188,6 +188,27 @@ export async function listOpenIncidents(env: Env): Promise<{
   return { open };
 }
 
+/** Every open incident, for a caller that must not mistake a gap for "nothing open": throws if any record can't be read. */
+export async function listEveryOpenIncident(env: Env): Promise<Array<{ key: string; since: string; state: "repairing" | "alerted" }>> {
+  if (!env.OAUTH_KV) throw new Error("incident store unavailable");
+  const open: Array<{ key: string; since: string; state: "repairing" | "alerted" }> = [];
+  let cursor: string | undefined;
+  do {
+    const page = await env.OAUTH_KV.list({ prefix: INCIDENT_KV_PREFIX, cursor });
+    const raws = await Promise.all(page.keys.map((k) => env.OAUTH_KV!.get(k.name)));
+    raws.forEach((raw, i) => {
+      if (raw === null) return; // closed and cleared since the list was read
+      const inc = JSON.parse(raw) as IncidentState | null;
+      if (inc?.key !== page.keys[i].name.slice(INCIDENT_KV_PREFIX.length)) throw new Error("incident record unreadable");
+      if (inc.phase === "closed") return;
+      if (inc.phase !== "repairing" && inc.phase !== "alerted") throw new Error("incident record unreadable");
+      open.push({ key: inc.key, since: new Date(inc.opened_at).toISOString(), state: inc.phase });
+    });
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return open.sort((a, b) => a.since.localeCompare(b.since));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------------------------

@@ -102,7 +102,26 @@ export async function authorizeAskKey(request: Request, env: Env, path: string):
  */
 export async function authorizeVoiceKey(request: Request, env: Env, path: string): Promise<{ device: string } | null> {
   if (request.method !== "POST" || path !== "/api/voice-note") return null;
-  const keys = parseCheckinKeys(env.HUB_VOICE_KEYS);
+  const device = await soleKeyHolder(request, env, env.HUB_VOICE_KEYS);
+  return device ? { device } : null;
+}
+
+/** Everything the Hermes text key opens. Anything not listed is refused, lifting the stop included. */
+const TEXT_KEY_ROUTES: ReadonlySet<string> = new Set(["GET /api/brief", "GET /api/incidents", "POST /api/estop/stop"]);
+
+/**
+ * Narrow key for controlling Hermes by text: read the brief and open incidents, and press the emergency stop.
+ * HUB_TEXT_KEYS has the shape of HUB_CHECKIN_KEYS.
+ */
+export async function authorizeTextKey(request: Request, env: Env, path: string): Promise<{ agent: string } | null> {
+  if (!TEXT_KEY_ROUTES.has(`${request.method} ${path}`)) return null;
+  const agent = await soleKeyHolder(request, env, env.HUB_TEXT_KEYS);
+  return agent ? { agent } : null;
+}
+
+/** The one name whose hash matches the Bearer key. The hub's main key, or a key listed under two names, matches nobody. */
+async function soleKeyHolder(request: Request, env: Env, list: string | undefined): Promise<string | null> {
+  const keys = parseCheckinKeys(list);
   if (!keys) return null;
   const supplied = /^Bearer\s+(.+)$/i.exec((request.headers.get("authorization") || "").trim())?.[1].trim() ?? "";
   if (!supplied) return null;
@@ -110,5 +129,5 @@ export async function authorizeVoiceKey(request: Request, env: Env, path: string
   if (main.some((t) => t && timingSafeEqualStr(supplied, t))) return null;
   const suppliedHash = await sha256Hex(supplied);
   const matches = [...keys].filter(([, hash]) => timingSafeEqualStr(suppliedHash, hash));
-  return matches.length === 1 ? { device: matches[0][0] } : null;
+  return matches.length === 1 ? matches[0][0] : null;
 }
