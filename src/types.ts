@@ -262,6 +262,7 @@ export interface EdgeHubStateRpc {
   countStalledInbox(cutoffIso: string): Promise<number>;
   drainHealthOnlyGithubInbox(): Promise<number | null>;
   skipNonHealthPendingAlertEvents(nowIso?: string): Promise<number>;
+  latestAlertEvent(sourceKey: string): Promise<{ eventId: string; createdAt: string } | null>;
   recordAlertEvent(ev: import("./alertEvents").AlertEventInput, opts?: { suppressRepeatOpen?: boolean }): Promise<{ inserted: boolean }>;
   pruneAlertEvents(olderThanIso: string): Promise<void>;
   listPendingAlertEvents(afterSeq?: number, limit?: number): Promise<Array<import("./alertEvents").AlertEventInput & { seq: number; attempts: number }>>;
@@ -419,6 +420,10 @@ export interface Env {
   HUB_CHECKIN_KEYS?: string;
   /** Optional secret, same shape as HUB_CHECKIN_KEYS. Keys work only for GET /api/agent/ask (read-only "ask the hub"). Never set in cloudflare.config.ts. */
   HUB_ASK_KEYS?: string;
+  /** Voice-only keys for POST /api/voice-note (src/checkinKeys.ts), same shape as HUB_CHECKIN_KEYS. */
+  HUB_VOICE_KEYS?: string;
+  /** "on" = the hub closes its own outage tickets once the fault stays clear (src/alertBridge.ts). */
+  HUB_ALERT_AUTOCLOSE?: string;
   /** Switch: exactly "true" enables the dashboard buttons that create a Paperclip task (POST /hub-api/action). Default off. */
   HUB_ACTIONS_ENABLED?: string;
   WEBHOOK_SECRET: string;

@@ -4,6 +4,18 @@ Use Apple Shortcuts to dictate a non-clinical operational or personal task strai
 
 > **Privacy hard line:** Never dictate patient identifiers, UMRNs, Medicare numbers, clinical notes, or WA Health mail. Any clinical/WA Health phrase is hard-blocked (`400 blocked_clinical_policy`) before task creation.
 
+## The voice-only key
+
+> **Never put the hub's main key (`EDGE_HUB_TOKEN`) on the phone.** It also opens search, approvals and backups. If an older copy of this shortcut holds it, replace it with the voice-only key.
+
+The phone's own key can only save a voice note (`POST /api/voice-note`). It can't read anything or reach any other route.
+
+1. Make a random key of 32 or more characters and keep it in 1Password as "Hub voice key (iPhone)".
+2. Set the Worker secret `HUB_VOICE_KEYS` to `{"iphone":"<lowercase hex SHA-256 of the key>"}`, never the key itself.
+3. If the phone is lost, remove `iphone` from `HUB_VOICE_KEYS`. Nothing else changes.
+
+Until `HUB_VOICE_KEYS` is set, only the main key works.
+
 ## 4-Step Apple Shortcut Setup
 
 1. **Record Audio**
@@ -13,7 +25,7 @@ Use Apple Shortcuts to dictate a non-clinical operational or personal task strai
 3. **Get Contents of URL** (`POST https://edge.joshsimpson.me/api/voice-note`)
    - Method: `POST`
    - Headers:
-     - `Authorization`: `Bearer <EDGE_HUB_TOKEN>` (copy once from Windows Credential Manager `HermesSecrets/CLOUDFLARE_EDGE_HUB_TOKEN` or Secrets Store)
+     - `Authorization`: `Bearer <voice-only key>` (see "The voice-only key" above, never the hub's main key)
      - `Content-Type`: `application/json`
    - Request Body (`JSON`):
      - `audio_base64`: `<Base64 Encoded>`

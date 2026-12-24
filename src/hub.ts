@@ -25,6 +25,7 @@ import { ensureOpsSchema } from "./opsDb";
 import { getHubState } from "./state";
 import { listOpenIncidents } from "./incidents";
 import { MONITOR_MAX_AGE_MS, observedMonitorStatus } from "./monitorStatus";
+import { readAgentAnswers, withAnswer } from "./agentAnswers";
 import { buildMonitorTargets } from "./monitor";
 import { readEstopState } from "./estop";
 import { listBackups } from "./backups";
@@ -337,7 +338,7 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
 /** Read-only summary for the hub page. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [stuckRes, checkins, summary, estop, backups, cache, changes, changeWindow, incidentList, backupsOpen, realDrill, registryStatus, daily, money, taskAuth, dependencyWatch] = await Promise.all([
+  const [stuckRes, checkins, summary, estop, backups, cache, changes, changeWindow, incidentList, backupsOpen, realDrill, registryStatus, daily, money, taskAuth, dependencyWatch, answers] = await Promise.all([
     safe(() => getHubState(env).getInboxStuck(nowMs)),
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
@@ -354,9 +355,10 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     safe(() => moneyForHub(env, nowMs)),
     safe(() => getHubState(env).paperclipKeyRejected("tasks")),
     safe(() => dependencyWatchForHub(env)),
+    readAgentAnswers(env, nowMs),
   ]);
 
-  const allCheckins = checkins.value ?? [];
+  const allCheckins = (checkins.value ?? []).map((c) => withAnswer(c, answers));
   const agentItems = allCheckins.filter((a) => a.kind !== "connection" && a.kind !== "service" && !isPhaseCheckin(a) && !isDocsRegisterCheckin(a));
   if (!agentItems.some((a) => a.agent === RULES_SOURCE_ID && a.kind === "source")) {
     agentItems.push(observeCheckin({

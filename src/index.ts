@@ -1,5 +1,5 @@
 import { getAgentBrief } from "./agentBrief";
-import { authorizeAskKey, authorizeCheckinKey } from "./checkinKeys";
+import { authorizeAskKey, authorizeCheckinKey, authorizeVoiceKey } from "./checkinKeys";
 import { askResponse, cachedAskSummary } from "./hubAsk";
 import { handleAdminAuditGet } from "./adminAudit";
 import { approvalKeyStatus, handleApprovals, purgeExpiredApprovals } from "./approvals";
@@ -179,6 +179,11 @@ export default {
       if (asker) {
         console.log(JSON.stringify({ event: "ask_key_used", agent: asker.agent }));
         return askResponse(await cachedAskSummary(asker.agent, async () => (await buildHubSummary(env)) as Record<string, any>), url.searchParams.get("q"));
+      }
+      const voice = authError.status === 401 ? await authorizeVoiceKey(request, env, path) : null;
+      if (voice) {
+        console.log(JSON.stringify({ event: "voice_key_used", device: voice.device }));
+        return await handleVoiceNote(request, env, url);
       }
       const keyed = authError.status === 401 ? await authorizeCheckinKey(request, env, path) : null;
       if (!keyed) return authError;

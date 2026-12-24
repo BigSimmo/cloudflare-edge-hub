@@ -7,6 +7,8 @@ import { getHubState } from "./state";
 import { readStopGate } from "./estop";
 import { RULES_SOURCE_ID } from "./rulesCheckin";
 import { findPlaybook, playbookDetail, type Playbook } from "./playbooks";
+import { groupedDown, groupedRecovered } from "./outageGroup";
+import { lastChangeLine } from "./lastChange";
 
 /**
  * Repair then alert (B8 gate; plan F78/F79/F111/I87): "a broken connection raises exactly one alert, after one
@@ -38,6 +40,8 @@ const CLOSED_TTL_SECONDS = 2 * 24 * 3600;
 const MAX_OPEN_LISTED = 50;
 /** Alert task detail limit: evidence plus the playbook steps. Bounded; the pager text keeps its own shorter cap. */
 const ALERT_DETAIL_MAX = 700;
+/** Extra room for the "last change and how to undo it" line, so it never pushes out the playbook steps. */
+const CHANGE_LINE_MAX = 300;
 
 /** Head + impact + playbook within `max`. The playbook id and steps are never cut: the impact line is truncated first. */
 export function composeAlertDetail(head: string, impact: string, playbook: string, max = ALERT_DETAIL_MAX): string {
@@ -365,29 +369,43 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
       const detail = (kind === "flapping"
         ? `${inc.key} has failed repeatedly in 24 hours (alert cap reached). Latest failure at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried: ${inc.repair_result ?? "unknown"}.`
         : `${inc.key} failed at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried (${inc.repair_result ?? "unknown"}) and it was still failing afterwards.`);
+      const change = await lastChangeLine(env, inc.key, inc.opened_at);
       const pagerDetail = `${detail} ${impact}`;
-      const detailWithPlaybook = composeAlertDetail(detail, impact, playbookDetail(inc.key, inc.repair_result, resolvePlaybook));
+      // The change line is added after the cut, so its undo step always arrives whole.
+      const pagerText = `RED: ${cleanText(title, 120)}. ${cleanText(pagerDetail, 300)}${change ? ` ${change}` : ""}`;
+      const fullText = `${title} ${pagerDetail} ${change}`;
+      const send = (text: string) => sendTelegramAlert(env, text, { category: "outage", fullText: `${text} ${fullText}` });
+      const shared = () => kind === "alert"
+        ? groupedDown(env, byTarget, inc.key, { incidentAt: inc.alerted_at, send, detail: [impact, change].filter(Boolean).join(" ") })
+        : Promise.resolve(false);
+      const steps = playbookDetail(inc.key, inc.repair_result, resolvePlaybook);
+      const detailWithPlaybook = composeAlertDetail(detail, impact, change ? `${change} ${steps}` : steps, change ? ALERT_DETAIL_MAX + CHANGE_LINE_MAX : ALERT_DETAIL_MAX);
       const page = async () => {
         // The Telegram pager route is kept (josh 18:05): one ping per alert, after the idempotent task, best effort,
         // so a failed send is never retried into a second ping.
-        try { await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(pagerDetail, 300)}`, { category: "outage", fullText: `${title} ${pagerDetail}` }); } catch { /* task already holds the alert */ }
+        try { if (!(await shared())) await send(pagerText); } catch { /* task already holds the alert */ }
       };
       if (!viaPaperclip) {
         // Telegram is the only route here: a failed send throws so the alert stays pending and is retried next cycle.
-        if (!(await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(pagerDetail, 300)}`, { category: "outage", fullText: `${title} ${pagerDetail}` }))) throw new Error("telegram send failed");
+        if (!(await shared()) && !(await send(pagerText))) throw new Error("telegram send failed");
         return;
       }
       const ev: AlertEventInput = {
         eventId: `${eventBase(inc)}:${kind}`,
         sourceKey: kind === "flapping" ? flapSourceKey(inc.key) : sourceKey(inc.key),
         op: "open", kind: "monitor_down", priority: "high",
-        title: cleanText(title, 140), detail: cleanText(detailWithPlaybook, ALERT_DETAIL_MAX),
+        title: cleanText(title, 140), detail: detailWithPlaybook,
       };
       await getHubState(env).recordAlertEvent(ev, { suppressRepeatOpen: true });
       await page();
     },
     async recovered(inc) {
+      const shared = () => groupedRecovered(env, byTarget, inc.key, {
+        incidentAt: inc.alerted_at,
+        send: (text) => sendTelegramAlert(env, text, { category: "outage", fullText: `${text} ${inc.key}` }),
+      });
       if (!viaPaperclip) {
+        if (await shared()) return;
         if (!(await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage", fullText: inc.key }))) throw new Error("telegram send failed");
         return;
       }
@@ -401,7 +419,7 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
         title: cleanText(`Connection recovered: ${inc.key}`, 140),
         detail: cleanText(`${inc.key} is reachable again.`, 200),
       });
-      try { await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage", fullText: inc.key }); } catch { /* best effort */ }
+      try { if (!(await shared())) await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage", fullText: inc.key }); } catch { /* best effort */ }
     },
     async flapResolved(inc) {
       const text = `OK: ${cleanText(inc.key, 80)} stable again.`;

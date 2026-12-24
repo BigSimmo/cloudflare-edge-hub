@@ -7,6 +7,7 @@ import { bridgeInboxAlerts, type BridgeRunResult } from "./alertBridge";
 import { collectHealth, evaluateHealthAlerts, type HealthAlertRun } from "./health";
 import { isHealthOnly } from "./alertEvents";
 import { runRepairThenAlert } from "./incidents";
+import { saveAgentAnswers } from "./agentAnswers";
 import { dispatchTelegramAlert, type AlertBudgetOptions } from "./alertBudget";
 import {
   answerTelegramCallback,
@@ -804,7 +805,10 @@ export async function runMonitorCycle(
       if (isHealthOnly(env)) githubArchived = await state.drainHealthOnlyGithubInbox();
       // Record health transitions before the bridge processes pending events.
       healthAlerts = await collectHealth(env, { persist: true })
-        .then((report) => evaluateHealthAlerts(env, report))
+        .then(async (report) => {
+          await saveAgentAnswers(env, report).catch(() => {}); // display only: must never stop an alert
+          return evaluateHealthAlerts(env, report);
+        })
         .catch((err) => {
           console.log(`[health-alerts] failed: ${err instanceof Error ? err.message : String(err)}`);
           return null;

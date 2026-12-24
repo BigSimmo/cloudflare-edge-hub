@@ -588,6 +588,13 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     return this.ctx.storage.transactionSync(() => this.insertAlertEventSync(ev, opts));
   }
 
+  async latestAlertEvent(sourceKey: string): Promise<{ eventId: string; createdAt: string } | null> {
+    const r = this.ctx.storage.sql
+      .exec<{ event_id: string; created_at: string }>("SELECT event_id, created_at FROM alert_events WHERE source_key = ? ORDER BY seq DESC LIMIT 1", sourceKey)
+      .toArray()[0];
+    return r ? { eventId: r.event_id, createdAt: r.created_at } : null;
+  }
+
   private insertAlertEventSync(ev: AlertEventInput, opts: { suppressRepeatOpen?: boolean } = {}): { inserted: boolean } {
     const last = this.ctx.storage.sql
       .exec<{ op: string }>("SELECT op FROM alert_events WHERE source_key = ? ORDER BY seq DESC LIMIT 1", ev.sourceKey)

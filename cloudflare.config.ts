@@ -111,6 +111,8 @@ export default defineConfig({
       TELEGRAM_CHAT_ID: bindings.text("-1003978991425"),
       TELEGRAM_APPROVAL_CHAT_ID: bindings.text("7094862245"),
       ALERTS_TO_PAPERCLIP: bindings.text("health-only"),
+      // The hub closes its own outage tickets after 20 clear minutes. Remove this line to close them by hand again.
+      HUB_ALERT_AUTOCLOSE: bindings.text("on"),
       PAPERCLIP_SPEND_HUB_ISSUE_ID: bindings.text("1d8d34cd-3510-40ca-a6b7-622bcd6be3cf"),
       AGENT_WEEKLY_WARN: bindings.text(JSON.stringify({ default: { tokens: 10000000, usd: 5 } })),
       // JOSA-1286: leave per-agent cost reports before this time out of the 7-day tile (inflated pre-29beda0 Codex events). Remove after 27 Dec 2026.

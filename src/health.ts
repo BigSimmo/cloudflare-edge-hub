@@ -4,6 +4,8 @@ import { getHubState } from "./state";
 import { observedMonitorStatus } from "./monitorStatus";
 import { checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { listPaperclipAgents } from "./alertBridge";
+import { pcLinkDown } from "./pcLink";
+import { lastChangeLine } from "./lastChange";
 import { PAPERCLIP_CACHE_MAX_AGE_MS, readPaperclipIssueCache, type PaperclipIssueCache } from "./paperclipIssueCache";
 import { buildStalledInboxAlert, INBOX_STALLED_MINUTES, isHealthOnly, isAlertsToPaperclipEnabled, type AlertEventInput } from "./alertEvents";
 
@@ -83,6 +85,8 @@ export interface HealthReport {
   backup: { ageHours: number | null; newestUploadedAt: string | null; problem: string | null; ok: boolean; stale: boolean };
   inbox: { queued: number; overLimit: boolean; known: boolean; stalledWithoutAttempts: number | null };
   monitors: Array<{ target: string; status: string }>;
+  /** PC services that are unreachable together: one fault, one alert. */
+  pcLinkDown: string[];
   problems: string[];
 }
 
@@ -189,7 +193,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
     )).catch(() => null),
   ]);
   // Dependency failures surface as fixed codes only, never as exception text.
-  const summary = summaryRes.ok ? summaryRes.v : { monitors: [] as Array<{ target: string; last_ok: number; consecutive_failures: number; last_checked_at: string }>, inboxQueued: 0 };
+  const summary = summaryRes.ok ? summaryRes.v : { monitors: [] as Array<{ target: string; last_ok: number; consecutive_failures: number; last_checked_at: string; last_code: number | null }>, inboxQueued: 0 };
   if (!summaryRes.ok) problems.push("hub state unavailable (health_state_unavailable)");
 
   const pcRow = summary.monitors.find((m) => /^pc[-_]/i.test(m.target));
@@ -344,6 +348,8 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
     },
     inbox: { queued, overLimit, known: summaryRes.ok, stalledWithoutAttempts },
     monitors,
+    // Two misses in a row, the same bar as the alert for a single monitor.
+    pcLinkDown: pcLinkDown(summary.monitors.map((m) => ({ target: m.target, ok: Boolean(m.last_ok) || m.consecutive_failures < 2, code: m.last_code }))),
     problems,
   };
 }
@@ -427,13 +433,20 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs
     });
     for (const { target, status } of report.monitors) {
       if (target === "crosswalk-relay" || !/^[a-z0-9-]{1,60}$/.test(target) || !["down", "up"].includes(status)) continue;
+      if (status === "down" && report.pcLinkDown.includes(target)) continue; // the one PC check below covers it
+      const change = status === "down" ? await lastChangeLine(env, `monitor:${target}`, nowMs, nowMs) : "";
       checks.push({
         key: `monitor:${target}`, bad: status === "down", title: `Cloudflare health - monitor - ${target}`,
         detail: target === "paperclip-vm-guard-lease"
           ? "No fresh private heartbeat. Check VM availability, guard API, lease sidecar and R2 delivery."
-          : "Edge Hub reports this monitor down.", recovered: "The monitor is up again.",
+          : `Edge Hub reports this monitor down.${change ? ` ${change}` : ""}`, recovered: "The monitor is up again.",
       });
     }
+    checks.push({
+      key: "monitor:pc-link", bad: report.pcLinkDown.length > 0, title: "PC is off or its link is down",
+      detail: `Not answering together: ${report.pcLinkDown.join(", ")}. Check whether the PC is on. No action if it was turned off on purpose.`,
+      recovered: "The PC services are answering again.",
+    });
     for (const c of checks) c.key = "cloud-health:" + c.key;
   }
   const state = getHubState(env);

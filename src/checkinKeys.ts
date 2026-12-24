@@ -1,5 +1,5 @@
 import { isRulesFingerprint } from "./rulesCheckin";
-import { parseBoundedJsonObject, timingSafeEqualStr } from "./security";
+import { parseBoundedJsonObject, resolveSecret, timingSafeEqualStr } from "./security";
 import type { Env } from "./types";
 
 /**
@@ -93,4 +93,22 @@ export async function authorizeAskKey(request: Request, env: Env, path: string):
   const suppliedHash = await sha256Hex(supplied);
   const ok = timingSafeEqualStr(suppliedHash, expected ?? "0".repeat(64)) && expected !== undefined;
   return ok ? { agent } : null;
+}
+
+/**
+ * Voice-only key for the iPhone shortcut. HUB_VOICE_KEYS has the shape of HUB_CHECKIN_KEYS; the name is a device label.
+ * Honoured for POST /api/voice-note and nothing else, so a lost phone never exposes the hub's main key. A key that is
+ * the main key, or listed under two names, is refused.
+ */
+export async function authorizeVoiceKey(request: Request, env: Env, path: string): Promise<{ device: string } | null> {
+  if (request.method !== "POST" || path !== "/api/voice-note") return null;
+  const keys = parseCheckinKeys(env.HUB_VOICE_KEYS);
+  if (!keys) return null;
+  const supplied = /^Bearer\s+(.+)$/i.exec((request.headers.get("authorization") || "").trim())?.[1].trim() ?? "";
+  if (!supplied) return null;
+  const main = [await resolveSecret(env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN), (env.EDGE_HUB_TOKEN_NEXT || "").trim()];
+  if (main.some((t) => t && timingSafeEqualStr(supplied, t))) return null;
+  const suppliedHash = await sha256Hex(supplied);
+  const matches = [...keys].filter(([, hash]) => timingSafeEqualStr(suppliedHash, hash));
+  return matches.length === 1 ? { device: matches[0][0] } : null;
 }
