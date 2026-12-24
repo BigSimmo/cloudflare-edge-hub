@@ -17,14 +17,19 @@
 // Ported from BigSimmo/agent-estate tools/guard-review (PR 405, 22 Dec 2026), which replaces the earlier review cap here
 // (JOSA-1658). Keep the two in step. Only the config differs.
 // Runs from the default branch only (see .github/workflows/guard-review.yml); PR code is never executed.
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 export const CONTEXT = 'guard-review';
 export const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
-// Only the exact BigSimmo agents App counts alongside trusted associations; every other bot is refused.
-export const TRUSTED_REVIEWER_BOTS = new Set(['bigsimmo-agents[bot]']);
+// Only the exact BigSimmo Apps count alongside trusted associations; every other bot is refused.
+// The reviews-only App (Josh, 24 Dec 2026 19:45 AWST: "yes, add the reviewer"). It has never committed, so GitHub gives it
+// no association; its fixed account number proves who it is.
+export const REVIEW_APP = Object.freeze({ login: 'bigsimmo-reviewer[bot]', id: 371360510 });
+export const TRUSTED_REVIEWER_BOTS = new Set(['bigsimmo-agents[bot]', REVIEW_APP.login]);
 const APPROVE_RE = /^REVIEW(?:ER)?: APPROVE ([0-9a-fA-F]{40})[ \t]*$/;
 const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})(?![0-9a-fA-F])/i;
 // Owner override (Josh, 21 Dec 2026 20:39 AWST, card "Keep the review" as the default): when Josh says in chat that
@@ -229,9 +234,10 @@ export const diffSignature = (files, config, modes = null) => {
   return ['reviewed part', ...rows.sort()].join('\u0001');
 };
 
-export function trustedCommenter(c) {
+export function trustedCommenter(c, reviewApp = REVIEW_APP) {
   const user = c?.user || {};
   const login = (user.login || '').toLowerCase();
+  if (login === reviewApp.login) return user.type === 'Bot' && Number.isInteger(reviewApp.id) && user.id === reviewApp.id;
   if (user.type === 'Bot' || login.endsWith('[bot]')) {
     return user.type === 'Bot' && TRUSTED_REVIEWER_BOTS.has(login) && c?.author_association === 'CONTRIBUTOR';
   }
@@ -790,6 +796,42 @@ export async function dropChangedModes({ repo, token, api, pr, patches, config }
   for (const path of doubtful) if (!before.get(path) || before.get(path) !== after.get(path)) patches.delete(path);
 }
 
+// Clean update from the base (Josh, 21 Dec 2026 21:00 AWST: a merge from the base needs no fresh review). The patch
+// comparison above can't always see one: base edits higher up in the same file move the PR's lines. So Git repeats the
+// merge itself. An earlier head S counts as the same only when all of this holds:
+// - `head` was built on S, and every commit since is a merge or is already on the base branch;
+// - `head` and the base branch (`base`: its name or a commit) have one common point, so an update can't quietly undo another;
+// - merging S with that common point gives exactly the files of `head`: no conflict, no hand edit;
+// - merging S or `head` into the base branch as it is now gives the same files;
+// - files in `keepExact` (the owner-words files) are byte-for-byte the same at both.
+// Returns { same, unproven }; `unproven` passed everything but the last test. PR objects are only read here, never run.
+export function cleanMergeHeads({ repo, token, base, head, shas, keepExact = [], url = `https://github.com/${repo}.git` }) {
+  const dir = mkdtempSync(join(tmpdir(), 'guard-review-'));
+  const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
+    ...(token ? { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
+      GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}` } : {}) };
+  const git = (...args) => execFileSync('git', args, { cwd: dir, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 90_000 }).trim();
+  const attempt = (...args) => { try { return git(...args); } catch { return null; } };
+  const out = { same: [], unproven: [] };
+  try {
+    git('init', '-q', '--bare');
+    git('fetch', '-q', '--no-tags', url, `+${/^[0-9a-f]{40}$/.test(base) ? base : `refs/heads/${base}`}:refs/heads/base`, `+${head}:refs/heads/pr`);
+    const taken = git('merge-base', '--all', 'refs/heads/base', head);
+    if (!/^[0-9a-f]{40}$/.test(taken)) return { same: [], unproven: [...shas] };
+    const want = git('rev-parse', `${head}^{tree}`);
+    const entry = (sha, path) => git('ls-tree', sha, '--', `:(literal)${path}`);
+    for (const sha of shas) {
+      if (attempt('merge-base', '--is-ancestor', sha, head) === null) continue;
+      if (git('rev-list', '--no-merges', '--count', head, `^${sha}`, '^refs/heads/base') !== '0') continue;
+      if (attempt('merge-tree', '--write-tree', sha, taken) !== want) continue; // a conflict fails here too
+      const landed = attempt('merge-tree', '--write-tree', 'refs/heads/base', sha);
+      if (!landed || landed !== attempt('merge-tree', '--write-tree', 'refs/heads/base', head)) { out.unproven.push(sha); continue; }
+      out[keepExact.every((path) => entry(sha, path) === entry(head, path)) ? 'same' : 'unproven'].push(sha);
+    }
+    return out;
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
 // Compares earlier heads named by trusted verdicts with the current head, each as a diff against the current base:
 // { same, changed }. Any API error, or an unreadable compare or tree, leaves that sha out of both. At most 10 are checked.
 export async function compareHeads({ repo, token, api, pr, comments, reviews = [], config }) {
@@ -807,16 +849,27 @@ export async function compareHeads({ repo, token, api, pr, comments, reviews = [
     } catch { return null; }
   };
   const want = await sig(head);
-  if (!want) return out;
-  for (const s of cited) {
-    const got = await sig(s);
-    if (got) out[got === want ? 'same' : 'changed'].push(s);
+  if (want) {
+    for (const s of cited) {
+      const got = await sig(s);
+      if (got) out[got === want ? 'same' : 'changed'].push(s);
+    }
   }
-  return out;
+  const rest = cited.filter((s) => !out.same.includes(s));
+  if (!rest.length || !api.cleanMerge || !config) return out;
+  // `changed` lets an author close a must-fix, so a commit that can't be told apart from a clean update is left out of it.
+  let merged = { same: [], unproven: rest };
+  try {
+    const files = await api.paged(`/repos/${repo}/pulls/${pr.number}/files`, token);
+    const keepExact = ownerWordsPaths(files.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean)), config);
+    merged = await api.cleanMerge({ repo, token, base: pr.base.ref || base, head, shas: rest, keepExact });
+  } catch { /* not proven: a fresh verdict is needed */ }
+  const known = [...merged.same, ...merged.unproven];
+  return { same: [...out.same, ...merged.same], changed: out.changed.filter((s) => !known.includes(s)) };
 }
 export const sameDiffHeads = async (args) => (await compareHeads(args)).same;
 
-export async function processPr({ repo, number, token, config, api, onlyIfChanged = false }) {
+export async function processPr({ repo, number, token, config, api, onlyIfChanged = false, tries = 3 }) {
   const post = (sha, state, description) =>
     api.call('POST', `/repos/${repo}/statuses/${sha}`, token, { state, context: CONTEXT, description });
   const pr = await api.call('GET', `/repos/${repo}/pulls/${number}`, token);
@@ -837,8 +890,9 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
       if (f.previous_filename) files.push(f.previous_filename);
       else if (f.status === 'modified') patches.set(f.filename, f.patch);
     }
-    const comments = await api.paged(`/repos/${repo}/issues/${number}/comments`, token);
-    const reviews = await api.paged(`/repos/${repo}/pulls/${number}/reviews`, token);
+    const verdicts = async () => [await api.paged(`/repos/${repo}/issues/${number}/comments`, token),
+      await api.paged(`/repos/${repo}/pulls/${number}/reviews`, token)];
+    const [comments, reviews] = await verdicts();
     const cfg = typeof config === 'function' ? config() : config;
     await dropChangedModes({ repo, token, api, pr, patches, config: cfg });
     const { same: sameDiff, changed: changedSince } = await compareHeads({ repo, token, api, pr, comments, reviews, config: cfg });
@@ -847,6 +901,11 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
     const result = evaluate({ pr, files, comments, reviews, config: cfg, sameDiff, patches, prCommits, changedSince });
     console.log(`PR #${number} head ${head}: ${result.state} (${result.description})`);
     if (current && current.state === result.state && current.description === result.description) return result;
+    // Two runs can overlap. A verdict posted since this one read them must not be covered by an older success.
+    if (result.state === 'success' && JSON.stringify(await verdicts()) !== JSON.stringify([comments, reviews])) {
+      if (tries <= 1) throw new Error('the comments keep changing');
+      return processPr({ repo, number, token, config, api, onlyIfChanged, tries: tries - 1 });
+    }
     await post(head, result.state, result.description);
     return result;
   } catch (e) {
@@ -855,7 +914,7 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
   }
 }
 
-export async function main(env = process.env, argv = process.argv.slice(2), api = { call, paged }, load = loadConfig) {
+export async function main(env = process.env, argv = process.argv.slice(2), api = { call, paged, cleanMerge: cleanMergeHeads }, load = loadConfig) {
   const token = env.GITHUB_TOKEN, repo = env.GITHUB_REPOSITORY, number = Number(env.PR_NUMBER);
   const scan = argv.includes('--scan');
   if (!token || !repo || !(number || scan)) { console.error('missing GITHUB_TOKEN, GITHUB_REPOSITORY or PR_NUMBER/--scan; refusing'); return 1; }
