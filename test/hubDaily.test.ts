@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { expiryTasks, perthDay, readHubDailyReport, runHubDailyChecks, versionReport } from "../src/hubDaily.ts";
+import { expiryTasks, outOfDateTask, perthDay, readHubDailyReport, runHubDailyChecks, versionReport } from "../src/hubDaily.ts";
 import { observeCheckin, validateCheckin } from "../src/hub.ts";
 import type { Env } from "../src/types.ts";
 
@@ -18,6 +18,11 @@ describe("Hub daily checks", () => {
     assert.equal(expiryTasks(expiry, "2026-12-18").length, 0);
     assert.equal(expiryTasks(expiry, "2026-12-19")[0].key, "expiry:renewals:test-card:2027-01-18:30");
     assert.equal(expiryTasks(expiry, "2027-01-04")[0].key, "expiry:renewals:test-card:2027-01-18:14");
+    assert.equal(expiryTasks(expiry, "2027-01-04")[0].title, "Expires 2027-01-18: renewals:test-card (14-day reminder)");
+    assert.equal(expiryTasks(expiry, "2027-01-19")[0].title, "Expired 2027-01-18: renewals:test-card (14-day reminder)");
+    const several = [...expiry, { id: "renewals:test-plan", expiresOn: "2027-01-18" }, { id: "credentials:test-card", expiresOn: "2027-01-18" }];
+    const titles = ["2026-12-19", "2027-01-04"].flatMap((day) => expiryTasks(several, day)).map((task) => task.title);
+    assert.equal(new Set(titles).size, 6);
   });
 
   it("compares the expected version only with fresh check-ins", () => {
@@ -117,5 +122,75 @@ describe("Hub daily checks", () => {
     stored.set("estop:global", "corrupt");
     await runHubDailyChecks(env, rows, now + 86_400_000);
     assert.equal(requests.length, count);
+  });
+});
+
+describe("Hub daily checks switched on (A11-24, A27-5)", () => {
+  const setup = (registry: unknown, probeOk = { value: true }) => {
+    const stored = new Map<string, string>();
+    const posts: { title: string; idempotencyKey: string }[] = [];
+    const env = {
+      HUB_STATE: { idFromName: () => "primary", get: () => ({ recentStop: async () => null }) },
+      HUB_REGISTRY_CHECKS: JSON.stringify(registry),
+      OAUTH_KV: {
+        get(key: string, type?: string) { const v = stored.get(key); return v && type === "json" ? JSON.parse(v) : v ?? null; },
+        put(key: string, value: string) { stored.set(key, value); },
+        delete(key: string) { stored.delete(key); },
+      },
+      PAPERCLIP_API_KEY: "shared-fixture",
+      PAPERCLIP_ALERTS_API_KEY: "dedicated-fixture",
+      PAPERCLIP_PUBLIC_URL: "https://paperclip.example.test",
+      PAPERCLIP_COMPANY_ID: "company",
+      PAPERCLIP_SERVICE: { async fetch(url: string, init?: RequestInit) {
+        if (init?.method === "POST") { posts.push(JSON.parse(String(init.body))); return Response.json({ id: `t${posts.length}` }); }
+        return probeOk.value ? Response.json([]) : new Response("no", { status: 500 });
+      } },
+    } as unknown as Env;
+    const report = () => JSON.parse(stored.get("hub-daily:report")!);
+    return { env, posts, report, probeOk };
+  };
+
+  it("creates at most 5 tasks a day, soonest first, and never repeats one", async () => {
+    const expiries = Array.from({ length: 12 }, (_, i) => ({ id: `renewals:made-up-${i}`, expiresOn: `2026-12-${String(31 - i).padStart(2, "0")}` }));
+    const f = setup({ agents: [], connections: [], expiries });
+    await runHubDailyChecks(f.env, async () => [], now);
+    assert.equal(f.posts.length, 5);
+    assert.match(f.posts[0].idempotencyKey, /made-up-11:2026-12-20/);
+    assert.equal(f.report().tasksDeferred, 7);
+    await runHubDailyChecks(f.env, async () => [], now);
+    assert.equal(f.posts.length, 5);
+    for (let d = 1; d <= 4; d++) await runHubDailyChecks(f.env, async () => [], now + d * 86_400_000);
+    assert.equal(new Set(f.posts.map((p) => p.idempotencyKey)).size, 12);
+    assert.equal(f.posts.length, 12);
+  });
+
+  it("raises a new task when a connection fails again after recovering", async () => {
+    const f = setup({ agents: [], connections: ["paperclip"], expiries: [] }, { value: false });
+    const run = (d: number) => runHubDailyChecks(f.env, async () => [], now + d * 86_400_000);
+    await run(0);
+    await run(1);
+    assert.equal(f.posts.length, 1);
+    f.probeOk.value = true;
+    await run(2);
+    f.probeOk.value = false;
+    await run(3);
+    assert.equal(f.posts.length, 2);
+    assert.notEqual(f.posts[0].idempotencyKey, f.posts[1].idempotencyKey);
+  });
+
+  it("keeps 20 reminders as 20 tasks on a board that merges equal titles", async () => {
+    const expiries = Array.from({ length: 20 }, (_, i) => ({ id: `renewals:made-up-${i}`, expiresOn: perthDay(now + 5 * 86_400_000) }));
+    const f = setup({ agents: [], connections: [], expiries });
+    for (let d = 0; d < 5; d++) await runHubDailyChecks(f.env, async () => [], now + d * 86_400_000);
+    assert.equal(f.posts.length, 20);
+    assert.equal(new Set(f.posts.map((p) => p.title)).size, 20);
+  });
+
+  it("says once a month when passed dates were never updated", async () => {
+    const f = setup({ agents: [], connections: [], expiries: [{ id: "renewals:made-up", expiresOn: perthDay(now - 8 * 86_400_000) }] });
+    await runHubDailyChecks(f.env, async () => [], now);
+    await runHubDailyChecks(f.env, async () => [], now + 86_400_000);
+    assert.equal(f.posts.filter((p) => p.title.startsWith("Update passed renewal dates")).length, 1);
+    assert.equal(outOfDateTask([{ id: "renewals:made-up", expiresOn: "2027-01-01" }], "2027-01-08").length, 0);
   });
 });
