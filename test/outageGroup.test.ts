@@ -85,6 +85,22 @@ describe("one message per outage", () => {
     assert.equal(sent.at(-1)!.startsWith("OK:"), true);
   });
 
+  it("storage refusing writes never repeats a back message or hides the next outage", async () => {
+    const { env, sent, cycle } = setup();
+    const store = env.OAUTH_KV as unknown as { put: (...a: unknown[]) => Promise<void> };
+    const put = store.put;
+    await cycle(pcOff); await cycle(pcOff);
+    store.put = async () => { throw new Error("KV write refused"); };
+    await cycle(up); await cycle(up);
+    assert.equal(sent.filter((x) => x.startsWith("OK: the PC")).length, 0);
+    store.put = put;
+    await cycle(up); await cycle(up);
+    assert.equal(sent.filter((x) => x.startsWith("OK: the PC")).length, 1);
+    await cycle(pcOff); await cycle(pcOff);
+    assert.equal(sent.filter((x) => x.startsWith("RED: the PC")).length, 2);
+    assert.equal(sent.length, 3);
+  });
+
   it("a failed Telegram send is tried again, for down and for back", async () => {
     const { sent, cycle, telegram } = setup();
     await cycle(pcOff);

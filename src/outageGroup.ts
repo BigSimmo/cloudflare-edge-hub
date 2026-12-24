@@ -8,11 +8,13 @@ import { PC_LINK_TARGETS, pcLinkDown, serviceOf } from "./pcLink";
  * Every incident is still recorded on its own; only the message is shared. A failure joins a group only while it fits
  * the group's cause right now, so an unrelated fault keeps its own message. A group ends as soon as its cause ends:
  * the "back" message names anything still down, and that goes on alone from there.
- * State: one KV record, read once a cycle and written once at the end when it changed. Unreadable state means separate
+ * State: one KV record, read once a cycle and written once at the end when it changed (twice if a "back" message fails). Unreadable state means separate
  * messages, never silence.
  */
 const KEY = "incident-groups:v1";
 const TTL_SECONDS = 7 * 24 * 3600;
+/** KV accepts about one write a second to the same key. */
+const SAME_KEY_GAP_MS = 1_100;
 const PC = "pc";
 
 /** Group id to every check its messages speak for. */
@@ -90,30 +92,40 @@ export class OutageGroups {
     return Object.values(await this.load()).some((members) => members.includes(name));
   }
 
-  /** End of cycle: end groups whose cause is gone, then save. A failed "back" message is tried again next cycle. */
+  /**
+   * End of cycle: end groups whose cause is gone. The ending is saved before its "back" message goes out, so a failed
+   * save can neither repeat the message nor leave a group that hides the next outage. A "back" message that can't be
+   * sent reopens its group, and is tried again next cycle.
+   */
   async finish(send: Send): Promise<boolean> {
     if (!this.env.OAUTH_KV) return true;
     const groups = await this.load();
-    let ok = true;
+    const ended: { id: string; members: string[]; text: string }[] = [];
     for (const [id, members] of Object.entries(groups)) {
       if (this.begun.has(id) || this.current(id).length) continue;
       const left = members.filter((n) => this.isDown(n));
       if (members.length) {
         const what = id === PC ? "the PC link is back" : `${id} is ${left.length ? "partly " : ""}back`;
-        if (!(await send(`OK: ${what}.${left.length ? ` Still down: ${left.join(", ")}.` : ""}`).catch(() => false))) {
-          ok = false;
-          continue;
-        }
+        ended.push({ id, members, text: `OK: ${what}.${left.length ? ` Still down: ${left.join(", ")}.` : ""}` });
       }
       delete groups[id];
       // A service whose two checks are both still down stays one outage.
       for (const s of new Set(left.map(serviceOf))) if (id !== s && this.current(s).length) groups[s] = this.current(s);
     }
-    const next = JSON.stringify(groups);
-    if (next !== this.stored) {
-      await this.env.OAUTH_KV.put(KEY, next, { expirationTtl: TTL_SECONDS });
-      this.stored = next;
-    }
-    return ok;
+    await this.save();
+    const unsent: typeof ended = [];
+    for (const e of ended) if (!(await send(e.text).catch(() => false))) unsent.push(e);
+    if (!unsent.length) return true;
+    for (const { id, members } of unsent) groups[id] = members;
+    await new Promise((r) => setTimeout(r, SAME_KEY_GAP_MS));
+    await this.save();
+    return false;
+  }
+
+  private async save(): Promise<void> {
+    const next = JSON.stringify(this.groups);
+    if (next === this.stored) return;
+    await this.env.OAUTH_KV!.put(KEY, next, { expirationTtl: TTL_SECONDS });
+    this.stored = next;
   }
 }
