@@ -47,6 +47,8 @@ export interface Env {
 
 const REPLY_TTL_MS = 2 * 3600_000;
 const NO_ANSWER_MS = 10 * 60_000;
+/** Claude's routine can be accepted and then die at once, so silence from it is reported sooner. */
+const NO_START_MS = 4 * 60_000;
 const ACCESS_TTL_MS = 8 * 3600_000;
 const REFRESH_TTL_MS = 180 * 86400_000;
 const SUB_KEEP_MS = 90 * 86400_000;
@@ -445,7 +447,7 @@ export class Relay extends DurableObject<Env> {
     }
     if (!viaButton) await this.react(bot, tgId, "👀");
     await this.typing(bot);
-    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(now + NO_ANSWER_MS);
+    await this.watch(bot, now);
     return null;
   }
 
@@ -494,24 +496,29 @@ export class Relay extends DurableObject<Env> {
     const retry = /^rt:(\d{1,12})$/.exec(data);
     if (retry) {
       const id = Number(retry[1]);
-      const m = this.rows<{ text: string; tg_id: number; tapped: number | null }>(
-        "UPDATE messages SET state='waiting', created=? WHERE id=? AND role='user' AND state='failed' RETURNING text, tg_id, tapped", Date.now(), id,
+      // Read and claimed with no await between, so a double tap can't send twice.
+      const m = this.rows<{ text: string; tg_id: number; tapped: number | null; state: string; created: number }>(
+        "SELECT text,tg_id,tapped,state,created FROM messages WHERE id=? AND role='user' AND state IN('failed','late')", id,
       )[0];
+      const now = Date.now();
+      if (m) this.rows("UPDATE messages SET state='waiting', created=? WHERE id=?", now, id);
+      // Puts it back as it was, unless an answer arrived meanwhile.
+      const release = () => this.rows("UPDATE messages SET state=?, created=? WHERE id=? AND state='waiting'", m!.state, m!.created, id);
       this.rows("INSERT INTO messages(update_id,role,text,created,state) VALUES(?,'note','',?,'retry')", update.update_id, Date.now());
       if (!m) return void (await toast("Already sent or no longer here."));
       if (await stopped(this.env)) {
-        this.rows("UPDATE messages SET state='failed' WHERE id=?", id);
+        release();
         return void (await toast("The emergency stop is on, or I couldn't check it."));
       }
       const problem = await this.wake(bot, id, m.text);
       if (problem) {
-        this.rows("UPDATE messages SET state='failed' WHERE id=?", id);
+        release();
         return void (await toast(problem));
       }
       await done("");
       if (!m.tapped) await this.react(bot, m.tg_id, "👀");
       await this.typing(bot);
-      if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + NO_ANSWER_MS);
+      await this.watch(bot, now);
       await toast(`Sent to ${LABELS[bot]}.`);
       return;
     }
@@ -612,16 +619,39 @@ export class Relay extends DurableObject<Env> {
     }
   }
 
+  /** Sets the alarm for a message just sent, unless one is already due sooner. */
+  private async watch(bot: BotId, sent: number): Promise<void> {
+    const due = sent + (bot === "claude" ? NO_START_MS : NO_ANSWER_MS);
+    const set = await this.ctx.storage.getAlarm();
+    if (set === null || set > due) await this.ctx.storage.setAlarm(due);
+  }
+
   async alarm(): Promise<void> {
-    const cut = Date.now() - NO_ANSWER_MS;
     const bot = this.rows<{ v: string }>("SELECT v FROM kv WHERE k='bot'")[0]?.v;
-    const late = this.rows<{ id: number; tg_id: number }>("SELECT id,tg_id FROM messages WHERE role='user' AND state='waiting' AND created<=?", cut);
-    for (const m of late) {
-      this.rows("UPDATE messages SET state='late' WHERE id=?", m.id);
-      if (isBotId(bot)) await this.say(bot, `${LABELS[bot]} took this 10 minutes ago but hasn't answered. If an answer comes, I'll still post it.`, m.tg_id);
+    // Claude with no reply or progress note yet is due early; everything else after NO_ANSWER_MS.
+    const quiet = `(${bot === "claude" ? 1 : 0} AND replies=0 AND progress IS NULL)`;
+    const due = `created + CASE WHEN ${quiet} THEN ${NO_START_MS} ELSE ${NO_ANSWER_MS} END`;
+    const now = Date.now();
+    const late = this.rows<{ id: number }>(`SELECT id FROM messages WHERE role='user' AND state='waiting' AND ${due}<=?`, now);
+    for (const { id } of late) {
+      // Checked again: an answer may have arrived while the last notice was being sent.
+      const m = this.rows<{ tg_id: number; quiet: number }>(
+        `UPDATE messages SET state='late' WHERE id=? AND state='waiting' AND ${due}<=? RETURNING tg_id, ${quiet} AS quiet`, id, now,
+      )[0];
+      if (!m || !isBotId(bot)) continue;
+      if (m.quiet) {
+        await this.say(
+          bot,
+          `Nothing back from ${LABELS[bot]} after 4 minutes. It may have reached its usage limit. Tap Try again later. If an answer comes, I'll still post it.`,
+          m.tg_id,
+          { keyboard: { inline_keyboard: [[{ text: "🔁 Try again", callback_data: `rt:${id}` }]] } },
+        );
+      } else {
+        await this.say(bot, `${LABELS[bot]} took this 10 minutes ago but hasn't answered. If an answer comes, I'll still post it.`, m.tg_id);
+      }
     }
-    const next = this.rows<{ c: number | null }>("SELECT MIN(created) c FROM messages WHERE role='user' AND state='waiting'")[0]?.c;
-    if (next) await this.ctx.storage.setAlarm(next + NO_ANSWER_MS);
+    const next = this.rows<{ t: number | null }>(`SELECT MIN(${due}) t FROM messages WHERE role='user' AND state='waiting'`)[0]?.t;
+    if (next) await this.ctx.storage.setAlarm(next);
     this.rows("DELETE FROM messages WHERE created<?", Date.now() - 30 * 86400_000);
     for (const t of ["subs", "signins", "grants"]) this.rows(`DELETE FROM ${t} WHERE expires<?`, Date.now());
   }
