@@ -27,8 +27,8 @@ export const CONTEXT = 'guard-review';
 export const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 // Only the exact BigSimmo Apps count alongside trusted associations; every other bot is refused.
 // The reviews-only App (Josh, 24 Dec 2026 19:45 AWST: "yes, add the reviewer"). It has never committed, so GitHub gives it
-// no association; its fixed account number proves who it is. Until that number is filled in here it is not trusted.
-export const REVIEW_APP = Object.freeze({ login: 'bigsimmo-reviewers[bot]', id: null });
+// no association; its fixed account number proves who it is.
+export const REVIEW_APP = Object.freeze({ login: 'bigsimmo-reviewer[bot]', id: 371360510 });
 export const TRUSTED_REVIEWER_BOTS = new Set(['bigsimmo-agents[bot]', REVIEW_APP.login]);
 const APPROVE_RE = /^REVIEW(?:ER)?: APPROVE ([0-9a-fA-F]{40})[ \t]*$/;
 const SELF_REVIEW_RE = /^SELF-REVIEW: PASS ([0-9a-fA-F]{40})(?![0-9a-fA-F])/i;
@@ -802,6 +802,7 @@ export async function dropChangedModes({ repo, token, api, pr, patches, config }
 // - `head` was built on S, and every commit since is a merge or is already on the base branch;
 // - `head` and the base branch (`base`: its name or a commit) have one common point, so an update can't quietly undo another;
 // - merging S with that common point gives exactly the files of `head`: no conflict, no hand edit;
+// - merging S or `head` into the base branch as it is now gives the same files;
 // - files in `keepExact` (the owner-words files) are byte-for-byte the same at both.
 // Returns { same, unproven }; `unproven` passed everything but the last test. PR objects are only read here, never run.
 export function cleanMergeHeads({ repo, token, base, head, shas, keepExact = [], url = `https://github.com/${repo}.git` }) {
@@ -816,13 +817,15 @@ export function cleanMergeHeads({ repo, token, base, head, shas, keepExact = [],
     git('init', '-q', '--bare');
     git('fetch', '-q', '--no-tags', url, `+${/^[0-9a-f]{40}$/.test(base) ? base : `refs/heads/${base}`}:refs/heads/base`, `+${head}:refs/heads/pr`);
     const taken = git('merge-base', '--all', 'refs/heads/base', head);
-    if (!/^[0-9a-f]{40}$/.test(taken)) return out;
+    if (!/^[0-9a-f]{40}$/.test(taken)) return { same: [], unproven: [...shas] };
     const want = git('rev-parse', `${head}^{tree}`);
     const entry = (sha, path) => git('ls-tree', sha, '--', `:(literal)${path}`);
     for (const sha of shas) {
       if (attempt('merge-base', '--is-ancestor', sha, head) === null) continue;
       if (git('rev-list', '--no-merges', '--count', head, `^${sha}`, '^refs/heads/base') !== '0') continue;
       if (attempt('merge-tree', '--write-tree', sha, taken) !== want) continue; // a conflict fails here too
+      const landed = attempt('merge-tree', '--write-tree', 'refs/heads/base', sha);
+      if (!landed || landed !== attempt('merge-tree', '--write-tree', 'refs/heads/base', head)) { out.unproven.push(sha); continue; }
       out[keepExact.every((path) => entry(sha, path) === entry(head, path)) ? 'same' : 'unproven'].push(sha);
     }
     return out;

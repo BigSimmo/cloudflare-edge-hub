@@ -18,7 +18,7 @@ Posts the `guard-review` commit status on every PR head. The rules are the same 
 
 - **Owner-words paths** (ESTOP, patient filter, secret scanner, approval rules, the notary; `ownerWords*` in the config): every changed file counts, tests and comment-only edits included (Josh, 23 Dec 2026), so `test/estopState.test.ts` and `test/notary.test.ts` count. They need an independent approval of the exact head plus a human OWNER's `JOSH-WORDS` with a real date and no refusal or question in it. Carry-over ends when any owner-words file differs between the approved head and the current one.
 - **Never wait for one named reviewer.** No answer in 30 minutes, or the agent is paused, offline or out of usage: ask the next one. Steps, and how to keep a review from going stale: `docs/guard-review.md` in `BigSimmo/agent-estate`.
-- **`bigsimmo-agents[bot]` verdicts** (and the reviews-only `bigsimmo-reviewers[bot]`, once its account number is in the script) count as rounds when they declare a `REVIEWER` other than `AUTHOR-AGENT`; `RISK:` lines in formal review bodies count too.
+- **`bigsimmo-agents[bot]` verdicts** (and the reviews-only `bigsimmo-reviewer[bot]`, known by its fixed account number) count as rounds when they declare a `REVIEWER` other than `AUTHOR-AGENT`; `RISK:` lines in formal review bodies count too.
 
 This replaces the earlier review cap, so `FOLLOW-UP:` and `SAFETY:` lines no longer do anything. A reviewer who finds a safety fault writes `REVIEW: CHANGES <full head sha>`, which holds the PR.
 

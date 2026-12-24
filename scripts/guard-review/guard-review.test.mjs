@@ -1142,7 +1142,10 @@ test('the reviews-only App is trusted by its exact account number, and by nothin
   assert.equal(trustedCommenter(from({ id: 4243 }), app), false);
   assert.equal(trustedCommenter(from({ type: 'User' }), app), false);
   assert.equal(trustedCommenter(from({ id: undefined }, { author_association: 'CONTRIBUTOR' }), app), false);
-  assert.equal(trustedCommenter(from({ id: null }), { ...app, id: null }), false, 'before its number is known');
+  assert.equal(trustedCommenter(from({ id: null }), { ...app, id: null }), false, 'no number set');
+  assert.deepEqual({ ...REVIEW_APP }, { login: 'bigsimmo-reviewer[bot]', id: 371360510 });
+  assert.equal(trustedCommenter(from({})), false, 'the right name with another number');
+  assert.equal(trustedCommenter(from({ id: 371360510 })), true);
   assert.equal(hasOwnerWords([from({}, { body: `OWNER-APPROVAL: ${HEAD}\n${WORDS}`, author_association: 'OWNER' })], [], HEAD), false, "never Josh's words");
 });
 test('cleanMergeHeads: history that would undo base work is refused, even when the files look right', (t) => {
@@ -1183,7 +1186,23 @@ test('cleanMergeHeads: two common points with the base are refused', (t) => {
   git('checkout', '-q', 'pr');
   git('merge', '-q', '--no-edit', one);
   git('merge', '-q', '--no-edit', '-s', 'ours', two);
-  assert.deepEqual(cleanMergeHeads({ repo: 'o/r', base: 'main', head: git('rev-parse', 'HEAD'), shas: [reviewed], url: dir }).same, []);
+  assert.deepEqual(cleanMergeHeads({ repo: 'o/r', base: 'main', head: git('rev-parse', 'HEAD'), shas: [reviewed], url: dir }), { same: [], unproven: [reviewed] });
+});
+test('cleanMergeHeads: a base branch that later drops the same edit needs a fresh verdict', (t) => {
+  const { dir, git, save } = gitRepo(t);
+  save({ 'guard.mjs': edited({}), 'other.mjs': edited({}) });
+  git('checkout', '-qb', 'pr');
+  const reviewed = save({ 'guard.mjs': edited({ 5: 'check' }), 'other.mjs': edited({ 5: 'feature' }) });
+  git('checkout', '-q', 'main');
+  save({ 'guard.mjs': edited({ 5: 'check' }) });
+  git('checkout', '-q', 'pr');
+  git('merge', '-q', '--no-edit', 'main');
+  const head = git('rev-parse', 'HEAD');
+  const go = () => cleanMergeHeads({ repo: 'o/r', base: 'main', head, shas: [reviewed], url: dir });
+  assert.deepEqual(go().same, [reviewed]);
+  git('checkout', '-q', 'main');
+  save({ 'guard.mjs': edited({}) });
+  assert.deepEqual(go(), { same: [], unproven: [reviewed] });
 });
 test('processPr: a hold posted while it was working is never covered by a success', async () => {
   const posted = [];
