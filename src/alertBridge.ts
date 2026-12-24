@@ -117,6 +117,17 @@ function buildResolveComment(sourceKey: string, detail: string, verifiedAt: stri
 /** Agent error/silent alerts carry their own proof (status + heartbeat held 30 min), so the bridge may close them. */
 const AGENT_ALERT_RE = /^(cloud-health:)?health:(agent|silent):/;
 
+/**
+ * Outage tickets: recovery is a fresh good observation, so with HUB_ALERT_AUTOCLOSE=on the hub closes the ticket it
+ * opened. Backlog, queue and backup alerts are never closed this way: a cleared signal is not proof for them.
+ */
+const OUTAGE_KEY_RE = /^cloud-health:monitor:/;
+/** How long a fault must stay clear before its ticket is closed. */
+export const AUTOCLOSE_HOLD_MS = 20 * 60_000;
+const SAFE_TO_CLOSE = new Set(["backlog", "todo", "in_progress"]);
+const autoCloses = (env: Env, sourceKey: string) =>
+  env.HUB_ALERT_AUTOCLOSE?.trim().toLowerCase() === "on" && OUTAGE_KEY_RE.test(sourceKey);
+
 /** Find an issue created by an earlier attempt with this intent id (lost response / failed local write). */
 async function findIssueByIntent(ctx: PaperclipCtx, intentId: string): Promise<{ id: string; identifier: string } | null | "unknown"> {
   try {
@@ -144,7 +155,7 @@ async function findIssueByIntent(ctx: PaperclipCtx, intentId: string): Promise<{
 // Event processing
 // ---------------------------------------------------------------------------------------------
 
-type EventOutcome = "created" | "repeat" | "closed" | "already_closed" | "unmatched" | "error";
+type EventOutcome = "created" | "repeat" | "closed" | "already_closed" | "unmatched" | "held" | "error";
 
 async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: string): Promise<{ outcome: EventOutcome; error?: string }> {
   const state = getHubState(ctx.env);
@@ -184,7 +195,7 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
           method: "POST",
           body: JSON.stringify({
             title: ev.title,
-            description: `${ev.detail}\n\n_${ev.kind === "digest" ? "Raised by josh-edge-hub alert budget (daily 07:30 AWST digest)." : `Raised by josh-edge-hub alert bridge (JOSA-653). ${isHealthOnly(ctx.env) ? "Verify recovery and record proof before closing." : "One issue per problem; closed automatically on recovery."}`}_\n\n${MARKER_PREFIX} ${intentId}`,
+            description: `${ev.detail}\n\n_${ev.kind === "digest" ? "Raised by josh-edge-hub alert budget (daily 07:30 AWST digest)." : `Raised by josh-edge-hub alert bridge (JOSA-653). ${isHealthOnly(ctx.env) && !autoCloses(ctx.env, ev.sourceKey) ? "Verify recovery and record proof before closing." : "One issue per problem; closed automatically on recovery."}`}_\n\n${MARKER_PREFIX} ${intentId}`,
             priority: ev.priority,
             status: "todo",
             // Enforced atomically by Paperclip: a retry after a timed-out create replays the original issue.
@@ -214,7 +225,14 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
   }
 
   // A cleared signal (especially expiry of queued jobs) is not proof the assignee finished.
-  if (isHealthOnly(ctx.env) && src.state === "open" && src.issueId && !AGENT_ALERT_RE.test(ev.sourceKey)) {
+  const autoClose = isHealthOnly(ctx.env) && src.state === "open" && !!src.issueId && autoCloses(ctx.env, ev.sourceKey);
+  if (autoClose) {
+    const latest = await state.latestAlertEvent(ev.sourceKey);
+    // The fault came back before the ticket was closed: keep the one ticket open.
+    if (latest && latest.eventId !== ev.eventId) return { outcome: "repeat" };
+    if (!latest || Date.now() - Date.parse(latest.createdAt) < AUTOCLOSE_HOLD_MS) return { outcome: "held" };
+  }
+  if (isHealthOnly(ctx.env) && src.state === "open" && src.issueId && !autoClose && !AGENT_ALERT_RE.test(ev.sourceKey)) {
     const saved = await state.saveAlertSource(ev.sourceKey, token, { state: "closed", lastAt: now });
     return saved ? { outcome: "already_closed" } : { outcome: "error", error: "lease_lost" };
   }
@@ -225,14 +243,23 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
       const cur = await pcFetch(ctx, `/api/issues/${encodeURIComponent(src.issueId)}`);
       let alreadyDone = false;
       if (cur.ok) {
-        const j = (await cur.json().catch(() => null)) as { status?: unknown } | null;
-        alreadyDone = TERMINAL_STATUSES.has(String(j?.status ?? "").trim().toLowerCase());
-      } else await drop(cur);
+        const j = (await cur.json().catch(() => null)) as { status?: unknown; description?: unknown } | null;
+        const status = String(j?.status ?? "").trim().toLowerCase();
+        alreadyDone = TERMINAL_STATUSES.has(status);
+        // Only a ticket the hub itself opened, and only one nobody has parked for review, is closed.
+        if (autoClose && !alreadyDone && !(SAFE_TO_CLOSE.has(status) && typeof j?.description === "string" && j.description.includes(MARKER_PREFIX))) {
+          const left = await state.saveAlertSource(ev.sourceKey, token, { state: "closed", lastAt: now });
+          return left ? { outcome: "already_closed" } : { outcome: "error", error: "lease_lost" };
+        }
+      } else {
+        await drop(cur);
+        if (autoClose) return { outcome: "error", error: `read_http_${cur.status}` };
+      }
       if (!alreadyDone) {
         if (!(await state.renewAlertSource(ev.sourceKey, token, LEASE_TTL_MS))) return { outcome: "error", error: "lease_lost" };
         const resp = await pcFetch(ctx, `/api/issues/${encodeURIComponent(src.issueId)}`, {
           method: "PATCH",
-          body: JSON.stringify({ status: "done", comment: buildResolveComment(ev.sourceKey, ev.detail, now) }),
+          body: JSON.stringify({ status: "done", comment: buildResolveComment(ev.sourceKey, `${ev.detail}${autoClose ? " Clear for 20 minutes, so the hub closed this itself." : ""}`, now) }),
         });
         if (!resp.ok) {
           await drop(resp);
@@ -333,6 +360,11 @@ export async function bridgeInboxAlerts(env: Env, options: { dryRun?: boolean; l
           out.failed++;
           blocked.add(ev.sourceKey);
           await state.failAlertEvent(ev.eventId, `alert_bridge_${res.error || "failed"}`);
+          continue;
+        }
+        if (res.outcome === "held") {
+          out.deferred++;
+          blocked.add(ev.sourceKey);
           continue;
         }
         touched.add(ev.sourceKey);

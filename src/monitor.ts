@@ -7,6 +7,7 @@ import { bridgeInboxAlerts, type BridgeRunResult } from "./alertBridge";
 import { collectHealth, evaluateHealthAlerts, type HealthAlertRun } from "./health";
 import { isHealthOnly } from "./alertEvents";
 import { runRepairThenAlert } from "./incidents";
+import { saveAgentAnswers } from "./agentAnswers";
 import { dispatchTelegramAlert, type AlertBudgetOptions } from "./alertBudget";
 import {
   answerTelegramCallback,
@@ -150,6 +151,13 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
       name: "bedchart",
       url: "https://bedchart.com/sign-in",
       expectedStatuses: [200],
+    },
+    {
+      // Public health answer: says the backend is up, not whether its database is (Ward Flow's own check covers that).
+      name: "ward-flow-backend",
+      url: "https://ward-flow-backend-production.up.railway.app/healthz",
+      expectedStatuses: [200],
+      expectJsonStatusOk: true,
     },
   ];
 
@@ -797,7 +805,10 @@ export async function runMonitorCycle(
       if (isHealthOnly(env)) githubArchived = await state.drainHealthOnlyGithubInbox();
       // Record health transitions before the bridge processes pending events.
       healthAlerts = await collectHealth(env, { persist: true })
-        .then((report) => evaluateHealthAlerts(env, report))
+        .then(async (report) => {
+          await saveAgentAnswers(env, report).catch(() => {}); // display only: must never stop an alert
+          return evaluateHealthAlerts(env, report);
+        })
         .catch((err) => {
           console.log(`[health-alerts] failed: ${err instanceof Error ? err.message : String(err)}`);
           return null;

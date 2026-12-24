@@ -8,6 +8,8 @@ import type { Env } from "./types";
 
 const REPORT_KEY = "hub-daily:report";
 const DAY = 86_400_000;
+/** Most Paperclip tasks one daily run may create, so switching the checks on can never flood the board. */
+export const MAX_NEW_TASKS_PER_RUN = 5;
 const ID = /^[a-z][a-z0-9_-]{0,47}$/;
 const EXPIRY_ID = /^(credentials|connections|renewals):[a-z][a-z0-9_-]{0,95}$/;
 const VERSION = /^[A-Za-z0-9][A-Za-z0-9._+:/-]{0,63}$/;
@@ -40,16 +42,30 @@ export function perthDay(nowMs: number): string {
 }
 
 export function expiryTasks(rows: RegistryChecks["expiries"], day: string): Task[] {
-  return rows.flatMap(({ id, expiresOn }) => {
+  // Soonest first, so the daily cap always takes the most urgent ones.
+  return [...rows].sort((a, b) => a.expiresOn.localeCompare(b.expiresOn)).flatMap(({ id, expiresOn }) => {
     const days = (Date.parse(expiresOn) - Date.parse(day)) / DAY;
     if (days > 30) return [];
     const threshold = days <= 14 ? 14 : 30;
     return [{
       key: `expiry:${id}:${expiresOn}:${threshold}`,
-      title: `Hub expiry reminder (${threshold} days)`,
+      // Paperclip returns an open task that has the same title, so each item and stage needs its own.
+      title: `${days < 0 ? "Expired" : "Expires"} ${expiresOn}: ${id} (${threshold}-day reminder)`,
       description: `Registry item ${id}. Expiry ${expiresOn}. Verify the renewal in the originating service.`,
     }];
   });
+}
+
+/** A passed date left unchanged would never warn again, so say once a month that the list needs new dates. */
+export function outOfDateTask(rows: RegistryChecks["expiries"], day: string): Task[] {
+  const old = rows.filter(({ expiresOn }) => (Date.parse(expiresOn) - Date.parse(day)) / DAY < -7).map(({ id }) => id);
+  if (!old.length) return [];
+  const month = day.slice(0, 7);
+  return [{
+    key: `expiry-dates-old:${month}`,
+    title: `Update passed renewal dates (${month})`,
+    description: `These dates passed more than a week ago, so they no longer give warnings: ${old.join(", ")}. Check each renewal, then update the list.`,
+  }];
 }
 
 export function versionReport(agents: RegistryChecks["agents"], rows: CheckinView[]) {
@@ -160,29 +176,43 @@ export async function runHubDailyChecks(env: Env, loadCheckins: () => Promise<Ch
   }));
   const versions = versionReport(registry.agents, await loadCheckins() ?? []);
   const reminders = expiryTasks(registry.expiries, day);
-  const tasks = [...reminders];
+  // Broken connections first: the daily limit must not leave one waiting behind a backlog of date reminders.
+  const tasks = connections.filter((c) => c.state === "failed").map(({ id }) => ({
+    key: `reconnect:${id}`, title: `Reconnect Hub connection: ${id}`, description: "The daily read-only tool call failed. Verify the connection before closing this task.",
+  }));
+  tasks.push(...reminders, ...outOfDateTask(registry.expiries, day));
   for (const { id, state } of versions) {
     if (state === "drift") tasks.push({
       key: `version:${id}`, title: `Hub version drift: ${id}`, description: "Compare the agent check-in with the expected version in the registry.",
     });
   }
+
+  // A connection that works again forgets its task, so the next failure raises a new one.
   for (const { id, state } of connections) {
-    if (state === "failed") tasks.push({
-      key: `reconnect:${id}`, title: `Reconnect Hub connection: ${id}`, description: "The daily read-only tool call failed. Verify the connection before closing this task.",
-    });
+    if (state !== "ok" || !await env.OAUTH_KV.get(`hub-daily:task:reconnect:${id}`)) continue;
+    const episode = `hub-daily:episode:reconnect:${id}`;
+    await env.OAUTH_KV.put(episode, String(Number(await env.OAUTH_KV.get(episode) || 0) + 1));
+    await env.OAUTH_KV.delete(`hub-daily:task:reconnect:${id}`);
   }
 
   let taskErrors = 0;
+  let created = 0;
+  let deferred = 0;
   for (const task of new Map(tasks.map((item) => [item.key, item])).values()) {
     const receipt = `hub-daily:task:${task.key}`;
     if (await env.OAUTH_KV.get(receipt)) continue;
+    if (created + taskErrors >= MAX_NEW_TASKS_PER_RUN) {
+      deferred++; // left for tomorrow's run
+      continue;
+    }
+    const episode = task.key.startsWith("reconnect:") ? Number(await env.OAUTH_KV.get(`hub-daily:episode:${task.key}`) || 0) : 0;
     const state = await readStopGate(env);
     if (state.stopped || state.corrupt) return;
     try {
       if (!pc) throw new Error("paperclip_write_unavailable");
       const response = await pc("/issues", {
         method: "POST",
-        body: JSON.stringify({ title: task.title, description: task.description, status: "todo", priority: "medium", idempotencyKey: `josa-951:${task.key}` }),
+        body: JSON.stringify({ title: task.title, description: task.description, status: "todo", priority: "medium", idempotencyKey: `josa-951:${task.key}${episode ? `:${episode}` : ""}` }),
       });
       if (!response.ok || response.status === 202) {
         await response.body?.cancel();
@@ -191,9 +221,10 @@ export async function runHubDailyChecks(env: Env, loadCheckins: () => Promise<Ch
       const result = await response.json() as { id?: string };
       if (!result.id) throw new Error("paperclip_write_unconfirmed");
       await env.OAUTH_KV.put(receipt, result.id);
+      created++;
     } catch {
       taskErrors++;
     }
   }
-  await env.OAUTH_KV.put(REPORT_KEY, JSON.stringify({ day, connections, versions, expiryThresholds: reminders.length, taskErrors }));
+  await env.OAUTH_KV.put(REPORT_KEY, JSON.stringify({ day, connections, versions, expiryThresholds: reminders.length, taskErrors, tasksDeferred: deferred }));
 }

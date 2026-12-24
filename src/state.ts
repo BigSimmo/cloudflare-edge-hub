@@ -23,6 +23,7 @@ const RULES_MANIFEST_CACHE = "rules-manifest";
 const RULES_MANIFEST_TTL_MS = 10 * 60_000;
 const RULES_MANIFEST_STALE_MS = 60 * 60_000;
 const LAST_STOP = "estop-last-stop";
+const VOICE_SLOTS = "voice_slots";
 /** Well past the minute or so that KV may keep serving an older emergency stop state in another location. */
 const RECENT_STOP_MS = 5 * 60_000;
 
@@ -586,6 +587,21 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
    */
   async recordAlertEvent(ev: AlertEventInput, opts: { suppressRepeatOpen?: boolean } = {}): Promise<{ inserted: boolean }> {
     return this.ctx.storage.transactionSync(() => this.insertAlertEventSync(ev, opts));
+  }
+
+  /** Voice notes from the phone's own key: at most 20 an hour. Counted here because KV counters race. */
+  async takeVoiceSlot(nowMs: number): Promise<boolean> {
+    const recent = ((await this.ctx.storage.get<number[]>(VOICE_SLOTS)) ?? []).filter((t) => t > nowMs - 3600_000);
+    if (recent.length >= 20) return false;
+    await this.ctx.storage.put(VOICE_SLOTS, [...recent, nowMs]);
+    return true;
+  }
+
+  async latestAlertEvent(sourceKey: string): Promise<{ eventId: string; createdAt: string } | null> {
+    const r = this.ctx.storage.sql
+      .exec<{ event_id: string; created_at: string }>("SELECT event_id, created_at FROM alert_events WHERE source_key = ? ORDER BY seq DESC LIMIT 1", sourceKey)
+      .toArray()[0];
+    return r ? { eventId: r.event_id, createdAt: r.created_at } : null;
   }
 
   private insertAlertEventSync(ev: AlertEventInput, opts: { suppressRepeatOpen?: boolean } = {}): { inserted: boolean } {

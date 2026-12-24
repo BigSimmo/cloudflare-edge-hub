@@ -201,6 +201,124 @@ test("no answer after ten minutes is reported once, and a late answer still post
   assert.equal((await reply(to("hooks.grok.com")[0].body.reply_token, { text: "Sorry" })).status, 200);
 });
 
+const age = (box: any, ms: number) => box.db.exec(`UPDATE messages SET created=created-${ms}`);
+const notices = () => to("sendMessage").filter((c) => /^Nothing back|hasn't answered/.test(c.body.text));
+
+test("Claude silent for four minutes is reported once, with Try again that works once and is watched again", async () => {
+  await send("claude", "hi");
+  const box = boxes.get("claude");
+  assert.ok(box.testCtx.alarm <= Date.now() + 240_000);
+  age(box, 250_000);
+  await box.alarm();
+  age(box, 700_000);
+  await box.alarm();
+  assert.equal(notices().length, 1);
+  assert.match(notices()[0].body.text, /may have reached its usage limit/);
+  const retry = notices()[0].body.reply_markup.inline_keyboard[0][0].callback_data;
+  await send("claude", "/waiting");
+  assert.match(says().at(-1)!, /1 message is still waiting for Claude/);
+  box.testCtx.alarm = null;
+  await tap("claude", retry);
+  await tap("claude", retry);
+  assert.equal(to("api.anthropic.com").length, 2);
+  assert.ok(box.testCtx.alarm <= Date.now() + 240_000);
+  age(box, 250_000);
+  await box.alarm();
+  assert.equal(notices().length, 2);
+  const [first, second] = to("api.anthropic.com").map((c) => JSON.parse(c.body.text).reply_token);
+  assert.equal((await reply(second, { text: "Done" })).status, 200);
+  assert.equal((await reply(first, { text: "Done too" })).status, 409);
+  await tap("claude", retry);
+  assert.equal(to("api.anthropic.com").length, 2);
+});
+
+test("a retry that can't be sent leaves the message late, and the stop still blocks it", async () => {
+  await send("claude", "hi");
+  const box = boxes.get("claude");
+  age(box, 250_000);
+  await box.alarm();
+  const retry = notices()[0].body.reply_markup.inline_keyboard[0][0].callback_data;
+  const row = () => box.db.prepare("SELECT state,created FROM messages WHERE role='user'").get();
+  const before = row();
+  stop = () => Response.json({ stopped: true, corrupt: false });
+  await tap("claude", retry);
+  assert.equal(to("api.anthropic.com").length, 1);
+  assert.deepEqual(row(), before);
+  stop = () => Response.json({ stopped: false, corrupt: false });
+  handlers["api.anthropic.com"] = () => new Response("", { status: 429 });
+  await tap("claude", retry);
+  assert.deepEqual(row(), before);
+  delete handlers["api.anthropic.com"];
+  await tap("claude", retry);
+  assert.equal(row().state, "waiting");
+});
+
+test("a notice Telegram refuses is tried again, without a busy loop, and gives up after half an hour", async () => {
+  await send("claude", "hi");
+  const box = boxes.get("claude");
+  const state = () => box.db.prepare("SELECT state FROM messages WHERE role='user'").get().state;
+  age(box, 250_000);
+  handlers.sendMessage = () => Response.json({ ok: false });
+  await box.alarm();
+  assert.equal(state(), "waiting");
+  assert.ok(box.testCtx.alarm >= Date.now() + 55_000);
+  delete handlers.sendMessage;
+  await box.alarm();
+  assert.equal(state(), "late");
+  assert.equal(notices().length, 2);
+  await send("claude", "two");
+  age(box, 1_900_000);
+  handlers.sendMessage = () => Response.json({ ok: false });
+  await box.alarm();
+  assert.equal(box.db.prepare("SELECT COUNT(*) n FROM messages WHERE state='waiting'").get().n, 0);
+});
+
+test("Try again is refused once Claude has started after all", async () => {
+  await send("claude", "hi");
+  const box = boxes.get("claude");
+  age(box, 250_000);
+  await box.alarm();
+  const retry = notices()[0].body.reply_markup.inline_keyboard[0][0].callback_data;
+  await reply(JSON.parse(to("api.anthropic.com")[0].body.text).reply_token, { text: "Working", final: false });
+  await tap("claude", retry);
+  assert.equal(to("api.anthropic.com").length, 1);
+  assert.match(to("answerCallbackQuery").at(-1)!.body.text, /already working/);
+});
+
+test("Claude showing progress keeps the ten-minute notice", async () => {
+  await send("claude", "hi");
+  const box = boxes.get("claude");
+  await reply(JSON.parse(to("api.anthropic.com")[0].body.text).reply_token, { text: "Working", final: false });
+  age(box, 250_000);
+  await box.alarm();
+  assert.equal(notices().length, 0);
+  assert.ok(box.testCtx.alarm > Date.now() + 300_000);
+  age(box, 400_000);
+  await box.alarm();
+  assert.match(notices()[0].body.text, /10 minutes ago/);
+  assert.equal(notices()[0].body.reply_markup, undefined);
+});
+
+test("other bots are not reported before ten minutes", async () => {
+  await send("grok", "hi");
+  const box = boxes.get("grok");
+  assert.ok(box.testCtx.alarm > Date.now() + 590_000);
+  age(box, 250_000);
+  await box.alarm();
+  assert.equal(notices().length, 0);
+});
+
+test("the alarm moves earlier for a newer message that is due first", async () => {
+  await send("claude", "one");
+  const box = boxes.get("claude");
+  await reply(JSON.parse(to("api.anthropic.com")[0].body.text).reply_token, { text: "Working", final: false });
+  box.testCtx.alarm = Date.now() + 600_000;
+  await send("claude", "two");
+  assert.ok(box.testCtx.alarm <= Date.now() + 240_000);
+  await box.alarm();
+  assert.ok(box.testCtx.alarm > Date.now());
+});
+
 test("linking never takes over a bot something else is using", async () => {
   handlers["bot1:g/getWebhookInfo"] = () => Response.json({ ok: true, result: { url: "https://other.test" } });
   await worker.scheduled({} as any, env);
