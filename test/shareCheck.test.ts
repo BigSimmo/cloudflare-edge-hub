@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { deflateRawSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
-import { SHARE_WARNING_FOUND, SHARE_WARNING_UNREAD, sharedDocumentWarning } from "../src/shareCheck.ts";
+import { SHARE_WARNING_FOUND, SHARE_WARNING_PICTURES, SHARE_WARNING_UNREAD, sharedDocumentWarning } from "../src/shareCheck.ts";
 import { createShareLink } from "../src/shares.ts";
 import type { Env } from "../src/types.ts";
 
@@ -11,7 +11,7 @@ const PATIENT = "Patient: Jane Citizen, UMRN A1234567";
 const para = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`;
 
 /** A small real zip, as Word writes it. */
-function docx(parts: Record<string, string>, method = 8): Uint8Array {
+function docx(parts: Record<string, string | Buffer>, method = 8, locked = false): Uint8Array {
   const files: Buffer[] = [];
   const directory: Buffer[] = [];
   let offset = 0;
@@ -23,8 +23,10 @@ function docx(parts: Record<string, string>, method = 8): Uint8Array {
     local.writeUInt16LE(name.length, 26);
     const central = Buffer.alloc(46);
     central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(locked ? 1 : 0, 8);
     central.writeUInt16LE(method, 10);
     central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(Buffer.byteLength(xml), 24);
     central.writeUInt16LE(name.length, 28);
     central.writeUInt32LE(offset, 42);
     files.push(local, Buffer.from(name), data);
@@ -44,7 +46,7 @@ const pdfEnv = (...pages: string[]) => ({
   AI: { toMarkdown: async () => ({ format: "markdown", data: `# document.pdf\n## Contents\n${pages.map((p, i) => `### Page ${i + 1}\n${p}\n\n`).join("")}` }) },
 }) as unknown as Env;
 const none = {} as Env;
-const word = (parts: Record<string, string>, method?: number) => sharedDocumentWarning(none, docx(parts, method), "a.docx", "");
+const word = (parts: Record<string, string | Buffer>, method?: number) => sharedDocumentWarning(none, docx(parts, method), "a.docx", "");
 const pdf = (env: Env, timeoutMs?: number) => sharedDocumentWarning(env, PDF, "a.pdf", "application/pdf", timeoutMs);
 
 describe("shared PDF and Word files (item 35)", () => {
@@ -63,6 +65,13 @@ describe("shared PDF and Word files (item 35)", () => {
   it("warns about patient details in a PDF, bold and table marks included", async () => {
     assert.equal(await pdf(pdfEnv("Garden club agenda")), null);
     assert.equal(await pdf(pdfEnv("Agenda", PATIENT)), SHARE_WARNING_FOUND);
+    // Real converter output for a clean file saved by Word, 24 Dec 2026.
+    const front = (form: boolean) => `# document.pdf\n## Metadata\n- PDFFormatVersion=1.4\n- IsLinearized=false\n- IsAcroFormPresent=${form}\n- IsXFAPresent=false\n- IsCollectionPresent=false\n- IsSignaturesPresent=false\n- Title=Garden plan\n- Author=Mary Smith\n- Producer=Microsoft Word for Microsoft 365\n- Creator=Microsoft Word\n- CreationDate=D:20261224201530+08'00'\n- ModDate=D:20261224201530+08'00'\n\n\n\n## Contents\n### Page 1\nGarden club agenda\n\n`;
+    const real = (form: boolean) => ({ AI: { toMarkdown: async () => ({ format: "markdown", data: front(form) }) } }) as unknown as Env;
+    assert.equal(await pdf(real(false)), null);
+    assert.equal(await pdf(real(true)), SHARE_WARNING_UNREAD, "form answers aren't in the text");
+    const titled = `# document.pdf\n## Metadata\n- Title=${PATIENT}\n\n## Contents\n### Page 1\nAgenda\n`;
+    assert.equal(await pdf({ AI: { toMarkdown: async () => ({ format: "markdown", data: titled }) } } as unknown as Env), SHARE_WARNING_FOUND, "in the title");
     assert.equal(await pdf(pdfEnv("**Patient:** Jane Citizen | **UMRN** | A1234567")), SHARE_WARNING_FOUND);
   });
 
@@ -81,6 +90,27 @@ describe("shared PDF and Word files (item 35)", () => {
     assert.equal(await word({ "word/document.xml": para("bulbs ".repeat(70_000)) }), SHARE_WARNING_UNREAD, "longer than is checked");
     assert.equal(await word({ "word/document.xml": "a".repeat(9 * 1024 * 1024) }), SHARE_WARNING_UNREAD, "unpacks too large");
     assert.equal(await word({ "other.xml": "x" }), SHARE_WARNING_UNREAD);
+  });
+
+  it("says when there are pictures it can't check, unless something worse was found", async () => {
+    const clean = { "word/document.xml": para("Garden club agenda") };
+    for (const part of ["word/media/image1.png", "word/embeddings/sheet.xlsx", "word/diagrams/data1.xml", "word/afchunk.docx"]) {
+      assert.equal(await word({ ...clean, [part]: "x" }), SHARE_WARNING_PICTURES, part);
+    }
+    assert.equal(await word({ "word/document.xml": para(PATIENT), "word/media/image1.png": "x" }), SHARE_WARNING_FOUND);
+    const picturePdf = new TextEncoder().encode("%PDF-1.4 <</Type /XObject /Subtype /Image>>");
+    assert.equal(await sharedDocumentWarning(pdfEnv("Agenda"), picturePdf, "a.pdf", ""), SHARE_WARNING_PICTURES);
+  });
+
+  it("isn't fooled by unusual Word files", async () => {
+    const tabbed = "<w:p><w:r><w:t>Patient: Jane Citizen</w:t><w:tab /><w:t>UMRN</w:t><w:tab /><w:t>A1234567</w:t></w:r></w:p>";
+    assert.equal(await word({ "word/document.xml": tabbed }), SHARE_WARNING_FOUND);
+    assert.equal(await word({ "word/document.xml": para("Agenda"), "docProps/core.xml": `<dc:title>Patient: Jane Citizen</dc:title><dc:subject>UMRN A1234567</dc:subject>` }), SHARE_WARNING_FOUND);
+    assert.equal(await sharedDocumentWarning(none, docx({ "word/document.xml": para(PATIENT) }), "notes", "application/octet-stream"), SHARE_WARNING_FOUND);
+    assert.equal(await sharedDocumentWarning(none, docx({ "word/document.xml": para("Agenda") }, 0, true), "a.docx", ""), SHARE_WARNING_UNREAD, "password");
+    assert.equal(await word({ "word/document.xml": Buffer.from(para(PATIENT), "utf16le") }), SHARE_WARNING_UNREAD, "other text encoding");
+    const many = Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`word/header${i}.xml`, ""]));
+    assert.equal(await word({ "word/document.xml": para("Agenda"), ...many }), SHARE_WARNING_UNREAD);
   });
 
   it("leaves other files alone", async () => {

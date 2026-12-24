@@ -2,7 +2,7 @@
  * Patient-detail warning for PDF and Word files shared by hub link. It only warns: the link is made either way, and a
  * file that cannot be read in full also gets a warning. The warning is fixed wording, never text from the file.
  * Word files are unzipped here, headers, footers and comments included. PDFs are read by Cloudflare's own converter
- * (env.AI.toMarkdown, free for PDFs) with pictures left out, so a scanned page counts as unread.
+ * (env.AI.toMarkdown, free for PDFs). Pictures are never read, so a file that has any says so.
  */
 import type { Env } from "./types";
 import { matchesClinicalPolicy } from "./security";
@@ -11,27 +11,35 @@ export const SHARE_WARNING_FOUND =
   "This file may contain patient details. The link still works: check the file, and revoke the link if it does.";
 export const SHARE_WARNING_UNREAD =
   "Some or all of this file couldn't be read, so it wasn't fully checked for patient details. The link still works: check the file yourself.";
+export const SHARE_WARNING_PICTURES =
+  "This file has pictures or embedded items, which aren't checked for patient details. No problem was found in its text. The link still works: look at the pictures yourself.";
 
 const READ_TIMEOUT_MS = 15_000;
 /** Text beyond this is not checked, and the file counts as partly unread. */
 const MAX_TEXT = 400_000;
 const MAX_XML_BYTES = 8 * 1024 * 1024;
-const WORD_PART = /^word\/(document\d*|header\d*|footer\d*|footnotes|endnotes|comments)\.xml$/;
+const MAX_PARTS = 200;
+const WORD_PART = /^(word\/(document\d*|header\d*|footer\d*|footnotes|endnotes|comments)|docProps\/(core|app|custom))\.xml$/;
+/** Everything else in a Word file that can hold content but isn't read. */
+const WORD_UNREAD = /^word\/(media|embeddings|charts|diagrams|activeX)\/.|afchunk/i;
 
 type Kind = "pdf" | "docx" | "doc";
-interface ReadText { text: string; complete: boolean }
+interface ReadText { text: string; complete: boolean; pictures: boolean }
 
 export function documentKind(bytes: Uint8Array, filename: string, contentType: string): Kind | null {
   const head = new TextDecoder("latin1").decode(bytes.subarray(0, 1024));
   const type = contentType.toLowerCase();
   if (head.includes("%PDF-") || /\.pdf$/i.test(filename) || type.includes("application/pdf")) return "pdf";
+  const isZip = head.startsWith("PK\x03\x04");
   if (/\.(docx|docm|dotx|dotm)$/i.test(filename) || type.includes("wordprocessingml") || type.includes("ms-word.")) return "docx";
   if (/\.(doc|dot)$/i.test(filename) || type.includes("application/msword")) return "doc";
+  // A Word file under another name: its parts are listed by name in the directory at the end.
+  if (isZip && new TextDecoder("latin1").decode(bytes.subarray(-65_536)).includes("word/document")) return "docx";
   return null;
 }
 
 /** Word files in the shared-zip format: list the entries from the central directory at the end of the file. */
-function zipEntries(bytes: Uint8Array): { name: string; method: number; size: number; offset: number }[] {
+function zipEntries(bytes: Uint8Array): { name: string; locked: boolean; method: number; size: number; fullSize: number; offset: number }[] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let end = bytes.length - 22;
   while (end >= 0 && view.getUint32(end, true) !== 0x06054b50) end--;
@@ -43,8 +51,10 @@ function zipEntries(bytes: Uint8Array): { name: string; method: number; size: nu
     const nameLength = view.getUint16(at + 28, true);
     entries.push({
       name: new TextDecoder().decode(bytes.subarray(at + 46, at + 46 + nameLength)),
+      locked: (view.getUint16(at + 8, true) & 1) === 1,
       method: view.getUint16(at + 10, true),
       size: view.getUint32(at + 20, true),
+      fullSize: view.getUint32(at + 24, true),
       offset: view.getUint32(at + 42, true),
     });
     at += 46 + nameLength + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
@@ -79,7 +89,8 @@ async function inflate(data: Uint8Array, limit: number): Promise<Uint8Array> {
 function wordXmlToText(xml: string): string {
   return xml
     .replace(/<\/w:p>|<w:(?:br|cr)\b[^<>]*>/g, "\n")
-    .replace(/<\/w:tc>|<w:tab\/>/g, " ")
+    .replace(/<\/(?!w:)[^<>]*>/g, " ") // document properties: one per tag
+    .replace(/<\/w:tc>|<w:tab\b[^<>]*>/g, " ")
     .replace(/<[^<>]*>/g, "")
     .replace(/&#(x[0-9a-f]+|\d+);/gi, (_, n: string) => {
       const code = /^x/i.test(n) ? parseInt(n.slice(1), 16) : Number(n);
@@ -90,20 +101,29 @@ function wordXmlToText(xml: string): string {
 
 async function readWord(bytes: Uint8Array): Promise<ReadText> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const parts = zipEntries(bytes).filter((e) => WORD_PART.test(e.name));
+  const entries = zipEntries(bytes);
+  const parts = entries.filter((e) => WORD_PART.test(e.name));
   if (!parts.some((e) => e.name.startsWith("word/document"))) throw new Error("no_document");
+  if (parts.length > MAX_PARTS || parts.some((e) => e.locked)) throw new Error("unreadable");
   let left = MAX_XML_BYTES;
   const texts: string[] = [];
-  for (const { method, size, offset } of parts) {
+  for (const { method, size, fullSize, offset } of parts) {
     const start = offset + 30 + view.getUint16(offset + 26, true) + view.getUint16(offset + 28, true);
     const data = bytes.subarray(start, start + size);
     if (method !== 0 && method !== 8) throw new Error("unsupported_zip");
     const xml = method === 0 ? data : await inflate(data, left);
+    if (xml.byteLength !== fullSize) throw new Error("bad_zip");
     left -= xml.byteLength;
     if (left < 0) throw new Error("too_large");
-    texts.push(wordXmlToText(new TextDecoder().decode(xml)));
+    const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(xml);
+    if (decoded.includes("\0")) throw new Error("unreadable"); // UTF-16
+    texts.push(wordXmlToText(decoded));
   }
-  return { text: texts.join("\n"), complete: true };
+  return {
+    text: texts.join("\n"),
+    complete: true,
+    pictures: entries.some((e) => WORD_UNREAD.test(e.name)),
+  };
 }
 
 async function readPdf(env: Env, bytes: Uint8Array): Promise<ReadText> {
@@ -111,12 +131,17 @@ async function readPdf(env: Env, bytes: Uint8Array): Promise<ReadText> {
   // A fixed name: the converter repeats it in its output, and the real one is checked separately.
   const result = await env.AI.toMarkdown(
     { name: "document.pdf", blob: new Blob([bytes as Uint8Array<ArrayBuffer>], { type: "application/pdf" }) },
-    { conversionOptions: { pdf: { metadata: false, images: { convert: false } } } },
+    { conversionOptions: { pdf: { metadata: true, images: { convert: false } } } },
   );
   if (result.format === "error" || typeof result.data !== "string") throw new Error("unreadable");
-  const pages = result.data.split(/^### Page \d+[ \t]*$/m).slice(1);
-  const body = pages.length ? pages : [result.data.replace(/^# document\.pdf\s*$|^## Contents\s*$/gm, "")];
-  return { text: body.join("\n"), complete: body.every((page) => /[\p{L}\p{N}]/u.test(page)) };
+  const [front, ...pages] = result.data.split(/^### Page \d+[ \t]*$/m); // front: title, author and so on
+  return {
+    text: [front, ...pages].join("\n"),
+    // Typed-in form answers and attached files aren't in the converted text.
+    complete: !/^- Is(?:AcroForm|XFA|Collection)Present=true/m.test(front) && pages.length > 0 && pages.every((page) => /[\p{L}\p{N}]/u.test(page)),
+    // A picture's own label is never compressed, so it can be found in the raw file.
+    pictures: /\/Subtype\s*\/Image\b/.test(new TextDecoder("latin1").decode(bytes)),
+  };
 }
 
 /** Markdown marks ("**UMRN** | A1") can hide a match, so the text is checked with and without them. */
@@ -132,12 +157,13 @@ export async function sharedDocumentWarning(
   let timer: number | null = null;
   try {
     if (kind === "doc") return SHARE_WARNING_UNREAD;
-    const { text, complete } = await Promise.race([
+    const { text, complete, pictures } = await Promise.race([
       kind === "pdf" ? readPdf(env, bytes) : readWord(bytes),
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), timeoutMs) as unknown as number; }),
     ]);
     if (mayHoldPatientDetails(text.slice(0, MAX_TEXT))) return SHARE_WARNING_FOUND;
-    return complete && text.length <= MAX_TEXT && text.trim() ? null : SHARE_WARNING_UNREAD;
+    if (!complete || text.length > MAX_TEXT || !text.trim()) return SHARE_WARNING_UNREAD;
+    return pictures ? SHARE_WARNING_PICTURES : null;
   } catch {
     return SHARE_WARNING_UNREAD;
   } finally {
