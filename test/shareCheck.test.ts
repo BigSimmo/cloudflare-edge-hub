@@ -55,7 +55,7 @@ describe("shared PDF and Word files (item 35)", () => {
     assert.equal(await word({ "word/document.xml": clean }), null);
     assert.equal(await word({ "word/document.xml": para(PATIENT) }), SHARE_WARNING_FOUND);
     assert.equal(await word({ "word/document.xml": para(PATIENT) }, 0), SHARE_WARNING_FOUND, "stored without compression");
-    for (const part of ["header1", "footer2", "footnotes", "endnotes", "comments"]) {
+    for (const part of ["header1", "footer2", "footnotes", "footnotes2", "endnotes", "comments", "comments2", "glossary/document"]) {
       assert.equal(await word({ "word/document.xml": clean, [`word/${part}.xml`]: para(PATIENT) }), SHARE_WARNING_FOUND, part);
     }
     // Word splits words across tags.
@@ -94,11 +94,13 @@ describe("shared PDF and Word files (item 35)", () => {
 
   it("says when there are pictures it can't check, unless something worse was found", async () => {
     const clean = { "word/document.xml": para("Garden club agenda") };
-    for (const part of ["word/media/image1.png", "word/embeddings/sheet.xlsx", "word/diagrams/data1.xml", "word/afchunk.docx"]) {
+    for (const part of ["word/media/image1.png", "word/embeddings/sheet.xlsx", "word/diagrams/data1.xml", "word/afchunk.docx", "media/image1.png"]) {
       assert.equal(await word({ ...clean, [part]: "x" }), SHARE_WARNING_PICTURES, part);
     }
     assert.equal(await word({ "word/document.xml": para(PATIENT), "word/media/image1.png": "x" }), SHARE_WARNING_FOUND);
     const picturePdf = new TextEncoder().encode("%PDF-1.4 <</Type /XObject /Subtype /Image>>");
+    const attachedPdf = new TextEncoder().encode("%PDF-1.4 <</Type /EmbeddedFile>>");
+    assert.equal(await sharedDocumentWarning(pdfEnv("Agenda"), attachedPdf, "a.pdf", ""), SHARE_WARNING_PICTURES);
     assert.equal(await sharedDocumentWarning(pdfEnv("Agenda"), picturePdf, "a.pdf", ""), SHARE_WARNING_PICTURES);
   });
 
@@ -109,6 +111,10 @@ describe("shared PDF and Word files (item 35)", () => {
     assert.equal(await sharedDocumentWarning(none, docx({ "word/document.xml": para(PATIENT) }), "notes", "application/octet-stream"), SHARE_WARNING_FOUND);
     assert.equal(await sharedDocumentWarning(none, docx({ "word/document.xml": para("Agenda") }, 0, true), "a.docx", ""), SHARE_WARNING_UNREAD, "password");
     assert.equal(await word({ "word/document.xml": Buffer.from(para(PATIENT), "utf16le") }), SHARE_WARNING_UNREAD, "other text encoding");
+    for (const name of ["WordDocument", "EncryptedPackage"]) {
+      const old = new Uint8Array(Buffer.concat([Buffer.from([0xd0, 0xcf, 0x11, 0xe0]), Buffer.alloc(600), Buffer.from(name, "utf16le")]));
+      assert.equal(await sharedDocumentWarning(none, old, "notes", ""), SHARE_WARNING_UNREAD, name);
+    }
     const many = Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`word/header${i}.xml`, ""]));
     assert.equal(await word({ "word/document.xml": para("Agenda"), ...many }), SHARE_WARNING_UNREAD);
   });

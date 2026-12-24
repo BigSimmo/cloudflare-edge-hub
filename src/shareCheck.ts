@@ -2,7 +2,8 @@
  * Patient-detail warning for PDF and Word files shared by hub link. It only warns: the link is made either way, and a
  * file that cannot be read in full also gets a warning. The warning is fixed wording, never text from the file.
  * Word files are unzipped here, headers, footers and comments included. PDFs are read by Cloudflare's own converter
- * (env.AI.toMarkdown, free for PDFs). Pictures are never read, so a file that has any says so.
+ * (env.AI.toMarkdown, free for PDFs). Pictures are never read, so a file that has any says so. Two gaps stay silent:
+ * tiny pictures drawn inside a PDF page's own code, and comments added to a PDF.
  */
 import type { Env } from "./types";
 import { matchesClinicalPolicy } from "./security";
@@ -19,9 +20,9 @@ const READ_TIMEOUT_MS = 15_000;
 const MAX_TEXT = 400_000;
 const MAX_XML_BYTES = 8 * 1024 * 1024;
 const MAX_PARTS = 200;
-const WORD_PART = /^(word\/(document\d*|header\d*|footer\d*|footnotes|endnotes|comments)|docProps\/(core|app|custom))\.xml$/;
+const WORD_PART = /^(word\/(document\d*|header\d*|footer\d*|footnotes\d*|endnotes\d*|comments\d*|glossary\/document\d*)|docProps\/(core|app|custom))\.xml$/;
 /** Everything else in a Word file that can hold content but isn't read. */
-const WORD_UNREAD = /^word\/(media|embeddings|charts|diagrams|activeX)\/.|afchunk/i;
+const WORD_UNREAD = /^(word\/)?(media|embeddings|charts|diagrams|graphics|activeX)\/.|afchunk/i;
 
 type Kind = "pdf" | "docx" | "doc";
 interface ReadText { text: string; complete: boolean; pictures: boolean }
@@ -33,6 +34,8 @@ export function documentKind(bytes: Uint8Array, filename: string, contentType: s
   const isZip = head.startsWith("PK\x03\x04");
   if (/\.(docx|docm|dotx|dotm)$/i.test(filename) || type.includes("wordprocessingml") || type.includes("ms-word.")) return "docx";
   if (/\.(doc|dot)$/i.test(filename) || type.includes("application/msword")) return "doc";
+  // Old and password-locked Word files share one container; its entry names are UTF-16.
+  if (head.startsWith("\xd0\xcf\x11\xe0") && /W\0o\0r\0d\0D\0o\0c\0u\0m\0e\0n\0t|E\0n\0c\0r\0y\0p\0t\0e\0d\0P\0a\0c\0k\0a\0g\0e/.test(new TextDecoder("latin1").decode(bytes))) return "doc";
   // A Word file under another name: its parts are listed by name in the directory at the end.
   if (isZip && new TextDecoder("latin1").decode(bytes.subarray(-65_536)).includes("word/document")) return "docx";
   return null;
@@ -137,10 +140,10 @@ async function readPdf(env: Env, bytes: Uint8Array): Promise<ReadText> {
   const [front, ...pages] = result.data.split(/^### Page \d+[ \t]*$/m); // front: title, author and so on
   return {
     text: [front, ...pages].join("\n"),
-    // Typed-in form answers and attached files aren't in the converted text.
+    // Typed-in form answers and portfolio files aren't in the converted text.
     complete: !/^- Is(?:AcroForm|XFA|Collection)Present=true/m.test(front) && pages.length > 0 && pages.every((page) => /[\p{L}\p{N}]/u.test(page)),
-    // A picture's own label is never compressed, so it can be found in the raw file.
-    pictures: /\/Subtype\s*\/Image\b/.test(new TextDecoder("latin1").decode(bytes)),
+    // The labels of pictures and attached files are never compressed, so they can be found in the raw file.
+    pictures: /\/Subtype\s*\/Image\b|\/EmbeddedFile\b/.test(new TextDecoder("latin1").decode(bytes)),
   };
 }
 
