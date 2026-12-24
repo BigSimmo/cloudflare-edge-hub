@@ -20,9 +20,9 @@ const READ_TIMEOUT_MS = 15_000;
 const MAX_TEXT = 400_000;
 const MAX_XML_BYTES = 8 * 1024 * 1024;
 const MAX_PARTS = 200;
-const WORD_PART = /^(word\/(document\d*|header\d*|footer\d*|footnotes\d*|endnotes\d*|comments\d*|glossary\/document\d*)|docProps\/(core|app|custom))\.xml$/;
+const WORD_PART = /^(word\/(glossary\/)?(document|header|footer|footnotes|endnotes|comments)\d*|docProps\/(core|app|custom)|customXml\/item\d+)\.xml$/;
 /** Everything else in a Word file that can hold content but isn't read. */
-const WORD_UNREAD = /^(word\/)?(media|embeddings|charts|diagrams|graphics|activeX)\/.|afchunk/i;
+const WORD_UNREAD = /^(word\/)?(glossary\/)?(media|embeddings|charts|diagrams|graphics|activeX)\/.|afchunk/i;
 
 type Kind = "pdf" | "docx" | "doc";
 interface ReadText { text: string; complete: boolean; pictures: boolean }
@@ -110,6 +110,7 @@ async function readWord(bytes: Uint8Array): Promise<ReadText> {
   if (parts.length > MAX_PARTS || parts.some((e) => e.locked)) throw new Error("unreadable");
   let left = MAX_XML_BYTES;
   const texts: string[] = [];
+  let inserted = false; // another document inside this one, under any file name
   for (const { method, size, fullSize, offset } of parts) {
     const start = offset + 30 + view.getUint16(offset + 26, true) + view.getUint16(offset + 28, true);
     const data = bytes.subarray(start, start + size);
@@ -120,12 +121,13 @@ async function readWord(bytes: Uint8Array): Promise<ReadText> {
     if (left < 0) throw new Error("too_large");
     const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(xml);
     if (decoded.includes("\0")) throw new Error("unreadable"); // UTF-16
+    inserted ||= /<w:altChunk\b/.test(decoded);
     texts.push(wordXmlToText(decoded));
   }
   return {
     text: texts.join("\n"),
     complete: true,
-    pictures: entries.some((e) => WORD_UNREAD.test(e.name)),
+    pictures: inserted || entries.some((e) => WORD_UNREAD.test(e.name)),
   };
 }
 
@@ -143,7 +145,7 @@ async function readPdf(env: Env, bytes: Uint8Array): Promise<ReadText> {
     // Typed-in form answers and portfolio files aren't in the converted text.
     complete: !/^- Is(?:AcroForm|XFA|Collection)Present=true/m.test(front) && pages.length > 0 && pages.every((page) => /[\p{L}\p{N}]/u.test(page)),
     // The labels of pictures and attached files are never compressed, so they can be found in the raw file.
-    pictures: /\/Subtype\s*\/Image\b|\/EmbeddedFile\b/.test(new TextDecoder("latin1").decode(bytes)),
+    pictures: /\/Subtype\s*\/Image\b|\/EmbeddedFile\b|\/EF\s*<</.test(new TextDecoder("latin1").decode(bytes)),
   };
 }
 
