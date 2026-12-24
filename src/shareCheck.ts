@@ -18,9 +18,9 @@ export const SHARE_WARNING_PICTURES =
 const READ_TIMEOUT_MS = 15_000;
 /** Text beyond this is not checked, and the file counts as partly unread. */
 const MAX_TEXT = 400_000;
-const MAX_XML_BYTES = 8 * 1024 * 1024;
+const MAX_XML_BYTES = 4 * 1024 * 1024;
 const MAX_PARTS = 200;
-const WORD_PART = /^(word\/(glossary\/)?(document|header|footer|footnotes|endnotes|comments)\d*|docProps\/(core|app|custom)|customXml\/item\d+)\.xml$/;
+const WORD_PART = /^(word\/(glossary\/)?(document|header|footer|footnotes|endnotes|comments)\d*|docProps\/(core|app|custom)|customXml\/item\d+)\.xml$/i;
 /** Everything else in a Word file that can hold content but isn't read. */
 const WORD_UNREAD = /^(word\/)?(glossary\/)?(media|embeddings|charts|diagrams|graphics|activeX)\/.|afchunk/i;
 
@@ -37,7 +37,7 @@ export function documentKind(bytes: Uint8Array, filename: string, contentType: s
   // Old and password-locked Word files share one container; its entry names are UTF-16.
   if (head.startsWith("\xd0\xcf\x11\xe0") && /W\0o\0r\0d\0D\0o\0c\0u\0m\0e\0n\0t|E\0n\0c\0r\0y\0p\0t\0e\0d\0P\0a\0c\0k\0a\0g\0e/.test(new TextDecoder("latin1").decode(bytes))) return "doc";
   // A Word file under another name: its parts are listed by name in the directory at the end.
-  if (isZip && new TextDecoder("latin1").decode(bytes.subarray(-65_536)).includes("word/document")) return "docx";
+  if (isZip && new TextDecoder("latin1").decode(bytes.subarray(-65_536)).toLowerCase().includes("word/document")) return "docx";
   return null;
 }
 
@@ -93,7 +93,7 @@ function wordXmlToText(xml: string): string {
   return xml
     .replace(/<\/w:p>|<w:(?:br|cr)\b[^<>]*>/g, "\n")
     .replace(/<\/(?!w:)[^<>]*>/g, " ") // document properties: one per tag
-    .replace(/<\/w:tc>|<w:tab\b[^<>]*>/g, " ")
+    .replace(/<\/w:tc>|<w:p?tab\b[^<>]*>/g, " ")
     .replace(/<[^<>]*>/g, "")
     .replace(/&#(x[0-9a-f]+|\d+);/gi, (_, n: string) => {
       const code = /^x/i.test(n) ? parseInt(n.slice(1), 16) : Number(n);
@@ -106,7 +106,7 @@ async function readWord(bytes: Uint8Array): Promise<ReadText> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const entries = zipEntries(bytes);
   const parts = entries.filter((e) => WORD_PART.test(e.name));
-  if (!parts.some((e) => e.name.startsWith("word/document"))) throw new Error("no_document");
+  if (!parts.some((e) => /^word\/document/i.test(e.name))) throw new Error("no_document");
   if (parts.length > MAX_PARTS || parts.some((e) => e.locked)) throw new Error("unreadable");
   let left = MAX_XML_BYTES;
   const texts: string[] = [];

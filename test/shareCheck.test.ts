@@ -90,7 +90,7 @@ describe("shared PDF and Word files (item 35)", () => {
     assert.equal(await sharedDocumentWarning(none, new Uint8Array([1, 2, 3]), "a.docx", ""), SHARE_WARNING_UNREAD, "locked or damaged");
     assert.equal(await sharedDocumentWarning(none, new Uint8Array([1, 2, 3]), "old.doc", ""), SHARE_WARNING_UNREAD);
     assert.equal(await word({ "word/document.xml": para("bulbs ".repeat(70_000)) }), SHARE_WARNING_UNREAD, "longer than is checked");
-    assert.equal(await word({ "word/document.xml": "a".repeat(9 * 1024 * 1024) }), SHARE_WARNING_UNREAD, "unpacks too large");
+    assert.equal(await word({ "word/document.xml": "a".repeat(5 * 1024 * 1024) }), SHARE_WARNING_UNREAD, "unpacks too large");
     assert.equal(await word({ "other.xml": "x" }), SHARE_WARNING_UNREAD);
   });
 
@@ -112,6 +112,9 @@ describe("shared PDF and Word files (item 35)", () => {
   it("isn't fooled by unusual Word files", async () => {
     const tabbed = "<w:p><w:r><w:t>Patient: Jane Citizen</w:t><w:tab /><w:t>UMRN</w:t><w:tab /><w:t>A1234567</w:t></w:r></w:p>";
     assert.equal(await word({ "word/document.xml": tabbed }), SHARE_WARNING_FOUND);
+    const aligned = `<w:p><w:r><w:t>Patient: Jane Citizen</w:t><w:ptab w:relativeTo="margin" w:alignment="right"/><w:t>MRN 1234567</w:t></w:r></w:p>`;
+    assert.equal(await word({ "word/document.xml": para("Agenda"), "word/header1.xml": aligned }), SHARE_WARNING_FOUND, "a three-column header");
+    assert.equal(await word({ "word/document.xml": para("Agenda"), "word/Header1.xml": para(PATIENT) }), SHARE_WARNING_FOUND, "capitals in a part's name");
     assert.equal(await word({ "word/document.xml": para("Agenda"), "docProps/core.xml": `<dc:title>Patient: Jane Citizen</dc:title><dc:subject>UMRN A1234567</dc:subject>` }), SHARE_WARNING_FOUND);
     assert.equal(await sharedDocumentWarning(none, docx({ "word/document.xml": para(PATIENT) }), "notes", "application/octet-stream"), SHARE_WARNING_FOUND);
     assert.equal(await sharedDocumentWarning(none, docx({ "word/document.xml": para("Agenda") }, 0, true), "a.docx", ""), SHARE_WARNING_UNREAD, "password");
