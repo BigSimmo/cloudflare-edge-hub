@@ -77,7 +77,35 @@ describe("Hermes text key", () => {
     assert.equal((await call({ ...env, OAUTH_KV: undefined } as unknown as Env, "GET", "/api/incidents", TEXT)).status, 503);
   });
 
-  it("presses a stop with no end, whatever the request asks for, and tells Josh once", async () => {
+  it("a damaged record is an error, and an open one is found past the first page", async () => {
+    const { env, kv } = setup();
+    const P = "incident:v1:";
+    for (let i = 0; i < 120; i++) kv.set(`${P}checkin:a${i}`, JSON.stringify({ key: `checkin:a${i}`, phase: "closed" }));
+    kv.set(`${P}monitor:paperclip-hub`, JSON.stringify({ key: "monitor:paperclip-hub", phase: "alerted", opened_at: 0 }));
+    const store = env.OAUTH_KV as any, all = store.list;
+    store.list = async ({ prefix, cursor = "0" }: { prefix: string; cursor?: string }) => {
+      const { keys } = await all({ prefix }), at = Number(cursor), end = at + 50 >= keys.length;
+      return { keys: keys.slice(at, at + 50), list_complete: end, ...(end ? {} : { cursor: String(at + 50) }) };
+    };
+    assert.deepEqual((await call(env, "GET", "/api/incidents", TEXT)).body.open.map((i: any) => i.key), ["monitor:paperclip-hub"]);
+    for (const bad of ["{", "null", "{}", JSON.stringify({ key: "monitor:x", phase: "odd", opened_at: 0 })]) {
+      kv.set(`${P}monitor:x`, bad);
+      assert.equal((await call(env, "GET", "/api/incidents", TEXT)).status, 503, bad);
+    }
+  });
+
+  it("finishes the stop and the notice if the caller hangs up", async () => {
+    const { env } = setup();
+    const waits: Promise<unknown>[] = [];
+    void worker.fetch(new Request("https://edge.joshsimpson.me/api/estop/stop", { method: "POST", headers: { authorization: `Bearer ${TEXT}` } }), env,
+      { waitUntil: (p: Promise<unknown>) => void waits.push(p), passThroughOnException() {} } as unknown as ExecutionContext);
+    while (!waits.length) await new Promise((r) => setImmediate(r));
+    await Promise.all(waits);
+    assert.equal((await readEstopState(env)).stopped, true);
+    assert.equal(telegrams.length, 1);
+  });
+
+  it("presses a stop with no end, whatever the request asks for, and tells Josh each time", async () => {
     const { env } = setup();
     const r = await call(env, "POST", "/api/estop/stop", TEXT, { durationMs: 1000, reason: "made-up words", setBy: "josh" });
     assert.deepEqual([r.status, r.body.ok, r.body.stopped], [200, true, true]);
@@ -85,8 +113,8 @@ describe("Hermes text key", () => {
     assert.equal(stopped, true);
     assert.deepEqual([state!.mode, state!.expires_at, state!.reason, state!.set_by], ["until_cleared", null, "Emergency stop sent by text", "text:hermes-cloud"]);
     assert.equal((await call(env, "POST", "/api/estop/stop", TEXT)).body.stopped, true);
-    assert.equal(telegrams.length, 1);
-    assert.match(telegrams[0], /pressed by text.*\/go/);
+    assert.equal(telegrams.length, 2);
+    for (const t of telegrams) assert.match(t, /pressed by text.*\/go/);
   });
 
   it("turns a standing timed stop into one with no end", async () => {
@@ -101,7 +129,7 @@ describe("Hermes text key", () => {
     (env.OAUTH_KV as any).put = async () => { throw new Error("write refused"); };
     const r = await call(env, "POST", "/api/estop/stop", TEXT);
     assert.deepEqual([r.status, r.body.ok], [500, false]);
-    assert.equal(telegrams.length, 0);
+    assert.match(telegrams[0], /isn't confirmed.*\/stop/);
   });
 
   it("a failed Telegram notice doesn't undo or fail the stop", async () => {
