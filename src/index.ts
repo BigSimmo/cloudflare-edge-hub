@@ -117,10 +117,11 @@ export default {
 
     // Public, read-only ESTOP state for the Paperclip VM relay. Edge host only (the hub host never reaches here except /health).
     // Exposes only the four fields below: no reason, state record or actor. Fails closed (stopped + corrupt) if the read throws.
+    // readStopGate, not readEstopState: a stop pressed moments ago (KV not caught up) or an uncheckable newest stop reads as stopped.
     if (path === "/api/estop/state" && url.hostname !== HUB_HOST) {
       if (method !== "GET") return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "GET" });
       try {
-        const ev = await readEstopState(env);
+        const ev = await readStopGate(env);
         return jsonResponse({ stopped: ev.stopped, corrupt: ev.corrupt, effective_expiry: ev.effective_expiry ?? null, server_time: new Date().toISOString() });
       } catch {
         return jsonResponse({ stopped: true, corrupt: true, effective_expiry: null, server_time: new Date().toISOString() });
