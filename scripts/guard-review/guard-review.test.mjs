@@ -1093,7 +1093,9 @@ test('cleanMergeHeads: a base update that moves the reviewed lines keeps the ver
   git('checkout', '-q', 'pr');
   git('merge', '-q', '--no-edit', 'main');
   const clean = git('rev-parse', 'HEAD');
-  const go = (head, extra = {}) => cleanMergeHeads({ repo: 'o/r', base, head, shas: [reviewed], url: dir, ...extra });
+  const go = (head, extra = {}) => cleanMergeHeads({ repo: 'o/r', base, head, shas: [reviewed], url: dir, ...extra }).same;
+  assert.deepEqual(go(clean, { base: 'main' }), [reviewed], 'by the name of the base branch');
+  assert.deepEqual(cleanMergeHeads({ repo: 'o/r', base, head: clean, shas: [reviewed], url: dir, keepExact: ['guard.mjs'] }).unproven, [reviewed]);
   assert.deepEqual(go(clean), [reviewed]);
   assert.deepEqual(go(clean, { keepExact: ['guard.mjs'] }), [], 'an owner-words file must be byte-for-byte the same');
   assert.deepEqual(go(clean, { shas: ['d'.repeat(40), reviewed] }), [reviewed], 'an unknown commit is left out');
@@ -1116,7 +1118,7 @@ test('cleanMergeHeads: a merge that had a conflict needs a fresh verdict, even o
   const base = save({ 'guard.mjs': edited({ 5: 'theirs' }) });
   git('checkout', '-q', 'pr');
   git('merge', '-q', '--no-edit', '-X', 'ours', 'main');
-  assert.deepEqual(cleanMergeHeads({ repo: 'o/r', base, head: git('rev-parse', 'HEAD'), shas: [reviewed], url: dir }), []);
+  assert.deepEqual(cleanMergeHeads({ repo: 'o/r', base, head: git('rev-parse', 'HEAD'), shas: [reviewed], url: dir }).same, []);
 });
 test('compareHeads: a proven clean merge moves an earlier head to same, for approvals and changes alike; an error proves nothing', async () => {
   const file = (line) => [{ filename: GUARD[0], status: 'modified', patch: `@@ -${line} +${line} @@\n-x\n+y` }];
@@ -1126,10 +1128,11 @@ test('compareHeads: a proven clean merge moves an earlier head to same, for appr
     async call(_m, path) { return path.includes('/git/trees/') ? tree(GUARD) : withBase(files[path.slice(-40)]); },
     async paged() { return [{ filename: 'src/estop.ts', previous_filename: 'src/dashboard.ts' }, { filename: 'HUB.md' }]; }, cleanMerge } });
   const comments = [verdict('CHANGES', THIRD, 1), verdict('APPROVE', OLD, 2)];
-  assert.deepEqual(await go((a) => { asked.push(a); return [OLD]; }, comments), { same: [OLD], changed: [THIRD] });
+  assert.deepEqual(await go((a) => { asked.push(a); return { same: [OLD], unproven: [] }; }, comments), { same: [OLD], changed: [THIRD] });
   assert.deepEqual(asked[0].keepExact, ['src/estop.ts']);
   assert.deepEqual(asked[0].shas, [THIRD, OLD]);
-  assert.deepEqual(await go(() => { throw new Error('no git'); }, comments), { same: [], changed: [THIRD, OLD] });
+  assert.deepEqual(await go(() => { throw new Error('no git'); }, comments), { same: [], changed: [] }, 'an unproven commit never counts as a fix either');
+  assert.deepEqual(await go(() => ({ same: [], unproven: [OLD] }), comments), { same: [], changed: [THIRD] });
   assert.deepEqual(await go(undefined, comments), { same: [], changed: [THIRD, OLD] });
 });
 test('the reviews-only App is trusted by its exact account number, and by nothing else', () => {
@@ -1141,4 +1144,58 @@ test('the reviews-only App is trusted by its exact account number, and by nothin
   assert.equal(trustedCommenter(from({ id: undefined }, { author_association: 'CONTRIBUTOR' }), app), false);
   assert.equal(trustedCommenter(from({ id: null }), { ...app, id: null }), false, 'before its number is known');
   assert.equal(hasOwnerWords([from({}, { body: `OWNER-APPROVAL: ${HEAD}\n${WORDS}`, author_association: 'OWNER' })], [], HEAD), false, "never Josh's words");
+});
+test('cleanMergeHeads: history that would undo base work is refused, even when the files look right', (t) => {
+  const { dir, git, save } = gitRepo(t);
+  const good = save({ 'guard.mjs': edited({}), 'other.mjs': edited({}) });
+  const weak = save({ 'guard.mjs': edited({ 1: 'weak' }) });
+  git('checkout', '-qb', 'pr');
+  const reviewed = save({ 'other.mjs': edited({ 25: 'fixed' }) });
+  const files = git('rev-parse', 'HEAD^{tree}');
+  git('checkout', '-q', 'main');
+  save({ 'guard.mjs': edited({}) });
+  const go = (head) => cleanMergeHeads({ repo: 'o/r', base: 'main', head, shas: [reviewed], url: dir }).same;
+  assert.deepEqual(go(git('commit-tree', files, '-p', good, '-m', 'rewritten')), [], 'the reviewed files moved to an older start');
+  const x = save({ 'guard.mjs': edited({ 9: 'x' }) });
+  git('checkout', '-qb', 'side', x);
+  const y = save({ 'other.mjs': edited({ 3: 'y' }) });
+  git('checkout', '-q', 'main');
+  git('merge', '-q', '--no-ff', '--no-edit', 'side');
+  git('checkout', '-q', 'pr');
+  git('merge', '-q', '--no-edit', x);
+  assert.deepEqual(go(git('rev-parse', 'HEAD')), [reviewed]);
+  git('merge', '-q', '--no-edit', '-s', 'ours', y);
+  assert.deepEqual(go(git('rev-parse', 'HEAD')), [], 'a base change taken in name only');
+  assert.notEqual(weak, good);
+});
+test('cleanMergeHeads: two common points with the base are refused', (t) => {
+  const { dir, git, save } = gitRepo(t);
+  save({ 'guard.mjs': edited({}), 'other.mjs': edited({}), 'pr.mjs': edited({}) });
+  git('checkout', '-qb', 'pr');
+  const reviewed = save({ 'pr.mjs': edited({ 25: 'fixed' }) });
+  git('checkout', '-qb', 'one', 'main');
+  const one = save({ 'guard.mjs': edited({ 1: 'one' }) });
+  git('checkout', '-qb', 'two', 'main');
+  const two = save({ 'other.mjs': edited({ 1: 'two' }) });
+  git('checkout', '-q', 'main');
+  git('merge', '-q', '--no-ff', '--no-edit', 'one');
+  git('merge', '-q', '--no-ff', '--no-edit', 'two');
+  git('checkout', '-q', 'pr');
+  git('merge', '-q', '--no-edit', one);
+  git('merge', '-q', '--no-edit', '-s', 'ours', two);
+  assert.deepEqual(cleanMergeHeads({ repo: 'o/r', base: 'main', head: git('rev-parse', 'HEAD'), shas: [reviewed], url: dir }).same, []);
+});
+test('processPr: a hold posted while it was working is never covered by a success', async () => {
+  const posted = [];
+  let reads = 0;
+  const api = {
+    async call(method, path, _t, body) { if (method === 'POST') { posted.push(body.state); return {}; } return { ...pr(), base: { sha: 'base1' } }; },
+    async paged(path) {
+      if (path.endsWith('/files')) return [{ filename: 'src/x.mjs', status: 'modified', patch: '@@ -1 +1 @@\n-x\n+y' }];
+      if (path.endsWith('/comments')) return reads++ ? [verdict('CHANGES', HEAD, 1)] : [];
+      return [];
+    } };
+  const result = await processPr({ repo: 'o/r', number: 7, token: 't', config, api });
+  assert.equal(result.state, 'failure');
+  assert.deepEqual(posted, ['pending', 'pending', 'failure']);
 });

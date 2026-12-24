@@ -798,9 +798,12 @@ export async function dropChangedModes({ repo, token, api, pr, patches, config }
 
 // Clean update from the base (Josh, 21 Dec 2026 21:00 AWST: a merge from the base needs no fresh review). The patch
 // comparison above can't always see one: base edits higher up in the same file move the PR's lines. So Git repeats the
-// merge itself. An earlier head S counts as the same when merging S with the base commit that `head` already contains
-// gives exactly the files of `head`, so nothing was added, dropped or resolved by hand. Files in `keepExact` (the
-// owner-words files) must also be byte-for-byte the same at both. PR objects are only read here, never checked out or run.
+// merge itself. An earlier head S counts as the same only when all of this holds:
+// - `head` was built on S, and every commit since is a merge or is already on the base branch;
+// - `head` and the base branch (`base`: its name or a commit) have one common point, so an update can't quietly undo another;
+// - merging S with that common point gives exactly the files of `head`: no conflict, no hand edit;
+// - files in `keepExact` (the owner-words files) are byte-for-byte the same at both.
+// Returns { same, unproven }; `unproven` passed everything but the last test. PR objects are only read here, never run.
 export function cleanMergeHeads({ repo, token, base, head, shas, keepExact = [], url = `https://github.com/${repo}.git` }) {
   const dir = mkdtempSync(join(tmpdir(), 'guard-review-'));
   const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
@@ -808,18 +811,21 @@ export function cleanMergeHeads({ repo, token, base, head, shas, keepExact = [],
       GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}` } : {}) };
   const git = (...args) => execFileSync('git', args, { cwd: dir, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 90_000 }).trim();
   const attempt = (...args) => { try { return git(...args); } catch { return null; } };
+  const out = { same: [], unproven: [] };
   try {
     git('init', '-q', '--bare');
-    git('fetch', '-q', '--no-tags', url, base, head);
-    const taken = git('merge-base', base, head);
+    git('fetch', '-q', '--no-tags', url, `+${/^[0-9a-f]{40}$/.test(base) ? base : `refs/heads/${base}`}:refs/heads/base`, `+${head}:refs/heads/pr`);
+    const taken = git('merge-base', '--all', 'refs/heads/base', head);
+    if (!/^[0-9a-f]{40}$/.test(taken)) return out;
     const want = git('rev-parse', `${head}^{tree}`);
     const entry = (sha, path) => git('ls-tree', sha, '--', `:(literal)${path}`);
-    return shas.filter((sha) => {
-      if (attempt('cat-file', '-e', `${sha}^{commit}`) === null && attempt('fetch', '-q', '--no-tags', url, sha) === null) return false;
-      // Exit 1 means a conflict, so a person or agent chose the result: that needs a fresh look.
-      if (attempt('merge-tree', '--write-tree', sha, taken) !== want) return false;
-      try { return keepExact.every((path) => entry(sha, path) === entry(head, path)); } catch { return false; }
-    });
+    for (const sha of shas) {
+      if (attempt('merge-base', '--is-ancestor', sha, head) === null) continue;
+      if (git('rev-list', '--no-merges', '--count', head, `^${sha}`, '^refs/heads/base') !== '0') continue;
+      if (attempt('merge-tree', '--write-tree', sha, taken) !== want) continue; // a conflict fails here too
+      out[keepExact.every((path) => entry(sha, path) === entry(head, path)) ? 'same' : 'unproven'].push(sha);
+    }
+    return out;
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -848,17 +854,19 @@ export async function compareHeads({ repo, token, api, pr, comments, reviews = [
   }
   const rest = cited.filter((s) => !out.same.includes(s));
   if (!rest.length || !api.cleanMerge || !config) return out;
-  let merged = [];
+  // `changed` lets an author close a must-fix, so a commit that can't be told apart from a clean update is left out of it.
+  let merged = { same: [], unproven: rest };
   try {
     const files = await api.paged(`/repos/${repo}/pulls/${pr.number}/files`, token);
     const keepExact = ownerWordsPaths(files.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean)), config);
-    merged = await api.cleanMerge({ repo, token, base, head, shas: rest, keepExact });
+    merged = await api.cleanMerge({ repo, token, base: pr.base.ref || base, head, shas: rest, keepExact });
   } catch { /* not proven: a fresh verdict is needed */ }
-  return { same: [...out.same, ...merged], changed: out.changed.filter((s) => !merged.includes(s)) };
+  const known = [...merged.same, ...merged.unproven];
+  return { same: [...out.same, ...merged.same], changed: out.changed.filter((s) => !known.includes(s)) };
 }
 export const sameDiffHeads = async (args) => (await compareHeads(args)).same;
 
-export async function processPr({ repo, number, token, config, api, onlyIfChanged = false }) {
+export async function processPr({ repo, number, token, config, api, onlyIfChanged = false, tries = 3 }) {
   const post = (sha, state, description) =>
     api.call('POST', `/repos/${repo}/statuses/${sha}`, token, { state, context: CONTEXT, description });
   const pr = await api.call('GET', `/repos/${repo}/pulls/${number}`, token);
@@ -879,8 +887,9 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
       if (f.previous_filename) files.push(f.previous_filename);
       else if (f.status === 'modified') patches.set(f.filename, f.patch);
     }
-    const comments = await api.paged(`/repos/${repo}/issues/${number}/comments`, token);
-    const reviews = await api.paged(`/repos/${repo}/pulls/${number}/reviews`, token);
+    const verdicts = async () => [await api.paged(`/repos/${repo}/issues/${number}/comments`, token),
+      await api.paged(`/repos/${repo}/pulls/${number}/reviews`, token)];
+    const [comments, reviews] = await verdicts();
     const cfg = typeof config === 'function' ? config() : config;
     await dropChangedModes({ repo, token, api, pr, patches, config: cfg });
     const { same: sameDiff, changed: changedSince } = await compareHeads({ repo, token, api, pr, comments, reviews, config: cfg });
@@ -889,6 +898,11 @@ export async function processPr({ repo, number, token, config, api, onlyIfChange
     const result = evaluate({ pr, files, comments, reviews, config: cfg, sameDiff, patches, prCommits, changedSince });
     console.log(`PR #${number} head ${head}: ${result.state} (${result.description})`);
     if (current && current.state === result.state && current.description === result.description) return result;
+    // Two runs can overlap. A verdict posted since this one read them must not be covered by an older success.
+    if (result.state === 'success' && JSON.stringify(await verdicts()) !== JSON.stringify([comments, reviews])) {
+      if (tries <= 1) throw new Error('the comments keep changing');
+      return processPr({ repo, number, token, config, api, onlyIfChanged, tries: tries - 1 });
+    }
     await post(head, result.state, result.description);
     return result;
   } catch (e) {
