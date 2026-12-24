@@ -322,6 +322,8 @@ Keys live in the Worker secret `HUB_ASK_KEYS`, JSON `{"<agent>":"<lowercase hex 
 
 ## Alerts and lights (24 Dec 2026)
 
+- **Shared PDF and Word files** (`src/shareCheck.ts`): the link is always made. The reply carries a `warning` when the text may hold patient details, or when some of the file couldn't be read (a scan, a password, an old `.doc`, more than 400,000 characters). Pictures and embedded items are never read, so a file that has any gets its own warning, letterhead logos included. Not noticed: comments added to a PDF, and tiny pictures drawn inside a PDF page's own code. Text files are still refused as before.
+- **Finished-task copy** (`src/finishedTaskCopy.ts`): once a day the hub compares Paperclip's finished tasks with `data/tasks.jsonl` in system-ledger. A task finished more than two days ago and still missing raises one Paperclip task for hermes-cloud, whether the cause is a pull request left open, a failed run or no run. A day with nothing new is quiet. Needs the same read-only key as the Ledger page.
 - **One message per outage** (`src/outageGroup.ts`, `src/pcLink.ts`): two or more PC services down together, or a service and its own tools check, share one "down" and one "back" Telegram message. The "back" message names anything still down. Unrelated faults keep their own.
 - **Tickets close themselves**: with `HUB_ALERT_AUTOCLOSE=on` the hub closes its own outage tickets after 20 clear minutes. Backlog, queue and backup tickets still need a person or agent.
 - **Last change and undo** (`src/lastChange.ts`): outage alerts name the last recorded merge or deploy before the fault. It is a lead, not a cause.

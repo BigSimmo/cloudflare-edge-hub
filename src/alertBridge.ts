@@ -15,6 +15,8 @@ const LEASE_TTL_MS = 60_000;
 const PAGE = 50;
 const MAX_PAGES = 10;
 const PC_TIMEOUT_MS = 10_000;
+const DONE_PAGE = 250;
+const DONE_MAX_PAGES = 80;
 const PRUNE_AFTER_MS = 30 * 24 * 3600 * 1000;
 
 // ---------------------------------------------------------------------------------------------
@@ -82,6 +84,32 @@ export async function listPaperclipAgents(env: Env): Promise<
   } catch (err) {
     return { ok: false, error: upstreamErrorCode(err) };
   }
+}
+
+/** Every finished task's number and finish time. Throws if any page can't be read, so a partial list never looks whole. */
+export async function listDoneTasks(env: Env): Promise<{ identifier: string; completedAt: number }[]> {
+  const apiKey = await resolveApiKey(env);
+  const companyId = (env.PAPERCLIP_COMPANY_ID || "").trim();
+  if (!apiKey || !companyId || (isHealthOnly(env) && !env.PAPERCLIP_SERVICE)) throw new Error("paperclip_unavailable");
+  const ctx: PaperclipCtx = { baseUrl: env.PAPERCLIP_PUBLIC_URL.replace(/\/+$/, ""), companyId, apiKey, env };
+  const tasks: { identifier: string; completedAt: number }[] = [];
+  for (let page = 0; page < DONE_MAX_PAGES; page++) {
+    const query = `status=done&includeRoutineExecutions=true&limit=${DONE_PAGE}&offset=${tasks.length}`;
+    const resp = await pcFetch(ctx, `/api/companies/${encodeURIComponent(companyId)}/issues?${query}`);
+    if (!resp.ok) {
+      await drop(resp);
+      throw new Error(`upstream_http_${resp.status}`);
+    }
+    const rows = (await resp.json()) as unknown;
+    if (!Array.isArray(rows)) throw new Error("not_a_page");
+    for (const row of rows as { identifier?: unknown; completedAt?: unknown }[]) {
+      const completedAt = Date.parse(String(row?.completedAt));
+      if (typeof row?.identifier !== "string" || !/^[A-Z]+-\d+$/.test(row.identifier) || !Number.isFinite(completedAt)) throw new Error("bad_row");
+      tasks.push({ identifier: row.identifier, completedAt });
+    }
+    if (rows.length === 0) return tasks;
+  }
+  throw new Error("too_many_pages");
 }
 
 async function buildCtx(env: Env): Promise<PaperclipCtx | { error: string }> {
