@@ -6,7 +6,7 @@ import type { Env } from "../src/types.ts";
 
 const agent = (x: Partial<AgentHealth>): AgentHealth => ({
   name: "hermes-cloud", status: "idle", error: false, confirmedHealthy: true, heartbeatAgeHours: 1, silentAfterHours: 2,
-  silent: false, asleep: false, parked: false, quietNoWork: false, ...x,
+  silent: false, workWaitingSince: null, asleep: false, parked: false, quietNoWork: false, ...x,
 } as AgentHealth);
 const report = (items: AgentHealth[], ok = true) => ({ agents: { ok, items } }) as unknown as HealthReport;
 function setup() {
@@ -21,13 +21,15 @@ describe("agent lights use the agent's own work as proof", () => {
   it("sorts answering, failing and unproven", () => {
     assert.equal(answerOf(agent({})), "answering");
     assert.equal(answerOf(agent({ error: true, confirmedHealthy: false })), "failing");
-    assert.equal(answerOf(agent({ silent: true, confirmedHealthy: false })), "failing");
+    assert.equal(answerOf(agent({ silent: true, workWaitingSince: "2026-12-24T00:00:00Z", confirmedHealthy: false })), "failing");
+    assert.equal(answerOf(agent({ silent: true, confirmedHealthy: false })), "unproven");
+    assert.equal(answerOf(agent({ silent: true, status: "running", confirmedHealthy: false })), "failing");
     assert.equal(answerOf(agent({ quietNoWork: true, confirmedHealthy: false })), "unproven");
     assert.equal(answerOf(agent({ parked: true, error: true })), "unproven");
   });
   it("a check-in can't stay green while the agent fails to answer, and nothing is turned green", async () => {
     const { env } = setup();
-    await saveAgentAnswers(env, report([agent({ silent: true, confirmedHealthy: false })]), 1000);
+    await saveAgentAnswers(env, report([agent({ error: true, confirmedHealthy: false })]), 1000);
     const a = await readAgentAnswers(env, 2000);
     assert.equal(withAnswer(row("ok"), a).observed, "fail");
     assert.equal(withAnswer(row("stale"), a).observed, "stale");

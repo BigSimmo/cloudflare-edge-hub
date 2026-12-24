@@ -262,6 +262,7 @@ export interface EdgeHubStateRpc {
   countStalledInbox(cutoffIso: string): Promise<number>;
   drainHealthOnlyGithubInbox(): Promise<number | null>;
   skipNonHealthPendingAlertEvents(nowIso?: string): Promise<number>;
+  takeVoiceSlot(nowMs: number): Promise<boolean>;
   latestAlertEvent(sourceKey: string): Promise<{ eventId: string; createdAt: string } | null>;
   recordAlertEvent(ev: import("./alertEvents").AlertEventInput, opts?: { suppressRepeatOpen?: boolean }): Promise<{ inserted: boolean }>;
   pruneAlertEvents(olderThanIso: string): Promise<void>;

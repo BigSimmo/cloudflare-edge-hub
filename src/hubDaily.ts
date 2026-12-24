@@ -176,15 +176,14 @@ export async function runHubDailyChecks(env: Env, loadCheckins: () => Promise<Ch
   }));
   const versions = versionReport(registry.agents, await loadCheckins() ?? []);
   const reminders = expiryTasks(registry.expiries, day);
-  const tasks = [...reminders, ...outOfDateTask(registry.expiries, day)];
+  // Broken connections first: the daily limit must not leave one waiting behind a backlog of date reminders.
+  const tasks = connections.filter((c) => c.state === "failed").map(({ id }) => ({
+    key: `reconnect:${id}`, title: `Reconnect Hub connection: ${id}`, description: "The daily read-only tool call failed. Verify the connection before closing this task.",
+  }));
+  tasks.push(...reminders, ...outOfDateTask(registry.expiries, day));
   for (const { id, state } of versions) {
     if (state === "drift") tasks.push({
       key: `version:${id}`, title: `Hub version drift: ${id}`, description: "Compare the agent check-in with the expected version in the registry.",
-    });
-  }
-  for (const { id, state } of connections) {
-    if (state === "failed") tasks.push({
-      key: `reconnect:${id}`, title: `Reconnect Hub connection: ${id}`, description: "The daily read-only tool call failed. Verify the connection before closing this task.",
     });
   }
 

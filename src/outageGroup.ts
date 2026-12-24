@@ -2,101 +2,118 @@ import type { Env, ProbeResult } from "./types";
 import { PC_LINK_TARGETS, pcLinkDown, serviceOf } from "./pcLink";
 
 /**
- * One message per outage. Several checks failing for one reason share one "down" message and one "back" message:
+ * One message per outage. Checks failing for one reason share one "down" and one "back" Telegram message:
  *  - "pc": two or more PC services unreachable together (see pcLink.ts);
  *  - "<service>": a service and its own "-tools" check.
- * Every incident is still recorded on its own; only the Telegram message is shared. Unrelated failures never share one.
- * State: KV `incident-group:v1:<id>`. Anything unreadable falls back to a message for each check, never to silence.
+ * Every incident is still recorded on its own; only the message is shared. A failure joins a group only while it fits
+ * the group's cause right now, so an unrelated fault keeps its own message. A group ends as soon as its cause ends:
+ * the "back" message names anything still down, and that goes on alone from there.
+ * State: one KV record, read once a cycle and written once at the end when it changed. Unreadable state means separate
+ * messages, never silence.
  */
-const PREFIX = "incident-group:v1:";
+const KEY = "incident-groups:v1";
 const TTL_SECONDS = 7 * 24 * 3600;
 const PC = "pc";
 
-interface Group {
-  /** Members whose own "back" message this group covers. */
-  open: string[];
-  /** Everything the group has named, for the "back" message. */
-  all: string[];
-  /** Set once the "back" message is out; members still in `open` then close without another message. */
-  closed_at: number | null;
-}
-
-export interface GroupedAlert {
-  incidentAt: number | null;
-  /** Sends one message; false means it was not sent. */
-  send(text: string): Promise<boolean>;
-  /** Extra text for the first "down" message. */
-  detail?: string;
-}
+/** Group id to every check its messages speak for. */
+type Groups = Record<string, string[]>;
+type Send = (text: string) => Promise<boolean>;
 
 const targetOf = (key: string) => (key.startsWith("monitor:") ? key.slice("monitor:".length) : null);
 
-async function read(env: Env, id: string): Promise<Group | null> {
-  try {
-    const g = JSON.parse((await env.OAUTH_KV?.get(PREFIX + id)) || "null") as Group | null;
-    return g && Array.isArray(g.open) && Array.isArray(g.all) ? g : null;
-  } catch {
-    return null;
+export class OutageGroups {
+  private groups: Groups | null = null;
+  private stored = "";
+  /** A group is never ended in the cycle that began it: a re-check may still be changing the picture. */
+  private readonly begun = new Set<string>();
+
+  private readonly env: Env;
+  private readonly byTarget: Map<string, ProbeResult>;
+
+  constructor(env: Env, byTarget: Map<string, ProbeResult>) {
+    this.env = env;
+    this.byTarget = byTarget;
   }
-}
 
-const write = (env: Env, id: string, g: Group) =>
-  env.OAUTH_KV!.put(PREFIX + id, JSON.stringify(g), { expirationTtl: TTL_SECONDS });
+  private async load(): Promise<Groups> {
+    if (this.groups) return this.groups;
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse((await this.env.OAUTH_KV?.get(KEY)) || "null");
+    } catch { /* separate messages */ }
+    const entries = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? Object.entries(parsed) : [];
+    this.groups = Object.fromEntries(entries.filter(([, v]) => Array.isArray(v))) as Groups;
+    this.stored = JSON.stringify(this.groups);
+    return this.groups;
+  }
 
-const isDown = (byTarget: Map<string, ProbeResult>, name: string) => byTarget.get(name)?.ok === false;
+  private isDown(name: string): boolean {
+    return this.byTarget.get(name)?.ok === false;
+  }
 
-/** True when this failure is covered by a shared message (sent now or earlier in the same outage). */
-export async function groupedDown(env: Env, byTarget: Map<string, ProbeResult>, key: string, a: GroupedAlert): Promise<boolean> {
-  const name = targetOf(key);
-  if (!name || !env.OAUTH_KV) return false;
+  /** The checks that fit a group's cause right now; empty when the cause is gone. */
+  private current(id: string): string[] {
+    if (id === PC) return pcLinkDown([...this.byTarget.values()].map((p) => ({ target: p.target, ok: p.ok, code: p.code })));
+    const pair = [id, `${id}-tools`].filter((n) => this.isDown(n));
+    return pair.length === 2 ? pair : [];
+  }
 
-  const pcDown = pcLinkDown([...byTarget.values()].map((p) => ({ target: p.target, ok: p.ok, code: p.code })));
-  const svc = serviceOf(name);
-  const pair = [svc, `${svc}-tools`].filter((n) => isDown(byTarget, n));
-  const candidates: Array<{ id: string; members: string[]; starts: boolean }> = [];
-  if (PC_LINK_TARGETS.has(name)) candidates.push({ id: PC, members: pcDown, starts: pcDown.includes(name) });
-  candidates.push({ id: svc, members: pair, starts: pair.length === 2 });
-
-  for (const c of candidates) {
-    const prior = await read(env, c.id);
-    // Still running only while another member is failing right now, so an old record can never hide a new outage.
-    const running = prior && prior.closed_at === null && prior.open.some((n) => n !== name && isDown(byTarget, n)) ? prior : null;
-    if (running) {
-      await write(env, c.id, { ...running, open: [...new Set([...running.open, name])], all: [...new Set([...running.all, name])] });
+  /** True when a shared message covers this failure. False means send its own message. */
+  async down(key: string, send: Send, detail: string): Promise<boolean> {
+    const name = targetOf(key);
+    if (!name || !this.env.OAUTH_KV) return false;
+    const groups = await this.load();
+    for (const id of PC_LINK_TARGETS.has(name) ? [PC, serviceOf(name)] : [serviceOf(name)]) {
+      const members = this.current(id);
+      if (!members.includes(name)) continue;
+      if (!Object.hasOwn(groups, id)) {
+        const text = id === PC
+          ? `RED: the PC looks off or its link is down. Not answering: ${members.join(", ")}. If you turned it off, no action is needed.`
+          : `RED: ${id} is down (both checks failing).${detail ? ` ${detail}` : ""}`;
+        if (!(await send(text))) return false;
+        this.begun.add(id);
+        // The PC message now speaks for a service that already had its own group.
+        if (id === PC) for (const m of members) delete groups[serviceOf(m)];
+      }
+      groups[id] = [...new Set([...(Object.hasOwn(groups, id) ? groups[id] : []), ...members])].sort();
       return true;
     }
-    if (!c.starts) continue;
-    const text = c.id === PC
-      ? `RED: the PC looks off or its link is down. Not answering: ${c.members.join(", ")}. If you turned it off, no action is needed.`
-      : `RED: ${svc} is down (${c.members.length} checks failing).${a.detail ? ` ${a.detail}` : ""}`;
-    if (!(await a.send(text))) return false;
-    await write(env, c.id, { open: c.members, all: c.members, closed_at: null });
-    return true;
+    // It gets its own message, so it also gets its own "back".
+    for (const id of Object.keys(groups)) groups[id] = groups[id].filter((n) => n !== name);
+    return false;
   }
-  return false;
-}
 
-/** True when a shared message covers this recovery: silent while others are still down, one "back" with the last. */
-export async function groupedRecovered(env: Env, byTarget: Map<string, ProbeResult>, key: string, a: GroupedAlert, nowMs = Date.now()): Promise<boolean> {
-  const name = targetOf(key);
-  if (!name || !env.OAUTH_KV) return false;
-  for (const id of PC_LINK_TARGETS.has(name) ? [PC, serviceOf(name)] : [serviceOf(name)]) {
-    const g = await read(env, id);
-    if (!g?.open.includes(name)) continue;
-    const open = g.open.filter((n) => n !== name);
-    if (g.closed_at !== null) {
-      // The shared "back" already spoke for this one, unless it has gone down again since.
-      if (a.incidentAt === null || a.incidentAt > g.closed_at) continue;
-      await write(env, id, { ...g, open });
-      return true;
-    }
-    if (open.some((n) => isDown(byTarget, n))) {
-      await write(env, id, { ...g, open });
-      return true;
-    }
-    if (!(await a.send(`OK: ${id === PC ? "the PC services are" : `${id} is`} back${id === PC ? `: ${g.all.join(", ")}` : ""}.`))) return false;
-    await write(env, id, { ...g, open, closed_at: nowMs });
-    return true;
+  /** True when a group's own "back" message speaks for this recovery. */
+  async recovered(key: string): Promise<boolean> {
+    const name = targetOf(key);
+    if (!name || !this.env.OAUTH_KV) return false;
+    return Object.values(await this.load()).some((members) => members.includes(name));
   }
-  return false;
+
+  /** End of cycle: end groups whose cause is gone, then save. A failed "back" message is tried again next cycle. */
+  async finish(send: Send): Promise<boolean> {
+    if (!this.env.OAUTH_KV) return true;
+    const groups = await this.load();
+    let ok = true;
+    for (const [id, members] of Object.entries(groups)) {
+      if (this.begun.has(id) || this.current(id).length) continue;
+      const left = members.filter((n) => this.isDown(n));
+      if (members.length) {
+        const what = id === PC ? "the PC link is back" : `${id} is ${left.length ? "partly " : ""}back`;
+        if (!(await send(`OK: ${what}.${left.length ? ` Still down: ${left.join(", ")}.` : ""}`).catch(() => false))) {
+          ok = false;
+          continue;
+        }
+      }
+      delete groups[id];
+      // A service whose two checks are both still down stays one outage.
+      for (const s of new Set(left.map(serviceOf))) if (id !== s && this.current(s).length) groups[s] = this.current(s);
+    }
+    const next = JSON.stringify(groups);
+    if (next !== this.stored) {
+      await this.env.OAUTH_KV.put(KEY, next, { expirationTtl: TTL_SECONDS });
+      this.stored = next;
+    }
+    return ok;
+  }
 }

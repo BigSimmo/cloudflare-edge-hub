@@ -49,6 +49,7 @@ const REPLY_TTL_MS = 2 * 3600_000;
 const NO_ANSWER_MS = 10 * 60_000;
 /** Claude's routine can be accepted and then die at once, so silence from it is reported sooner. */
 const NO_START_MS = 4 * 60_000;
+const NOTICE_RETRY_MS = 30 * 60_000;
 const ACCESS_TTL_MS = 8 * 3600_000;
 const REFRESH_TTL_MS = 180 * 86400_000;
 const SUB_KEEP_MS = 90 * 86400_000;
@@ -497,15 +498,16 @@ export class Relay extends DurableObject<Env> {
     if (retry) {
       const id = Number(retry[1]);
       // Read and claimed with no await between, so a double tap can't send twice.
-      const m = this.rows<{ text: string; tg_id: number; tapped: number | null; state: string; created: number }>(
-        "SELECT text,tg_id,tapped,state,created FROM messages WHERE id=? AND role='user' AND state IN('failed','late')", id,
+      const m = this.rows<{ text: string; tg_id: number; tapped: number | null; state: string; created: number; busy: number }>(
+        "SELECT text,tg_id,tapped,state,created,(state='late' AND (replies>0 OR progress IS NOT NULL)) AS busy FROM messages WHERE id=? AND role='user' AND state IN('failed','late')", id,
       )[0];
       const now = Date.now();
-      if (m) this.rows("UPDATE messages SET state='waiting', created=? WHERE id=?", now, id);
+      if (m && !m.busy) this.rows("UPDATE messages SET state='waiting', created=? WHERE id=?", now, id);
       // Puts it back as it was, unless an answer arrived meanwhile.
       const release = () => this.rows("UPDATE messages SET state=?, created=? WHERE id=? AND state='waiting'", m!.state, m!.created, id);
       this.rows("INSERT INTO messages(update_id,role,text,created,state) VALUES(?,'note','',?,'retry')", update.update_id, Date.now());
       if (!m) return void (await toast("Already sent or no longer here."));
+      if (m.busy) return void (await toast(`${LABELS[bot]} is already working on this.`));
       if (await stopped(this.env)) {
         release();
         return void (await toast("The emergency stop is on, or I couldn't check it."));
@@ -639,19 +641,22 @@ export class Relay extends DurableObject<Env> {
         `UPDATE messages SET state='late' WHERE id=? AND state='waiting' AND ${due}<=? RETURNING tg_id, ${quiet} AS quiet`, id, now,
       )[0];
       if (!m || !isBotId(bot)) continue;
+      let told;
       if (m.quiet) {
-        await this.say(
+        told = await this.say(
           bot,
           `Nothing back from ${LABELS[bot]} after 4 minutes. It may have reached its usage limit. Tap Try again later. If an answer comes, I'll still post it.`,
           m.tg_id,
           { keyboard: { inline_keyboard: [[{ text: "🔁 Try again", callback_data: `rt:${id}` }]] } },
         );
       } else {
-        await this.say(bot, `${LABELS[bot]} took this 10 minutes ago but hasn't answered. If an answer comes, I'll still post it.`, m.tg_id);
+        told = await this.say(bot, `${LABELS[bot]} took this 10 minutes ago but hasn't answered. If an answer comes, I'll still post it.`, m.tg_id);
       }
+      // Telegram didn't take the notice: try again in a minute, for up to half an hour.
+      if (!told?.ok) this.rows("UPDATE messages SET state='waiting' WHERE id=? AND state='late' AND created>?", id, now - NOTICE_RETRY_MS);
     }
     const next = this.rows<{ t: number | null }>(`SELECT MIN(${due}) t FROM messages WHERE role='user' AND state='waiting'`)[0]?.t;
-    if (next) await this.ctx.storage.setAlarm(next);
+    if (next) await this.ctx.storage.setAlarm(Math.max(next, Date.now() + 60_000));
     this.rows("DELETE FROM messages WHERE created<?", Date.now() - 30 * 86400_000);
     for (const t of ["subs", "signins", "grants"]) this.rows(`DELETE FROM ${t} WHERE expires<?`, Date.now());
   }

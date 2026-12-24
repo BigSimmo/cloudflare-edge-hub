@@ -322,7 +322,7 @@ Keys live in the Worker secret `HUB_ASK_KEYS`, JSON `{"<agent>":"<lowercase hex 
 
 ## Alerts and lights (24 Dec 2026)
 
-- **One message per outage** (`src/outageGroup.ts`, `src/pcLink.ts`): two or more PC services down together, or a service and its own tools check, share one "down" and one "back" Telegram message. Unrelated faults keep their own.
+- **One message per outage** (`src/outageGroup.ts`, `src/pcLink.ts`): two or more PC services down together, or a service and its own tools check, share one "down" and one "back" Telegram message. The "back" message names anything still down. Unrelated faults keep their own.
 - **Tickets close themselves**: with `HUB_ALERT_AUTOCLOSE=on` the hub closes its own outage tickets after 20 clear minutes. Backlog, queue and backup tickets still need a person or agent.
 - **Last change and undo** (`src/lastChange.ts`): outage alerts name the last recorded merge or deploy before the fault. It is a lead, not a cause.
 - **Agent lights** (`src/agentAnswers.ts`): a check-in stays green only while Paperclip doesn't show that agent in error or leaving work unanswered. Quiet agents are not proven either way.

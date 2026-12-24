@@ -4,7 +4,7 @@ import type { Env } from "./types";
 /**
  * Does each agent really answer? A check-in only proves that a small script on the agent's machine ran. The proof used
  * here is the agent's own work in Paperclip, which the hub already reads every 5 minutes, so it costs no extra run:
- *  - "failing": Paperclip reports it in error, or work has waited past its limit with no run;
+ *  - "failing": Paperclip reports it in error, work has waited past its limit with no run, or a run is stuck;
  *  - "answering": it ran within its limit;
  *  - "unproven": quiet with nothing to do, asleep with the PC, or parked. The check-in keeps the last word.
  */
@@ -20,7 +20,8 @@ const norm = (name: string) => name.toLowerCase().replace(/[-_ ]/g, "");
 
 export function answerOf(a: AgentHealth): AgentAnswer {
   if (a.parked) return "unproven";
-  if (a.error || a.silent) return "failing";
+  // Quiet alone proves nothing for an agent that isn't woken by tasks, so silence needs waiting work or a stuck run.
+  if (a.error || (a.silent && (a.workWaitingSince !== null || a.status === "running"))) return "failing";
   if (a.confirmedHealthy && a.heartbeatAgeHours !== null && a.heartbeatAgeHours <= a.silentAfterHours) return "answering";
   return "unproven";
 }

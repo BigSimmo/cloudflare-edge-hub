@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { recordChange } from "../src/hubChanges.ts";
 import { lastChangeLine } from "../src/lastChange.ts";
+import { hasProtectedWording } from "../src/alertSettings.ts";
 import { composeAlertDetail } from "../src/incidents.ts";
 import type { Env } from "../src/types.ts";
 
@@ -67,6 +68,16 @@ describe("last change line on an alert", () => {
     const env = mkEnv();
     await recordChange(env, { id: "deploy:BigSimmo/Ward-Flow:1", kind: "deploy", repo: "BigSimmo/Ward-Flow", ref: "live", title: "staging", env: "staging", at: "2026-12-24T04:00:00Z" }, NOW);
     assert.equal(await lastChangeLine(env, "monitor:ward-flow-backend", NOW, NOW), "Last change: none recorded in the past 7 days.");
+  });
+  it("never trips the protected-wording check, so alert settings still apply", async () => {
+    const env = mkEnv();
+    await recordChange(env, merge(9, "Tidy the guard and backups", "2026-12-24T04:00:00Z"), NOW);
+    const line = await lastChangeLine(env, "monitor:mail-mcp", NOW, NOW);
+    assert.match(line, /merged a change \(mcp-servers 9\)/);
+    assert.equal(hasProtectedWording(line), false);
+  });
+  it("gives up on a hanging database", async () => {
+    assert.equal(await lastChangeLine({ OPS_DB: { prepare: () => ({ run: () => new Promise(() => {}) }), exec: () => new Promise(() => {}) } } as unknown as Env, "monitor:mail-mcp", NOW, NOW), "");
   });
   it("adds nothing for a check with no known source, no database, or a database fault", async () => {
     assert.equal(await lastChangeLine(mkEnv(), "monitor:psychiatry-tools", NOW, NOW), "");

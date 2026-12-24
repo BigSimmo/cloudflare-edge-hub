@@ -431,10 +431,12 @@ export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs
       detail: `${count} failed jobs. Investigate before 24-hour expiry. Do not replay automatically.`,
       recovered: "Recovery queue empty. Check for expiry before assuming delivery.",
     });
+    const changes = new Map(await Promise.all(report.monitors.filter((m) => m.status === "down")
+      .map(async (m) => [m.target, await lastChangeLine(env, `monitor:${m.target}`, nowMs, nowMs)] as const)));
     for (const { target, status } of report.monitors) {
       if (target === "crosswalk-relay" || !/^[a-z0-9-]{1,60}$/.test(target) || !["down", "up"].includes(status)) continue;
       if (status === "down" && report.pcLinkDown.includes(target)) continue; // the one PC check below covers it
-      const change = status === "down" ? await lastChangeLine(env, `monitor:${target}`, nowMs, nowMs) : "";
+      const change = changes.get(target);
       checks.push({
         key: `monitor:${target}`, bad: status === "down", title: `Cloudflare health - monitor - ${target}`,
         detail: target === "paperclip-vm-guard-lease"

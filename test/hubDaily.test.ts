@@ -111,8 +111,9 @@ describe("Hub daily checks", () => {
     ]);
     const creates = requests.filter((entry) => entry.method === "POST");
     assert.deepEqual(creates.map((entry) => entry.key), [
-      "josa-951:expiry:renewals:test-card:2027-01-18:30", "josa-951:version:example",
-      "josa-951:reconnect:paperclip", "josa-951:reconnect:paperclip",
+      // Broken connections come first, so a backlog of date reminders can't push them to another day.
+      "josa-951:reconnect:paperclip", "josa-951:expiry:renewals:test-card:2027-01-18:30", "josa-951:version:example",
+      "josa-951:reconnect:paperclip",
     ]);
     assert.equal(requests.filter((entry) => entry.method === "GET").length, 2);
     assert.equal(requests.filter((entry) => entry.method === "read").length, 2);

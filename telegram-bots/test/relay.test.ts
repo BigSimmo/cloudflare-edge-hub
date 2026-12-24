@@ -253,6 +253,38 @@ test("a retry that can't be sent leaves the message late, and the stop still blo
   assert.equal(row().state, "waiting");
 });
 
+test("a notice Telegram refuses is tried again, without a busy loop, and gives up after half an hour", async () => {
+  await send("claude", "hi");
+  const box = boxes.get("claude");
+  const state = () => box.db.prepare("SELECT state FROM messages WHERE role='user'").get().state;
+  age(box, 250_000);
+  handlers.sendMessage = () => Response.json({ ok: false });
+  await box.alarm();
+  assert.equal(state(), "waiting");
+  assert.ok(box.testCtx.alarm >= Date.now() + 55_000);
+  delete handlers.sendMessage;
+  await box.alarm();
+  assert.equal(state(), "late");
+  assert.equal(notices().length, 2);
+  await send("claude", "two");
+  age(box, 1_900_000);
+  handlers.sendMessage = () => Response.json({ ok: false });
+  await box.alarm();
+  assert.equal(box.db.prepare("SELECT COUNT(*) n FROM messages WHERE state='waiting'").get().n, 0);
+});
+
+test("Try again is refused once Claude has started after all", async () => {
+  await send("claude", "hi");
+  const box = boxes.get("claude");
+  age(box, 250_000);
+  await box.alarm();
+  const retry = notices()[0].body.reply_markup.inline_keyboard[0][0].callback_data;
+  await reply(JSON.parse(to("api.anthropic.com")[0].body.text).reply_token, { text: "Working", final: false });
+  await tap("claude", retry);
+  assert.equal(to("api.anthropic.com").length, 1);
+  assert.match(to("answerCallbackQuery").at(-1)!.body.text, /already working/);
+});
+
 test("Claude showing progress keeps the ten-minute notice", async () => {
   await send("claude", "hi");
   const box = boxes.get("claude");

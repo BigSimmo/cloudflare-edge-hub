@@ -32,6 +32,7 @@ function memD1(): D1Database {
 
 function setup(extra: Record<string, unknown> = {}) {
   const db = new DatabaseSync(":memory:");
+  const store = new Map<string, unknown>();
   let state!: EdgeHubState;
   const env = {
     HUB_STATE: { idFromName: () => "primary", get: () => state },
@@ -44,7 +45,7 @@ function setup(extra: Record<string, unknown> = {}) {
   state = new EdgeHubState({
     blockConcurrencyWhile: (fn: () => Promise<void>) => fn(),
     storage: {
-      async get() { return undefined; }, async put() {},
+      async get(k: string) { return store.get(k); }, async put(k: string, v: unknown) { store.set(k, v); },
       sql: { exec(q: string, ...a: any[]) { if (!a.length && /CREATE TABLE/.test(q)) return void db.exec(q); const rows = db.prepare(q).all(...a); return { toArray: () => rows, one: () => rows[0] }; } },
       transactionSync: (fn: () => unknown) => fn(),
     },
@@ -78,5 +79,27 @@ describe("voice-only key", () => {
     assert.equal((await post(off("not json"), "/api/voice-note", VOICE, note)).status, 401);
     assert.equal((await post(off(JSON.stringify({ a: sha(VOICE), b: sha(VOICE) })), "/api/voice-note", VOICE, note)).status, 401);
     assert.equal((await post(off(undefined), "/api/voice-note", SHARED, note)).status, 202);
+  });
+  it("can't create an agent task or an urgent item, whatever the request says", async () => {
+    let queued = 0;
+    const { env, rows } = setup({ AI, INTAKE_QUEUE: { async send() { queued++; } } });
+    const r = await post(env, "/api/voice-note?target=paperclip&priority=critical&deliverAsync=true", VOICE, { ...note, target: "paperclip", priority: "critical", deliverAsync: true });
+    assert.equal(r.status, 202);
+    assert.equal(queued, 0);
+    assert.deepEqual([rows()[0].target, rows()[0].priority], ["inbox", "normal"]);
+  });
+  it("stops at 20 notes an hour, before any AI call", async () => {
+    let calls = 0;
+    const { env } = setup({ AI: { run: async (m: string) => { calls++; return AI.run(m); } } });
+    for (let i = 0; i < 20; i++) assert.equal((await post(env, "/api/voice-note", VOICE, note)).status, 202);
+    const before = calls;
+    assert.equal((await post(env, "/api/voice-note", VOICE, note)).status, 429);
+    assert.equal(calls, before);
+  });
+  it("saves nothing while the stop state can't be read", async () => {
+    const { env, rows } = setup({ AI });
+    (env as any).OAUTH_KV = { get: async () => { throw new Error("down"); }, put: async () => {}, list: async () => ({ keys: [] }) };
+    assert.notEqual((await post(env, "/api/voice-note", VOICE, note)).status, 202);
+    assert.equal(rows().length, 0);
   });
 });

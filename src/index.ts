@@ -183,7 +183,7 @@ export default {
       const voice = authError.status === 401 ? await authorizeVoiceKey(request, env, path) : null;
       if (voice) {
         console.log(JSON.stringify({ event: "voice_key_used", device: voice.device }));
-        return await handleVoiceNote(request, env, url);
+        return await handleVoiceNote(request, env, url, { phoneOnly: true });
       }
       const keyed = authError.status === 401 ? await authorizeCheckinKey(request, env, path) : null;
       if (!keyed) return authError;

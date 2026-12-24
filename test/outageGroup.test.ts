@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { pcLinkDown } from "../src/pcLink.ts";
-import { groupedDown, groupedRecovered } from "../src/outageGroup.ts";
+import { OutageGroups } from "../src/outageGroup.ts";
 import { runIncidentCycle, createDefaultDeps, type IncidentDeps } from "../src/incidents.ts";
 import { findPlaybook } from "../src/playbooks.ts";
 import type { Env, ProbeResult } from "../src/types.ts";
@@ -47,7 +47,7 @@ describe("one message per outage", () => {
     await cycle(up);
     await cycle(up);
     assert.equal(sent.length, 2);
-    assert.match(sent[1], /^OK: the PC services are back: clinical-rag, mail-mcp, mail-mcp-tools, zotero-mcp\./);
+    assert.match(sent[1], /^OK: the PC link is back\.$/);
   });
 
   it("a different fault during a PC outage still gets its own message", async () => {
@@ -100,10 +100,43 @@ describe("one message per outage", () => {
   it("falls back to separate messages when its record can't be read", async () => {
     const env = { OAUTH_KV: { get: async () => "not json", put: async () => {} } } as unknown as Env;
     const by = new Map([["zotero-mcp", probe("zotero-mcp", 530)]]);
-    const a = { incidentAt: 1, send: async () => true };
-    assert.equal(await groupedDown(env, by, "monitor:zotero-mcp", a), false);
-    assert.equal(await groupedRecovered(env, by, "monitor:zotero-mcp", a), false);
-    assert.equal(await groupedDown(env, by, "checkin:hermes", a), false);
+    const g = new OutageGroups(env, by);
+    assert.equal(await g.down("monitor:zotero-mcp", async () => true, ""), false);
+    assert.equal(await g.recovered("monitor:zotero-mcp"), false);
+    assert.equal(await g.down("checkin:hermes", async () => true, ""), false);
+  });
+
+  it("a service outage that grows into a PC outage leaves nothing behind to hide the next one", async () => {
+    const { sent, cycle } = setup();
+    const all = { ...up, "clinical-rag-tools": 200 };
+    const rag = { ...all, "clinical-rag": 530, "clinical-rag-tools": 530 };
+    await cycle(rag); await cycle(rag);
+    const both = { ...rag, "mail-mcp": 530 };
+    await cycle(both); await cycle(both); await cycle(all);
+    assert.equal(sent.length, 3);
+    assert.match(sent[2], /^OK: the PC link is back\.$/);
+    await cycle(rag); await cycle(rag);
+    assert.match(sent[3], /^RED: clinical-rag is down/);
+  });
+
+  it("a service still broken when the PC returns is named, then a later lone fault is not hidden", async () => {
+    const { sent, cycle } = setup();
+    await cycle(pcOff); await cycle(pcOff);
+    const rest = { ...up, "clinical-rag": 500 };
+    await cycle(rest);
+    assert.match(sent[1], /^OK: the PC link is back\. Still down: clinical-rag\.$/);
+    await cycle({ ...rest, "mail-mcp": 401 }); await cycle({ ...rest, "mail-mcp": 401 });
+    assert.match(sent[2], /^RED: .*mail-mcp/);
+    await cycle(up);
+    assert.equal(sent.filter((x) => /^OK: monitor:(mail-mcp|clinical-rag) recovered/.test(x)).length, 2);
+    assert.equal(sent.length, 5);
+  });
+
+  it("many PC outages in a day always end with a back message, even past the alert cap", async () => {
+    const { sent, cycle } = setup();
+    for (let i = 0; i < 6; i++) { await cycle(pcOff); await cycle(pcOff); await cycle(up); }
+    assert.equal(sent.filter((x) => x.startsWith("RED: the PC")).length, sent.filter((x) => x.startsWith("OK: the PC")).length);
+    assert.equal(sent.filter((x) => x.startsWith("RED: the PC")).length, 3);
   });
 
   it("counts services, not checks, and ignores a service that answered with its own error", () => {

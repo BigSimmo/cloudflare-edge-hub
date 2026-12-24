@@ -1,6 +1,6 @@
 # 1-Tap iPhone Voice-to-Task (`josh-edge-hub`)
 
-Use Apple Shortcuts to dictate a non-clinical operational or personal task straight to `POST https://edge.joshsimpson.me/api/voice-note`, where Cloudflare Workers AI transcribes the audio (`@cf/openai/whisper-large-v3-turbo`), checks it against the WA Health / clinical privacy policy, structures `{ title, body, priority }`, and queues it into `inbox` (or `paperclip`).
+Use Apple Shortcuts to dictate a non-clinical operational or personal task straight to `POST https://edge.joshsimpson.me/api/voice-note`, where Cloudflare Workers AI transcribes the audio (`@cf/openai/whisper-large-v3-turbo`), checks it against the WA Health / clinical privacy policy, structures `{ title, body, priority }`, and queues it into `inbox`.
 
 > **Privacy hard line:** Never dictate patient identifiers, UMRNs, Medicare numbers, clinical notes, or WA Health mail. Any clinical/WA Health phrase is hard-blocked (`400 blocked_clinical_policy`) before task creation.
 
@@ -8,7 +8,7 @@ Use Apple Shortcuts to dictate a non-clinical operational or personal task strai
 
 > **Never put the hub's main key (`EDGE_HUB_TOKEN`) on the phone.** It also opens search, approvals and backups. If an older copy of this shortcut holds it, replace it with the voice-only key.
 
-The phone's own key can only save a voice note (`POST /api/voice-note`). It can't read anything or reach any other route.
+The phone's own key can only save a voice note (`POST /api/voice-note`). It can't read anything, reach any other route, or create a task for an agent, and it stops at 20 notes an hour.
 
 1. Make a random key of 32 or more characters and keep it in 1Password as "Hub voice key (iPhone)".
 2. Set the Worker secret `HUB_VOICE_KEYS` to `{"iphone":"<lowercase hex SHA-256 of the key>"}`, never the key itself.
@@ -29,6 +29,6 @@ Until `HUB_VOICE_KEYS` is set, only the main key works.
      - `Content-Type`: `application/json`
    - Request Body (`JSON`):
      - `audio_base64`: `<Base64 Encoded>`
-     - `target`: `inbox` (or `paperclip`)
+     - `target`: `inbox`
 4. **Show Notification**
    - Add **Get Dictionary Value** for `structured.title` (or `id`) and show a confirmation notification (`Queued: <title>`).

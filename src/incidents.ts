@@ -7,7 +7,7 @@ import { getHubState } from "./state";
 import { readStopGate } from "./estop";
 import { RULES_SOURCE_ID } from "./rulesCheckin";
 import { findPlaybook, playbookDetail, type Playbook } from "./playbooks";
-import { groupedDown, groupedRecovered } from "./outageGroup";
+import { OutageGroups } from "./outageGroup";
 import { lastChangeLine } from "./lastChange";
 
 /**
@@ -198,6 +198,8 @@ export interface IncidentDeps {
   alert(inc: IncidentState, kind: "alert" | "flapping"): Promise<void>;
   recovered(inc: IncidentState): Promise<void>;
   flapResolved?(inc: IncidentState): Promise<void>;
+  /** After every observation: ends shared outage messages whose cause is gone. False means try again next cycle. */
+  finish?(): Promise<boolean>;
 }
 
 export interface IncidentCycleResult {
@@ -320,6 +322,11 @@ export async function runIncidentCycle(
       out.errors++;
     }
   }
+  try {
+    if ((await deps.finish?.()) === false) out.errors++;
+  } catch {
+    out.errors++;
+  }
   return out;
 }
 
@@ -345,6 +352,7 @@ export async function collectCheckinObservations(env: Env, nowMs: number): Promi
 
 export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybook: (key: string) => Playbook = findPlaybook): IncidentDeps {
   const byTarget = new Map(probes.map((p) => [p.target, p]));
+  const groups = new OutageGroups(env, byTarget);
   const viaPaperclip = isAlertsToPaperclipEnabled(env) && !isHealthOnly(env);
   const sourceKey = (key: string) => (key.startsWith("monitor:") ? key.toLowerCase() : `incident:${key}`.toLowerCase());
   const flapSourceKey = (key: string) => `incident-flap:${key}`.toLowerCase();
@@ -373,10 +381,10 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
       const pagerDetail = `${detail} ${impact}`;
       // The change line is added after the cut, so its undo step always arrives whole.
       const pagerText = `RED: ${cleanText(title, 120)}. ${cleanText(pagerDetail, 300)}${change ? ` ${change}` : ""}`;
-      const fullText = `${title} ${pagerDetail} ${change}`;
+      const fullText = `${title} ${pagerDetail}`;
       const send = (text: string) => sendTelegramAlert(env, text, { category: "outage", fullText: `${text} ${fullText}` });
       const shared = () => kind === "alert"
-        ? groupedDown(env, byTarget, inc.key, { incidentAt: inc.alerted_at, send, detail: [impact, change].filter(Boolean).join(" ") })
+        ? groups.down(inc.key, send, [impact, change].filter(Boolean).join(" "))
         : Promise.resolve(false);
       const steps = playbookDetail(inc.key, inc.repair_result, resolvePlaybook);
       const detailWithPlaybook = composeAlertDetail(detail, impact, change ? `${change} ${steps}` : steps, change ? ALERT_DETAIL_MAX + CHANGE_LINE_MAX : ALERT_DETAIL_MAX);
@@ -400,12 +408,8 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
       await page();
     },
     async recovered(inc) {
-      const shared = () => groupedRecovered(env, byTarget, inc.key, {
-        incidentAt: inc.alerted_at,
-        send: (text) => sendTelegramAlert(env, text, { category: "outage", fullText: `${text} ${inc.key}` }),
-      });
       if (!viaPaperclip) {
-        if (await shared()) return;
+        if (await groups.recovered(inc.key)) return;
         if (!(await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage", fullText: inc.key }))) throw new Error("telegram send failed");
         return;
       }
@@ -419,8 +423,9 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
         title: cleanText(`Connection recovered: ${inc.key}`, 140),
         detail: cleanText(`${inc.key} is reachable again.`, 200),
       });
-      try { if (!(await shared())) await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage", fullText: inc.key }); } catch { /* best effort */ }
+      try { if (!(await groups.recovered(inc.key))) await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage", fullText: inc.key }); } catch { /* best effort */ }
     },
+    finish: () => groups.finish((text) => sendTelegramAlert(env, text, { category: "outage", fullText: text })),
     async flapResolved(inc) {
       const text = `OK: ${cleanText(inc.key, 80)} stable again.`;
       if (!viaPaperclip) {
