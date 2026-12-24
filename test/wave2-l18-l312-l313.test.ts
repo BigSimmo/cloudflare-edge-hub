@@ -276,6 +276,7 @@ describe("Wave 2 L3-12: Truthful monitors (200 only, 405=down, tunnel=unknown, d
     assert.ok(targets.every((t) => t.expectedStatuses.length === 1 && t.expectedStatuses[0] === 200));
     assert.ok(targets.some((t) => t.url === "https://psychiatry.tools"));
     assert.ok(targets.some((t) => t.url === "https://bedchart.com/sign-in"));
+    assert.equal(targets.find((t) => t.name === "ward-flow-backend")?.expectJsonStatusOk, true);
     const legacyEnv = { ...env, CROSSWALK_RELAY_URL: "https://retired.invalid/health" };
     assert.deepEqual(buildMonitorTargets(legacyEnv), targets);
     assert.ok(!targets.some((t) => t.name === "crosswalk-relay"));

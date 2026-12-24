@@ -151,6 +151,13 @@ export function buildMonitorTargets(env: Env, auth?: MonitorAuthHeaders): ProbeT
       url: "https://bedchart.com/sign-in",
       expectedStatuses: [200],
     },
+    {
+      // Public health answer: says the backend is up, not whether its database is (Ward Flow's own check covers that).
+      name: "ward-flow-backend",
+      url: "https://ward-flow-backend-production.up.railway.app/healthz",
+      expectedStatuses: [200],
+      expectJsonStatusOk: true,
+    },
   ];
 
   // Real-action checks (JOSA-1068) for clinical-rag and zotero-mcp: only added once their hub-only bearer is set,

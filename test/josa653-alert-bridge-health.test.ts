@@ -765,6 +765,8 @@ describe("JOSA-873 silent agents, PC feed, stuck inbox, auto-close", () => {
     f.env.ALERTS_TO_PAPERCLIP = "health-only";
     f.env.PAPERCLIP_ALERTS_API_KEY = "alerts-test-only";
     const t0 = Date.now();
+    await f.env.OAUTH_KV!.put("cache:paperclip-issues:v1", JSON.stringify({ built_at: t0, count: 1, withheld: 0, truncated: false,
+      issues: [{ id: "w", title: "t", snippet: "", text: "", status: "todo", assignee: "hermes-cloud", updatedAt: new Date(t0 - 3 * H).toISOString() }] }));
     let agents: unknown[] = [{ id: "1", name: "hermes-cloud", status: "idle", lastHeartbeatAt: new Date(t0 - 20 * H).toISOString() }];
     const stub = paperclipStub(calls, []);
     f.env.PAPERCLIP_SERVICE = { fetch: (u: string, i: RequestInit) => (i?.method || "GET") === "GET" && u.endsWith("/agents") ? Response.json(agents) : (stub as any).fetch(u, i) } as unknown as Fetcher;
@@ -1109,8 +1111,9 @@ describe("health-only skips alerts it will never bridge", () => {
 
 describe("Q44 silent agent tiers", () => {
   const H = 3_600_000;
-  const run = async (list: unknown[], env: Record<string, string> = {}, pcAwake: boolean | "down" = false) => {
+  const run = async (list: unknown[], env: Record<string, string> = {}, pcAwake: boolean | "down" = false, tasks?: unknown) => {
     const f = createRealStateFixture();
+    if (tasks) await f.env.OAUTH_KV!.put("cache:paperclip-issues:v1", JSON.stringify(tasks));
     Object.assign(f.env as any, env);
     if (pcAwake) {
       const state = (f as any).state;
@@ -1127,11 +1130,50 @@ describe("Q44 silent agent tiers", () => {
   const mk = (name: string, ageH: number, now = Date.now(), status = "idle") =>
     ({ id: name, name, status, lastHeartbeatAt: new Date(now - ageH * H).toISOString() });
 
-  it("always-on cloud agents go red after 2h; 1.5h is fine", async () => {
-    const r = await run([mk("hermes-cloud", 2.5), mk("openclaw-cloud", 1.5)]);
+  const task = (assignee: string, ageH: number, status = "todo") =>
+    ({ id: `${assignee}-${ageH}-${status}`, title: "t", snippet: "", text: "", status, assignee, updatedAt: new Date(Date.now() - ageH * H).toISOString() });
+  const copy = (issues: unknown[], ageMin = 1, extra = {}) =>
+    ({ built_at: Date.now() - ageMin * 60_000, count: issues.length, withheld: 0, issues, truncated: false, ...extra });
+  const cloud = (r: Awaited<ReturnType<typeof run>>) => r.agents.items.find((a) => a.name === "hermes-cloud")!;
+
+  it("a cloud agent goes red when work has waited over 2h since its last run", async () => {
+    const r = await run([mk("hermes-cloud", 5), mk("openclaw-cloud", 1.5)], {}, false, copy([task("Hermes-Cloud", 3), task("openclaw-cloud", 1)]));
     assert.deepEqual(r.agents.silent, ["hermes-cloud"]);
-    assert.equal(r.agents.items[0].silentAfterHours, 2);
+    assert.equal(cloud(r).silentAfterHours, 2);
+    assert.ok(cloud(r).workWaitingSince);
     assert.ok(r.problems.some((p) => p.startsWith("agent hermes-cloud silent")));
+  });
+
+  it("a quiet cloud agent with nothing waiting is neither a fault nor proof of health, even after a day", async () => {
+    const others = [task("codex", 3), task("hermes-cloud", 3, "blocked"), task("hermes-cloud", 40), task("hermes-cloud", 1)];
+    const r = await run([mk("hermes-cloud", 30)], {}, false, copy(others));
+    assert.deepEqual(r.agents.silent, []);
+    assert.equal(cloud(r).heartbeatStale, false);
+    assert.equal(cloud(r).quietNoWork, true);
+    assert.equal(cloud(r).confirmedHealthy, false, "never closes an open alert");
+    assert.ok(!r.problems.some((p) => p.includes("hermes-cloud")));
+  });
+
+  it("an unusable task copy neither raises nor closes a cloud agent's alert", async () => {
+    const waiting = [task("hermes-cloud", 3)];
+    for (const c of [undefined, copy(waiting, 61), copy(waiting, 1, { truncated: true })]) {
+      const r = await run([mk("hermes-cloud", 5)], {}, false, c);
+      assert.deepEqual(r.agents.silent, []);
+      assert.equal(cloud(r).confirmedHealthy, false);
+    }
+  });
+
+  it("a cloud agent stuck mid-run, or with no run on record, is still red", async () => {
+    const r = await run([mk("hermes-cloud", 3, Date.now(), "running"), { id: "o", name: "openclaw-cloud", status: "idle" }], {}, false, copy([]));
+    assert.deepEqual(r.agents.silent, ["hermes-cloud", "openclaw-cloud"]);
+  });
+
+  it("Summarizer never having run is not a fault until work waits for it", async () => {
+    const s = { id: "s", name: "Summarizer", status: "idle", lastHeartbeatAt: null };
+    const quiet = await run([s], {}, false, copy([]));
+    assert.deepEqual(quiet.agents.silent, []);
+    assert.ok(!quiet.problems.some((p) => p.includes("Summarizer")));
+    assert.deepEqual((await run([s], {}, false, copy([task("Summarizer", 7)]))).agents.silent, ["Summarizer"]);
   });
 
   it("PC agents are grey asleep, not silent or a problem; a missing heartbeat is still a fault", async () => {
@@ -1190,7 +1232,7 @@ describe("Q44 silent agent tiers", () => {
   });
 
   it("the health page shows asleep as grey and silent as red", async () => {
-    const r = await run([mk("hermes-cloud", 3), mk("hermes-local", 8)]);
+    const r = await run([mk("hermes-cloud", 3), mk("hermes-local", 8)], {}, false, copy([task("hermes-cloud", 2.5)]));
     const html = await renderHealthHtml(r).text();
     assert.match(html, /<tr class="bad"><th>Agent hermes-cloud<\/th><td>idle · silent 3h/);
     assert.match(html, /<tr class="asleep"><th>Agent hermes-local<\/th><td>idle · asleep 8h/);
