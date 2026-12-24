@@ -55,9 +55,11 @@ describe("shared PDF and Word files (item 35)", () => {
     assert.equal(await word({ "word/document.xml": clean }), null);
     assert.equal(await word({ "word/document.xml": para(PATIENT) }), SHARE_WARNING_FOUND);
     assert.equal(await word({ "word/document.xml": para(PATIENT) }, 0), SHARE_WARNING_FOUND, "stored without compression");
-    for (const part of ["header1", "footer2", "footnotes", "footnotes2", "endnotes", "comments", "comments2", "glossary/document"]) {
+    for (const part of ["header1", "footer2", "footnotes", "footnotes2", "endnotes", "comments", "comments2", "glossary/document", "glossary/header1", "glossary/footnotes"]) {
       assert.equal(await word({ "word/document.xml": clean, [`word/${part}.xml`]: para(PATIENT) }), SHARE_WARNING_FOUND, part);
     }
+    assert.equal(await word({ "word/document.xml": clean, "customXml/item1.xml": `<form><name>Patient: Jane Citizen</name><id>UMRN A1234567</id></form>` }), SHARE_WARNING_FOUND, "form data");
+    assert.equal(await word({ "word/document.xml": clean, "customXml/item1.xml": "<b:Sources/>", "customXml/itemProps1.xml": "<x/>" }), null, "ordinary form data");
     // Word splits words across tags.
     assert.equal(await word({ "word/document.xml": "<w:p><w:r><w:t>Patient: Jane Cit</w:t></w:r><w:r><w:t>izen, UMRN A12</w:t></w:r><w:r><w:t>34567</w:t></w:r></w:p>" }), SHARE_WARNING_FOUND);
   });
@@ -88,16 +90,19 @@ describe("shared PDF and Word files (item 35)", () => {
     assert.equal(await sharedDocumentWarning(none, new Uint8Array([1, 2, 3]), "a.docx", ""), SHARE_WARNING_UNREAD, "locked or damaged");
     assert.equal(await sharedDocumentWarning(none, new Uint8Array([1, 2, 3]), "old.doc", ""), SHARE_WARNING_UNREAD);
     assert.equal(await word({ "word/document.xml": para("bulbs ".repeat(70_000)) }), SHARE_WARNING_UNREAD, "longer than is checked");
-    assert.equal(await word({ "word/document.xml": "a".repeat(9 * 1024 * 1024) }), SHARE_WARNING_UNREAD, "unpacks too large");
+    assert.equal(await word({ "word/document.xml": "a".repeat(5 * 1024 * 1024) }), SHARE_WARNING_UNREAD, "unpacks too large");
     assert.equal(await word({ "other.xml": "x" }), SHARE_WARNING_UNREAD);
   });
 
   it("says when there are pictures it can't check, unless something worse was found", async () => {
     const clean = { "word/document.xml": para("Garden club agenda") };
-    for (const part of ["word/media/image1.png", "word/embeddings/sheet.xlsx", "word/diagrams/data1.xml", "word/afchunk.docx", "media/image1.png"]) {
+    for (const part of ["word/media/image1.png", "word/embeddings/sheet.xlsx", "word/diagrams/data1.xml", "word/afchunk.docx", "media/image1.png", "word/glossary/media/image1.png", "word/glossary/embeddings/a.xlsx"]) {
       assert.equal(await word({ ...clean, [part]: "x" }), SHARE_WARNING_PICTURES, part);
     }
+    assert.equal(await word({ "word/document.xml": `${para("Agenda")}<w:altChunk r:id="r1"/>`, "word/htmlDoc1.html": "x" }), SHARE_WARNING_PICTURES, "an inserted document");
     assert.equal(await word({ "word/document.xml": para(PATIENT), "word/media/image1.png": "x" }), SHARE_WARNING_FOUND);
+    const linkedPdf = new TextEncoder().encode("%PDF-1.4 <</Type /Filespec /EF <</F 5 0 R>>>>");
+    assert.equal(await sharedDocumentWarning(pdfEnv("Agenda"), linkedPdf, "a.pdf", ""), SHARE_WARNING_PICTURES, "an attachment without its usual label");
     const picturePdf = new TextEncoder().encode("%PDF-1.4 <</Type /XObject /Subtype /Image>>");
     const attachedPdf = new TextEncoder().encode("%PDF-1.4 <</Type /EmbeddedFile>>");
     assert.equal(await sharedDocumentWarning(pdfEnv("Agenda"), attachedPdf, "a.pdf", ""), SHARE_WARNING_PICTURES);
@@ -107,6 +112,9 @@ describe("shared PDF and Word files (item 35)", () => {
   it("isn't fooled by unusual Word files", async () => {
     const tabbed = "<w:p><w:r><w:t>Patient: Jane Citizen</w:t><w:tab /><w:t>UMRN</w:t><w:tab /><w:t>A1234567</w:t></w:r></w:p>";
     assert.equal(await word({ "word/document.xml": tabbed }), SHARE_WARNING_FOUND);
+    const aligned = `<w:p><w:r><w:t>Patient: Jane Citizen</w:t><w:ptab w:relativeTo="margin" w:alignment="right"/><w:t>MRN 1234567</w:t></w:r></w:p>`;
+    assert.equal(await word({ "word/document.xml": para("Agenda"), "word/header1.xml": aligned }), SHARE_WARNING_FOUND, "a three-column header");
+    assert.equal(await word({ "word/document.xml": para("Agenda"), "word/Header1.xml": para(PATIENT) }), SHARE_WARNING_FOUND, "capitals in a part's name");
     assert.equal(await word({ "word/document.xml": para("Agenda"), "docProps/core.xml": `<dc:title>Patient: Jane Citizen</dc:title><dc:subject>UMRN A1234567</dc:subject>` }), SHARE_WARNING_FOUND);
     assert.equal(await sharedDocumentWarning(none, docx({ "word/document.xml": para(PATIENT) }), "notes", "application/octet-stream"), SHARE_WARNING_FOUND);
     assert.equal(await sharedDocumentWarning(none, docx({ "word/document.xml": para("Agenda") }, 0, true), "a.docx", ""), SHARE_WARNING_UNREAD, "password");

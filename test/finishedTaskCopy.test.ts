@@ -52,6 +52,14 @@ describe("finished-task copy check (item 58)", () => {
     assert.deepEqual(f.requests, [TASK_COPY_URL]);
   });
 
+  it("skips a finished task with no finish time and still finds the others", async () => {
+    const undated = { ...done(1, 9), completedAt: null } as unknown as ReturnType<typeof done>;
+    const f = setup([undated, done(2, 5), done(3, 5)], [2]);
+    await runFinishedTaskCopyCheck(f.env, NOW);
+    assert.equal(opens(f.events).length, 1);
+    assert.match(f.events.find((e) => e.op === "open")?.detail ?? "", /^1 tasks .*JOSA-3/);
+  });
+
   it("allows two days for the copy to be merged", async () => {
     const f = setup([done(1, 9), done(2, 1.9)], [1]);
     await runFinishedTaskCopyCheck(f.env, NOW);

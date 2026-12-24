@@ -93,8 +93,9 @@ export async function listDoneTasks(env: Env): Promise<{ identifier: string; com
   if (!apiKey || !companyId || (isHealthOnly(env) && !env.PAPERCLIP_SERVICE)) throw new Error("paperclip_unavailable");
   const ctx: PaperclipCtx = { baseUrl: env.PAPERCLIP_PUBLIC_URL.replace(/\/+$/, ""), companyId, apiKey, env };
   const tasks: { identifier: string; completedAt: number }[] = [];
+  let offset = 0;
   for (let page = 0; page < DONE_MAX_PAGES; page++) {
-    const query = `status=done&includeRoutineExecutions=true&limit=${DONE_PAGE}&offset=${tasks.length}`;
+    const query = `status=done&includeRoutineExecutions=true&limit=${DONE_PAGE}&offset=${offset}`;
     const resp = await pcFetch(ctx, `/api/companies/${encodeURIComponent(companyId)}/issues?${query}`);
     if (!resp.ok) {
       await drop(resp);
@@ -102,7 +103,10 @@ export async function listDoneTasks(env: Env): Promise<{ identifier: string; com
     }
     const rows = (await resp.json()) as unknown;
     if (!Array.isArray(rows)) throw new Error("not_a_page");
+    offset += rows.length;
     for (const row of rows as { identifier?: unknown; completedAt?: unknown }[]) {
+      // A finished task with no finish time can't be called late, and mustn't stop the rest being checked.
+      if (row?.completedAt === null || row?.completedAt === undefined) continue;
       const completedAt = Date.parse(String(row?.completedAt));
       if (typeof row?.identifier !== "string" || !/^[A-Z]+-\d+$/.test(row.identifier) || !Number.isFinite(completedAt)) throw new Error("bad_row");
       tasks.push({ identifier: row.identifier, completedAt });
