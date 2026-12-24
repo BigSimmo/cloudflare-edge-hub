@@ -1,5 +1,5 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { readAgentStops, readEstopState } from "./estop";
+import { readAgentStops, readStopGate } from "./estop";
 import type { Env } from "./types";
 
 // Every agent Switchboard may carry (Josh, 23 Dec 2026: the trial runs live on all agents).
@@ -19,7 +19,8 @@ export class SwitchboardStops extends WorkerEntrypoint<Env> {
     const agents = Object.fromEntries(SWITCHBOARD_AGENTS.map(id => [id, true])) as Record<string, boolean>;
     const flags = { global: true, openclaw: false, hermes: false, agents };
     try {
-      const [state, list] = await Promise.all([readEstopState(this.env), readAgentStops(this.env)]);
+      // The gate, not readEstopState: a stop pressed moments ago, before KV catches up, must hold the board too.
+      const [state, list] = await Promise.all([readStopGate(this.env), readAgentStops(this.env)]);
       const ids = new Set(list.agents.map(entry => entry.agent.toLowerCase()));
       flags.openclaw = ids.has("openclaw") || ids.has("openclaw-cloud");
       flags.hermes = ids.has("hermes") || ids.has("hermes-local");

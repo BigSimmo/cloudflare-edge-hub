@@ -10,7 +10,15 @@ const url = "https://switchboard.internal/status";
 
 function fixture() {
   const values = new Map<string, string>();
+  const recent: { stop: string | null; fails: boolean } = { stop: null, fails: false };
   const env = {
+    HUB_STATE: {
+      idFromName: () => ({}),
+      get: () => ({
+        noteStop: async (tag: string, until: number | null) => { recent.stop = tag; return until; },
+        recentStop: async () => { if (recent.fails) throw Error("synthetic"); return recent.stop; },
+      }),
+    },
     OAUTH_KV: {
       get: async (k: string) => values.get(k) ?? null,
       put: async (k: string, v: string) => values.set(k, v),
@@ -20,7 +28,7 @@ function fixture() {
       }),
     },
   } as unknown as Env;
-  return { env, values };
+  return { env, values, recent };
 }
 
 async function status(env: Env) {
@@ -106,6 +114,23 @@ test("global stop, corrupt record, broken listing or unavailable storage all sto
   await allStopped({} as Env);
   const broken = { OAUTH_KV: { get: async () => null, list: async () => { throw Error(); } } };
   await allStopped(broken as unknown as Env);
+});
+
+test("a stop pressed moments ago, or an uncheckable newest stop, stops every agent before KV catches up", async () => {
+  const { env, values, recent } = fixture();
+  await setGlobalEstop(env, { reason: "internal fixture", setBy: "test", source: "edge-api" });
+  assert.notEqual(recent.stop, null);
+  values.delete(ESTOP_KV_KEY); // KV still serves the state from before the stop.
+  const held = async () => {
+    const { pair, agents } = await status(env);
+    assert.equal(pair.global, true);
+    assert.ok(Object.values(agents).every(v => v === true));
+  };
+  await held();
+  recent.stop = null;
+  assert.equal((await status(env)).pair.global, false);
+  recent.fails = true;
+  await held();
 });
 
 test("a failed watchdog check stays off the external crash reporter", async t => {
