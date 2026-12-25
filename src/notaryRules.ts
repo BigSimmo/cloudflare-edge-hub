@@ -467,20 +467,29 @@ export function withoutCourtesy(text: string, ask: Pick<Ask, "target" | "step">,
   return t || (hadEmoji ? "ok" : String(text ?? ""));
 }
 
-// A stop typed without Reply ("no wait", "hold on", "don't merge", "I changed my mind"). Everyday "no worries" or
-// "no need to ask" is not a stop. Used only to withdraw, never to approve.
-const STOP_LEAD_RE = /^(?:no|nope|nah|wait|stop|hold on|hold off|hold it|hold that|cancel|dont|don t|do not|undo|revert|scrap that|scratch that|abort|never ?mind|nvm|hang on|actually no|not yet)\b/;
-const STOP_ANY_RE = /\b(?:changed my mind|take (?:it|that) back|cancel (?:it|that|the \w+)|undo (?:it|that)|stop (?:it|that)|(?:don t|dont|do not) (?:merge|deploy|delete|send|push|run|restart|release|publish|approve|go ahead|do (?:it|that|this)))\b/;
-const NOT_STOP_RE = /^(?:no (?:worries|worry|problem|problems|probs|dramas|drama|rush|need|stress|biggie)|nope all good|no thanks needed)\b/;
+// A stop typed without Reply ("no wait", "please don't", "I changed my mind"). Everyday chat that starts the same way
+// ("no worries", "no, go ahead", "wait for CI then merge", "don't forget to merge it") is not a stop. Used only to
+// withdraw, never to approve.
+const STOP_FILLER_RE = /^(?:(?:please|pls|plz|oh|ah|actually|hmm+|um+|er+|erm|ok|okay|hey|sorry|so|and|but|on second thoughts?)\s+)+/;
+const STOP_LEAD_RE = /^(?:no|nope|nah|wait|stop|hold|hold on|hold off|hold it|hold that|pause|halt|cancel|dont|don t|do not|undo|revert|withdraw|scrap that|scratch that|abort|never ?mind|nvm|hang on|actually no|not yet|not now|wrong|back out|roll (?:it |that )?back)\b/;
+const STOP_ANY_RE = /\b(?:changed my mind|take (?:it|that) back|withdraw (?:it|that|my)|cancel (?:it|that|the \w+)|undo (?:it|that)|stop (?:it|that)|roll (?:it|that) back|wrong (?:pr|one|repo|target)|(?:don t|dont|do not|never) (?:merge|deploy|delete|send|push|run|restart|release|publish|approve|go ahead|do (?:it|that|this)))\b/;
+const NOT_STOP_RE = new RegExp(String.raw`^(?:no (?:worries|worry|problem|problems|probs|dramas|drama|rush|need|stress|biggie|issues|issue|objection|objections|questions|idea|thanks|thank you|doubt|complaints|concerns)` +
+  String.raw`|nope all good|nah (?:all good|it s fine|fine|that s fine)|no thanks needed|wait (?:for|until|till|on)` +
+  String.raw`|(?:don t|dont|do not) (?:worry|forget|bother|ask|wait)|stop asking|undo the revert|not bad|not a problem|nothing else)\b`);
+// A go-ahead in the same message ("no, go ahead", "hold on, yes merge", "wait, that's fine") means he isn't stopping.
+const GO_AHEAD_RE = /\b(?:yes|yeah|yep|go ahead|proceed|do it|ship it|merge it|fine|all good|approved?|lgtm|looks good|that s ok)\b/;
 
 export function meansStop(text: string): boolean {
   const raw = String(text ?? "");
   if (raw.length > 400 || QUOTE_RE.test(raw.trim())) return false;
-  const n = norm(raw);
+  const n0 = norm(raw);
   // A thumbs-down or other "no" sign sent on its own is a stop too.
-  if (!n) return NEG_EMOJI_RE.test(raw);
-  if (NOT_STOP_RE.test(n)) return false;
-  return STOP_LEAD_RE.test(n) || STOP_ANY_RE.test(n);
+  if (!n0) return NEG_EMOJI_RE.test(raw);
+  const n = n0.replace(STOP_FILLER_RE, "");
+  if (!n || NOT_STOP_RE.test(n)) return false;
+  const strong = STOP_ANY_RE.test(n);
+  if (!strong && GO_AHEAD_RE.test(n)) return false;
+  return strong || STOP_LEAD_RE.test(n);
 }
 
 export class Declined extends Error {

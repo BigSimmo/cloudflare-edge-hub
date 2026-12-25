@@ -334,6 +334,9 @@ async function stopRecent(db: D1Database, botId: string, chatId: string, msg: Tg
                           tell?: TellOwner): Promise<boolean> {
   // An edit is said when he edits it.
   const sentAtMs = Number(msg?.edit_date || msg?.date) * 1000;
+  // Only his own words count: a forwarded message or one sent through a bot is not a stop.
+  const forwarded = Boolean(msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_date || msg.forward_sender_name);
+  if (forwarded || msg.via_bot || msg?.from?.is_bot || msg.sender_business_bot || msg.business_connection_id) return false;
   if (!Number.isFinite(sentAtMs) || !meansStop(typeof msg?.text === "string" ? msg.text : "")) return false;
   const rows = (await db.prepare(`SELECT n.record_id AS record_id, a.record_json AS record_json FROM notary_asks n
       JOIN approvals a ON a.id = n.record_id WHERE n.bot_id = ? AND n.chat_id = ? AND n.status = 'used'`)
@@ -398,7 +401,10 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
       if (wasAnswer) await tellRefused(db, botId, msg, `${editedId}:${Number(msg.edit_date) || 0}`, "edited", tell, nowMs);
     });
     // An unlinked message he edits into a stop ("ok" into "no wait") withdraws his recent yes too.
-    if (!msg?.reply_to_message) await stopRecent(db, botId, chatId, msg, nowMs, notices, tell);
+    const editReplied = msg?.reply_to_message;
+    const editToOther = editReplied && typeof editReplied === "object" && !await db.prepare(
+      "SELECT 1 AS w FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?").bind(botId, chatId, String(editReplied.message_id)).first("w");
+    if (!editReplied || editToOther) await stopRecent(db, botId, chatId, msg, nowMs, notices, tell);
     return;
   }
   if (editedInBatch.has(`${chatId}:${messageId}`)) {
@@ -431,7 +437,10 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
       return;
     }
   }
-  if (!(replied && typeof replied === "object") && await stopRecent(db, botId, chatId, msg, nowMs, notices, tell)) return;
+  // A stop without Reply, or as a Reply to one of the agent's other messages ("Merging PR 12 now"), not to a question.
+  const toOtherMessage = replied && typeof replied === "object" && !await db.prepare(
+    "SELECT 1 AS w FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?").bind(botId, chatId, String(replied.message_id)).first("w");
+  if ((!(replied && typeof replied === "object") || toOtherMessage) && await stopRecent(db, botId, chatId, msg, nowMs, notices, tell)) return;
   const recId = await recordIdFor(botId, chatId, messageId);
   if (await db.prepare("SELECT 1 AS w FROM notary_withdrawn WHERE bot_id = ? AND rec_id = ?").bind(botId, recId).first("w")) {
     await logEvent(db, botId, "withdrawn", nowMs);

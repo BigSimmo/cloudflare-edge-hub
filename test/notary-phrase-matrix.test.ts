@@ -639,7 +639,7 @@ it("a stop typed without Reply withdraws his yes from the last ten minutes (Josh
   const seed = createHash("sha256").update("synthetic stop key").digest().toString("base64");
   const realFetch = globalThis.fetch;
   try {
-    const run = async (stop: string, opts: { yesAgoS?: number; stopAgoS?: number; editFrom?: string } = {}) => {
+    const run = async (stop: string, opts: { yesAgoS?: number; stopAgoS?: number; editFrom?: string; extra?: Record<string, unknown> } = {}) => {
       const db = new DatabaseSync(":memory:");
       const env: NotaryEnv = {
         OPS_DB: makeD1(db), NOTARY_SIGNING_KEY: seed, NOTARY_KEY_ID: "notary-stop",
@@ -682,26 +682,33 @@ it("a stop typed without Reply withdraws his yes from the last ten minutes (Josh
         await call("getUpdates", { ok: true, result: [{ update_id: 52, edited_message: { ...base, text: stop,
           edit_date: Math.floor((NOW_MS - 5_000) / 1000) } }] });
       } else {
-        await call("getUpdates", { ok: true, result: [{ update_id: 51, message: { ...base, text: stop } }] });
+        await call("getUpdates", { ok: true, result: [{ update_id: 51, message: { ...base, text: stop, ...(opts.extra ?? {}) } }] });
       }
       const after = (db.prepare("SELECT 1 FROM approvals").all() as unknown[]).length;
       return { before, after, told: sent.filter((b) => b.includes("Withdrawn")).length };
     };
     for (const s of ["no wait", "No, wait!", "wait", "stop", "hold on", "don't merge", "dont merge it", "do not merge",
-      "I changed my mind", "actually no", "cancel that", "nvm", "\u{1F44E}", "hang on a sec"]) {
+      "I changed my mind", "actually no", "cancel that", "nvm", "\u{1F44E}", "hang on a sec", "please stop", "pls don't",
+      "actually wait", "oh wait", "on second thought no", "pause", "roll it back", "withdraw that", "wrong PR", "not now"]) {
       const r = await run(s);
       assert.equal(r.before, 1, s);
       assert.equal(r.after, 0, s);
       assert.equal(r.told, 1, s);
     }
     // Everyday chat that isn't a stop leaves the yes alone, and says nothing.
-    for (const s of ["no worries", "no problem, thanks", "thanks", "ok", "great", "sounds good", "no need to ask again", "noted"]) {
+    for (const s of ["no worries", "no problem, thanks", "thanks", "ok", "great", "sounds good", "no need to ask again", "noted",
+      "wait for CI then merge", "no, go ahead", "never mind, merge it", "don't forget to merge it", "don't worry", "no issues",
+      "no thanks", "hold on, yes merge", "wait, that's fine", "nah all good", "no objections", "stop asking, just merge"]) {
       const r = await run(s);
       assert.deepEqual([r.before, r.after, r.told], [1, 1, 0], s);
     }
     // Only a yes from the last ten minutes, and only one he gave before the stop.
     assert.equal((await run("no wait", { yesAgoS: 11 * 60, stopAgoS: 30 })).after, 1);
     assert.equal((await run("no wait", { yesAgoS: 9 * 60, stopAgoS: 30 })).after, 0);
+    // A forwarded "no" is not his stop. A stop sent as a Reply to the agent's other message is.
+    assert.equal((await run("no", { extra: { forward_origin: { type: "user" } } })).after, 1);
+    assert.equal((await run("no wait", { extra: { reply_to_message: { message_id: 40, date: Math.floor((NOW_MS - 50_000) / 1000),
+      chat: { id: owner, type: "private" }, from: { id: Number(bot), is_bot: true }, text: "Merging PR 12 now." } } })).after, 0);
     // An unlinked message he edits into a stop withdraws too.
     assert.equal((await run("no wait, don't merge", { editFrom: "ok" })).after, 0);
     assert.equal((await run("ok thanks", { editFrom: "ok" })).after, 1);
