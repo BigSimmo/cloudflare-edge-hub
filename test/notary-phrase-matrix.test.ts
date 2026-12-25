@@ -510,3 +510,25 @@ it("an answer that doesn't reply names the exact target, its repo and the step s
   for (const [text, a] of yes) assert.equal(namesTargetAndStep(text, a), true, text);
   for (const [text, a] of no) assert.equal(namesTargetAndStep(text, a), false, text);
 });
+
+it("an answer that doesn't reply can't borrow the question's words as plain wording (review 25 Dec 2026)", () => {
+  const owner = String(MATRIX.synthetic_owner_id);
+  const owners = new Set([owner]);
+  const ask = (target: string, step: string, question: string, hardLine: string | null = null): Ask => ({
+    requestId: "req1", chatId: owner, askedAtMs: NOW_MS - 120_000, target, step, question, askedBy: "hermes-cloud", hardLine,
+  });
+  const ev = (text: string, replyTo: string): OwnerEvent => ({
+    chatId: owner, chatType: "private", senderId: owner, messageId: "m", text, sentAtMs: NOW_MS - 60_000,
+    forwarded: false, viaBot: false, edited: false, inbound: true, replyTo,
+  });
+  const signs = (text: string, a: Ask, replyTo: string) => {
+    try { checkTelegramEvent(ev(text, replyTo), a, owners, NOW_MS); return true; } catch (err) { if (err instanceof Declined) return false; throw err; }
+  };
+  const backup = ask("prod-db", "delete", "Delete the backup of prod-db?", "unrecoverable-delete");
+  assert.equal(signs("yes, delete the backup of prod-db", backup, ""), false);
+  assert.equal(signs("yes delete prod-db backup", ask("prod-db", "delete", "Delete prod-db backup?"), ""), false);
+  assert.equal(signs("yes restart prod api", ask("prod", "restart", "Restart prod api?"), ""), false);
+  // A direct reply proves he saw the question, so repeating it whole still reads as plain approval.
+  assert.equal(signs("yes, delete the backup of prod-db", backup, "req1"), true);
+  assert.equal(signs("yes, delete prod-db", backup, ""), true);
+});

@@ -481,8 +481,10 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
   if (!affirmative(ev.text, `${ask.target} ${ask.step}`)) throw new Declined("not-affirmative");
   if (explicitTargetConflict(ev.text, ask) || recipientConflict(ev.text, ask)) throw new Declined("target-mismatch");
   if (hard && nonAsciiLetters(ev.text)) throw new Declined("hard-line-needs-explicit-words");
-  if (!isPlainApproval(ev.text, ask, Boolean(hard))) throw new Declined(hard ? "hard-line-needs-explicit-words" : "not-affirmative");
   const directReply = Boolean(ev.replyTo && ev.replyTo === ask.requestId);
+  // Only a direct reply proves he saw the question, so only then may its words count as plain approval wording.
+  const shown = directReply ? ask : { ...ask, question: "" };
+  if (!isPlainApproval(ev.text, shown, Boolean(hard))) throw new Declined(hard ? "hard-line-needs-explicit-words" : "not-affirmative");
   const pendingCount = ask.pendingCount ?? 1;
   const named = hard ? namesHardLineAction(ev.text, ask) : namesTheAction(ev.text, ask, pendingCount === 1);
   if (hard && !named) throw new Declined("hard-line-needs-explicit-words");
