@@ -1,5 +1,5 @@
 import type { Env } from "./types";
-import { matchesClinicalPolicy, redactSecrets } from "./security";
+import { noticeBlocked, redactSecrets } from "./security";
 
 /**
  * Structured alert events for the Paperclip bridge (JOSA-653, review round 1).
@@ -15,7 +15,7 @@ const DEFAULT_GITHUB_OWNERS = ["bigsimmo"];
 const MAIN_BRANCHES = new Set(["main", "master"]);
 const FAILURE_CONCLUSIONS = new Set(["failure", "timed_out", "action_required"]);
 const SECURITY_EVENTS = new Set(["dependabot_alert", "code_scanning_alert", "secret_scanning_alert"]);
-const SECURITY_OPEN = new Set(["created", "reopened", "reintroduced", "auto_reopened", "appeared_in_branch", "reopened_by_user", "publicly_leaked", "validated"]);
+export const SECURITY_OPEN = new Set(["created", "reopened", "reintroduced", "auto_reopened", "appeared_in_branch", "reopened_by_user", "publicly_leaked", "validated"]);
 const SECURITY_RESOLVE = new Set(["fixed", "resolved", "dismissed", "auto_dismissed", "closed_by_user", "revoked", "resolved_by_push"]);
 
 export type AlertKind = "ci_failure" | "security" | "monitor_down" | "health" | "digest";
@@ -83,10 +83,15 @@ export function validRepo(repo: unknown, env?: Env): string | null {
   return repo;
 }
 
-function safeLabel(raw: unknown, fallback: string): string {
+/**
+ * The raw label is screened as well as the cleaned one, because cleaning can break up an identifier the filter
+ * would have caught. Only the repo and the label decide, so a failure and its recovery keep the same source key.
+ */
+function safeLabel(raw: unknown, fallback: string, repo = ""): string {
   if (typeof raw !== "string") return fallback;
+  if (noticeBlocked(`${repo}\n${raw}`)) return fallback;
   const s = raw.replace(/[^A-Za-z0-9 ._()\-/:+]/g, "").replace(/\s+/g, " ").trim().slice(0, 80);
-  if (!s || matchesClinicalPolicy(s)) return fallback;
+  if (!s || noticeBlocked(s)) return fallback;
   return s;
 }
 
@@ -142,7 +147,7 @@ export function buildGithubAlertEvent(
     if (!MAIN_BRANCHES.has(branch)) return null;
     if (str(nested.status).toLowerCase() !== "completed") return null;
     const conclusion = str(nested.conclusion).toLowerCase();
-    const workflow = safeLabel(event === "workflow_run" ? nested.name : event === "check_run" ? nested.name : rec(nested.app)?.name, "workflow");
+    const workflow = safeLabel(event === "workflow_run" ? nested.name : event === "check_run" ? nested.name : rec(nested.app)?.name, "workflow", repo);
     // Stable identity: workflow_id for workflow runs; app id (+ check name) otherwise. Display names alone can collide.
     const appId = posInt(rec(nested.app)?.id) ?? posInt(rec(suite?.app)?.id);
     const stableId = event === "workflow_run"

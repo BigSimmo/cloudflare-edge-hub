@@ -254,6 +254,10 @@ describe("inbox stuck (JOSA-1109 / I23)", () => {
       assert.deepEqual(stuck.breakdown.alert_sources.map((g) => [g.source, g.count]), [["github", 2], ["cloud-health", 1], ["nocolon", 1]]);
       const gh = stuck.breakdown.alert_sources.find((g) => g.source === "github");
       assert.equal(Date.parse(gh?.oldest_created_at ?? "") , Date.parse(new Date(now - 6 * HOUR).toISOString()));
+      await f.state.failAlertEvent("e1", "alert_bridge_unconfirmed_create");
+      await f.state.failAlertEvent("e2", "SECRET, alert_bridge_Not A Code");
+      const coded = (await f.state.getInboxStuck(now)).breakdown.alert_sources;
+      assert.deepEqual(coded.map((g) => g.codes), [["unconfirmed_create"], [], []], "fixed codes only");
       const summary = await buildHubSummary(f.env, now);
       assert.equal(summary.tiles.inbox.stuck_breakdown.alert_events_pending, 4);
       assert.equal(summary.tiles.inbox.stuck.count, 7);

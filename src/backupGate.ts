@@ -129,13 +129,15 @@ export type BackupsOpen = {
   checked_at: string | null;
   age_days: number | null;
   kinds: Array<{ kind: string; ok: boolean; files: number; skipped: boolean; reason: string | null }>;
+  /** Names of the restore tests that were skipped, not run. Null when there is no result to read. */
+  not_tested: string[] | null;
   reason?: string | null;
   error?: string;
 };
 
 /** Pure: stored result (or null) to the summary shape. A missing result is unknown, never red. */
 export function backupsOpenFrom(result: BackupGateResult | null, nowMs: number, error?: string): BackupsOpen {
-  if (!result) return { known: false, ok: null, state: "unknown", checked_at: null, age_days: null, kinds: [], ...(error ? { error } : {}) };
+  if (!result) return { known: false, ok: null, state: "unknown", checked_at: null, age_days: null, kinds: [], not_tested: null, ...(error ? { error } : {}) };
   const ageDays = Math.max(0, Math.round(((nowMs - Date.parse(result.checkedAt)) / DAY_MS) * 100) / 100);
   const bad = !result.ok || result.failed > 0 || result.kinds.some((k) => !k.ok) || ageDays > BACKUP_GATE_STALE_DAYS;
   return {
@@ -146,6 +148,7 @@ export function backupsOpenFrom(result: BackupGateResult | null, nowMs: number, 
     age_days: ageDays,
     reason: result.reason ?? null,
     kinds: result.kinds.map((k) => ({ kind: k.kind, ok: k.ok, files: k.files, skipped: k.skipped, reason: k.reason ?? null })),
+    not_tested: result.kinds.filter((k) => k.skipped).map((k) => k.kind),
   };
 }
 
@@ -174,13 +177,14 @@ export type RealDrill = {
   checked_at: string | null;
   age_days: number | null;
   kinds: BackupsOpen["kinds"];
+  not_tested: BackupsOpen["not_tested"];
   reason?: string | null;
   error?: string;
 };
 
 /** Pure: stored real-drill result (or null). Absent is "never", never red; older than 35 days is red. */
 export function realDrillFrom(result: BackupGateResult | null, nowMs: number, error?: string): RealDrill {
-  if (!result) return { known: false, ok: null, state: "never", checked_at: null, age_days: null, kinds: [], ...(error ? { error } : {}) };
+  if (!result) return { known: false, ok: null, state: "never", checked_at: null, age_days: null, kinds: [], not_tested: null, ...(error ? { error } : {}) };
   const ageDays = Math.max(0, Math.round(((nowMs - Date.parse(result.checkedAt)) / DAY_MS) * 100) / 100);
   const bad = !result.ok || result.failed > 0 || result.kinds.some((k) => !k.ok) || ageDays > REAL_DRILL_STALE_DAYS;
   return {
@@ -191,6 +195,7 @@ export function realDrillFrom(result: BackupGateResult | null, nowMs: number, er
     age_days: ageDays,
     reason: result.reason ?? null,
     kinds: result.kinds.map((k) => ({ kind: k.kind, ok: k.ok, files: k.files, skipped: k.skipped, reason: k.reason ?? null })),
+    not_tested: result.kinds.filter((k) => k.skipped).map((k) => k.kind),
   };
 }
 

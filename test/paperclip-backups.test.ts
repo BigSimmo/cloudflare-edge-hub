@@ -182,6 +182,130 @@ describe("Paperclip missed-backup alarm", () => {
     });
   });
 
+  it("never calls a run of empty backups recovered, and needs a newer sound one", async () => {
+    const { kv } = memoryKV();
+    const night = (i: number, size: number) => ({ key: `daily/night-${String(i).padStart(2, "0")}`, hoursAgo: 1 + (20 - i) * 24, size });
+    const upTo = (objects: ReturnType<typeof night>[], i: number) =>
+      env(bucket(objects.map((o) => ({ ...o, hoursAgo: o.hoursAgo - (20 - i) * 24 }))).r2, kv);
+    const nights = [night(0, 22_000_000), ...Array.from({ length: 10 }, (_, i) => night(i + 1, 200))];
+    await withTelegram(async (sent) => {
+      for (let i = 0; i <= 10; i++) {
+        const r = await checkPaperclipBackupFreshness(upTo(nights.slice(0, i + 1), i), { nowMs: NOW });
+        assert.equal(r.problem, i === 0 ? null : "too_small", `night ${i}`);
+      }
+      // The bad files are removed and the old good one is within the age limit: sound, but not new.
+      const old = await checkPaperclipBackupFreshness(env(bucket([night(20, 22_000_000)].map((o) => ({ ...o, hoursAgo: 20 }))).r2, kv), { nowMs: NOW });
+      assert.equal(old.recoverySent, false);
+      assert.equal(sent.length, 1, "one message for the whole run of bad nights");
+      const fresh = await checkPaperclipBackupFreshness(env(bucket([{ key: "daily/new", hoursAgo: 0.5, size: 21_000_000 }]).r2, kv), { nowMs: NOW });
+      assert.equal(fresh.recoverySent, true);
+      assert.equal(sent.filter((t) => t.startsWith("OK:")).length, 1);
+    });
+  });
+
+  it("accepts a lasting smaller size after a week, and still tells of a later empty file", async () => {
+    const { kv } = memoryKV();
+    const sizes = [...Array(8).fill(22_000_000), ...Array(12).fill(10_000_000), 200, 0];
+    await withTelegram(async (sent) => {
+      const problems: unknown[] = [];
+      for (let i = 0; i < sizes.length; i++) {
+        const files = sizes.slice(0, i + 1).map((size, n) => ({ key: `daily/n${n}`, hoursAgo: 1 - n * 24, size }));
+        problems.push((await checkPaperclipBackupFreshness(env(bucket(files).r2, kv), { nowMs: NOW + i * 24 * HOUR })).problem);
+      }
+      assert.equal(problems[13], "too_small", "six nights are not yet a week");
+      assert.deepEqual(problems.slice(14), [null, null, null, null, null, null, "too_small", "too_small"]);
+      assert.deepEqual(sent.map((t) => t.slice(0, 3)), ["RED", "OK:", "RED"]);
+    });
+  });
+
+  it("tells of a further collapse while a smaller size is still being flagged, and retries if that failed to send", async () => {
+    const { kv } = memoryKV();
+    const run = (sizes: number[]) =>
+      checkPaperclipBackupFreshness(env(bucket(sizes.map((size, n) => ({ key: `daily/n${n}`, hoursAgo: 1 + (sizes.length - 1 - n) * 24, size }))).r2, kv), { nowMs: NOW });
+    await withTelegram(async (sent) => {
+      await run([22_000_000]);
+      await run([22_000_000, 10_000_000]);
+      assert.equal(sent.length, 1);
+    });
+    await withTelegram(async () => { assert.equal((await run([22_000_000, 10_000_000, 0])).alertSent, false); }, false);
+    await withTelegram(async (sent) => {
+      await run([22_000_000, 10_000_000, 0]);
+      await run([22_000_000, 10_000_000, 0, 200]);
+      assert.equal(sent.length, 1);
+    });
+  });
+
+  it("tells of a slow slide as well as a sudden drop", async () => {
+    const { kv } = memoryKV();
+    const sizes = [22_000_000, 10_000_000, 6_000_000, 3_500_000, 2_000_000, 1_200_000];
+    await withTelegram(async (sent) => {
+      for (let i = 0; i < sizes.length; i++) {
+        const files = sizes.slice(0, i + 1).map((size, n) => ({ key: `daily/n${n}`, hoursAgo: 1 + (i - n) * 24, size }));
+        await checkPaperclipBackupFreshness(env(bucket(files).r2, kv), { nowMs: NOW });
+      }
+      assert.equal(sent.length, 3, "at 10 MB, 3.5 MB and 1.2 MB");
+    });
+  });
+
+  const nightly = async (sizes: number[], sent: string[]) => {
+    const { kv } = memoryKV();
+    const alertNights: number[] = [];
+    for (let i = 0; i < sizes.length; i++) {
+      const files = sizes.slice(0, i + 1).map((size, n) => ({ key: `daily/n${n}`, hoursAgo: 1 - n * 24, size }));
+      const before = sent.length;
+      await checkPaperclipBackupFreshness(env(bucket(files).r2, kv), { nowMs: NOW + i * 24 * HOUR });
+      if (sent.length > before) alertNights.push(i);
+    }
+    return alertNights;
+  };
+
+  it("tells of a backup that shrinks a little every night, each time it halves", async () => {
+    await withTelegram(async (sent) => {
+      const nights = await nightly(Array.from({ length: 40 }, (_, n) => Math.round(22_000_000 * 0.9 ** n)), sent);
+      assert.equal(nights[0], 7);
+      assert.ok(nights.length >= 5, String(nights));
+      assert.ok(sent.every((t) => t.startsWith("RED")));
+    });
+    await withTelegram(async (sent) => {
+      const nights = await nightly(Array.from({ length: 80 }, (_, n) => Math.round(22_000_000 * 0.98 ** n)), sent);
+      assert.equal(nights[0], 35, "a 2% slide is told once it has halved");
+    });
+  });
+
+  it("does not message every second night when good and bad files take turns", async () => {
+    await withTelegram(async (sent) => {
+      await nightly([...Array(8).fill(8_000_000), ...Array.from({ length: 20 }, (_, n) => (n % 2 ? 8_000_000 : 3_000_000)), ...Array(8).fill(8_000_000)], sent);
+      assert.deepEqual(sent.map((t) => t.slice(0, 3)), ["RED", "OK:", "RED", "OK:"]);
+    });
+  });
+
+  it("always tells of a new missed night, after good and bad files took turns or a recovery message failed", async () => {
+    const day = (kv: KVNamespace, sizes: Array<number | null>, i: number) => {
+      const files = sizes.slice(0, i + 1).flatMap((size, n) => (size === null ? [] : [{ key: `daily/n${n}`, hoursAgo: 1 - n * 24, size }]));
+      return checkPaperclipBackupFreshness(env(bucket(files).r2, kv), { nowMs: NOW + i * 24 * HOUR });
+    };
+    const B = 100_000_000;
+    const turns = [...Array(7).fill(B), 10_000_000, B, 10_000_000, B, null, null, B, null, null, null];
+    await withTelegram(async (sent) => {
+      const { kv } = memoryKV();
+      for (let i = 0; i < turns.length; i++) await day(kv, turns, i);
+      assert.equal(sent.filter((t) => /missed/.test(t)).length, 2);
+      assert.match(sent.at(-1)!, /missed/);
+    });
+    const { kv } = memoryKV();
+    const sizes = [B, null, null, B, null, null]; // a check at 25 h is still in time
+    await withTelegram(async (sent) => { await day(kv, sizes, 0); await day(kv, sizes, 2); assert.equal(sent.length, 1); });
+    await withTelegram(async () => { await day(kv, sizes, 3); }, false);
+    await withTelegram(async (sent) => { await day(kv, sizes, 5); assert.equal(sent.length, 1); });
+  });
+
+  it("fails an empty file even with nothing to compare it with", async () => {
+    await withTelegram(async () => {
+      const r = await checkPaperclipBackupFreshness(env(bucket([{ key: "daily/x", hoursAgo: 1, size: 200 }]).r2, memoryKV().kv), { nowMs: NOW });
+      assert.equal(r.problem, "too_small");
+    });
+  });
+
   it("reports a missing binding and an empty bucket as problems", async () => {
     const { kv } = memoryKV();
     await withTelegram(async (sent) => {

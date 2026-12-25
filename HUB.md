@@ -318,7 +318,7 @@ Keys live in the Worker secret `HUB_ASK_KEYS`, JSON `{"<agent>":"<lowercase hex 
 
 ## Ledger view (read-only)
 
-`/hub-api/ledger` and the **Ledger** page show `views/ledger.json` from the private `BigSimmo/system-ledger` repo (main; refreshed daily 07:00 AWST by a PC task): agents, work counts, unregistered names, 40 recent items. Cached about 10 minutes in `OAUTH_KV`. Needs a read-only token with Contents read on system-ledger only: `GITHUB_LEDGER_READ_TOKEN` (Worker secret) or Secrets Store binding `SS_GITHUB_LEDGER_READ_TOKEN`. Without it, or on 404, the page shows a calm "not reachable yet" state.
+`/hub-api/ledger` and the **Ledger** page show `views/ledger.json` from the private `BigSimmo/system-ledger` repo (branch `ledger-data`, or `main` until that branch exists; refreshed daily 07:00 AWST by a PC task): agents, work counts, unregistered names, 40 recent items. Cached about 10 minutes in `OAUTH_KV`. Needs a read-only token with Contents read on system-ledger only: `GITHUB_LEDGER_READ_TOKEN` (Worker secret) or Secrets Store binding `SS_GITHUB_LEDGER_READ_TOKEN`. Without it, or on 404, the page shows a calm "not reachable yet" state.
 
 ## Alerts and lights (24 Dec 2026)
 

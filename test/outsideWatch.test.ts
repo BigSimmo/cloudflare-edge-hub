@@ -246,6 +246,7 @@ describe("outside watch ping (Healthchecks.io)", () => {
     const okPings = await runScheduled("*/5 * * * *", makeEnv(false));
     assert.deepEqual(okPings, [{ url: VALID_URL, method: "GET" }]);
 
+    assert.deepEqual(await runScheduled("*/5 * * * *", makeEnv(true)), [], "a first failed run sends nothing");
     const failPings = await runScheduled("*/5 * * * *", makeEnv(true));
     assert.deepEqual(failPings, [{ url: `${VALID_URL}/fail`, method: "GET" }]);
   });

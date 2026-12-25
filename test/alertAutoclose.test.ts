@@ -1,7 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { bridgeInboxAlerts } from "../src/alertBridge.ts";
+import { bridgeInboxAlerts, clearedAlerts } from "../src/alertBridge.ts";
+import worker from "../src/index.ts";
 import { EdgeHubState } from "../src/state.ts";
 import type { Env } from "../src/types.ts";
 
@@ -178,42 +180,194 @@ function setup(on: boolean) {
   return { ...f, issue, patches, event, age };
 }
 
-describe("hub-opened outage tickets close themselves", () => {
-  const key = "cloud-health:monitor:demo";
-  const run = async (f: ReturnType<typeof setup>, k = key) => {
-    await f.event(k, "open");
-    await bridgeInboxAlerts(f.env);
-    await f.event(k, "resolve");
-    await bridgeInboxAlerts(f.env);
+/** Paperclip as it is: the hub's key may read tasks and make them, and any change to one is refused. */
+function cleared(on = false) {
+  const f = setup(on);
+  const s = { read: 200 }, asked: string[] = [];
+  let made = 0;
+  const base = f.env.PAPERCLIP_SERVICE as unknown as { fetch(u: string, i?: RequestInit): Promise<Response> };
+  (f.env as any).PAPERCLIP_SERVICE = { async fetch(url: string, init: RequestInit = {}) {
+    if (init.method && init.method !== "POST") { asked.push(`${init.method} ${url}`); return new Response("no", { status: 403 }); }
+    if (init.method === "POST") {
+      if (!/\/companies\/[^/]+\/issues$/.test(url)) { asked.push(url); return new Response("no", { status: 403 }); }
+      f.issue.id = `i${++made}`; f.issue.status = "todo"; f.issue.description = JSON.parse(String(init.body)).description;
+      return Response.json({ id: f.issue.id, identifier: `T-${made}` });
+    }
+    if (/\/api\/issues\/[^/?]+$/.test(url) && s.read !== 200) return new Response("no", { status: s.read });
+    return base.fetch(url, init);
+  } };
+  return {
+    ...f, s, asked, made: () => made,
+    list: async () => (await clearedAlerts(f.env)).alerts,
+    cycles: async (n = 1) => { for (let i = 0; i < n; i++) await bridgeInboxAlerts(f.env); },
+    pending: () => (f.db.prepare("SELECT COUNT(*) AS c FROM alert_events WHERE status = 'pending'").get() as { c: number }).c,
   };
+}
+const AGENT = "cloud-health:health:silent:hermes-cloud", MONITOR = "cloud-health:monitor:demo";
 
-  it("waits for the fault to stay clear, then closes with a note", async () => {
-    const f = setup(true);
-    await run(f);
-    assert.equal(f.patches.length, 0);
-    f.age();
-    await bridgeInboxAlerts(f.env);
-    assert.equal(f.patches[0].status, "done");
-    assert.match(f.patches[0].comment, /hub closed this itself/);
-  });
-
-  it("keeps the one ticket when the fault comes back first", async () => {
-    const f = setup(true);
-    await run(f);
-    await f.event(key, "open");
-    f.age();
-    await bridgeInboxAlerts(f.env);
-    await bridgeInboxAlerts(f.env);
-    assert.equal(f.patches.length, 0);
-  });
-
-  it("leaves alone a parked ticket, a queue alert, and everything while switched off", async () => {
-    for (const [f, k] of [[setup(true), key], [setup(true), "cloud-health:queue"], [setup(false), key]] as const) {
-      if (f.env.HUB_ALERT_AUTOCLOSE && k === key) f.issue.status = "blocked";
-      await run(f, k);
+describe("cleared alerts are listed for the sweeper, and the hub never tries to close a task", () => {
+  it("lists a task after 20 clear minutes, with its marker and no alert text, until the task is finished", async () => {
+    for (const [key, on] of [[AGENT, false], [MONITOR, true]] as const) {
+      const f = cleared(on);
+      await f.event(key, "open"); await f.cycles();
       f.age();
-      await bridgeInboxAlerts(f.env);
-      assert.equal(f.patches.length, 0);
+      assert.deepEqual(await f.list(), [], "still faulty");
+      await f.event(key, "resolve"); await f.cycles(2);
+      assert.deepEqual(await f.list(), [], "clear for less than 20 minutes");
+      f.age(); await f.cycles(3);
+      const [a, ...rest] = await f.list();
+      assert.equal(rest.length, 0);
+      assert.deepEqual(Object.keys(a).sort(), ["clearedAt", "intentId", "issueId", "sourceKey"]);
+      assert.equal(a.issueId, "i1");
+      assert.equal(a.sourceKey, key.replace("cloud-health:", ""));
+      assert.ok(f.issue.description.includes(`alertbridge-intent: ${a.intentId}`));
+      assert.equal(f.pending(), 0);
+      f.s.read = 503; f.issue.status = "done"; await f.cycles();
+      assert.equal((await f.list()).length, 1, "an unreadable task stays listed");
+      f.s.read = 200; await f.cycles();
+      assert.deepEqual(await f.list(), []);
+      assert.equal((await f.state.getAlertSource(key))?.state, "closed");
+      assert.deepEqual(f.asked, []);
+      f.db.close();
+    }
+  });
+
+  it("a fault that comes back leaves the list at once, and uses the same task if it is still open", async () => {
+    for (const [key, on] of [[AGENT, false], [MONITOR, true]] as const) {
+      for (const finished of [false, true]) {
+        const f = cleared(on);
+        await f.event(key, "open"); await f.cycles();
+        await f.event(key, "resolve"); f.age(); await f.cycles();
+        assert.equal((await f.list()).length, 1);
+        await f.event(key, "open");
+        assert.deepEqual(await f.list(), [], "before the next run");
+        if (finished) f.issue.status = "done";
+        f.age(); await f.cycles(2);
+        assert.deepEqual(await f.list(), []);
+        assert.equal(f.made(), finished ? 2 : 1);
+        assert.equal((await f.state.getAlertSource(key))?.state, "open");
+        f.db.close();
+      }
+    }
+  });
+
+  it("an unreadable task decides nothing, and a task closed by hand is never listed", async () => {
+    const f = cleared();
+    await f.event(AGENT, "open"); await f.cycles();
+    await f.event(AGENT, "resolve"); f.age();
+    f.s.read = 500; await f.cycles(4);
+    assert.equal(f.pending(), 1);
+    assert.deepEqual(await f.list(), []);
+    f.s.read = 200; f.issue.status = "done"; await f.cycles();
+    assert.equal(f.pending(), 0);
+    assert.deepEqual(await f.list(), []);
+    assert.equal((await f.state.getAlertSource(AGENT))?.state, "closed");
+    f.db.close();
+  });
+
+  it("a task that was deleted counts as finished", async () => {
+    const f = cleared();
+    await f.event(AGENT, "open"); await f.cycles();
+    f.s.read = 404; await f.event(AGENT, "resolve"); await f.cycles();
+    assert.equal(f.pending(), 0);
+    assert.equal((await f.state.getAlertSource(AGENT))?.state, "closed");
+    await f.event(AGENT, "open"); await f.cycles(3);
+    assert.equal(f.made(), 2, "one new task when the fault comes back");
+    assert.equal(f.pending(), 0);
+    f.db.close();
+  });
+
+  it("leaves alone a parked outage ticket, a queue alert, and outages while switched off", async () => {
+    for (const [f, k, parked] of [[cleared(true), MONITOR, true], [cleared(true), "cloud-health:queue", false], [cleared(false), MONITOR, false]] as const) {
+      await f.event(k, "open"); await f.cycles();
+      if (parked) f.issue.status = "blocked";
+      await f.event(k, "resolve"); f.age(); await f.cycles(2);
+      assert.deepEqual(await f.list(), []);
+      assert.deepEqual(f.asked, []);
+      f.db.close();
+    }
+  });
+
+  it("holds at most 50, oldest first, and a task that no longer exists drops off", async () => {
+    const f = cleared();
+    for (let i = 0; i < 55; i++) await f.event(`${AGENT}-${i}`, "open");
+    await f.cycles(4);
+    for (let i = 0; i < 55; i++) await f.event(`${AGENT}-${i}`, "resolve");
+    f.db.prepare("UPDATE alert_events SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || (200 - seq) || ' minutes')").run();
+    await f.cycles(4);
+    const list = await f.list();
+    assert.equal(list.length, 50);
+    assert.deepEqual(list.map((a) => a.clearedAt), list.map((a) => a.clearedAt).sort());
+    f.s.read = 404; await f.cycles(6);
+    assert.deepEqual(await f.list(), []);
+    f.db.close();
+  });
+
+  it("only the full hub token can read it", async () => {
+    const f = cleared();
+    await f.event(AGENT, "open"); await f.cycles();
+    await f.event(AGENT, "resolve"); f.age(); await f.cycles();
+    const go = (token?: string, method = "GET") => worker.fetch(new Request("https://edge.joshsimpson.me/api/alerts/cleared", {
+      method, headers: token ? { authorization: `Bearer ${token}` } : {},
+    }), f.env, {} as ExecutionContext);
+    const hash = createHash("sha256").update("check-in-key").digest("hex");
+    (f.env as any).HUB_CHECKIN_KEYS = JSON.stringify({ "hermes-cloud": hash });
+    for (const t of [undefined, "wrong", "check-in-key"]) assert.equal((await go(t)).status, 401);
+    const res = await go("test-edge-hub-token");
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    const body = (await res.json()) as any;
+    assert.equal(body.version, 1);
+    assert.equal(body.alerts.length, 1);
+    assert.notEqual((await go("test-edge-hub-token", "POST")).status, 200);
+    (f.state as any).clearedAlertTasks = async () => { throw new Error("store"); };
+    assert.equal((await go("test-edge-hub-token")).status, 503, "never an empty list when it can't be read");
+    f.db.close();
+  });
+});
+
+describe("agent alerts: old ones don't become new tasks", () => {
+  it("a fault that comes back after someone closed the task by hand raises a new one, and a real repeat doesn't", async () => {
+    for (const byHand of [true, false]) {
+      const f = cleared();
+      await f.event(AGENT, "open"); await f.cycles();
+      f.s.read = 503; await f.event(AGENT, "resolve"); await f.cycles();
+      if (byHand) f.issue.status = "done";
+      await f.event(AGENT, "open"); await f.cycles(2);
+      assert.equal(f.made(), 1, "an unreadable task decides nothing");
+      assert.equal(f.pending(), 1);
+      f.s.read = 200; await f.cycles();
+      assert.equal(f.made(), byHand ? 2 : 1);
+      assert.equal(f.pending(), 0);
+      assert.equal((await f.state.getAlertSource(AGENT))?.state, "open");
+      f.db.close();
+    }
+  });
+
+  it("a backlog raises one task only if it ends in a real fault, and leaves nothing waiting", async () => {
+    for (const [ops, made] of [[["open", "resolve", "open", "resolve", "open"], 1], [["open", "resolve", "open", "resolve"], 0]] as const) {
+      const f = cleared();
+      for (const op of ops) await f.event(AGENT, op);
+      const r = await bridgeInboxAlerts(f.env);
+      assert.equal(r.unmatched + r.failed, 0);
+      await f.cycles(4);
+      assert.equal(f.made(), made);
+      assert.equal(f.pending(), 0);
+      f.db.close();
+    }
+  });
+
+  it("the queue left on 25 Dec: whether or not the first task is done by hand, nothing new is raised", async () => {
+    for (const byHand of [true, false]) {
+      const f = cleared();
+      await f.event(AGENT, "open"); await f.cycles();
+      for (const op of ["resolve", "open", "resolve"] as const) await f.event(AGENT, op);
+      if (byHand) f.issue.status = "done";
+      f.age(); await f.cycles(5);
+      assert.equal(f.made(), 1);
+      assert.equal((await f.list()).length, byHand ? 0 : 1);
+      assert.equal(f.pending(), 0);
+      f.db.close();
     }
   });
 });

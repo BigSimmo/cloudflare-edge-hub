@@ -110,7 +110,7 @@ describe("search_everywhere direct routes: PC off", () => {
     const pending = search(makeEnv(), { pc: () => new Promise<Response>((r) => { answer = r; }) }, { sources: ["notion"] });
     for (let i = 0; i < 20; i += 1) await new Promise((r) => setImmediate(r));
     t.mock.timers.tick(13_000);
-    answer(Response.json({ results: [{ source: "notion", title: "From the PC" }] }));
+    answer(Response.json({ results: [{ source: "notion", title: "From the PC" }], sources: { notion: { status: "ok", count: 1 } } }));
     const { calls, titles } = await pending;
     assert.deepEqual(titles("notion"), ["From the PC"]);
     assert.deepEqual(direct(calls), []);
@@ -150,12 +150,79 @@ describe("search_everywhere direct routes: PC off", () => {
 describe("search_everywhere direct routes: PC on", () => {
   it("uses the PC alone when it answers, including when it finds nothing", async () => {
     const pc = (url: string) => Response.json({
-      results: [{ source: "drive", title: "From the PC" }], sources: {},
+      results: [{ source: "drive", title: "From the PC" }],
+      sources: { drive: { status: "ok", count: 1 }, notion: { status: "ok", count: 0 } },
     });
     const { out, calls, titles } = await search(makeEnv(), { pc });
     assert.deepEqual(titles("drive"), ["From the PC"]);
     assert.equal(out.sources.notion.count, 0);
     assert.deepEqual(direct(calls), []);
+  });
+
+  it("a source that failed on the PC is not reported as searched with nothing found (made-up data)", async () => {
+    const pc = () => Response.json({
+      results: [{ source: "zotero", title: "Lithium paper" }],
+      sources: { drive: { status: "timeout", reason: "timed out" }, notion: { status: "error", reason: "private upstream text" }, zotero: { status: "ok", count: 1 } },
+    });
+    const sources = [...SOURCES, "zotero"];
+    const withKeys = await search(makeEnv(), { pc, files: [file("Lithium plan.pdf", ROOT)], pages: [page("Lithium page")] }, { sources });
+    assert.deepEqual(withKeys.titles("drive"), ["Lithium plan.pdf"]);
+    assert.deepEqual(withKeys.titles("notion"), ["Lithium page"]);
+    assert.deepEqual(withKeys.titles("zotero"), ["Lithium paper"]);
+
+    const noKeys = await search(makeEnv({ DRIVE_SEARCH_SA_KEY: "", NOTION_SEARCH_TOKEN: "" }), { pc }, { sources });
+    assert.equal(noKeys.out.sources.drive.status, "unavailable");
+    assert.equal(noKeys.out.sources.notion.status, "unavailable");
+    assert.equal(noKeys.out.sources.zotero.status, "ok");
+    assert.equal(direct(noKeys.calls).length, 0);
+    assert.ok(!JSON.stringify(noKeys.out).includes("private upstream text"));
+  });
+
+  it("sources with no direct route show the PC's own failure", async () => {
+    const pc = () => Response.json({ results: [], sources: { zotero: { status: "timeout" }, onedrive_personal: { status: "error" }, pc_files: { status: "excluded" } } });
+    const { out } = await search(makeEnv(), { pc }, { sources: ["zotero", "onedrive_personal", "pc_files"] });
+    assert.equal(out.sources.zotero.status, "timeout");
+    assert.equal(out.sources.onedrive_personal.status, "error");
+    assert.equal(out.sources.pc_files.status, "unavailable");
+  });
+
+  it("a stop on the PC is never worked around by a direct route", async () => {
+    // The PC's bridge passes on only results, sources and dropped, so a stop there arrives with no source named.
+    for (const reply of [{ results: [], sources: {}, dropped: {} }, { results: [], sources: {}, estop: true, note: "ESTOP is on" }]) {
+      const { out, calls } = await search(makeEnv(), { pc: () => Response.json(reply), files: [file("Lithium plan.pdf", ROOT)] }, { sources: [...SOURCES, "zotero"] });
+      for (const s of [...SOURCES, "zotero"]) {
+        assert.equal(out.sources[s].status, "unavailable", s);
+        assert.match(out.sources[s].reason ?? "", /ESTOP|stopped/, s);
+      }
+      assert.equal(direct(calls).length, 0);
+    }
+  });
+
+  it("Drive never reads as 0 found when the PC failed and only the agents' folder was searched", async () => {
+    const pc = () => Response.json({ results: [], sources: { drive: { status: "timeout" } } });
+    for (const world of [{ pc }, {}]) {
+      const { out } = await search(makeEnv(), world, { sources: ["drive"] });
+      assert.equal(out.sources.drive.status, "unavailable");
+      assert.equal(out.sources.drive.count, undefined);
+    }
+    // The owner's hub page keeps what it showed before when the PC is off.
+    const owner = await search(makeEnv(), {}, { sources: ["drive"] }, true);
+    assert.deepEqual(owner.out.sources.drive, { status: "ok", count: 0 });
+  });
+
+  it("a source the PC has no route to reads unavailable, and Drive still tries its direct route", async () => {
+    const pc = () => Response.json({ results: [], sources: { drive: { status: "unavailable" }, notes: { status: "unavailable" } } });
+    const { out, titles } = await search(makeEnv(), { pc, files: [file("Lithium plan.pdf", ROOT)] }, { sources: ["drive", "notes"] });
+    assert.deepEqual(titles("drive"), ["Lithium plan.pdf"]);
+    assert.equal(out.sources.notes.status, "unavailable");
+  });
+
+  it("a PC that names a source as not searched stays a refusal for it", async () => {
+    const pc = () => Response.json({ results: [], sources: { drive: { status: "excluded" }, notion: { status: "ok", count: 0 } } });
+    const { out, calls } = await search(makeEnv(), { pc, files: [file("Lithium plan.pdf", ROOT)] });
+    assert.equal(out.sources.drive.status, "unavailable");
+    assert.equal(out.sources.notion.count, 0);
+    assert.equal(direct(calls).length, 0);
   });
 
   it("a refusal by the PC stays a refusal", async () => {

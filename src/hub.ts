@@ -15,6 +15,7 @@
  *  - WA Health mail NEVER appears on the dashboard.
  *  - No secrets and no patient details, ever.
  */
+import { isHubV2Path, loadHubV2 } from "./hubV2.ts";
 import { buildCapabilityMap } from "./hubCapabilities";
 import { actionsEnabled, handleHubAction } from "./hubActions";
 import { askResponse } from "./hubAsk";
@@ -49,6 +50,7 @@ import { loadLedger } from "./hubLedger";
 import { loadCatalogue } from "./hubCatalogue";
 import { listChanges, listChangeFeedWindow } from "./hubChanges";
 import { computeDeployGap, DEPLOY_TARGETS } from "./hubDeployGap";
+import { computeTracker, handleLiveReport, isLiveReport, listLiveReceipts, saveTracker, updateBehindSince } from "./liveTracker";
 import { PARKED_AGENTS, isPhaseCheckin, phaseStatus } from "./hubPlan";
 import { buildDocsRegisterView, isDocsRegisterCheckin } from "./docsRegister";
 import { readBackupsOpen, readRealDrill } from "./backupGate";
@@ -247,7 +249,8 @@ export async function listCheckins(env: Env, nowMs = Date.now(), { includeRetire
     : observeCheckin({ ...row, status }, nowMs));
 }
 
-export async function handleCheckinPost(request: Request, env: Env): Promise<Response> {
+/** `placeKey` is true only when the caller proved itself with its own per-place key. */
+export async function handleCheckinPost(request: Request, env: Env, placeKey = false): Promise<Response> {
   let body: Record<string, unknown>;
   try {
     body = (await parseBoundedJsonObject(request, 16384)) as Record<string, unknown>;
@@ -283,6 +286,12 @@ export async function handleCheckinPost(request: Request, env: Env): Promise<Res
     } catch {
       return jsonResponse({ error: "ops_db_unavailable" }, 503);
     }
+  }
+  if (isLiveReport(body)) {
+    // The shared token could speak for any place, so it can't report what a place is running.
+    if (!placeKey) return jsonResponse({ error: "place_key_required" }, 403);
+    const result = await handleLiveReport(env, body);
+    return jsonResponse(result.body, result.status);
   }
   let input: CheckinInput;
   try {
@@ -333,6 +342,21 @@ async function safe<T>(fn: () => Promise<T>): Promise<{ value: T | null; error?:
   } catch (err) {
     return { value: null, error: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 120) };
   }
+}
+
+/** What each place holds against what is approved. Null when the receipts can't be read. */
+async function readTracker(env: Env, checkins: readonly CheckinView[], changes: Awaited<ReturnType<typeof listChangeFeedWindow>> | null, nowMs: number) {
+  const receipts = await listLiveReceipts(env);
+  if (!receipts) return null;
+  const source = checkins.find((c) => c.agent === RULES_SOURCE_ID && c.kind === "source" && c.observed === "ok");
+  let rulesHash: string | null = null;
+  try {
+    const hash = (JSON.parse(source?.rules_json ?? "{}") as Record<string, unknown>)["core.md"];
+    if (typeof hash === "string") rulesHash = hash;
+  } catch {
+    // An unreadable source stays null, which the tracker shows as "can't be read" rather than current.
+  }
+  return computeTracker({ receipts, rulesHash, merges: changes?.items ?? [], truncated: changes?.truncated ?? [] }, nowMs);
 }
 
 /** Read-only summary for the hub page. */
@@ -642,15 +666,27 @@ export async function publishPulledSourceCheckin(env: Env, source: { state: stri
   return true;
 }
 
-export async function hubV3Cycle(env: Env, opts: { hourly: boolean }, nowMs = Date.now()) {
+export async function hubV3Cycle(env: Env, opts: { hourly: boolean; onHourlyFailure?: () => void }, nowMs = Date.now()) {
   const source = await refreshRulesSource(env, { nowMs });
   await publishPulledSourceCheckin(env, source, nowMs).catch(() => false);
   const checkins = (await listCheckins(env, nowMs)) ?? [];
   const drift = await reconcileRuleDrift(env, checkins, nowMs);
+  // Tracking only: a fault here must not stop the rules or docs checks.
+  await listChangeFeedWindow(env, nowMs, DEPLOY_TARGETS)
+    .then((changes) => readTracker(env, checkins, changes, nowMs))
+    .then(async (rows) => {
+      if (!rows) return;
+      await updateBehindSince(env, rows, nowMs);
+      await saveTracker(env, rows, nowMs);
+    })
+    .catch(() => undefined);
   let docs: Awaited<ReturnType<typeof checkDocsOverdue>> | null = null;
   if (opts.hourly) {
     const cache = await readPaperclipIssueCache(env).catch(() => null);
-    docs = await checkDocsOverdue(env, cache ? cache.issues : null, nowMs);
+    docs = await checkDocsOverdue(env, cache ? cache.issues : null, nowMs).catch((err) => {
+      opts.onHourlyFailure?.();
+      throw err;
+    });
   }
   return { source: source.state, drift: drift.differing, docs: docs?.outcome ?? "skipped" };
 }
@@ -719,6 +755,7 @@ export function hubHostRouteAllowed(method: string, path: string): boolean {
   return (
     path === "/" ||
     path === "/hub" ||
+    isHubV2Path(path) ||
     path === "/hub-api/summary" ||
     path === "/hub-api/v3" ||
     path === "/hub-api/ledger" ||
@@ -771,7 +808,9 @@ export async function handleHubRoute(request: Request, env: Env, url: URL, auth:
   }
   if (url.pathname === "/sw.js") return servePwaAsset("/sw.js", url.hostname, method) ?? jsonResponse({ error: "not_found" }, 404);
   const nonce = crypto.randomUUID().replace(/-/g, "");
-  const resp = renderHubHtml(nonce, auth);
+  // index.ts rewrites "/" to "/hub" before it gets here. The edge host's own /hub keeps the old page.
+  const page = url.hostname === HUB_HOST ? await loadHubV2(env, url.pathname, nonce) : null;
+  const resp = page ? hubHtmlResponse(page, nonce) : renderHubHtml(nonce, auth);
   return method === "HEAD" ? new Response(null, { status: resp.status, headers: resp.headers }) : resp;
 }
 
@@ -779,7 +818,8 @@ function escapeHtmlAttr(v: string): string {
   return v.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-export function renderHubHtml(nonce: string, auth: DashboardAuthResult): Response {
+/** One set of headers for the old and the new page, so the security policy can't drift between them. */
+export function hubHtmlResponse(html: string, nonce: string): Response {
   const csp = [
     "default-src 'none'",
     `script-src 'nonce-${nonce}'`,
@@ -792,6 +832,19 @@ export function renderHubHtml(nonce: string, auth: DashboardAuthResult): Respons
     "form-action 'none'",
     "frame-ancestors 'none'",
   ].join("; ");
+  return new Response(html, {
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "content-security-policy": csp,
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "x-robots-tag": "noindex, nofollow",
+    },
+  });
+}
+
+export function renderHubHtml(nonce: string, auth: DashboardAuthResult): Response {
   const who = escapeHtmlAttr(auth.via === "access" ? String(auth.user) : "bearer token");
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -813,14 +866,5 @@ export function renderHubHtml(nonce: string, auth: DashboardAuthResult): Respons
 <div id="ov" hidden><div class="bd"></div><div class="dlg" role="dialog" aria-modal="true" tabindex="-1"></div></div>
 <script nonce="${nonce}">${HUB_JS}</script>
 </body></html>`;
-  return new Response(html, {
-    headers: {
-      "content-type": "text/html; charset=utf-8",
-      "cache-control": "no-store",
-      "content-security-policy": csp,
-      "x-content-type-options": "nosniff",
-      "referrer-policy": "no-referrer",
-      "x-robots-tag": "noindex, nofollow",
-    },
-  });
+  return hubHtmlResponse(html, nonce);
 }

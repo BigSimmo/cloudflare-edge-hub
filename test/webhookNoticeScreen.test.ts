@@ -1,0 +1,396 @@
+// Incoming service notices are screened before they are stored, queued, assessed or sent. All details are made up.
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { describe, it } from "node:test";
+import { buildGithubAlertEvent } from "../src/alertEvents.ts";
+import { changeFromGithubEvent } from "../src/hubChanges.ts";
+import { DEPLOY_TARGETS } from "../src/hubDeployGap.ts";
+import { EdgeHubState } from "../src/state.ts";
+import type { Env } from "../src/types.ts";
+import { noticeBlocked } from "../src/security.ts";
+import { handleWebhook, screenWebhookNotice } from "../src/webhooks.ts";
+
+const NAME = "Jane Citizen";
+const NUMBER = "Z7654321";
+const DETAILS = `Patient name: ${NAME} UMRN ${NUMBER}`;
+const LEAK = /Citizen|7654321/i;
+const REPO = "BigSimmo/edge-platform";
+
+function sqliteD1(db: DatabaseSync): D1Database {
+  const prepare = (sql: string) => {
+    let params: unknown[] = [];
+    const stmt = {
+      bind(...args: unknown[]) { params = args; return stmt; },
+      async run() { return { success: true, meta: { changes: Number(db.prepare(sql).run(...(params as [])).changes) } }; },
+      async all() { return { success: true, results: db.prepare(sql).all(...(params as [])), meta: {} }; },
+      async first() { return db.prepare(sql).get(...(params as [])) ?? null; },
+      async raw() { return []; },
+    };
+    return stmt;
+  };
+  return {
+    prepare,
+    async batch(stmts: Array<{ run(): Promise<unknown> }>) { return Promise.all(stmts.map((s) => s.run())); },
+    async exec(sql: string) { db.exec(sql); return { count: 1, duration: 1 }; },
+  } as unknown as D1Database;
+}
+
+function memoryKV(store: Map<string, string>): KVNamespace {
+  return {
+    async get(key: string) { return store.get(key) ?? null; },
+    async put(key: string, value: string) { store.set(key, String(value)); },
+    async delete(key: string) { store.delete(key); },
+    async list(opts?: { prefix?: string }) {
+      return { keys: [...store.keys()].filter((k) => k.startsWith(opts?.prefix || "")).map((name) => ({ name })), list_complete: true, cursor: "" };
+    },
+  } as unknown as KVNamespace;
+}
+
+const dump = (db: DatabaseSync): Record<string, unknown[]> => Object.fromEntries(
+  (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as Array<{ name: string }>)
+    .map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}"`).all()]));
+
+/** Real hub state and audit database; everything that leaves the handler is kept so the tests can look through it. */
+function fixture(overrides: Record<string, unknown> = {}) {
+  const hubDb = new DatabaseSync(":memory:");
+  const opsDb = new DatabaseSync(":memory:");
+  const kv = new Map<string, string>();
+  const queued: any[] = [];
+  const sent: string[] = [];
+  const prompts: string[] = [];
+  const logs: string[] = [];
+  const storage = new Map<string, unknown>();
+  let state!: EdgeHubState;
+  const env = {
+    HUB_STATE: { idFromName: () => "primary", get: () => state },
+    OAUTH_KV: memoryKV(kv), BACKUPS_KV: memoryKV(kv), OPS_DB: sqliteD1(opsDb),
+    INTAKE_QUEUE: { async send(message: unknown) { queued.push(message); } },
+    AI: { async run(_model: string, input: unknown) { prompts.push(JSON.stringify(input)); return { response: '{"urgency":"high","summary":"made-up triage"}' }; } },
+    WEBHOOK_SECRET: "test-webhook-secret", CF_WEBHOOK_AUTH_SECRET: "test-webhook-secret",
+    TELEGRAM_BOT_TOKEN: "123456:TEST_BOT_TOKEN", TELEGRAM_CHAT_ID: "-100",
+    ...overrides,
+  } as unknown as Env;
+  state = new EdgeHubState({
+    blockConcurrencyWhile: (fn: () => Promise<void>) => fn(),
+    storage: {
+      get: async (key: string) => storage.get(key),
+      put: async (key: string, value: unknown) => void storage.set(key, value),
+      delete: async (key: string) => storage.delete(key),
+      sql: {
+        exec(query: string, ...args: (string | number | null)[]) {
+          if (!args.length && /CREATE TABLE/.test(query)) return void hubDb.exec(query);
+          const rows = hubDb.prepare(query).all(...args);
+          return { toArray: () => rows, one: () => rows[0] };
+        },
+      },
+      transactionSync(fn: () => unknown) {
+        hubDb.exec("BEGIN");
+        try { const value = fn(); hubDb.exec("COMMIT"); return value; } catch (err) { hubDb.exec("ROLLBACK"); throw err; }
+      },
+    },
+  } as unknown as DurableObjectState, env);
+
+  async function post(source: string, body: unknown, headers: Record<string, string> = {}) {
+    const payload = JSON.stringify(body);
+    const originalFetch = globalThis.fetch;
+    const originalLog = console.log;
+    globalThis.fetch = async (_url, init) => {
+      sent.push(String(JSON.parse(String(init?.body || "{}")).text));
+      return Response.json({ ok: true, result: { message_id: 1 } });
+    };
+    console.log = (...args: unknown[]) => { logs.push(args.join(" ")); };
+    try {
+      const response = await handleWebhook(new Request(`https://edge.example/webhooks/${source}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json", "x-edge-secret": "test-webhook-secret", "cf-webhook-auth": "test-webhook-secret",
+          "x-hub-signature-256": "sha256=" + createHmac("sha256", "test-webhook-secret").update(payload).digest("hex"),
+          ...headers,
+        },
+        body: payload,
+      }), env, source);
+      return { status: response.status, json: (await response.json()) as any };
+    } finally {
+      globalThis.fetch = originalFetch;
+      console.log = originalLog;
+    }
+  }
+  const everything = (json?: unknown) => JSON.stringify({ hub: dump(hubDb), ops: dump(opsDb), kv: [...kv], queued, sent, prompts, logs, json });
+  return { env, state, hubDb, opsDb, queued, sent, prompts, logs, post, everything };
+}
+
+const pr = (title: string, extra: Record<string, unknown> = {}) => ({
+  action: "opened", repository: { full_name: REPO }, pull_request: { title, html_url: "https://github.example/pr/1", ...extra },
+});
+const run = (name: string, extra: Record<string, unknown> = {}) => ({
+  action: "completed", repository: { id: 7, full_name: REPO },
+  workflow_run: { id: 11, run_attempt: 1, workflow_id: 5, name, status: "completed", conclusion: "failure", head_branch: "main",
+    updated_at: "2026-12-20T00:00:00Z", ...extra },
+});
+
+describe("incoming notice screening", () => {
+  const cases: Array<[string, string, unknown, Record<string, string>?]> = [
+    ["generic", "generic", { title: "Job failed", message: DETAILS }],
+    ["generic, split across title and message", "generic", { title: `Patient name: ${NAME}`, message: `UMRN ${NUMBER}`, level: "error" }],
+    ["generic, number past the stored length", "generic", { title: `Failed for patient ${NAME}`, message: `${"plain words ".repeat(200)} UMRN ${NUMBER}`, level: "error" }],
+    ["generic, in the event name", "generic", { event: DETAILS, title: "Job failed" }],
+    ["generic, sent on to Paperclip", "generic", { title: "Job failed", message: DETAILS, target: "paperclip" }],
+    ["generic, filtered as noise", "generic", { title: "ok", level: "info", event: DETAILS }],
+    ["generic, dry run", "generic", { title: "Job failed", message: DETAILS, dry_run: true }],
+    ["railway", "railway", { status: "FAILED", service: { name: DETAILS } }],
+    ["sentry", "sentry", { action: "created", data: { issue: { title: `Error: ${DETAILS}`, level: "error" } } }, { "sentry-hook-resource": "issue" }],
+    ["github pull request", "github", pr(DETAILS), { "x-github-event": "pull_request" }],
+    ["github workflow failure", "github", run(DETAILS), { "x-github-event": "workflow_run" }],
+    ["github branch in the change feed", "github",
+      { ...pr("Tidy up", { merged: true, number: 3, merged_at: "2026-12-20T00:00:00Z", base: { ref: `patient-${NAME.replace(" ", "-")}-UMRN-${NUMBER}` } }), action: "closed" },
+      { "x-github-event": "pull_request" }],
+    ["cloudflare", "cloudflare", { name: "Tunnel alert", text: DETAILS, alert_type: "tunnel_health_event" }],
+    ["cloudflare, in the alert type", "cloudflare", { name: "Tunnel alert", text: "down", alert_type: DETAILS }],
+    ["cloudflare, split across name and text", "cloudflare", { name: `Patient name: ${NAME}`, text: `UMRN ${NUMBER}`, alert_type: "x" }],
+  ];
+  for (const [label, source, body, headers] of cases) {
+    it(`keeps details out of every store, queue, prompt, alert, log and reply: ${label}`, async () => {
+      const f = fixture();
+      const { status, json } = await f.post(source, body, headers);
+      assert.ok(status < 300, `status ${status}`);
+      assert.doesNotMatch(f.everything(json), LEAK);
+    });
+  }
+
+  it("still delivers a withheld alert, with its priority and where to look", async () => {
+    const f = fixture();
+    const { status, json } = await f.post("generic", { title: "Job failed", message: DETAILS });
+    assert.equal(status, 202);
+    assert.equal(json.queued, true);
+    assert.equal(f.prompts.length, 0);
+    assert.equal(f.queued.length, 1);
+    assert.equal(f.queued[0].priority, "high");
+    assert.equal(f.queued[0].title, "[generic] notice (details withheld)");
+    assert.match(f.queued[0].body, /Open generic to see this notice/);
+    assert.equal(f.sent.length, 1);
+    assert.match(f.sent[0], /details withheld/);
+  });
+
+  it("still pages for a withheld outage or emergency stop, without any of its text", async () => {
+    for (const body of [
+      { title: "Paperclip Server is down", message: `Incident ref ${NUMBER}` },
+      { title: "ESTOP on", message: DETAILS },
+      { title: "Emergency stop pressed", message: DETAILS },
+      { event: "service_down", message: DETAILS },
+      { title: "Connection drop", message: `Down since 09:10. ${DETAILS}` },
+      ...["estop_engaged", "E STOP pressed", "system_emergency_stop", "API outages", "Site offline", "Host unreachable", "Hub unhealthy", "serviceDown", "APIDown", "DBOutage", "APIUnavailable", "db2Down", "Agents ESTOPped", "API OUTAGEs", "agents_ESTOPped", "API_OUTAGEs", "hubESTOPped", "Healthy host count down to 0", "Backend mark down", "Mail unavailable", "Downtime started"]
+        .map((title) => ({ title, message: DETAILS })),
+    ]) {
+      const f = fixture();
+      await f.post("generic", body);
+      assert.equal(f.queued[0].priority, "critical", JSON.stringify(body));
+      assert.equal(f.sent.length, 1, JSON.stringify(body));
+      assert.match(f.sent[0], /details withheld[\s\S]*outage, down or emergency stop/);
+      assert.doesNotMatch(f.sent[0] + JSON.stringify(f.queued), LEAK);
+    }
+    for (const title of ["Weekly summary", "Estoppel notes"]) {
+      const quiet = fixture();
+      await quiet.post("generic", { title, message: DETAILS });
+      assert.equal(quiet.sent.length, 0, title);
+    }
+  });
+
+  it("keeps GitHub's fixed event names on a withheld notice", async () => {
+    const f = fixture();
+    assert.equal((await f.post("github", run(DETAILS), { "x-github-event": "workflow_run" })).status, 202);
+    assert.equal(f.queued[0].title, "[github] workflow_run.failure (details withheld)");
+    assert.equal(f.sent.length, 1);
+  });
+
+  it("withholds the text when the filter itself fails", () => {
+    const screened = screenWebhookNotice("sentry", { eventType: NAME, title: DETAILS, summary: DETAILS }, () => { throw new Error("broken"); });
+    assert.equal(screened.withheld, true);
+    assert.equal(screened.eventType, "notice");
+    assert.doesNotMatch(JSON.stringify(screened), LEAK);
+  });
+
+  it("treats text that could not be checked as matching", () => {
+    assert.equal(noticeBlocked("x", () => { throw new Error("broken"); }), true);
+    assert.equal(noticeBlocked("Backup failed"), false);
+  });
+
+  it("delivers every withheld notice that has no delivery id", async () => {
+    const f = fixture();
+    const headers = { "sentry-hook-resource": "issue" };
+    const issue = (title: string, level: string) => ({ action: "created", data: { issue: { title, level } } });
+    await f.post("sentry", issue(`Quiet: ${DETAILS}`, "info"), headers);
+    const first = await f.post("sentry", issue(`First: ${DETAILS}`, "fatal"), headers);
+    const second = await f.post("sentry", issue(`Second: ${DETAILS}`, "fatal"), headers);
+    assert.equal(first.json.duplicate, undefined);
+    assert.equal(second.json.duplicate, undefined);
+    assert.notEqual(first.json.eventId, second.json.eventId);
+    assert.equal(f.queued.length, 2);
+    assert.equal(f.sent.length, 2);
+  });
+
+  it("withholds details that only come together once the title is cut", async () => {
+    const f = fixture();
+    const { json } = await f.post("generic", { title: `Job failed ${NUMBER} ${"x ".repeat(140)}`, message: `Patient name: ${NAME}` });
+    assert.doesNotMatch(f.everything(json), LEAK);
+    assert.equal(f.queued.length, 1);
+  });
+
+  it("withholds details that only come together once a secret is removed", async () => {
+    const f = fixture();
+    const { json } = await f.post("cloudflare", { name: "Tunnel alert", text: `Patient name: ${NAME} Bearer ${"a1B2".repeat(82)} ${NUMBER}`, alert_type: "x" });
+    assert.doesNotMatch(f.everything(json), LEAK);
+    assert.equal(f.sent.length, 1);
+  });
+
+  it("screens the stored record, which has no title between its event name and summary", async () => {
+    const body = { title: `Job failed ${"plain words ".repeat(24)}`, message: `Patient name: ${NAME}`, level: "error" };
+    for (const [extra, headers] of [[{ event: `job-${NUMBER}` }, {}], [{}, { "x-idempotency-key": `job-${NUMBER}` }]] as const) {
+      const f = fixture();
+      await f.post("generic", { ...body, ...extra }, headers as Record<string, string>);
+      const rows = JSON.stringify([f.hubDb.prepare("SELECT * FROM webhook_events").all(), f.opsDb.prepare("SELECT * FROM webhook_audit").all(), f.queued]);
+      assert.ok(!(/Citizen/.test(rows) && /7654321/.test(rows)), rows);
+      assert.equal(f.queued.length, 1);
+    }
+  });
+
+  it("drops an assessment that repeats a name beside a number in the event name or delivery id", async () => {
+    for (const [extra, headers] of [[{ event: `job-${NUMBER}` }, {}], [{}, { "x-idempotency-key": `job-${NUMBER}` }]] as const) {
+      const f = fixture({ AI: { async run() { return { response: `{"urgency":"high","summary":"Patient name: ${NAME}"}` }; } } });
+      const { json } = await f.post("generic", { title: "Job failed", message: `${"plain words ".repeat(40)} Patient name: ${NAME}`, ...extra }, headers as Record<string, string>);
+      assert.equal(json.triage, null);
+      assert.equal(f.queued.length, 1);
+      const record = JSON.stringify(f.hubDb.prepare("SELECT * FROM webhook_events").all());
+      assert.ok(!(/Citizen/.test(record) && /7654321/.test(record)), record);
+    }
+  });
+
+  it("drops an assessment that brings distant details together", async () => {
+    const prompts: string[] = [];
+    const f = fixture({ AI: { async run(_m: string, input: unknown) { prompts.push(JSON.stringify(input)); return { response: `{"urgency":"high","summary":"Record ${NUMBER} failed"}` }; } } });
+    const { json } = await f.post("generic", { title: "Job failed", message: `Patient name: ${NAME} ${"plain words ".repeat(60)} ${NUMBER}` });
+    assert.equal(prompts.length, 1);
+    assert.equal(json.triage, null);
+    assert.equal(f.queued.length, 1);
+    assert.doesNotMatch(f.sent.join(), /Record/);
+  });
+
+  it("leaves ordinary technical notices unchanged", async () => {
+    const f = fixture();
+    await f.post("generic", { title: "Backup failed", message: "Disk 91% full on worker-2", service: "backup", level: "error", event: "backup.failed" });
+    assert.equal(f.queued[0].title, "[generic] Backup failed");
+    assert.match(f.queued[0].body, /Disk 91% full on worker-2 \| level=error \| service=backup/);
+    assert.equal(f.prompts.length, 1);
+    const row = f.opsDb.prepare("SELECT event_type, reason FROM webhook_audit").get() as any;
+    assert.equal(row.event_type, "backup.failed");
+    assert.equal(row.reason, "queued");
+    await f.post("cloudflare", { name: "Tunnel down", text: "pc-tunnel is down", alert_type: "tunnel_health_event" });
+    assert.match(f.sent.at(-1)!, /\[CLOUDFLARE\] Tunnel down\npc-tunnel is down/);
+    assert.ok(f.opsDb.prepare("SELECT id FROM webhook_audit WHERE event_type = 'tunnel_health_event'").get());
+  });
+
+  it("hides a delivery id that completes a match, and still recognises the repeat", async () => {
+    for (const id of [`UMRN-${NUMBER}`, "UMRN Z765 4321"]) {
+      const f = fixture();
+      const body = { title: `Failed for patient name: ${NAME}`, level: "error" };
+      const first = await f.post("generic", body, { "x-idempotency-key": id });
+      // The policy allows a name alone, so what must never be kept is the number that completes the match.
+      assert.doesNotMatch(f.everything(first.json), /7654321|765 4321/, id);
+      assert.match(first.json.eventId, /^wh_generic_del_[0-9a-f]{64}$/);
+      const second = await f.post("generic", body, { "x-idempotency-key": id });
+      assert.equal(second.json.duplicate, true);
+      assert.equal(f.queued.length, 1);
+    }
+  });
+
+  it("keeps ordinary and GitHub delivery ids readable", async () => {
+    const f = fixture();
+    assert.equal((await f.post("generic", { title: "Job failed" }, { "x-idempotency-key": "job-42" })).json.eventId, "wh_generic_del_job-42");
+    const uuid = "0f1e2d3c-1111-2222-3333-444455556666";
+    assert.equal((await f.post("github", pr(DETAILS), { "x-github-event": "pull_request", "x-github-delivery": uuid })).json.eventId, `wh_github_del_${uuid}`);
+  });
+
+  it("screens workflow names with the repository, and gives a failure and its recovery one key", () => {
+    const env = {} as Env;
+    const failed = buildGithubAlertEvent(env, "workflow_run", run(DETAILS), "e1");
+    const recovered = buildGithubAlertEvent(env, "workflow_run", run(DETAILS, { conclusion: "success" }), "e2");
+    assert.ok(failed && recovered);
+    assert.doesNotMatch(JSON.stringify([failed, recovered]), LEAK);
+    assert.equal(failed.sourceKey, recovered.sourceKey);
+    assert.match(JSON.stringify(buildGithubAlertEvent(env, "workflow_run", run("CI"), "e3")), /CI/);
+  });
+
+  it("drops change-feed text that matches together, but keeps main and ordinary rows", () => {
+    const merged = (title: string, ref: string) => changeFromGithubEvent("pull_request", {
+      ...pr(title, { merged: true, number: 3, merged_at: "2026-12-20T00:00:00Z", base: { ref } }), action: "closed",
+    });
+    const split = merged(`Patient name: ${NAME}`, `umrn-${NUMBER}`);
+    assert.equal(split?.title, "PR #3");
+    assert.equal(split?.ref, "");
+    for (const branch of ["main", ...DEPLOY_TARGETS.map((t) => t.branch)]) assert.equal(merged(DETAILS, branch)?.ref, branch);
+    assert.equal(merged("Fix login", "release/2")?.title, "Fix login");
+    assert.equal(merged("Fix login", "release/2")?.ref, "release/2");
+    const deploy = (environment: string) => changeFromGithubEvent("deployment_status", {
+      repository: { full_name: REPO }, deployment: { id: 9, ref: "main", environment },
+      deployment_status: { state: "success", created_at: "2026-12-20T00:00:00Z" },
+    });
+    assert.equal(deploy("production")?.env, "production");
+    assert.doesNotMatch(JSON.stringify(deploy(DETAILS)), LEAK);
+  });
+});
+
+describe("Cloudflare notices that need nothing", () => {
+  const digest = (f: ReturnType<typeof fixture>) => (f.opsDb.prepare("SELECT text FROM alert_digest_queue ORDER BY id").all() as Array<{ text: string }>).map((r) => r.text);
+
+  it("puts a finished certificate in the digest, and anything doubtful on the phone", async () => {
+    const f = fixture();
+    await f.post("cloudflare", { name: "Universal SSL", text: "", alert_type: "real_test" });
+    const cert = (text: string, alert_type = "universal_ssl_event_type") => f.post("cloudflare", { name: "Universal SSL", text, alert_type });
+    for (const text of ["Certificate for example.test has been issued", "Certificate for example.test was renewed", "Certificate pack updated for example.test"]) {
+      const { status, json } = await cert(text);
+      assert.deepEqual([status, json.accepted, json.alertSent], [200, true, false], text);
+    }
+    assert.equal(f.sent.length, 0);
+    assert.equal(digest(f).length, 3);
+    assert.match(digest(f)[0], /Certificate for example\.test has been issued/);
+    const loud = ["Certificate for example.test could not be renewed", "Certificate for example.test failed to be issued", "Certificate was issued and expires in 3 days",
+      "Validation needed before the certificate is issued", "Certificate has not been renewed", "Certificate renewed; action required", "Certificate deleted", "Certificate status changed"];
+    for (const text of loud) await cert(text);
+    await cert("Certificate updated", "access_custom_certificate_expiration_type");
+    const other: Array<[string, string]> = [["SSL mode updated to Off", "universal_ssl_event_type"], ["Client certificate updated: mTLS disabled", "universal_ssl_event_type"],
+      ["A certificate was issued for example.test by Unknown CA", "universal_ssl_event_type"], ["A certificate was issued for example.test by Made Up CA", "made_up_transparency_type"],
+      ["Certificate for example.test has been issued", ""]];
+    for (const [text, type] of other) await cert(text, type);
+    assert.equal(f.sent.length, loud.length + 1 + other.length);
+    assert.equal(digest(f).length, 3);
+  });
+
+  const ID = "11111111-2222-4333-8444-555555555555";
+  const tunnel = (f: ReturnType<typeof fixture>, new_status: string, tunnel_id: string = ID) =>
+    f.post("cloudflare", { name: "Tunnel health", text: `Made-up tunnel is now ${new_status}`, alert_type: "tunnel_health_event", data: { tunnel_id, tunnel_name: "made-up", new_status } });
+
+  it("announces each tunnel outage once and puts repeats and recoveries in the digest", async () => {
+    const f = fixture();
+    const D = "TUNNEL_STATUS_TYPE_DOWN", G = "TUNNEL_STATUS_TYPE_DEGRADED", OK = "TUNNEL_STATUS_TYPE_HEALTHY";
+    const sentAfter = async (...args: [string, string?]) => { await tunnel(f, ...args); return f.sent.length; };
+    assert.equal(await sentAfter(G), 1);
+    assert.equal(await sentAfter(G), 1);
+    assert.equal(await sentAfter(D), 2, "getting worse is news");
+    assert.equal(await sentAfter(D), 2);
+    assert.equal(await sentAfter(G), 2);
+    assert.equal(await sentAfter(D, ID.replace("1", "9")), 3, "another tunnel is its own outage");
+    assert.equal(await sentAfter(OK), 3);
+    assert.equal(await sentAfter(D), 4, "a new outage after a recovery");
+    assert.equal(digest(f).length, 4);
+    assert.equal(await f.state.tunnelOutage(ID, Date.now() + 7 * 3_600_000), null, "a missed recovery can't hide an outage for long");
+  });
+
+  it("stays instant when the notice can't be read for certain, or the record can't be", async () => {
+    const f = fixture();
+    for (const [status, id] of [["TUNNEL_STATUS_TYPE_HEALTHY", "made-up"], ["TUNNEL_STATUS_TYPE_INACTIVE", ID], ["", ID], ["TUNNEL_STATUS_TYPE_DOWN", ""]]) await tunnel(f, status, id);
+    assert.equal(f.sent.length, 4);
+    (f.state as any).tunnelOutage = async () => { throw new Error("made up failure"); };
+    for (let i = 0; i < 2; i++) await tunnel(f, "TUNNEL_STATUS_TYPE_DOWN");
+    assert.equal(f.sent.length, 6);
+  });
+});

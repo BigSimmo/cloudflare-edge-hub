@@ -1,7 +1,11 @@
 import type { Env } from "./types";
 import { matchesClinicalPolicy, resolveSecret } from "./security";
 import { fetchTarget } from "./monitor";
-import { getHubState } from "./state";
+import { getHubState, type AlertSourceRow } from "./state";
+import { heldByStop } from "./estop";
+import { dispatchTelegramAlert } from "./alertBudget";
+import { hasProtectedWording } from "./alertSettings";
+import { shouldHold } from "./quietHours";
 import {
   ASSIGNEE_AGENT_NAME, isHealthOnly, cleanText, isAlertsToPaperclipEnabled, upstreamErrorCode,
 } from "./alertEvents";
@@ -17,6 +21,14 @@ const MAX_PAGES = 10;
 const PC_TIMEOUT_MS = 10_000;
 const DONE_PAGE = 250;
 const DONE_MAX_PAGES = 80;
+/** Refusals that may still have made a task. Any other 4xx means none was made. */
+const UNCLEAR_4XX = new Set([408, 409, 425]);
+const CLEARED_LIST_MAX = 50;
+/** Cleared tasks looked at in each run, to see whether they have been closed. */
+const CLEARED_CHECKS = 10;
+/** An alert waiting this long is stuck. */
+const STUCK_AFTER_MS = 60 * 60_000;
+const FIND_LIMIT = 20;
 const PRUNE_AFTER_MS = 30 * 24 * 3600 * 1000;
 
 // ---------------------------------------------------------------------------------------------
@@ -160,10 +172,13 @@ const SAFE_TO_CLOSE = new Set(["backlog", "todo", "in_progress"]);
 const autoCloses = (env: Env, sourceKey: string) =>
   env.HUB_ALERT_AUTOCLOSE?.trim().toLowerCase() === "on" && OUTAGE_KEY_RE.test(sourceKey);
 
-/** Find an issue created by an earlier attempt with this intent id (lost response / failed local write). */
-async function findIssueByIntent(ctx: PaperclipCtx, intentId: string): Promise<{ id: string; identifier: string } | null | "unknown"> {
+/**
+ * Find an issue created by an earlier attempt with this intent id (lost response / failed local write).
+ * `certain`: a full page without a match may have more behind it, so it answers "unknown", not "none".
+ */
+async function findIssueByIntent(ctx: PaperclipCtx, intentId: string, certain = false): Promise<{ id: string; identifier: string } | null | "unknown"> {
   try {
-    const resp = await pcFetch(ctx, `/api/companies/${encodeURIComponent(ctx.companyId)}/issues?q=${encodeURIComponent(intentId)}&limit=20`);
+    const resp = await pcFetch(ctx, `/api/companies/${encodeURIComponent(ctx.companyId)}/issues?q=${encodeURIComponent(intentId)}&limit=${FIND_LIMIT}`);
     if (!resp.ok) {
       await drop(resp);
       return "unknown";
@@ -177,7 +192,7 @@ async function findIssueByIntent(ctx: PaperclipCtx, intentId: string): Promise<{
         return { id: i.id, identifier: typeof i.identifier === "string" ? i.identifier : i.id };
       }
     }
-    return null;
+    return certain && list.length >= FIND_LIMIT ? "unknown" : null;
   } catch {
     return "unknown";
   }
@@ -187,19 +202,43 @@ async function findIssueByIntent(ctx: PaperclipCtx, intentId: string): Promise<{
 // Event processing
 // ---------------------------------------------------------------------------------------------
 
-type EventOutcome = "created" | "repeat" | "closed" | "already_closed" | "unmatched" | "held" | "error";
+type EventOutcome = "created" | "repeat" | "closed" | "already_closed" | "cleared" | "superseded" | "unmatched" | "held" | "error";
 
-async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: string): Promise<{ outcome: EventOutcome; error?: string }> {
+/**
+ * A create whose answer was lost, and whose task still can't be found an hour later, may be sent once more. The hub sends
+ * the same idempotencyKey, but that Paperclip honours it is not confirmed, so a second search right before it must also find nothing.
+ */
+async function mayRetryCreate(ctx: PaperclipCtx, ev: AlertEventInput & { createdAt?: string }, src: AlertSourceRow, intentId: string): Promise<boolean> {
+  const anHourOld = (iso: string) => Date.now() - Date.parse(iso) >= STUCK_AFTER_MS;
+  if (!ev.createdAt || !anHourOld(ev.createdAt) || (src.lastAt && !anHourOld(src.lastAt))) return false;
+  if ((await findIssueByIntent(ctx, intentId, true)) !== null) return false;
+  if (await heldByStop(ctx.env)) return false;
+  return getHubState(ctx.env).claimCreateRetry(ev.sourceKey, intentId);
+}
+
+async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput & { createdAt?: string }, token: string): Promise<{ outcome: EventOutcome; error?: string }> {
   const state = getHubState(ctx.env);
   const src = (await state.getAlertSource(ev.sourceKey))!;
   const now = new Date().toISOString();
 
+  // An agent alert says how things are now. When older ones have piled up, only the newest counts, so a fault that has
+  // already cleared never raises a new task (which would wake an agent), and one that is back is not closed.
+  const agentAlert = isHealthOnly(ctx.env) && AGENT_ALERT_RE.test(ev.sourceKey);
+  if (agentAlert && src.state !== "creating") {
+    const latest = await state.latestAlertEvent(ev.sourceKey);
+    if (latest && latest.eventId !== ev.eventId) return { outcome: "superseded" };
+    // Cleared before it ever became a task: nothing to close.
+    if (ev.op === "resolve" && !src.issueId) return { outcome: "superseded" };
+  }
+
   if (ev.op === "open") {
-    if (src.state === "open") {
+    // For an agent alert the task may have been closed by hand while a close was waiting, so the check below reads it first.
+    if (src.state === "open" && !(agentAlert && src.issueId)) {
       await state.saveAlertSource(ev.sourceKey, token, { count: src.count + 1, lastAt: now });
       return { outcome: "repeat" };
     }
     // Persist the intent BEFORE the remote create so a lost response / failed write can be reconciled.
+    let retrying = false;
     const intentId = src.state === "creating" && src.intentId ? src.intentId : `ab_${crypto.randomUUID()}`;
     if (!isHealthOnly(ctx.env) && !(await state.saveAlertSource(ev.sourceKey, token, { state: "creating", intentId }))) return { outcome: "error", error: "lease_lost" };
     try {
@@ -208,18 +247,24 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
       if (found === "unknown" && (src.state === "creating" || isHealthOnly(ctx.env))) return { outcome: "error", error: "reconcile_unavailable" };
       let issue = found && found !== "unknown" ? found : null;
       if (!issue && isHealthOnly(ctx.env)) {
-        // On an ambiguous response reconcile by marker only, never re-POST.
-        if (src.state === "creating") return { outcome: "error", error: "unconfirmed_create" };
-        if (src.issueId) {
+        // On an ambiguous response reconcile by marker, and re-POST at most once.
+        if (src.state === "creating") {
+          retrying = await mayRetryCreate(ctx, ev, src, intentId);
+          if (!retrying) return { outcome: "error", error: "unconfirmed_create" };
+          console.log(`[alert-bridge] sending one repeat create for ${alertLabel(ev.sourceKey)}`);
+        } else if (src.issueId) {
           const prior = await pcFetch(ctx, "/api/issues/" + encodeURIComponent(src.issueId));
-          const row = prior.ok ? await prior.json() as { id?: string; status?: string } : null;
+          // A task that no longer exists is finished.
+          const row = prior.ok ? await prior.json() as { id?: string; status?: string }
+            : prior.status === 404 ? { id: src.issueId, status: "done" } : null;
+          if (!prior.ok) await drop(prior);
           if (!row || row.id !== src.issueId || !row.status) return { outcome: "error", error: "prior_issue_unknown" };
           if (!["done", "cancelled", "canceled"].includes(row.status)) {
             const saved = await state.saveAlertSource(ev.sourceKey, token, { state: "open", lastAt: now });
             return saved ? { outcome: "repeat" } : { outcome: "error", error: "lease_lost" };
           }
         }
-        if (!(await state.saveAlertSource(ev.sourceKey, token, { state: "creating", intentId }))) return { outcome: "error", error: "lease_lost" };
+        if (!(await state.saveAlertSource(ev.sourceKey, token, { state: "creating", intentId, lastAt: now }))) return { outcome: "error", error: "lease_lost" };
       }
       if (!issue) {
         if (!(await state.renewAlertSource(ev.sourceKey, token, LEASE_TTL_MS))) return { outcome: "error", error: "lease_lost" };
@@ -237,6 +282,10 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
         });
         if (!resp.ok) {
           await drop(resp);
+          if (isHealthOnly(ctx.env) && !retrying && resp.status >= 400 && resp.status < 500 && !UNCLEAR_4XX.has(resp.status)) {
+            // Clearly refused, so there is no task to look for: the next run may try again.
+            await state.saveAlertSource(ev.sourceKey, token, { state: "closed", intentId: null });
+          }
           return { outcome: "error", error: `create_http_${resp.status}` };
         }
         if (isHealthOnly(ctx.env) && resp.status === 202) {
@@ -285,13 +334,20 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
         }
       } else {
         await drop(cur);
-        if (autoClose) return { outcome: "error", error: `read_http_${cur.status}` };
+        alreadyDone = isHealthOnly(ctx.env) && cur.status === 404;
+      }
+      if (!alreadyDone && isHealthOnly(ctx.env)) {
+        // Paperclip refuses a change to a task from a key with no agent run behind it, so the hub never asks. It lists
+        // the task as cleared and Paperclip's own sweeper closes it. An unreadable task is tried again.
+        if (!cur.ok) return { outcome: "error", error: `read_http_${cur.status}` };
+        const saved = await state.saveAlertSource(ev.sourceKey, token, { state: "cleared", lastAt: now });
+        return saved ? { outcome: "cleared" } : { outcome: "error", error: "lease_lost" };
       }
       if (!alreadyDone) {
         if (!(await state.renewAlertSource(ev.sourceKey, token, LEASE_TTL_MS))) return { outcome: "error", error: "lease_lost" };
         const resp = await pcFetch(ctx, `/api/issues/${encodeURIComponent(src.issueId)}`, {
           method: "PATCH",
-          body: JSON.stringify({ status: "done", comment: buildResolveComment(ev.sourceKey, `${ev.detail}${autoClose ? " Clear for 20 minutes, so the hub closed this itself." : ""}`, now) }),
+          body: JSON.stringify({ status: "done", comment: buildResolveComment(ev.sourceKey, ev.detail, now) }),
         });
         if (!resp.ok) {
           await drop(resp);
@@ -305,9 +361,95 @@ async function processEvent(ctx: PaperclipCtx, ev: AlertEventInput, token: strin
       return { outcome: "error", error: upstreamErrorCode(err) };
     }
   }
-  if (src.state === "closed" && src.issueId) return { outcome: "already_closed" }; // durable record of an earlier confirmed close
+  if ((src.state === "closed" || src.state === "cleared") && src.issueId) return { outcome: "already_closed" }; // durable record of an earlier confirmed close
   if (src.state === "creating") return { outcome: "error", error: "create_unreconciled" };
   return { outcome: "unmatched" }; // never opened remotely: stays visible, never acked as a success
+}
+
+/** For the Paperclip server's sweeper: tasks the hub opened whose fault has been over for 20 minutes. No titles or alert text. */
+export async function clearedAlerts(env: Env, nowMs = Date.now()) {
+  const rows = await getHubState(env).clearedAlertTasks(new Date(nowMs - AUTOCLOSE_HOLD_MS).toISOString(), CLEARED_LIST_MAX);
+  return {
+    version: 1,
+    generatedAt: new Date(nowMs).toISOString(),
+    alerts: rows.map((r) => ({
+      issueId: r.issueId, intentId: r.intentId, sourceKey: r.sourceKey.replace(/^cloud-health:/, ""), clearedAt: r.clearedAt,
+    })),
+  };
+}
+
+/** Takes a cleared task off the list once Paperclip shows it is finished (or no longer has it). */
+async function forgetClosedTasks(env: Env, token: string, known: PaperclipCtx | { error: string } | null): Promise<void> {
+  const state = getHubState(env);
+  const keys = await state.listClearedSources(CLEARED_CHECKS);
+  if (!keys.length) return;
+  const ctx = known ?? (await buildCtx(env));
+  if ("error" in ctx) return;
+  for (const key of keys) {
+    const src = await state.acquireAlertSource(key, token, LEASE_TTL_MS);
+    if (!src) continue;
+    try {
+      if (src.state !== "cleared" || !src.issueId) continue;
+      const resp = await pcFetch(ctx, `/api/issues/${encodeURIComponent(src.issueId)}`);
+      const row = resp.ok ? ((await resp.json()) as { status?: unknown } | null) : null;
+      if (!resp.ok) await drop(resp);
+      const over = resp.status === 404 || TERMINAL_STATUSES.has(String(row?.status ?? "").trim().toLowerCase());
+      await state.saveAlertSource(key, token, { state: over ? "closed" : "cleared", lastAt: new Date().toISOString() });
+    } catch {
+      // Paperclip can't be read now: the next run looks again.
+    } finally {
+      await state.releaseAlertSource(key, token);
+    }
+  }
+}
+
+/** Which kind of alert this is, never an agent's name or any text from the alert. */
+function alertLabel(sourceKey: string): string {
+  return sourceKey.replace(/^cloud-health:/, "").split(":").slice(0, 2).join(" ").replace(/[^A-Za-z0-9 _.-]/g, "_").slice(0, 60);
+}
+
+const listStuck = (env: Env, nowMs = Date.now()) => getHubState(env).stuckAlerts(new Date(nowMs - STUCK_AFTER_MS).toISOString());
+
+/** Alerts that may wait for the morning digest. A kind that isn't listed here is told at once. */
+const ROUTINE_SOURCE = /^(cloud-health:)?(ci|ci-legacy|ci-legacy-manual|monitor|incident|incident-flap|health|inbox-stalled|finished-task-copy|finished-task-copy-unchecked|queue|queue-metrics|alert-digest)(:|$)/;
+const TOTAL_OUTAGE_SOURCE = /^(cloud-health:)?monitor:(pc-link|paperclip-hub)$/;
+/** Guard, security and emergency stop alerts. */
+const isProtectedSource = (key: string) => hasProtectedWording(key) || /^(cloud-health:)?(sec|approval-forgery|approval-refusal):/.test(key);
+const SAME_SOURCE_MS = 24 * 3_600_000;
+
+/**
+ * One message for each alert that has waited an hour to become a task, and at most one a day for each source unless it is
+ * a guard or security alert. In quiet hours routine ones go in the morning digest.
+ * False means nobody has been told, so the outside watch must hear instead. `onLost` is called when the next run won't try
+ * again either, because the alerts are still marked as told.
+ */
+export async function tellStuckAlerts(env: Env, nowMs = Date.now(), onLost: () => void = () => {}): Promise<boolean> {
+  try {
+    const stuck = await listStuck(env, nowMs);
+    const fresh = stuck.filter((s) => !s.told &&
+      (isProtectedSource(s.sourceKey) || s.sourceToldAt === null || nowMs - s.sourceToldAt >= SAME_SOURCE_MS));
+    if (!fresh.length) return true;
+    const mustReachPhone = (key: string) => isProtectedSource(key) || !ROUTINE_SOURCE.test(key);
+    fresh.sort((a, b) => Number(mustReachPhone(b.sourceKey)) - Number(mustReachPhone(a.sourceKey))); // named first
+    const category = fresh.some((s) => mustReachPhone(s.sourceKey)) ? "unknown" // the settings can't hold this one back
+      : !fresh.some((s) => TOTAL_OUTAGE_SOURCE.test(s.sourceKey)) && shouldHold("routine_notice", nowMs) ? "routine_notice" : "outage";
+    const labels = [...new Set(fresh.map((s) => alertLabel(s.sourceKey)))];
+    const text = `${fresh.length === 1 ? "One hub alert couldn't be filed as a task" : `${fresh.length} hub alerts couldn't be filed as tasks`}: ` +
+      `${labels.slice(0, 3).join(", ")}${labels.length > 3 ? ` and ${labels.length - 3} more` : ""}.`;
+    // Saved before sending, so a store that can't save never means the same message every five minutes.
+    const state = getHubState(env);
+    const before = await state.markStuckAlertsTold(
+      stuck.filter((s) => s.told || fresh.includes(s)).map((s) => s.seq), fresh.map((s) => s.sourceKey), nowMs,
+    );
+    const res = await dispatchTelegramAlert(env, `AMBER: ${text} The hub itself is running. The Edge inbox card on the hub shows the cause.`, {
+      category, digestText: text, nowMs,
+    }).catch(() => null);
+    if (res?.sent || res?.queued || res?.heldBySettings) return true;
+    await state.restoreStuckAlertsTold(before).catch(onLost);
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export interface BridgeRunResult {
@@ -325,6 +467,8 @@ export interface BridgeRunResult {
   skipped: number;
   /** Queued pre-cutover GitHub alert rows with no trusted provenance, kept for manual reconciliation (never drained). */
   legacyUnreconciled: number;
+  /** Events still waiting after this run that are over an hour old. */
+  stuck: number;
   sources: string[];
 }
 
@@ -339,7 +483,7 @@ export async function bridgeInboxAlerts(env: Env, options: { dryRun?: boolean; l
   const state = getHubState(env);
   const out: BridgeRunResult = {
     enabled, dryRun, pending: 0, created: 0, repeats: 0, closed: 0,
-    acked: 0, failed: 0, deferred: 0, unmatched: 0, skipped: 0, legacyUnreconciled: 0, sources: [],
+    acked: 0, failed: 0, deferred: 0, unmatched: 0, skipped: 0, legacyUnreconciled: 0, stuck: 0, sources: [],
   };
   const healthOnly = isHealthOnly(env);
   if (!healthOnly) await state.ackConfirmedAlertInbox().catch(() => {});
@@ -416,7 +560,9 @@ export async function bridgeInboxAlerts(env: Env, options: { dryRun?: boolean; l
     }
     if (!progressed) break;
   }
+  if (healthOnly) await forgetClosedTasks(env, token, ctx).catch(() => {});
   out.sources = Array.from(touched).slice(0, 50);
+  out.stuck = await listStuck(env).then((s) => s.length, () => 0);
   if (!healthOnly) await state.pruneAlertEvents(new Date(Date.now() - PRUNE_AFTER_MS).toISOString()).catch(() => {});
   return out;
 }

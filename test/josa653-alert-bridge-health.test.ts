@@ -759,7 +759,7 @@ describe("JOSA-873 silent agents, PC feed, stuck inbox, auto-close", () => {
     assert.match(patch.body.comment, /Proof: legacy-bot status=idle/);
   });
 
-  it("health-only mode closes agent alerts with proof but still never closes other incidents on expiry", async () => {
+  it("health-only mode lists a cleared agent alert and never changes the task itself", async () => {
     const f = createRealStateFixture();
     const calls: Call[] = [];
     f.env.ALERTS_TO_PAPERCLIP = "health-only";
@@ -783,8 +783,9 @@ describe("JOSA-873 silent agents, PC feed, stuck inbox, auto-close", () => {
     rep = await collectHealth(f.env, { nowMs: t0 + 31 * 60000, persist: true });
     rep.backup.ageHours = 1; rep.backup.stale = false;
     assert.ok((await evaluateHealthAlerts(f.env, rep, t0 + 31 * 60000)).resolved.includes("cloud-health:health:silent:hermes-cloud"));
-    assert.equal((await bridgeInboxAlerts(f.env)).closed >= 1, true);
-    assert.equal(calls.filter((c) => c.method === "PATCH" && c.body.status === "done").length, 1);
+    assert.equal((await bridgeInboxAlerts(f.env)).failed, 0);
+    assert.equal((await f.state.getAlertSource("cloud-health:health:silent:hermes-cloud"))?.state, "cleared");
+    assert.equal(calls.filter((c) => c.method === "PATCH").length, 0);
   });
 
   it("retires stuck never-attempted inbox rows (even protected ones), leaves recent and delivered rows alone", async () => {
@@ -1346,5 +1347,281 @@ describe("alert bridge resolve terminal statuses and structured [PROOF]", () => 
     } finally {
       f.db.close();
     }
+  });
+});
+
+describe("webhooks: seen only once queued, and an urgency floor", () => {
+  function fixture(urgency = "low") {
+    const f = createRealStateFixture();
+    const sent: any[] = [];
+    const queue = { fail: false };
+    Object.assign(f.env, {
+      INTAKE_QUEUE: { send: async (m: unknown) => { if (queue.fail) throw new Error("queue down"); sent.push(m); } },
+      AI: { run: async () => ({ response: JSON.stringify({ urgency, summary: "made up" }) }) },
+    });
+    const post = (event: string, body: unknown, delivery: string) => {
+      const payload = JSON.stringify(body);
+      return handleWebhook(new Request("https://edge.example/webhooks/github", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json", "x-github-event": event, "x-github-delivery": delivery,
+          "x-hub-signature-256": "sha256=" + createHmac("sha256", "test-webhook-secret").update(payload).digest("hex"),
+        },
+        body: payload,
+      }), f.env, "github");
+    };
+    return { f, sent, queue, post };
+  }
+  async function withTelegram(fn: () => Promise<void>) {
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async () => Response.json({ ok: true, result: { message_id: 1 } })) as typeof fetch;
+    try { await fn(); } finally { globalThis.fetch = orig; }
+  }
+  const alertBody = (action: string) => ({ action, repository: REPO, alert: { number: 1, html_url: "https://github.com/BigSimmo/repo-a/security/1" } });
+
+  it("a delivery the queue refused is not marked as seen, so its redelivery gets through", async () => {
+    await withTelegram(async () => {
+      const { f, sent, queue, post } = fixture();
+      queue.fail = true;
+      assert.equal((await post("dependabot_alert", alertBody("created"), "d1")).status, 503);
+      assert.equal(await f.state.hasWebhookEvent("wh_github_del_d1"), false);
+      queue.fail = false;
+      assert.ok((await post("dependabot_alert", alertBody("created"), "d1")).status < 300);
+      assert.equal(await f.state.hasWebhookEvent("wh_github_del_d1"), true);
+      assert.equal(sent.length, 1);
+    });
+  });
+
+  it("the AI can't rank a security alert or a failed main run lower, but can rank it higher", async () => {
+    await withTelegram(async () => {
+      for (const [ai, expected] of [["low", "high"], ["critical", "critical"]]) {
+        const { sent, post } = fixture(ai);
+        await post("dependabot_alert", alertBody("created"), "s1");
+        await post("workflow_run", wf("failure", "main"), "r1");
+        assert.deepEqual(sent.map((m) => m.priority), [expected, expected]);
+      }
+      const { sent, post } = fixture("low");
+      await post("dependabot_alert", alertBody("dismissed"), "s2");
+      await post("workflow_run", wf("failure", "feature/x"), "r2");
+      assert.deepEqual(sent.map((m) => m.priority), ["low", "low"]);
+    });
+  });
+});
+
+describe("alerts that must not get lost or repeat", () => {
+  it("a Paperclip create refused with a 4xx is tried again and makes one task", async () => {
+    const f = createRealStateFixture();
+    const calls: Call[] = [];
+    const service = paperclipStub(calls, [{ id: "agent-hc", name: "hermes-cloud" }]);
+    let status = 422;
+    let posts = 0;
+    Object.assign(f.env, { ALERTS_TO_PAPERCLIP: "health-only", PAPERCLIP_ALERTS_API_KEY: "alerts-test-only" });
+    f.env.PAPERCLIP_SERVICE = { fetch: async (url: string, init: RequestInit) => {
+      if (init.method === "POST" && url.endsWith("/issues")) {
+        posts++;
+        if (status) return new Response("no", { status });
+      }
+      return service.fetch(url, init);
+    } } as unknown as Fetcher;
+    const report = await collectHealth(f.env);
+    report.backup.ageHours = 1;
+    report.backup.stale = false;
+    f.env.RECOVERY_QUEUE = { metrics: async () => ({ backlogCount: 2 }) } as unknown as Env["RECOVERY_QUEUE"];
+    await evaluateHealthAlerts(f.env, report);
+    assert.equal((await bridgeInboxAlerts(f.env)).failed, 1);
+    status = 0;
+    assert.equal((await bridgeInboxAlerts(f.env)).created, 1);
+    assert.equal((await bridgeInboxAlerts(f.env)).created, 0);
+    assert.equal(posts, 2);
+  });
+
+  it("a 409 may have made a task, so it is not sent again", async () => {
+    const f = createRealStateFixture();
+    let posts = 0;
+    Object.assign(f.env, { ALERTS_TO_PAPERCLIP: "health-only", PAPERCLIP_ALERTS_API_KEY: "alerts-test-only" });
+    const service = paperclipStub([], [{ id: "agent-hc", name: "hermes-cloud" }]);
+    f.env.PAPERCLIP_SERVICE = { fetch: async (url: string, init: RequestInit) => {
+      if (init.method === "POST") { posts++; return new Response("no", { status: 409 }); }
+      return service.fetch(url, init);
+    } } as unknown as Fetcher;
+    const report = await collectHealth(f.env);
+    f.env.RECOVERY_QUEUE = { metrics: async () => ({ backlogCount: 2 }) } as unknown as Env["RECOVERY_QUEUE"];
+    report.backup.ageHours = 1;
+    report.backup.stale = false;
+    await evaluateHealthAlerts(f.env, report);
+    for (let i = 0; i < 2; i++) assert.equal((await bridgeInboxAlerts(f.env)).failed, 1);
+    assert.equal(posts, 1);
+  });
+
+  it("an agent list unreadable for an hour is told once, and again only after it was readable", async () => {
+    const f = createRealStateFixture();
+    f.env.ALERTS_TO_PAPERCLIP = "health-only";
+    const report = await collectHealth(f.env);
+    const orig = globalThis.fetch;
+    const sent: string[] = [];
+    let telegramOk = true;
+    globalThis.fetch = (async (_u: unknown, init?: RequestInit) => {
+      if (!telegramOk) return new Response("no", { status: 500 });
+      sent.push(JSON.parse(String(init?.body)).text);
+      return Response.json({ ok: true, result: { message_id: 1 } });
+    }) as typeof fetch;
+    const start = Date.now();
+    const at = async (minutes: number, agents: unknown, down = false) => {
+      report.agents = agents as typeof report.agents;
+      report.monitors = [{ target: "paperclip-hub", status: down ? "down" : "up" }] as typeof report.monitors;
+      await evaluateHealthAlerts(f.env, report, start + minutes * 60_000);
+      return sent.length;
+    };
+    const unread = { ok: false, error: "http_503", items: [] };
+    const readable = { ok: true, error: null, items: [{ id: "a", name: "hermes-cloud", status: "idle" }] };
+    try {
+      assert.equal(await at(0, unread), 0);
+      assert.equal(await at(55, unread), 0);
+      telegramOk = false;
+      assert.equal(await at(60, unread), 0);
+      telegramOk = true;
+      assert.equal(await at(65, unread), 1);
+      assert.equal(await at(500, unread), 1);
+      assert.match(sent[0], /agent list for 65 minutes/);
+      assert.equal(await at(505, readable), 1);
+      assert.equal(await at(510, { ok: true, error: null, items: [] }), 1);
+      assert.equal(await at(575, { ok: true, error: null, items: [] }), 2);
+      // While Paperclip itself is down its own alert covers this.
+      await at(580, readable);
+      await at(585, unread, true);
+      assert.equal(await at(700, unread, true), 2);
+    } finally {
+      globalThis.fetch = orig;
+    }
+  });
+
+  it("a /status recheck leaves the down and recovered changes for the scheduled run", async () => {
+    const f = createRealStateFixture();
+    Object.assign(f.env, { TELEGRAM_WEBHOOK_SECRET: "test-telegram-secret", TELEGRAM_APPROVAL_CHAT_ID: "1000000001" });
+    f.env.SS_TELEGRAM_APPROVAL_BOT_TOKEN = { get: async () => "222:APPROVAL_BOT" } as Env["SS_TELEGRAM_APPROVAL_BOT_TOKEN"];
+    const orig = globalThis.fetch;
+    let up = false;
+    globalThis.fetch = (async (u: unknown) => {
+      if (String(u).includes("api.telegram.org")) return Response.json({ ok: true, result: { message_id: 1 } });
+      return up ? Response.json({ ok: true, status: "ok", com_ok: true, result: { tools: [{ name: "stub" }] } }) : new Response("down", { status: 503 });
+    }) as typeof fetch;
+    let n = 0;
+    const recheck = async () => {
+      const res = await handleWebhook(new Request("https://edge.example/webhooks/telegram", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": "test-telegram-secret" },
+        body: JSON.stringify({ update_id: ++n, callback_query: { id: `cb${n}`, from: { id: 1000000001 }, message: { message_id: 1, chat: { id: 1000000001 } }, data: "bot:status:recheck" } }),
+      }), f.env, "telegram");
+      assert.equal(res.status, 200);
+    };
+    const probe = (ok: boolean) => ({ target: "paperclip-hub", url: "https://paperclip-mcp.joshsimpson.me", ok, code: ok ? 200 : 503, latencyMs: 1, error: ok ? null : "http_503" });
+    try {
+      for (let i = 0; i < 3; i++) await recheck();
+      assert.equal((await f.state.getMonitorSnapshot()).find((m) => m.target === "paperclip-hub")?.consecutive_failures, 3);
+      assert.equal((await f.state.updateMonitorResult(probe(false) as any)).transition, "down_alert");
+      up = true;
+      await recheck();
+      assert.equal((await f.state.updateMonitorResult(probe(true) as any)).transition, "recovered_alert");
+    } finally {
+      globalThis.fetch = orig;
+    }
+  });
+});
+
+describe("one repeat create after a lost answer", () => {
+  const H = 3_600_000;
+  /** Paperclip that loses the first `lose` creates outright, unless `keepFirst` files them without answering. */
+  async function setup(opts: { lose: number; keepFirst?: boolean; status?: number; search?: () => Response | null }) {
+    const f = createRealStateFixture();
+    f.env.ALERTS_TO_PAPERCLIP = "health-only";
+    f.env.PAPERCLIP_ALERTS_API_KEY = "alerts-test-only";
+    const posts: any[] = [];
+    const filed: Array<{ id: string; identifier: string; description: string }> = [];
+    let searches = 0;
+    f.env.PAPERCLIP_SERVICE = {
+      async fetch(url: string, init: RequestInit = {}) {
+        if (url.endsWith("/agents")) return Response.json([{ id: "a", name: "hermes-cloud" }]);
+        if (init.method !== "POST") { searches++; return opts.search?.() ?? Response.json(filed); }
+        const body = JSON.parse(String(init.body));
+        posts.push(body);
+        const lost = posts.length <= opts.lose;
+        if (!lost || opts.keepFirst) filed.push({ id: `i${posts.length}`, identifier: `JOSA-${posts.length}`, description: body.description });
+        return lost ? new Response("made up", { status: opts.status ?? 502 }) : Response.json(filed.at(-1), { status: 201 });
+      },
+    } as unknown as Fetcher;
+    await f.state.recordAlertEvent({ eventId: "e1", sourceKey: "cloud-health:queue", op: "open", kind: "health", title: "Made up", detail: "Made up", priority: "high" });
+    const age = (hours: number) => {
+      const at = new Date(Date.now() - hours * H).toISOString();
+      f.db.prepare("UPDATE alert_events SET created_at = ?").run(at);
+      f.db.prepare("UPDATE alert_sources SET last_at = ?").run(at);
+    };
+    const event = () => ({ ...(f.db.prepare("SELECT status, last_error FROM alert_events").get() as { status: string; last_error: string | null }) });
+    const run = () => bridgeInboxAlerts(f.env);
+    return { f, posts, age, event, run, searches: () => searches };
+  }
+
+  it("waits an hour, searches twice, then sends the same create once more and files the alert", async () => {
+    const t = await setup({ lose: 1 });
+    await t.run();
+    await t.run();
+    assert.equal(t.posts.length, 1);
+    assert.deepEqual(t.event(), { status: "pending", last_error: "alert_bridge_unconfirmed_create" });
+    t.f.db.prepare("UPDATE alert_events SET created_at = ?").run(new Date(Date.now() - 2 * H).toISOString());
+    await t.run();
+    assert.equal(t.posts.length, 1, "an old alert whose create was just tried still waits");
+    t.age(1.1);
+    const before = t.searches();
+    assert.equal((await t.run()).created, 1);
+    assert.equal(t.searches() - before, 2);
+    assert.equal(t.posts.length, 2);
+    assert.equal(t.posts[1].idempotencyKey, t.posts[0].idempotencyKey);
+    assert.equal(t.posts[1].description, t.posts[0].description);
+    assert.equal(t.event().status, "done");
+  });
+
+  it("never sends more than one repeat, whatever the answer, and the alert stays stuck", async () => {
+    for (const status of [502, 202, 400]) {
+      const t = await setup({ lose: 1 });
+      await t.run();
+      t.age(2);
+      const real = t.f.env.PAPERCLIP_SERVICE!.fetch as any;
+      t.f.env.PAPERCLIP_SERVICE = { fetch: async (u: string, i: RequestInit = {}) => {
+        if (i.method !== "POST") return real(u, i);
+        t.posts.push(JSON.parse(String(i.body)));
+        return new Response("{}", { status });
+      } } as unknown as Fetcher;
+      for (let i = 0; i < 4; i++) { t.age(2); await t.run(); }
+      assert.equal(t.posts.length, 2, String(status));
+      assert.equal(t.event().status, "pending");
+      assert.equal((await t.run()).stuck, 1);
+    }
+  });
+
+  it("never repeats a create that worked, an unclear search, or anything while the stop is on", async () => {
+    const worked = await setup({ lose: 1, keepFirst: true });
+    await worked.run();
+    worked.age(2);
+    await worked.run();
+    assert.equal(worked.posts.length, 1);
+    assert.equal(worked.event().status, "done");
+
+    let answer: () => Response | null = () => null;
+    const unclear = await setup({ lose: 1, search: () => answer() });
+    await unclear.run();
+    unclear.age(2);
+    const fullPage = () => Response.json(Array.from({ length: 20 }, (_, i) => ({ id: `x${i}`, description: "another task" })));
+    let n = 0;
+    for (const a of [() => new Response("no", { status: 503 }), fullPage, () => (++n % 2 ? null : new Response("no", { status: 503 }))]) {
+      answer = a;
+      await unclear.run();
+      assert.equal(unclear.posts.length, 1);
+    }
+    answer = () => null;
+    await unclear.f.state.noteStop("made-up-stop");
+    await unclear.run();
+    assert.equal(unclear.posts.length, 1, "held by the stop");
+    await unclear.f.state.forgetStop("made-up-stop");
+    await unclear.run();
+    assert.equal(unclear.posts.length, 2, "the stop did not use up the one repeat");
   });
 });

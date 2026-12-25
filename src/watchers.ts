@@ -1,6 +1,7 @@
 import type { Env, WatcherSnapshotRow } from "./types";
 import { ensureOpsSchema } from "./opsDb";
 import { renderMarkdownText } from "./browser";
+import { dispatchTelegramAlert } from "./alertBudget";
 import { sendTelegramAlert } from "./monitor";
 import { redactSecrets } from "./security";
 
@@ -49,6 +50,35 @@ export function normalizePageText(raw: string): string {
     .slice(0, 200000);
 }
 
+/** A real guideline page is long; a "prove you are human" or "access denied" page is not. */
+const BLOCKED_PAGE_MAX_CHARS = 3000;
+const BLOCKED_PAGE_PATTERNS: ReadonlyArray<RegExp> = [
+  /\b(?:verify|confirm|prove|checking|make sure|ensure)(?: that)? (?:if )?you(?:'|’|&#39;|&rsquo;)?(?: a)?re (?:a )?(?:human|not a (?:robot|bot))/i,
+  /\bare you a (?:human|robot)\b/i,
+  /\bchecking your browser\b/i,
+  /\bneeds to review the security of your connection\b/i,
+  /\bperforming (?:a )?security verification\b/i,
+  /\benable javascript and cookies to continue\b/i,
+  /\b(?:complete|solve|enter) (?:the|this) (?:captcha|security check)\b/i,
+  /\b(?:access|request) (?:to this page )?(?:has been |was |is )?(?:denied|blocked)\b/i,
+  /\byou have been blocked\b/i,
+  /\bunusual (?:traffic|activity) from your\b/i,
+  /\bincapsula incident id\b/i,
+  /\bpardon our interruption\b/i,
+];
+
+function isBlockedPage(text: string): boolean {
+  return text.length <= BLOCKED_PAGE_MAX_CHARS && BLOCKED_PAGE_PATTERNS.some((re) => re.test(text));
+}
+
+const FAILED_DAYS_BEFORE_ALERT = 3;
+
+/** The start of a run of failures is kept in last_error, so the table stays as it is. */
+function readFailure(lastError: string | null): { since: string; told: boolean } | null {
+  const match = /^\[failing since (\d{4}-\d{2}-\d{2})(; told)?\] /.exec(lastError ?? "");
+  return match ? { since: match[1], told: Boolean(match[2]) } : null;
+}
+
 async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return Array.from(new Uint8Array(digest))
@@ -74,14 +104,15 @@ async function fetchWatcherContent(
     });
     const html = await resp.text();
     const normalized = normalizePageText(html);
-    if (resp.ok && normalized.length >= 200) {
+    const blocked = isBlockedPage(normalized);
+    if (resp.ok && normalized.length >= 200 && !blocked) {
       return { status: resp.status, text: normalized, via: "fetch" };
     }
     if (env.BROWSER && typeof env.BROWSER.quickAction === "function") {
       try {
         const rendered = await renderMarkdownText(env, url);
         const cleanRendered = rendered.replace(/\s+/g, " ").trim().slice(0, 200000);
-        if (cleanRendered.length >= 100) {
+        if (cleanRendered.length >= 100 && !isBlockedPage(cleanRendered)) {
           return { status: 200, text: cleanRendered, via: "browser" };
         }
       } catch {
@@ -91,6 +122,7 @@ async function fetchWatcherContent(
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status}`);
     }
+    if (blocked) throw new Error("The site showed a blocked or human-check page");
     return { status: resp.status, text: normalized, via: "fetch" };
   } finally {
     clearTimeout(timer);
@@ -122,11 +154,12 @@ export interface WatcherCheckResult {
 }
 
 /**
- * Checks public Australian psychiatry/health guideline pages stored in D1 and alerts Telegram on post-baseline changes.
+ * Checks public Australian psychiatry/health guideline pages stored in D1 and alerts Telegram on post-baseline changes,
+ * and once when a page has not been readable for FAILED_DAYS_BEFORE_ALERT days.
  */
 export async function checkWatchers(
   env: Env,
-  options: { ids?: string[]; notify?: boolean } = {},
+  options: { ids?: string[]; notify?: boolean; nowMs?: number } = {},
 ): Promise<{ ok: boolean; checked: number; changed: number; results: WatcherCheckResult[] }> {
   const db = await ensureOpsSchema(env);
   if (!db) {
@@ -143,7 +176,7 @@ export async function checkWatchers(
   let changedCount = 0;
 
   for (const w of watchers) {
-    const now = new Date().toISOString();
+    const now = new Date(options.nowMs ?? Date.now()).toISOString();
     try {
       const fetched = await fetchWatcherContent(env, w.url);
       const hash = `${WATCHER_HASH_VERSION}:${await sha256Hex(fetched.text)}`;
@@ -171,6 +204,7 @@ export async function checkWatchers(
             {
               category: "guideline_update",
               digestText: `Guideline update: ${w.name}`,
+              retryRefused: true,
             },
           );
         }
@@ -188,10 +222,23 @@ export async function checkWatchers(
         sha256: hash,
       });
     } catch (err) {
-      const errMsg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 240);
+      const errMsg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200);
+      const today = now.slice(0, 10);
+      const failure = readFailure(w.last_error);
+      const since = failure?.since ?? today;
+      const days = Math.round((Date.parse(today) - Date.parse(since)) / 86_400_000) + 1;
+      let told = failure?.told ?? false;
+      if (!told && options.notify !== false && days >= FAILED_DAYS_BEFORE_ALERT) {
+        const alert = await dispatchTelegramAlert(
+          env,
+          `Guideline watcher not working: ${w.name}\nThe page has not been readable since ${since}, so changes can't be seen. Please open it by hand.\nURL: ${w.url}`,
+          { category: "guideline_update", digestText: `Guideline page not readable since ${since}: ${w.name}` },
+        );
+        told = alert.sent || alert.queued || alert.heldBySettings === true;
+      }
       await db
         .prepare("UPDATE watcher_snapshots SET last_checked_at = ?, last_status = 0, last_error = ? WHERE id = ?")
-        .bind(now, errMsg, w.id)
+        .bind(now, `[failing since ${since}${told ? "; told" : ""}] ${errMsg}`, w.id)
         .run();
       results.push({
         id: w.id,

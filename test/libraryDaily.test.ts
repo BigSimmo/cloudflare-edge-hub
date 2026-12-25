@@ -1,9 +1,10 @@
+import { withLibraryHides } from "./libraryHidesFixture.ts";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { runLibraryDaily, LIBRARY_DAILY_ID, LIBRARY_DAILY_KEY } from "../src/libraryDaily.ts";
 import { runHubDailyChecks } from "../src/hubDaily.ts";
-import { listCheckins } from "../src/hub.ts";
+import { listCheckins, recordCheckin, validateCheckin } from "../src/hub.ts";
 import { collectCheckinObservations } from "../src/incidents.ts";
 import { ESTOP_KV_KEY } from "../src/estop.ts";
 import type { Env } from "../src/types.ts";
@@ -32,11 +33,11 @@ function harness(
 ) {
   return {
     OPS_DB: d1(),
-    OAUTH_KV: {
+    OAUTH_KV: withLibraryHides({
       get: async (key: string, type?: string) =>
         key === LIBRARY_DAILY_KEY ? expected : key === ESTOP_KV_KEY && type !== "json" ? (stop.kv ?? null) : null,
       put: async () => {},
-    },
+    }),
     HUB_STATE: { idFromName: () => "primary", get: () => ({ recentStop: stop.recentStop ?? (async () => null) }) },
     PUBLIC_RAG_SEARCH: { search },
   } as unknown as Env;
@@ -73,10 +74,29 @@ describe("daily library test", () => {
     });
   }
 
-  it("fails when it has not been set up", async () => {
+  it("shows a warning, not a failure, when it has not been set up", async () => {
     const env = harness(async () => ({ chunks: [chunk(TITLE)] }), null);
+    const notSetUp = { observed: "warn", note: "not configured; no search made", alerting: false };
     await runLibraryDaily(env, now);
-    assert.deepEqual(await outcome(env), { observed: "fail", note: "not configured; no search made", alerting: true });
+    assert.deepEqual(await outcome(env), notSetUp);
+    // An incident the old "not configured" failure opened is cleared.
+    await recordCheckin(env, validateCheckin({ agent: LIBRARY_DAILY_ID, kind: "service", status: "fail", interval_min: 1440, note: "not configured; no search made" }), now);
+    assert.equal((await outcome(env)).alerting, true);
+    await runLibraryDaily(env, now);
+    assert.deepEqual(await outcome(env), notSetUp);
+  });
+
+  it("losing the settings never clears a real failure, and damaged settings are a failure", async () => {
+    const env = harness(async () => ({ chunks: [] }));
+    await runLibraryDaily(env, now);
+    const gone = { ...env, OAUTH_KV: harness(async () => ({}), null).OAUTH_KV } as Env;
+    for (let day = 0; day < 2; day++) {
+      await runLibraryDaily(gone, now);
+      assert.deepEqual(await outcome(gone), { observed: "fail", note: "settings gone since the last failure", alerting: true });
+    }
+    const damaged = harness(async () => ({ chunks: [chunk(TITLE)] }), { query: QUERY });
+    await runLibraryDaily(damaged, now);
+    assert.deepEqual(await outcome(damaged), { observed: "fail", note: "settings incomplete; no search made", alerting: true });
   });
 
   it("goes stale and alerts when runs are skipped", async () => {

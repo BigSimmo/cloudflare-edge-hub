@@ -16,8 +16,11 @@ export const PAPERCLIP_BACKUP_PREFIX = "daily/";
 export const PAPERCLIP_BACKUP_MAX_AGE_HOURS = 26;
 /** A dump smaller than this fraction of the recent largest is treated as suspect (e.g. an empty database). */
 export const PAPERCLIP_BACKUP_MIN_SIZE_RATIO = 0.5;
+/** An empty or near-empty file always fails, whatever came before it. Real dumps are many megabytes. */
+export const PAPERCLIP_BACKUP_MIN_BYTES = 100_000;
 export const PAPERCLIP_BACKUP_STATE_KEY = "paperclip_backup_freshness_v1";
 const RECENT_WINDOW = 7;
+const STEADY_WEEK_RATIO = 0.9;
 const HUB_SNAPSHOT_ALERT_KEY = "hub_snapshot_alert_active";
 // The PC uploads weekly. Allow two hours for the scheduled upload to finish.
 const HUB_SNAPSHOT_MAX_AGE_HOURS = 7 * 24 + 2;
@@ -65,6 +68,12 @@ interface StoredState {
   last_result_ok: boolean;
   last_checked_at: string;
   last_newest_key: string | null;
+  /** The usual size that new backups are compared with. It falls only after a drop has been told and then lasted a week. */
+  good_size_bytes?: number | null;
+  /** Upload time of the newest bad file; only a later upload counts as a recovery. */
+  alerted_uploaded_ms?: number | null;
+  /** Size of the newest bad file already told about, so a further collapse is told too. */
+  alerted_size_bytes?: number | null;
 }
 
 interface ListedObject {
@@ -139,6 +148,9 @@ export async function checkPaperclipBackupFreshness(
     dryRun: !notify,
   };
 
+  const prior = await readState(env);
+  let newestMs: number | null = null;
+  let unsteady = false;
   const bucket = env.PAPERCLIP_BACKUPS_R2;
   if (!bucket || typeof bucket.list !== "function") {
     result.problem = "binding_missing";
@@ -155,13 +167,21 @@ export async function checkPaperclipBackupFreshness(
       result.newestSizeBytes = newest.size;
       result.ageHours = Math.round(((nowMs - newest.uploadedMs) / 3_600_000) * 10) / 10;
       const previous = objects.slice(1, 1 + RECENT_WINDOW);
-      result.recentMaxSizeBytes = previous.length ? Math.max(...previous.map((o) => o.size)) : null;
+      newestMs = newest.uploadedMs;
+      // Compare with a fixed earlier size, not last night's, so a slow slide is seen too. A steady week at a smaller
+      // size becomes the new usual size (say after a clear-out), but only once its drop has been told.
+      const week = objects.slice(0, RECENT_WINDOW).map((o) => o.size);
+      const settled =
+        prior?.alerted_problem === "too_small" &&
+        week.length === RECENT_WINDOW &&
+        Math.min(...week) >= Math.max(PAPERCLIP_BACKUP_MIN_BYTES, Math.max(...week) * STEADY_WEEK_RATIO);
+      result.recentMaxSizeBytes = settled ? Math.max(...week) : Math.max(prior?.good_size_bytes ?? 0, ...previous.map((o) => o.size)) || null;
+      const smallest = Math.max(PAPERCLIP_BACKUP_MIN_BYTES, (result.recentMaxSizeBytes ?? 0) * PAPERCLIP_BACKUP_MIN_SIZE_RATIO);
+      // Good and bad files taking turns: one sound night is then not a recovery.
+      unsteady = prior?.alerted_problem === "too_small" && week.filter((size, n) => size < smallest && n > 0 && week[n - 1] >= smallest).length > 1;
       if (nowMs - newest.uploadedMs > maxAgeHours * 3_600_000) {
         result.problem = "stale";
-      } else if (
-        result.recentMaxSizeBytes !== null &&
-        newest.size < result.recentMaxSizeBytes * PAPERCLIP_BACKUP_MIN_SIZE_RATIO
-      ) {
+      } else if (newest.size < smallest) {
         result.problem = "too_small";
       } else {
         result.ok = true;
@@ -171,23 +191,34 @@ export async function checkPaperclipBackupFreshness(
 
   if (!notify) return result;
 
-  const prior = await readState(env);
+  // A sound file that is no newer than the bad one (say the bad one was removed) is not a recovery.
+  const recovered = result.ok && !unsteady && (newestMs ?? 0) > (prior?.alerted_uploaded_ms ?? 0);
   const episodeKey = result.newestKey;
+  // One message per lasting problem: a new bad file each night is the same problem.
+  // A missed night after a newer upload is a new miss, even if the "recovered" message in between could not be sent.
+  const newMiss = result.problem === "stale" && (newestMs ?? 0) > (prior?.alerted_uploaded_ms ?? Infinity);
+  const alreadyAlerted = prior?.alerted_problem === result.problem && !newMiss;
+  // Unless a file already known to be small collapses further: that is a new failure.
+  const toldSize = prior?.alerted_size_bytes ?? 0;
+  const collapsed =
+    alreadyAlerted &&
+    result.problem === "too_small" &&
+    toldSize >= PAPERCLIP_BACKUP_MIN_BYTES &&
+    (result.newestSizeBytes ?? 0) < Math.max(PAPERCLIP_BACKUP_MIN_BYTES, toldSize * PAPERCLIP_BACKUP_MIN_SIZE_RATIO);
   if (!result.ok) {
-    const alreadyAlerted = prior?.alerted_problem === result.problem && prior?.alerted_key === episodeKey;
-    if (!alreadyAlerted) {
+    if (!alreadyAlerted || collapsed) {
       result.alertSent = await sendTelegramAlert(env, describe(result.problem, result), { category: "failed_backup", nowMs });
     }
-  } else if (prior?.alerted_problem) {
+  } else if (recovered && prior?.alerted_problem) {
     result.recoverySent = await sendTelegramAlert(
       env,
       `OK: Paperclip backups recovered. Newest backup ${result.newestKey} (${result.newestSizeBytes} bytes, ${result.ageHours}h old).`,
-      { category: "failed_backup", nowMs },
+      { category: "failed_backup", nowMs, retryRefused: true },
     );
   }
 
   if (env.OAUTH_KV) {
-    const keepAlert = !result.ok && (result.alertSent || (prior?.alerted_problem === result.problem && prior?.alerted_key === episodeKey));
+    const keepAlert = !result.ok && (result.alertSent || alreadyAlerted);
     const next: StoredState = {
       alerted_problem: keepAlert ? result.problem : result.ok ? null : (prior?.alerted_problem ?? null),
       alerted_key: keepAlert ? episodeKey : result.ok ? null : (prior?.alerted_key ?? null),
@@ -195,12 +226,24 @@ export async function checkPaperclipBackupFreshness(
       last_result_ok: result.ok,
       last_checked_at: result.checkedAt,
       last_newest_key: result.newestKey,
+      good_size_bytes: result.ok ? Math.max(result.recentMaxSizeBytes ?? 0, result.newestSizeBytes ?? 0) : (result.recentMaxSizeBytes ?? prior?.good_size_bytes ?? null),
+      alerted_uploaded_ms: keepAlert ? newestMs : result.ok ? null : (prior?.alerted_uploaded_ms ?? null),
+      // Lowered only by a message that was sent, so a slow slide or a failed send can't hide the next collapse.
+      alerted_size_bytes: result.ok
+        ? null
+        : result.alertSent
+          ? result.newestSizeBytes
+          : keepAlert
+            ? Math.max(toldSize, result.newestSizeBytes ?? 0)
+            : (prior?.alerted_size_bytes ?? null),
     };
-    // If the recovery message failed to send, keep the alert so we try again next run.
+    // Not recovered yet, or the recovery message failed to send: keep the alert for the next run.
     if (result.ok && prior?.alerted_problem && !result.recoverySent) {
       next.alerted_problem = prior.alerted_problem;
       next.alerted_key = prior.alerted_key;
       next.alerted_at = prior.alerted_at;
+      next.alerted_uploaded_ms = prior.alerted_uploaded_ms ?? null;
+      next.alerted_size_bytes = prior.alerted_size_bytes ?? null;
     }
     await env.OAUTH_KV.put(PAPERCLIP_BACKUP_STATE_KEY, JSON.stringify(next));
   }

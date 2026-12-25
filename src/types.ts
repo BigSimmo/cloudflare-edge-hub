@@ -227,6 +227,9 @@ export type GithubWorkflowEffectStatus = "pending" | "sending" | "sent" | "uncer
 
 export type PaperclipReadSource = "spend" | "costs" | "tasks" | "feed";
 
+/** The stuck alerts Josh has been told about, and when he was last told about each source. */
+export interface StuckAlertsTold { seqs: number[]; sources: Record<string, number> }
+
 export interface EdgeHubStateRpc {
   noteStop(tag: string, until?: number | null): Promise<number | null>;
   recentStop(): Promise<string | null>;
@@ -269,8 +272,17 @@ export interface EdgeHubStateRpc {
   listPendingAlertEvents(afterSeq?: number, limit?: number): Promise<Array<import("./alertEvents").AlertEventInput & { seq: number; attempts: number }>>;
   finishAlertEvent(eventId: string, status: "done" | "unmatched"): Promise<void>;
   failAlertEvent(eventId: string, errorText: string): Promise<void>;
+  stuckAlerts(toIso: string): Promise<Array<{ seq: number; sourceKey: string; told: boolean; sourceToldAt: number | null }>>;
+  markStuckAlertsTold(seqs: number[], sources: string[], nowMs: number): Promise<StuckAlertsTold>;
+  restoreStuckAlertsTold(before: StuckAlertsTold): Promise<void>;
+  claimCreateRetry(sourceKey: string, intentId: string): Promise<boolean>;
+  queueTelegramRetry(text: string): Promise<void>;
+  requeueTelegramRetries(texts: string[]): Promise<void>;
+  takeTelegramRetries(): Promise<{ texts: string[]; dropped: number }>;
+  tunnelOutage(id: string, nowMs?: number): Promise<"down" | "degraded" | null>;
+  noteTunnelOutage(id: string, status: "down" | "degraded" | null, nowMs?: number): Promise<void>;
   alertEventCounts(): Promise<{ pending: number; unmatched: number; legacyUnreconciled: number }>;
-  earliestPendingAlertEvent(sourceKey: string): Promise<(import("./alertEvents").AlertEventInput & { seq: number; attempts: number }) | null>;
+  earliestPendingAlertEvent(sourceKey: string): Promise<(import("./alertEvents").AlertEventInput & { seq: number; attempts: number; createdAt: string }) | null>;
   listPendingSourceHeads(limit?: number, excludeSources?: string[], healthOnly?: boolean): Promise<Array<import("./alertEvents").AlertEventInput & { seq: number; attempts: number }>>;
   ackConfirmedAlertInbox(): Promise<void>;
   renewAlertSource(sourceKey: string, token: string, ttlMs: number): Promise<boolean>;
@@ -278,6 +290,8 @@ export interface EdgeHubStateRpc {
   saveAlertSource(sourceKey: string, token: string, patch: Partial<Omit<import("./state").AlertSourceRow, "sourceKey">>): Promise<boolean>;
   releaseAlertSource(sourceKey: string, token: string): Promise<void>;
   getAlertSource(sourceKey: string): Promise<import("./state").AlertSourceRow | null>;
+  clearedAlertTasks(clearedBy: string, limit: number): Promise<Array<{ sourceKey: string; issueId: string; intentId: string | null; clearedAt: string }>>;
+  listClearedSources(limit: number): Promise<string[]>;
   drainExpiredInboxItems?(options?: {
     ttlHours?: number;
     limit?: number;
@@ -290,7 +304,7 @@ export interface EdgeHubStateRpc {
     dryRun: boolean;
     cutoffIso: string;
   }>;
-  updateMonitorResult(res: ProbeResult, opts?: { quiet?: boolean }): Promise<{
+  updateMonitorResult(res: ProbeResult, opts?: { quiet?: boolean; lookOnly?: boolean }): Promise<{
     row: MonitorRow;
     transition: "down_alert" | "recovered_alert" | "none";
   }>;
@@ -419,6 +433,8 @@ export interface Env {
   DRIVE_SEARCH_SA_KEY?: string;
   /** Optional secret: JSON {"<agent>":"<lowercase hex sha256 of that consumer's key>"}. Keys work only for POST /api/checkin for their own agent. Never set in cloudflare.config.ts. */
   HUB_CHECKIN_KEYS?: string;
+  /** Same shape as HUB_CHECKIN_KEYS, honoured only for live reports (src/liveTracker.ts). */
+  HUB_RECEIPT_KEYS?: string;
   /** Optional secret, same shape as HUB_CHECKIN_KEYS. Keys work only for GET /api/agent/ask (read-only "ask the hub"). Never set in cloudflare.config.ts. */
   HUB_ASK_KEYS?: string;
   /** Voice-only keys for POST /api/voice-note (src/checkinKeys.ts), same shape as HUB_CHECKIN_KEYS. */
@@ -507,7 +523,7 @@ export interface InboxStuckBreakdown {
   paperclip: number;
   pc_mail_cmd: number;
   alert_events_pending: number;
-  alert_sources: Array<{ source: string; count: number; oldest_created_at: string }>;
+  alert_sources: Array<{ source: string; count: number; oldest_created_at: string; codes: string[] }>;
 }
 export interface InboxStuck {
   count: number;

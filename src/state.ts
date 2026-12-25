@@ -12,9 +12,11 @@ import type {
   MonitorRow,
   PaperclipReadSource,
   ProbeResult,
+  StuckAlertsTold,
   WebhookEventRecord,
 } from "./types";
 import { matchesClinicalPolicy, redactSecrets, validatePcMailCommand } from "./security";
+import { failuresBeforeAlert } from "./pcLink";
 import { buildLegacyGithubAlertEvent, buildMonitorAlertEvent, buildStalledInboxAlert, INBOX_STALLED_MINUTES, type AlertEventInput } from "./alertEvents";
 import { fetchExpectedRulesManifest, RulesManifestRejectedError } from "./rulesCheckin";
 import { readRulesToken } from "./hubRules";
@@ -25,6 +27,10 @@ const RULES_MANIFEST_STALE_MS = 60 * 60_000;
 const LAST_STOP = "estop-last-stop";
 const VOICE_SLOTS = "voice_slots";
 /** Well past the minute or so that KV may keep serving an older emergency stop state in another location. */
+const STUCK_TOLD = "stuck-alerts-told";
+const TELEGRAM_RETRY = "telegram-retry";
+const TELEGRAM_RETRY_MAX = 20;
+const TUNNEL_OUTAGE_MS = 6 * 3_600_000;
 const RECENT_STOP_MS = 5 * 60_000;
 
 /** Titles the webhook producer gives queued GitHub failure and security notices (`[github] <event>.<detail> on <repo>`). */
@@ -45,7 +51,8 @@ const UNATTEMPTED_GITHUB_INBOX_SQL = "status = 'queued' AND target = 'inbox' AND
 
 export interface AlertSourceRow {
   sourceKey: string;
-  state: "closed" | "creating" | "open";
+  /** "cleared": the fault is over but its task may still be open; Paperclip's own sweeper closes it. */
+  state: "closed" | "creating" | "open" | "cleared";
   issueId: string | null;
   identifier: string | null;
   intentId: string | null;
@@ -367,8 +374,8 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       )
       .toArray();
     const alerts = sql
-      .exec<{ k: string | null; c: number; t: string | null }>(
-        "SELECT CASE WHEN INSTR(source_key, ':') > 0 THEN SUBSTR(source_key, 1, INSTR(source_key, ':') - 1) ELSE source_key END AS k, COUNT(*) AS c, MIN(created_at) AS t FROM alert_events WHERE status = 'pending' AND created_at < ? GROUP BY k ORDER BY c DESC, k ASC",
+      .exec<{ k: string | null; c: number; t: string | null; e: string | null }>(
+        "SELECT CASE WHEN INSTR(source_key, ':') > 0 THEN SUBSTR(source_key, 1, INSTR(source_key, ':') - 1) ELSE source_key END AS k, COUNT(*) AS c, MIN(created_at) AS t, GROUP_CONCAT(DISTINCT last_error) AS e FROM alert_events WHERE status = 'pending' AND created_at < ? GROUP BY k ORDER BY c DESC, k ASC",
         cutoff,
       )
       .toArray();
@@ -378,6 +385,8 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       source: (String(r.k ?? "").replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 40)) || "unknown",
       count: Number(r.c ?? 0),
       oldest_created_at: String(r.t ?? ""),
+      // The bridge's own fixed codes only; anything else stays out.
+      codes: String(r.e ?? "").split(",").flatMap((e) => /^alert_bridge_([a-z0-9_]{1,40})$/.exec(e)?.[1] ?? []).sort(),
     }));
     const alertTotal = alertSources.reduce((n, r) => n + r.count, 0);
     const paperclip = itemCount("paperclip");
@@ -716,7 +725,7 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
    * The earliest still-pending event for a source, read AFTER the lease is held. Callers act on this row, never on a
    * stale page snapshot, so a concurrent run that already finished an event cannot be replayed.
    */
-  async earliestPendingAlertEvent(sourceKey: string): Promise<(AlertEventInput & { seq: number; attempts: number }) | null> {
+  async earliestPendingAlertEvent(sourceKey: string): Promise<(AlertEventInput & { seq: number; attempts: number; createdAt: string }) | null> {
     const r = this.ctx.storage.sql
       .exec<Record<string, SqlStorageValue>>("SELECT * FROM alert_events WHERE source_key = ? AND status = 'pending' ORDER BY seq ASC LIMIT 1", sourceKey)
       .toArray()[0];
@@ -743,12 +752,12 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     return rows.map((r) => this.toAlertEvent(r));
   }
 
-  private toAlertEvent(r: Record<string, SqlStorageValue>): AlertEventInput & { seq: number; attempts: number } {
+  private toAlertEvent(r: Record<string, SqlStorageValue>): AlertEventInput & { seq: number; attempts: number; createdAt: string } {
     return {
       seq: Number(r.seq), eventId: String(r.event_id), sourceKey: String(r.source_key), op: r.op as "open" | "resolve",
       kind: r.kind as AlertEventInput["kind"], title: String(r.title), detail: String(r.detail),
       priority: r.priority as "high" | "medium", inboxItemId: (r.inbox_item_id as string | null) ?? null,
-      attempts: Number(r.attempts),
+      attempts: Number(r.attempts), createdAt: String(r.created_at),
     };
   }
 
@@ -765,6 +774,75 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       "UPDATE alert_events SET attempts = attempts + 1, last_error = ? WHERE event_id = ?",
       redactSecrets(errorText).slice(0, 200), eventId,
     );
+  }
+
+  /** Events still waiting for Paperclip that were recorded by this time, and whether Josh has been told about each. */
+  async stuckAlerts(toIso: string): Promise<Array<{ seq: number; sourceKey: string; told: boolean; sourceToldAt: number | null }>> {
+    const rows = this.ctx.storage.sql
+      .exec<{ seq: number; source_key: string }>("SELECT seq, source_key FROM alert_events WHERE status = 'pending' AND created_at <= ? ORDER BY seq", toIso)
+      .toArray();
+    const told = await this.stuckAlertsTold();
+    if (told.seqs.length && !rows.length) await this.ctx.storage.put(STUCK_TOLD, { ...told, seqs: [] });
+    return rows.map((r) => ({
+      seq: Number(r.seq), sourceKey: String(r.source_key), told: told.seqs.includes(Number(r.seq)),
+      sourceToldAt: told.sources[String(r.source_key)] ?? null,
+    }));
+  }
+
+  private async stuckAlertsTold(): Promise<StuckAlertsTold> {
+    return (await this.ctx.storage.get<StuckAlertsTold>(STUCK_TOLD)) ?? { seqs: [], sources: {} };
+  }
+
+  /** Replaces the list, so alerts that have cleared are forgotten. Sources are kept for a day. Returns what it replaced. */
+  async markStuckAlertsTold(seqs: number[], sources: string[], nowMs: number): Promise<StuckAlertsTold> {
+    const before = await this.stuckAlertsTold();
+    const kept = Object.entries(before.sources).filter(([, at]) => nowMs - at < 24 * 3_600_000);
+    await this.ctx.storage.put(STUCK_TOLD, { seqs, sources: Object.fromEntries([...kept, ...sources.map((key) => [key, nowMs])]) });
+    return before;
+  }
+
+  /** Takes the claim back when the message could not be sent. */
+  async restoreStuckAlertsTold(before: StuckAlertsTold): Promise<void> {
+    await this.ctx.storage.put(STUCK_TOLD, before);
+  }
+
+  /** True once per intent: the one extra create allowed when nobody knows whether the first one worked. */
+  async claimCreateRetry(sourceKey: string, intentId: string): Promise<boolean> {
+    const key = `alert-create-retry:${sourceKey}`;
+    if ((await this.ctx.storage.get<string>(key)) === intentId) return false;
+    await this.ctx.storage.put(key, intentId);
+    return true;
+  }
+
+  async queueTelegramRetry(text: string): Promise<void> {
+    const kept = (await this.ctx.storage.get<{ texts: string[]; dropped: number }>(TELEGRAM_RETRY)) ?? { texts: [], dropped: 0 };
+    if (kept.texts.includes(text)) return;
+    if (kept.texts.length < TELEGRAM_RETRY_MAX) kept.texts.push(text);
+    else kept.dropped++;
+    await this.ctx.storage.put(TELEGRAM_RETRY, kept);
+  }
+
+  /** Puts back alerts that were taken but not tried. */
+  async requeueTelegramRetries(texts: string[]): Promise<void> {
+    for (const text of texts) await this.queueTelegramRetry(text);
+  }
+
+  /** Hands over the refused alerts and forgets them. */
+  async takeTelegramRetries(): Promise<{ texts: string[]; dropped: number }> {
+    const kept = await this.ctx.storage.get<{ texts: string[]; dropped: number }>(TELEGRAM_RETRY);
+    if (kept) await this.ctx.storage.delete(TELEGRAM_RETRY);
+    return kept ?? { texts: [], dropped: 0 };
+  }
+
+  /** The state already announced for this tunnel's outage. It lapses, so a missed "healthy" notice can't hide a later outage for long. */
+  async tunnelOutage(id: string, nowMs = Date.now()): Promise<"down" | "degraded" | null> {
+    const seen = await this.ctx.storage.get<{ status: "down" | "degraded"; at: number }>(`tunnel-outage:${id}`);
+    return seen && nowMs - seen.at < TUNNEL_OUTAGE_MS ? seen.status : null;
+  }
+
+  async noteTunnelOutage(id: string, status: "down" | "degraded" | null, nowMs = Date.now()): Promise<void> {
+    if (status) await this.ctx.storage.put(`tunnel-outage:${id}`, { status, at: nowMs });
+    else await this.ctx.storage.delete(`tunnel-outage:${id}`);
   }
 
   async alertEventCounts(): Promise<{ pending: number; unmatched: number; legacyUnreconciled: number }> {
@@ -854,7 +932,35 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     return r ? toSourceRow(r) : null;
   }
 
-  async updateMonitorResult(res: ProbeResult, opts: { quiet?: boolean } = {}): Promise<{
+  /**
+   * Tasks the hub opened whose fault has been over since `clearedBy` or earlier, oldest first. A fault that is back is left
+   * out at once, because its newest event is an "open" even before the bridge has handled it.
+   */
+  async clearedAlertTasks(clearedBy: string, limit: number): Promise<Array<{ sourceKey: string; issueId: string; intentId: string | null; clearedAt: string }>> {
+    return this.ctx.storage.sql
+      .exec<Record<string, SqlStorageValue>>(
+        `SELECT s.source_key, s.issue_id, s.intent_id, e.created_at FROM alert_sources s
+         JOIN alert_events e ON e.seq = (SELECT MAX(seq) FROM alert_events WHERE source_key = s.source_key)
+         WHERE s.state = 'cleared' AND s.issue_id IS NOT NULL AND e.op = 'resolve' AND e.created_at <= ?
+         ORDER BY e.created_at ASC, s.source_key ASC LIMIT ?`,
+        clearedBy, limit,
+      )
+      .toArray()
+      .map((r) => ({
+        sourceKey: String(r.source_key), issueId: String(r.issue_id),
+        intentId: (r.intent_id as string | null) ?? null, clearedAt: String(r.created_at),
+      }));
+  }
+
+  /** Cleared sources whose task the bridge hasn't looked at for longest. */
+  async listClearedSources(limit: number): Promise<string[]> {
+    return this.ctx.storage.sql
+      .exec<{ source_key: string }>("SELECT source_key FROM alert_sources WHERE state = 'cleared' ORDER BY last_at ASC LIMIT ?", limit)
+      .toArray().map((r) => String(r.source_key));
+  }
+
+  /** `lookOnly` saves the reading but leaves any down or recovered change for the scheduled run, which sends the alert. */
+  async updateMonitorResult(res: ProbeResult, opts: { quiet?: boolean; lookOnly?: boolean } = {}): Promise<{
     row: MonitorRow;
     transition: "down_alert" | "recovered_alert" | "none";
   }> {
@@ -867,7 +973,9 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
     let alertedDown = existing?.alerted_down ?? 0;
     let transition: "down_alert" | "recovered_alert" | "none" = "none";
 
-    if (!res.ok && consecutiveFailures >= 2 && alertedDown === 0) {
+    if (opts.lookOnly) {
+      // leave the change unclaimed
+    } else if (!res.ok && consecutiveFailures >= failuresBeforeAlert(res.target) && alertedDown === 0) {
       alertedDown = 1;
       transition = "down_alert";
     } else if (res.ok && alertedDown === 1) {
@@ -916,7 +1024,7 @@ export class EdgeHubState extends DurableObject<Env> implements EdgeHubStateRpc 
       row.last_error,
     );
     // quiet (repair-then-alert owns the down alert) suppresses only the down event; the recovered event still resolves
-    // any open task for this target, including one opened by the /status recheck or the workflow run.
+    // any open task for this target, including one opened by the workflow run.
     // The transition and its durable alert event commit together: a failed event write rolls the state back, so the
     // next probe re-detects the transition instead of losing it.
     if (transition !== "none" && !(quiet && transition === "down_alert")) {

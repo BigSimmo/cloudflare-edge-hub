@@ -43,6 +43,7 @@ import { checkWatchers, listWatchers, normalizePageText } from "../src/watchers.
 import { awstDigestWindow, flushAlertDigest, readAlertDigestState } from "../src/alertBudget.ts";
 import { createShareLink, revokeShareLink, servePublicShare } from "../src/shares.ts";
 import type { Env, InboxItem } from "../src/types.ts";
+import { withLibraryHides } from "./libraryHidesFixture.ts";
 
 function createMemoryD1(): D1Database {
   const db = new DatabaseSync(":memory:");
@@ -1212,7 +1213,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
     const hidden = { text: "No: address the illness.", item: { key: "library__b1__MDD_Episode_Algorithm.md" } };
     const other = { text: "Lithium levels every 3 months.", item: { key: "guides/lithium.md" } };
     let answers = 0;
-    const ask = async (chunks: unknown[] | undefined, switchValue?: string, found: unknown[] = chunks ?? []) => {
+    const ask = async (chunks: unknown[] | undefined, switchValue?: string, found: unknown[] = chunks ?? [], list?: string | null) => {
       const { env } = createFakeEnv({
         TELEGRAM_APPROVAL_CHAT_ID: "7094862245",
         RAG_WRITTEN_ANSWERS: switchValue,
@@ -1226,6 +1227,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
           },
         } as unknown as Env["PUBLIC_RAG_SEARCH"],
       });
+      env.OAUTH_KV = withLibraryHides(env.OAUTH_KV, list);
       const texts: string[] = [];
       const origFetch = globalThis.fetch;
       try {
@@ -1253,7 +1255,17 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       assert.doesNotMatch(shown, /WRITTEN ANSWER|address the illness/);
       assert.doesNotMatch(shown, /No name/);
     }
+    // The same for a document on the private list, and for a wrong passage from it.
+    const listed = { text: "Quokka dose.", item: { key: "library__0f0f0f0f0f0f__Quokka.md" } };
+    const refilled = await ask([listed], undefined, [listed, other]);
+    assert.doesNotMatch(refilled, /WRITTEN ANSWER|Quokka/);
+    assert.match(refilled, /Lithium levels/);
+    const wrong = await ask([{ text: "Give 900 mg of eucalyptus.", item: { key: "Wombat_Guide.md" } }, other]);
+    assert.doesNotMatch(wrong, /WRITTEN ANSWER|900 mg/);
+    // Without the list, nothing is asked or shown.
     answers = 0;
+    for (const list of [null, "{"]) assert.match(await ask([other], undefined, [other], list), /^The library is paused/);
+    assert.equal(answers, 0);
     const off = await ask([hidden, other], "off");
     assert.equal(answers, 0);
     assert.match(off, /Written answers are off[\s\S]*Lithium levels/);
@@ -1286,6 +1298,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
         },
       },
     });
+    env.OAUTH_KV = withLibraryHides(env.OAUTH_KV);
     const tgTexts: string[] = [];
     const origFetch = globalThis.fetch;
     try {
