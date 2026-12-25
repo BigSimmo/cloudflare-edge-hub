@@ -474,7 +474,8 @@ export function withoutCourtesy(text: string, ask: Pick<Ask, "target" | "step">,
 const STOP_FILLER_RE = /^(?:(?:please|pls|plz|oh|ah|actually|hmm+|um+|er+|erm|ok|okay|hey|sorry|so|and|but|on second thoughts?)\s+)+/;
 const STOP_LEAD_RE = /^(?:no+|nope|nah+|wait|stop|hold|hold on|hold off|pause|halt|cancel|dont|don t|do not|undo|revert|withdraw|scrap that|scratch that|abort|never ?mind|nvm|hang on|not yet|not now|wrong|back out|roll (?:it |that )?back)\b/;
 const STOP_WORD_RE = /\b(?:no+|nope|nah+|wait|stop|hold on|hold off|pause|halt|cancel|abort|not yet|not now|changed my mind|take (?:it|that) back|withdraw|undo|roll (?:it |that )?back|(?:don t|dont|do not|never) (?:merge|deploy|delete|send|push|run|restart|release|publish|approve|proceed|ship|go ahead|do (?:it|that|this)))\b/g;
-const STRONG_STOP_RE = /\b(?:changed my mind|take (?:it|that) back|withdraw (?:it|that|my)|cancel (?:it|that)|undo (?:it|that)|stop (?:it|that)|roll (?:it|that) back|wrong (?:pr|one|repo|target)|(?:don t|dont|do not|never) (?:merge|deploy|delete|send|push|run|restart|release|publish|approve|proceed|ship|go ahead|do (?:it|that|this)))\b/;
+const OTHER_STOP_RE = /\b(?:wait|stop|hold on|hold off|pause|halt|cancel|abort|not yet|not now|withdraw|undo|roll (?:it |that )?back)\b|\b(?:don t|dont|do not)\s*$/;
+const STRONG_STOP_RE = /\b(?:didn t (?:say yes|approve|agree|mean)|never (?:said yes|approved|agreed)|haven t (?:approved|agreed)|(?:isn t|is not|not) (?:fine|right|ok|okay|correct|what i)|changed my mind|take (?:it|that) back|withdraw (?:it|that|my)|cancel (?:it|that)|undo (?:it|that)|stop (?:it|that)|roll (?:it|that) back|wrong (?:pr|one|repo|target)|(?:don t|dont|do not|never) (?:merge|deploy|delete|send|push|run|restart|release|publish|approve|proceed|ship|go ahead|do (?:it|that|this)))\b/;
 const NOT_STOP_RE = new RegExp(String.raw`^(?:no+ (?:worries|worry|problem|problems|probs|dramas|drama|rush|need|stress|biggie|issues|issue|objection|objections|questions|idea|thanks|thank you|doubt|complaints|concerns|more|other|changes|comment|further|hurry)` +
   String.raw`|(?:no+|nope|nah)(?: that s| thats)? (?:it|all)\b|nope all good|nah (?:all good|it s fine|fine|that s fine)|no thanks needed|wait (?:for|until|till)\b` +
   String.raw`|(?:don t|dont|do not) (?:worry|forget|bother|ask|wait|stop|cancel|hesitate|hold|need)|stop asking|stop by|undo the revert|not bad|not a problem|nothing else` +
@@ -498,8 +499,17 @@ export function meansStop(text: string): boolean {
   if (!n0) return NEG_EMOJI_RE.test(raw);
   // "no need to wait", "don't wait for me" and "wait for CI" anywhere are not stops.
   const n = n0.replace(/\byeah nah\b/g, "nah").replace(/\bnever ?mind\b/g, "nvm").replace(STOP_FILLER_RE, "")
-    .replace(/\b(?:no need to|don t|dont|do not|needn t) (?:wait|stop|hold|pause)\b|\bwait (?:for|until|till)\b/g, " ").replace(/\s+/g, " ").trim();
+    .replace(/\b(?:no need to|don t|dont|do not|needn t) (?:wait|stop|hold|pause)\b|\bwait (?:for|until|till)\b/g, " ")
+    .replace(/\b(?:i )?(?:don t|dont|do not) mind\b/g, " nomind ").replace(/\s+/g, " ").trim();
   if (!n || NOT_STOP_RE.test(n) || ERRAND_RE.test(n)) return false;
+  // A "no" with more after it is a stop only when the rest says stop too: "no", "no wait" and "no, not yet" are,
+  // "no, go for it", "no, that's right" and "no, I don't mind" are not.
+  const lead = /^(?:no+|nope|nah+)\b/.exec(n);
+  if (lead) {
+    const rest = n.slice(lead[0].length).trim();
+    if (!rest) return true;
+    if (!STRONG_STOP_RE.test(n) && !OTHER_STOP_RE.test(rest)) return false;
+  }
   if (!STRONG_STOP_RE.test(n) && !STOP_LEAD_RE.test(n) && !/\b(?:wait|stop)\b/.test(n)) return false;
   // The later of a stop and a go-ahead is what he means.
   return lastIndex(STOP_WORD_RE, n) >= lastIndex(GO_AHEAD_RE, n);

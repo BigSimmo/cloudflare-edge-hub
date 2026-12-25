@@ -723,5 +723,6 @@ it("a stop typed without Reply withdraws his yes from the last ten minutes (Josh
     "nope, that's all", "no more questions", "no changes needed", "no comment", "don't stop", "don't cancel", "don't hesitate",
     "cancel my 3pm", "pause the music", "stop by later", "nvm found it", "wrong chat sorry", "wait, why?", "hold on, what PR is this?",
     "go ahead, no rush", "no wait, yes merge it", "wait, actually fine", "Yes, no need to wait", "Go ahead, don't wait for me",
-    "Thanks, wait for CI then merge", "yes but wait for CI"]) assert.ok(!meansStop(s), s);
+    "Thanks, wait for CI then merge", "yes but wait for CI", "no, go for it", "nope, go for it", "no, do it", "No, that's right",
+    "no that's correct", "No, I don't mind, go ahead", "no I don't mind"]) assert.ok(!meansStop(s), s);
 });
