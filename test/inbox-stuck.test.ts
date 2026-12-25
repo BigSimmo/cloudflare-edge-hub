@@ -229,6 +229,17 @@ describe("inbox stuck (JOSA-1109 / I23)", () => {
     } finally { f.db.close(); }
   });
 
+  it("a failed stuck check is reported as unknown, never as 0 stuck", async () => {
+    const f = createRealStateFixture();
+    try {
+      (f.state as unknown as { getInboxStuck: () => Promise<never> }).getInboxStuck = async () => { throw new Error("no such column"); };
+      const { inbox } = (await buildHubSummary(f.env, Date.now())).tiles;
+      assert.equal(inbox.stuck.count, null);
+      assert.equal(inbox.stuck_breakdown, null);
+      assert.equal(inbox.ok, false);
+    } finally { f.db.close(); }
+  });
+
   it("getInboxStuck returns a content-free breakdown by target and alert source prefix", async () => {
     const f = createRealStateFixture();
     try {
