@@ -42,23 +42,90 @@ export function ownerOnly(texts: unknown[], idents: unknown[] = []): boolean {
   return idents.some((i) => OWNER_ONLY_FUSED.some((f) => norm(i).replace(/ /g, "").includes(f)));
 }
 
-const YES_RE = /^(yes|yep|yeah|y|ok|okay|approve[ds]?|approved|go ahead|go|do it|proceed|confirmed?|sure|please do)\b/;
+const BARE_YES_RE = /^(?:yes|yep|yeah|y|ok|okay|sure)$/;
+const YES_RE = /^(?:(?:i )?approve[ds]?|yes|yep|yeah|y|ok|okay|go ahead|go|do it|proceed|confirmed?|sure|please do|please (?:merge|approve|go ahead|proceed))\b/;
+const SAFE_IDIOM_RE = /\bno need to ask(?: me)? again\b|\bdon t need to ask(?: me)? again\b/g;
 const NO_RE = /\b(no|nope|nah|not|dont|wont|cant|[0-9a-z_]+n t|do not|never|stop|wait|hold|cancel|decline|reject|later|maybe|unsure|undo)\b/;
-
 // Words that turn a yes into its opposite ("yes, keep the backup bucket" answering "delete it?"). One counts as plain
 // wording only when the asked target or step itself uses it (step "keep-logs"), never because the question does.
-const CONTRARY_RE = /\b(abort|nothing|none|neither|nor|cannot|refuse|avoid|skip|keep|leave|retain|preserve|except|without|instead)\b/g;
+const CONTRARY_RE = new RegExp(
+  String.raw`\b(abort|aborts|aborted|aborting|nothing|none|neither|nor|cannot|refuse|avoid|skip|keep|keeping|kept` +
+  String.raw`|leave|retain|preserve|except|without|instead|veto|vetoed|forget|scratch|deny|denies|denied` +
+  String.raw`|disregard|nevermind|revoke|retract|halt)\b`, "g");
+// Read on the raw text, because norm() drops them: thumbs-down and other "no" emoji, and sarcasm markers.
+const NEG_EMOJI_RE = /[\u{1F44E}\u{1F645}\u274C\u274E\u2716\u{1F6D1}\u26D4\u{1F6AB}\u270B\u{1F621}\u{1F620}\u{1F92C}\u{1F644}\u{1F612}\u{1F928}]/u;
+const SARCASM_RE = /(?<!\S)\/s(?![\w/])|\byeah,?\s+right\b|\byea,?\s+right\b/iu;
+const CONDITIONAL_RE = /\b(if|once|when|unless|assuming|provided|pending|after|until|but not|not yet)\b/;
+const QUESTION_LEAD_RE = /^(?:should|shall|could|would|can|may|is|are|do|does|did|will|what|which|when|where|why|how)\b/;
+const QUOTE_RE = /^\s*(?:>|"|\u201c|'|\u2018)|\b(?:josh|he|she|they|owner|agent|user)\s+(?:said|wrote|replied|approved|quoted)\b|"[^"]{2,}"|\u201c[^\u201d]{2,}\u201d/iu;
+const PR_NUM_RE = /\bpr[\s#-]*(\d+)\b/giu;
+// Fail-closed PR reference parsing (mirrors ai-rules channel_approval.py): anything PR-, repo- or link-shaped
+// is either parsed exactly and compared with ask.target, or marks the reply ambiguous (refused).
+const LINK_RE = /(?:[a-z][a-z0-9+.-]*:\/\/|www\.|(?<![\w.-])[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\/)[^\s<>()\[\]{}"'`|,]*/giu;
+const PR_URL_FULL_RE = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/(?:pull|issues)\/(\d+)(?:[/?#][A-Za-z0-9._/?#=&+-]*)?$/iu;
+const REPO_PR_RE = /(?<![A-Za-z0-9._/#-])(?:([A-Za-z0-9._-]+)\/)?([A-Za-z0-9._-]+)#(\d+)(?![A-Za-z0-9_])/giu;
+const PR_WORD = "(?:prs?|pull[\\s-]*requests?|pulls?|issues?)";
+const PR_WORD_FULL_RE = new RegExp(`^${PR_WORD}$`, "iu");
+const KEYWORD_PR_RE = new RegExp(
+  `(?:\\b${PR_WORD}(?![A-Za-z])[\\s#:.-]*(?:(?:number|num|no\\.?)[\\s#]*)?|#)\\d+(?![A-Za-z0-9_])` +
+  `(?:\\s*(?:,|/|&|\\+|\\band\\b|\\bor\\b)\\s*#?\\d+(?![A-Za-z0-9_]))*`,
+  "giu",
+);
+const SLASH_RE = /(?<![A-Za-z0-9._/-])[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/gu;
+const REPO_NAME_BEFORE_RE = new RegExp(`(?<![A-Za-z0-9._/-])([A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+)[\\s:]+(?=#\\d|${PR_WORD}(?![A-Za-z]))`, "giu");
+const VAGUE_PR_RE = new RegExp(
+  `\\b(?:other|another|different|next|previous|second)\\s+${PR_WORD}\\b|\\b${PR_WORD}\\s+(?:number\\s+)?` +
+  `(?:zero|one\\b(?!\\s+(?:is|now))|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\\w+teen|` +
+  `twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)\\b`,
+  "iu",
+);
+const AMBIG_TRAILING_PR_RE = new RegExp(`(?:\\b${PR_WORD}(?![A-Za-z])[\\s#:.-]*|#)\\d`, "iu");
+
+function isQuestion(raw: string, n: string): boolean {
+  if (raw.includes("?")) return true;
+  if (/^do it\b/.test(n)) return false;
+  return QUESTION_LEAD_RE.test(n);
+}
+
+export function isBareAffirmative(text: string): boolean {
+  const t = (text || "").trim();
+  if (!t || t.includes("?") || QUOTE_RE.test(t)) return false;
+  return BARE_YES_RE.test(norm(t));
+}
+
+/** True when any word mixes Latin letters with look-alike letters of another script (a Cyrillic "о" in "dо"). */
+export function mixedScript(text: string): boolean {
+  for (const word of String(text ?? "").normalize("NFKC").match(/[\p{L}\p{N}_]+/gu) ?? []) {
+    let latin = false;
+    let other = false;
+    for (const ch of word) {
+      if (!/\p{L}/u.test(ch)) continue;
+      if (/\p{Script=Latin}/u.test(ch)) latin = true;
+      else other = true;
+    }
+    if (latin && other) return true;
+  }
+  return false;
+}
+
+/** True when, after NFKC, any letter is outside ASCII (hard lines accept plain ASCII words only). */
+export function nonAsciiLetters(text: string): boolean {
+  return /[^\x00-\x7f]/u.test((String(text ?? "").normalize("NFKC").match(/\p{L}/gu) ?? []).join(""));
+}
 
 /** `action` is the asked target and step; see CONTRARY_RE. */
 export function affirmative(text: string, action = ""): boolean {
   const t = (text || "").trim();
   const n = norm(t);
+  if (!n || t.length > 400 || isQuestion(t, n) || QUOTE_RE.test(t)) return false;
+  if (mixedScript(t) || NEG_EMOJI_RE.test(t) || SARCASM_RE.test(t)) return false;
+  const cleaned = n.replace(SAFE_IDIOM_RE, " ").replace(/\s+/g, " ").trim();
   const asked = new Set(norm(action).split(" "));
-  return n.length > 0 && t.length <= 400 && YES_RE.test(n) && !NO_RE.test(n) &&
+  return cleaned.length > 0 && YES_RE.test(cleaned) && !NO_RE.test(cleaned) && !CONDITIONAL_RE.test(cleaned) &&
     (n.match(CONTRARY_RE) ?? []).every((w) => asked.has(w));
 }
 
-const MEANT_YES_RE = /^(i (do )?(approve|agree|confirm)|absolutely|definitely|yup|agreed|fine)\b/;
+const MEANT_YES_RE = /^(i (do )?(approve|agree|confirm)|absolutely|definitely|yup|agreed|fine|lgtm|looks good|sounds good|ship it)\b/;
 
 /** He meant yes, whether or not it counts: wider than affirmative(), and used only to tell him when it did not count. */
 export function meantYes(text: string): boolean {
@@ -80,8 +147,16 @@ will okay sure approve approved approval about into them then than there here wh
 make need needs like right today thanks thank yes yeah agree agreed fine good great allow allowed you are
 were been being does done doing able going happy request requested action step`.split(/\s+/));
 
+function prNums(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const m of (text || "").matchAll(PR_NUM_RE)) out.add(`pr${m[1]}`);
+  return out;
+}
+
 function words(text: string): Set<string> {
-  return new Set(((text || "").toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((w) => w.length >= 4 && !FILLER.has(w)));
+  const base = new Set(((text || "").toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((w) => w.length >= 4 && !FILLER.has(w)));
+  for (const p of prNums(text)) base.add(p);
+  return base;
 }
 
 export interface Ask {
@@ -93,6 +168,10 @@ export interface Ask {
   question: string;
   askedBy: string;
   hardLine: string | null;
+  expiresAtMs?: number;
+  pendingCount?: number;
+  actionDigest?: string;
+  expectedDigest?: string;
 }
 
 export interface OwnerEvent {
@@ -105,6 +184,8 @@ export interface OwnerEvent {
   forwarded: boolean;
   viaBot: boolean;
   edited: boolean;
+  inbound?: boolean;
+  replyTo?: string;
 }
 
 export function hardLineOf(ask: Pick<Ask, "hardLine" | "target" | "step" | "question">): string | null {
@@ -115,15 +196,275 @@ export function hardLineOf(ask: Pick<Ask, "hardLine" | "target" | "step" | "ques
   return null;
 }
 
-function namesTheAction(text: string, ask: Ask): boolean {
-  const said = words(text);
-  for (const whole of [ask.target, ask.step]) {
-    const parts = words(whole);
-    if (parts.size && [...parts].every((p) => said.has(p))) return true;
+interface PrRef { owner: string | null; repo: string | null; num: number; }
+
+function cleanRefText(text: string): string {
+  return String(text ?? "")
+    .normalize("NFKC")
+    .replace(/\p{Cf}/gu, "")
+    .replace(/\\(?=[#/_*.-])|\*+|~~|`/gu, "");
+}
+
+function prRefs(text: string): { refs: PrRef[]; rest: string; ambiguous: boolean } {
+  const refs: PrRef[] = [];
+  let ambiguous = false;
+  let rest = cleanRefText(text).replace(LINK_RE, (raw) => {
+    const cleaned = raw.replace(/[.;:!?_]+$/, "");
+    const m = PR_URL_FULL_RE.exec(cleaned);
+    if (m) refs.push({ owner: m[1].toLowerCase(), repo: m[2].toLowerCase(), num: Number(m[3]) });
+    else ambiguous = true;
+    return " ";
+  });
+  rest = rest.replace(REPO_PR_RE, (full, owner: string | undefined, repo: string, num: string) => {
+    const lowRepo = repo.toLowerCase();
+    if (!owner && PR_WORD_FULL_RE.test(lowRepo)) return full;
+    refs.push({ owner: owner ? owner.toLowerCase() : null, repo: lowRepo, num: Number(num) });
+    return " ";
+  });
+  if (VAGUE_PR_RE.test(rest)) ambiguous = true;
+  rest = rest.replace(KEYWORD_PR_RE, (chunk) => {
+    for (const d of chunk.match(/\d+/g) ?? []) refs.push({ owner: null, repo: null, num: Number(d) });
+    return " ";
+  });
+  if (AMBIG_TRAILING_PR_RE.test(rest)) ambiguous = true;
+  return { refs, rest, ambiguous };
+}
+
+export function explicitTargetConflict(text: string, ask: Pick<Ask, "target" | "step">): boolean {
+  const { refs: said, rest, ambiguous } = prRefs(text);
+  if (ambiguous) return true;
+  const known = prRefs(ask.target).refs;
+  for (const s of said) {
+    const matched = known.some((k) =>
+      s.num === k.num
+      && (s.repo === null || s.repo === k.repo)
+      && (s.owner === null || s.owner === k.owner),
+    );
+    if (!matched) return true;
   }
-  let shared = 0;
-  for (const w of words(ask.question)) if (said.has(w)) shared++;
-  return shared >= 2;
+  if (!said.length && !known.length) return false;
+  const repos = new Set(known.filter((k) => k.owner && k.repo).map((k) => `${k.owner}/${k.repo}`));
+  for (const m of rest.matchAll(SLASH_RE)) {
+    if (!repos.has(m[0].replace(/\.+$/, "").toLowerCase())) return true;
+  }
+  const names = new Set(known.filter((k) => k.repo).map((k) => k.repo as string));
+  for (const m of cleanRefText(text).matchAll(REPO_NAME_BEFORE_RE)) {
+    if (!names.has(m[1].toLowerCase())) return true;
+  }
+  const allowed = new Set(known.map((k) => k.num));
+  for (const d of (ask.step || "").match(/\d+/g) ?? []) allowed.add(Number(d));
+  return known.length > 0 && (rest.match(/\d+/g) ?? []).some((d) => !allowed.has(Number(d)));
+}
+
+// Placeholders and bare verbs that any request could carry: naming one identifies nothing.
+const GENERIC_NAMES = new Set([
+  "hermes-exec", "exec-approval", "exec", "approval", "action", "step", "run", "merge", "deploy",
+  "send", "delete", "push", "release", "publish",
+]);
+// Non-operation step placeholders that cannot satisfy a hard-line operation requirement.
+// Real verbs like send/delete/merge/deploy/push/release/publish stay in GENERIC_NAMES so alone
+// they never identify a target, while paired with an exact target they do identify the operation.
+const PLACEHOLDER_STEPS = new Set([
+  "hermes-exec", "exec-approval", "exec", "approval", "action", "step", "run",
+]);
+const PLACEHOLDER_STEP_TOKENS = new Set([
+  "hermes", "exec", "approval", "action", "step", "run",
+]);
+
+function exactTargetMatch(
+  text: string,
+  ask: Pick<Ask, "target" | "step">,
+): { matched: boolean; rest: string } {
+  if (explicitTargetConflict(text, ask)) return { matched: false, rest: "" };
+  const known = prRefs(ask.target).refs;
+  if (known.length > 0) {
+    const said = prRefs(text);
+    const saidNums = new Set(said.refs.map((r) => r.num));
+    if (known.every((k) => saidNums.has(k.num))) {
+      return { matched: true, rest: norm(said.rest) };
+    }
+    return { matched: false, rest: "" };
+  }
+  const targetParts = norm(ask.target).split(" ").filter(Boolean);
+  if (
+    !targetParts.length
+    || GENERIC_NAMES.has(String(ask.target).trim().toLowerCase())
+    || GENERIC_NAMES.has(targetParts.join("-"))
+  ) {
+    return { matched: false, rest: "" };
+  }
+  // The whole target as typed (as Hermes): never a piece of a longer name such as "prod-db-backup".
+  const cleaned = cleanRefText(text);
+  if (!exactTargetRe(ask.target).test(cleaned)) return { matched: false, rest: "" };
+  // Strip ALL occurrences of the target so repeating it cannot lend a verb token to step.
+  return { matched: true, rest: norm(cleaned.replace(exactTargetRe(ask.target, "g"), " ")) };
+}
+
+/** The whole target as typed: never a piece of a longer name such as `prod-db-backup` (Hermes _exact_target_re). */
+export function exactTargetRe(target: string, flags = ""): RegExp {
+  const esc = (part: string) => part.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+  const body = String(target ?? "").trim().split(/\s+/).filter(Boolean).map(esc).join("\\s+");
+  // Delimited only by space or ordinary punctuation, so U+2011 and other look-alike joiners never split a name.
+  return new RegExp(`(?<![^\\s(\\[<\`'",:;!])${body}(?![./:]\\w)(?![^\\s,.!?:;)\\]>\`'"])`, `iu${flags}`);
+}
+
+// A named recipient: a titled name ("Dr Smith") or an email address. One named in the reply must be one the ask named.
+const TITLES: Record<string, string> = { dr: "dr", doctor: "dr", prof: "prof", professor: "prof", mr: "mr", mrs: "mrs",
+  ms: "ms", mx: "mx", miss: "miss" };
+const RECIPIENT_RE = /\b(doctor|professor|dr|prof|mrs|mr|ms|mx|miss)\.?\s+([a-z][a-z'-]*)/gu;
+const EMAIL_RE = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/gu;
+const TO_RECIPIENT_RE = /\bto\s+((doctor|professor|dr|prof|mrs|mr|ms|mx|miss)\.?\s+([a-z][a-z'-]*))/gu;
+
+function recipients(text: string): Set<string> {
+  const t = cleanRefText(text).toLowerCase();
+  const out = new Set<string>();
+  for (const m of t.matchAll(RECIPIENT_RE)) out.add(`${TITLES[m[1]]} ${m[2]}`);
+  for (const m of t.matchAll(EMAIL_RE)) out.add(m[0].replace(/\.+$/, ""));
+  return out;
+}
+
+/** True when the reply names a recipient the ask did not ("to Dr Jones" for "to Dr Smith?"). */
+export function recipientConflict(text: string, ask: Pick<Ask, "target" | "question">): boolean {
+  const asked = recipients(`${ask.question} ${ask.target}`);
+  return [...recipients(text)].some((r) => !asked.has(r));
+}
+
+const NO_ASK_AGAIN_RE = /\b(?:no need to|don['\u2019]?t need to) ask(?: me)? again\b/giu;
+const STRICT_FILLER = new Set(("yes yeah yep yup y ok okay sure i approve approved confirm confirmed go ahead do it please proceed " +
+  "the a an this that these those it them for to of now").split(" "));
+
+/** Affirmation, operation and exact target, with nothing else of substance (ported from Hermes, every step).
+ * A named recipient is dropped only when it is the asked one. */
+export function isPlainApproval(text: string, ask: Pick<Ask, "target" | "step" | "question">, requireTarget = false): boolean {
+  let rest = cleanRefText(text).replace(NO_ASK_AGAIN_RE, " ").toLowerCase();
+  const target = String(ask.target ?? "").trim();
+  const known = new Set(prRefs(target).refs.map((r) => r.num));
+  let named = Boolean(target) && exactTargetRe(target).test(rest);
+  if (named) rest = rest.replace(exactTargetRe(target, "g"), " ");
+  if (known.size > 0) {
+    const said = prRefs(rest);
+    if ([...known].every((n) => said.refs.some((r) => r.num === n))) {
+      named = true;
+      rest = said.rest.replace(/<\s*>|\(\s*\)/g, " ");
+    }
+  }
+  if (requireTarget && !named) return false;
+  // The question's own words are allowed only when repeated whole and in order.
+  const q = String(ask.question ?? "").toLowerCase();
+  const asked: string[] = (target ? q.replace(exactTargetRe(target, "g"), " ") : q).match(/[a-z0-9]+/g) ?? [];
+  if (asked.length >= 2) rest = rest.replace(new RegExp(`(?<![\\w-])${asked.join("\\s+")}(?![\\w-])`, "g"), " ");
+  const allowed = recipients(`${ask.question} ${target}`);
+  rest = rest.replace(TO_RECIPIENT_RE, (full, _r: string, title: string, name: string) =>
+    allowed.has(`${TITLES[title]} ${name}`) ? " " : full);
+  const step: string[] = String(ask.step ?? "").toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  return rest.split(/\s+/).map((w) => w.replace(/^[,.!:;]+|[,.!:;]+$/g, ""))
+    .every((w) => !w || STRICT_FILLER.has(w) || step.includes(w) || (step.length > 1 && w === step.join("-")));
+}
+
+/** Hard lines require BOTH an explicit matching operation (ask.step) AND the exact target (ask.target). */
+export function namesHardLineAction(
+  text: string,
+  ask: Pick<Ask, "target" | "step" | "question"> & { hardLine?: string | null },
+): boolean {
+  const { matched, rest } = exactTargetMatch(text, ask);
+  if (!matched) return false;
+  const rawStep = String(ask.step || "").trim().toLowerCase();
+  const stepParts = norm(ask.step).split(" ").filter(Boolean);
+  if (
+    !stepParts.length
+    || PLACEHOLDER_STEPS.has(rawStep)
+    || PLACEHOLDER_STEPS.has(stepParts.join("-"))
+    || stepParts.every((t) => PLACEHOLDER_STEP_TOKENS.has(t))
+  ) {
+    return false;
+  }
+  const restTokens = new Set(rest.split(" ").filter(Boolean));
+  return stepParts.every((t) => restTokens.has(t));
+}
+
+export function namesTheAction(
+  text: string,
+  ask: Pick<Ask, "target" | "step" | "question"> & { hardLine?: string | null },
+  allowStepOnly = true,
+): boolean {
+  if (explicitTargetConflict(text, ask)) return false;
+  if (hardLineOf({ hardLine: ask.hardLine ?? null, target: ask.target, step: ask.step, question: ask.question })) {
+    return namesHardLineAction(text, ask);
+  }
+  const known = new Set(prRefs(ask.target).refs.map((r) => r.num));
+  if (known.size > 0) {
+    const saidNums = new Set(prRefs(text).refs.map((r) => r.num));
+    if ([...known].every((n) => saidNums.has(n))) return true;
+  }
+  const target = String(ask.target ?? "").trim();
+  if (target && !GENERIC_NAMES.has(target.toLowerCase()) && exactTargetRe(target).test(cleanRefText(text))) return true;
+  const saidTokens = (text || "").toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  const said = ` ${saidTokens.join(" ")} `;
+  const wholes: string[] = [];
+  if (allowStepOnly) {
+    wholes.push(ask.step);
+  }
+  for (const whole of wholes) {
+    const parts = (whole || "").toLowerCase().match(/[a-z0-9]+/g) ?? [];
+    if (parts.length && !GENERIC_NAMES.has(String(whole).trim().toLowerCase()) && said.includes(` ${parts.join(" ")} `)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Courtesy a direct reply may carry around its yes ("yes, merge it, thanks!", "ok 👍"). Only a direct reply proves
+// which question he answered, so only then is it set aside. A reply of only a sign of agreement ("lgtm", "👍") reads
+// as "ok", which still needs the target and operation named on a hard line. Negative signs stay and still refuse.
+const POS_EMOJI_RE = /[\u{1F44D}\u{1F44C}\u2705\u2714\u{1F64F}\u{1F642}\u{1F60A}\u{1F600}\u{1F603}\u{1F604}\u{1F389}\u{1F4AF}\u263A]/gu;
+const EMOJI_MOD_RE = /[\u{1F3FB}-\u{1F3FF}\uFE0F]/gu;
+const AGREE_ALONE_RE = /^(?:lgtm|looks good(?: to me)?|sounds good|all good)$/;
+const COURTESY_RE = /(?<![\w./#:-])(?:thanks|thank you|thx|ty|cheers|ta|great|perfect|nice|fine|(?<!\bask\s(?:me\s)?)again|still|lgtm|looks good(?: to me)?|sounds good|all good)(?![\w/#:-]|\.\w)/giu;
+
+const SHIP_STEPS = new Set(["merge", "deploy", "release", "publish", "push", "ship"]);
+
+/**
+ * True when a later reply to an approved ask takes it back. Only a thank-you or a plain repeat of the yes keeps it
+ * ("thanks", "👍", "yes, merge it"); anything else ("ok, I changed my mind", "ok revert it") withdraws it.
+ */
+export function withdraws(text: string, ask: Pick<Ask, "target" | "step" | "question">): boolean {
+  if (onlyCourtesy(text)) return false;
+  const t = withoutCourtesy(text, ask, true);
+  const plainYes = affirmative(t, `${ask.target} ${ask.step}`) && isPlainApproval(t, ask)
+    && !explicitTargetConflict(t, ask) && !recipientConflict(t, ask);
+  return !plainYes;
+}
+
+/** Only courtesy or positive emoji ("thanks", "👍"): neither a yes nor a no, so a follow-up like it withdraws nothing. */
+export function onlyCourtesy(text: string): boolean {
+  const raw = String(text ?? "").replace(EMOJI_MOD_RE, "");
+  if (!raw.trim()) return false;
+  const left = raw.replace(POS_EMOJI_RE, " ").replace(COURTESY_RE, " ").replace(/[\s,.!]+/g, "");
+  return left === "";
+}
+
+export function withoutCourtesy(text: string, ask: Pick<Ask, "target" | "step">, hard: boolean): string {
+  const raw = String(text ?? "").replace(EMOJI_MOD_RE, "");
+  const hadEmoji = POS_EMOJI_RE.test(raw);
+  POS_EMOJI_RE.lastIndex = 0;
+  let t = raw.replace(POS_EMOJI_RE, " ");
+  const plain = t.toLowerCase().replace(/[\s,.!]+/g, " ").trim();
+  // "ship it" means go only for a step that ships something, never for close, revert or hold.
+  const stepWords = norm(ask.step).split(" ");
+  const ships = !hard && stepWords.length > 0 && stepWords.every((w) => SHIP_STEPS.has(w));
+  if ((!plain && hadEmoji) || AGREE_ALONE_RE.test(plain) || (ships && plain === "ship it")) return "ok";
+  t = t.replace(COURTESY_RE, " ");
+  if (ships) t = t.replace(/(?<![\w./#:-])ship it(?![\w/#:-]|\.\w)/giu, " ");
+  // "go ahead and merge": "and" joining the asked step.
+  const step = norm(ask.step);
+  if (step) t = t.replace(new RegExp(`(?<![\\w-])and\\s+(?=${step.split(" ").join("[\\s-]+")}(?![\\w-]))`, "giu"), " ");
+  // A bare number that is the asked PR ("yes, merge 12") reads as that PR. Any other number still conflicts.
+  for (const n of new Set(prRefs(ask.target).refs.map((r) => r.num))) {
+    t = t.replace(new RegExp(`(?<![#/\\w-])${n}(?![\\w/-])`, "gu"), (m, at: number, all: string) =>
+      /(?:\bpr|\bpull request|\bpull)[\s#]*$/iu.test(all.slice(0, at)) ? m : `PR ${n}`);
+  }
+  t = t.replace(/[ \t]+/g, " ").replace(/\s*,(\s*[,.!])+/g, ",").replace(/^[\s,.!]+|[\s,]+$/g, "").trim();
+  return t || (hadEmoji ? "ok" : String(text ?? ""));
 }
 
 export class Declined extends Error {
@@ -133,6 +474,7 @@ export class Declined extends Error {
 
 /** check_event for Telegram. Returns "low" | "hard_line" or throws Declined. */
 export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<string>, nowMs: number): "low" | "hard_line" {
+  if (ev.inbound === false) throw new Declined("not-inbound");
   if (ev.forwarded) throw new Declined("forwarded");
   if (ev.viaBot) throw new Declined("bot-author");
   if (ev.edited) throw new Declined("edited");
@@ -140,21 +482,40 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
   if (!/^\d{3,20}$/.test(ev.senderId) || !ownerIds.has(ev.senderId)) throw new Declined("sender-not-allowlisted");
   if (ev.chatId !== ev.senderId) throw new Declined("not-private-chat");
   if (ev.chatId !== ask.chatId) throw new Declined("wrong-chat");
+  if (ev.replyTo && ev.replyTo !== ask.requestId) throw new Declined("reply-to-mismatch");
   if (!Number.isFinite(ev.sentAtMs) || !Number.isFinite(ask.askedAtMs)) throw new Declined("bad-time");
   // Telegram dates are whole seconds; the ask time is the ask message's own Telegram date, so compare like for like.
   if (ev.sentAtMs <= ask.askedAtMs) throw new Declined("before-request");
   if (ev.sentAtMs > nowMs + SKEW_MS) throw new Declined("bad-time");
   if (nowMs - ev.sentAtMs > MAX_ANSWER_AGE_MS) throw new Declined("stale-answer");
+  if (ask.expiresAtMs !== undefined && (!Number.isFinite(ask.expiresAtMs) || nowMs > ask.expiresAtMs)) {
+    throw new Declined("request-expired");
+  }
+  if ((ask.actionDigest || ask.expectedDigest) && ask.actionDigest !== ask.expectedDigest) {
+    throw new Declined("request-changed");
+  }
   if (ESTOP_RE.test(ev.text) || ask.step === "estop-release" ||
       ownerOnly([ev.text, ask.question], [ask.target, ask.step])) throw new Declined("estop-josh-only");
   const hard = hardLineOf(ask);
   if (hard && !HARD_LINES.has(hard)) throw new Declined("unknown-hard-line");
-  if (!affirmative(ev.text, `${ask.target} ${ask.step}`)) throw new Declined("not-affirmative");
-  if (hard && !namesTheAction(ev.text, ask)) throw new Declined("hard-line-needs-explicit-words");
+  const directReply = Boolean(ev.replyTo && ev.replyTo === ask.requestId);
+  const text = directReply ? withoutCourtesy(ev.text, ask, Boolean(hard)) : ev.text;
+  if (!affirmative(text, `${ask.target} ${ask.step}`)) throw new Declined("not-affirmative");
+  if (explicitTargetConflict(text, ask) || recipientConflict(text, ask)) throw new Declined("target-mismatch");
+  if (hard && nonAsciiLetters(text)) throw new Declined("hard-line-needs-explicit-words");
+  // Only a direct reply proves he saw the question, so only then may its words count as plain approval wording.
+  const shown = directReply ? ask : { ...ask, question: "" };
+  if (!isPlainApproval(text, shown, Boolean(hard))) throw new Declined(hard ? "hard-line-needs-explicit-words" : "not-affirmative");
+  const pendingCount = ask.pendingCount ?? 1;
+  const named = hard ? namesHardLineAction(text, ask) : namesTheAction(text, ask, pendingCount === 1);
+  if (hard && !named) throw new Declined("hard-line-needs-explicit-words");
+  if (pendingCount > 1 && !directReply && !named) throw new Declined("ambiguous-pending");
+  if (isBareAffirmative(text) && !directReply) throw new Declined("bare-without-reply");
+  if (!directReply && !named) throw new Declined("not-linked-to-request");
   return hard ? "hard_line" : "low";
 }
 
-const REF_RE = /^[ \t]*Approval ref:[ \t]*target=([A-Za-z0-9_.:/-]{1,120})[ \t]+step=([A-Za-z0-9_.:/-]{1,120})(?:[ \t]+hard=([a-z-]{1,40}))?[ \t]*$/gm;
+const REF_RE = /^[ \t]*Approval ref:[ \t]*target=([A-Za-z0-9_.:/#-]{1,120})[ \t]+step=([A-Za-z0-9_.:/-]{1,120})(?:[ \t]+hard=([a-z-]{1,40}))?[ \t]*$/gm;
 
 /** Parse an agent's ask message. The question is the message as the owner saw it, minus the ref line. */
 // Characters that can hide or reorder what the owner sees: controls other than newline, format characters (bidi

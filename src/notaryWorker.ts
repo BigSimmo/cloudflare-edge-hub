@@ -16,7 +16,7 @@
 
 import { canonicalJson } from "./approvals";
 import {
-  affirmative, AGENTS, awst, checkTelegramEvent, Declined, HARD_TTL_MS, isoUtc, LOW_TTL_MS, meantYes, parseAsk,
+  affirmative, AGENTS, awst, checkTelegramEvent, Declined, HARD_TTL_MS, isoUtc, LOW_TTL_MS, meantYes, parseAsk, withdraws,
   type Ask, type OwnerEvent,
 } from "./notaryRules";
 
@@ -338,6 +338,20 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     // An edited answer never counts, and an edit to one that already made a record withdraws it.
     const editedId = await recordIdFor(botId, chatId, messageId);
     await revoke(db, botId, editedId, "revoked-by-edit", nowMs);
+    // An edited later reply to an approved ask reads like a new one: a "thanks" he edits into "no wait" withdraws it.
+    const repliedTo = msg?.reply_to_message?.message_id;
+    if (repliedTo !== undefined && repliedTo !== null) {
+      const ownYes = String(msg?.reply_to_message?.from?.id ?? "") === String(msg?.from?.id ?? "") && Number.isSafeInteger(Number(repliedTo))
+        ? await recordIdFor(botId, chatId, Number(repliedTo)) : null;
+      const row = await db.prepare(`SELECT record_id, target, step, question FROM notary_asks WHERE bot_id = ? AND chat_id = ?
+        AND status IN ('used', 'revoked') AND (message_id = ? OR (? IS NOT NULL AND record_id = ?))`)
+        .bind(botId, chatId, String(repliedTo), ownYes, ownYes)
+        .first<{ record_id: string | null; target: string; step: string; question: string }>();
+      const n = typeof msg.text === "string" ? msg.text : "";
+      if (row?.record_id && row.record_id !== editedId && withdraws(n, row)) {
+        await revoke(db, botId, row.record_id, "revoked-by-edit", nowMs);
+      }
+    }
     // Edits of ordinary chat are not answers: only an edit of a message he sent as an answer gets a notice.
     notices.push(async () => {
       const wasAnswer = await db.prepare("SELECT 1 AS w FROM notary_asks WHERE bot_id = ? AND record_id = ?").bind(botId, editedId).first("w")
@@ -354,14 +368,19 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
   const replied = msg?.reply_to_message;
   if (replied && typeof replied === "object") {
     // A negative reply to an ask he already approved withdraws that approval.
-    const answered = await db.prepare(`SELECT record_id, status, target, step FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
-      AND status IN ('used', 'revoked')`).bind(botId, chatId, String(replied.message_id))
-      .first<{ record_id: string; status: string; target: string; step: string }>();
+    // He may reply to the ask, or to his own yes ("no wait" under the yes he sent).
+    const ownYes = String(replied?.from?.id ?? "") === String(msg?.from?.id ?? "") && Number.isSafeInteger(Number(replied.message_id))
+      ? await recordIdFor(botId, chatId, Number(replied.message_id)) : null;
+    const answered = await db.prepare(`SELECT record_id, status, target, step, question FROM notary_asks WHERE bot_id = ? AND chat_id = ?
+      AND status IN ('used', 'revoked') AND (message_id = ? OR (? IS NOT NULL AND record_id = ?))`)
+      .bind(botId, chatId, String(replied.message_id), ownYes, ownYes)
+      .first<{ record_id: string; status: string; target: string; step: string; question: string }>();
     const used = answered?.record_id;
     if (used) {
       const n = (typeof msg.text === "string" ? msg.text : "");
       const id = await recordIdFor(botId, chatId, messageId);
-      if (!affirmative(n, `${answered.target} ${answered.step}`)) {
+      // Only a thank-you or a plain repeat of the yes keeps it.
+      if (withdraws(n, answered)) {
         await revoke(db, botId, used, "revoked-by-reply", nowMs);
         notices.push(() => tellRefused(db, botId, msg, id, "ask-withdrawn", tell, nowMs));
       } else {
@@ -378,6 +397,8 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     return;
   }
   const bound = await bindAsk(db, env, botId, chatId, msg, nowMs);
+  // Only a direct reply carries Telegram's copy of the question he saw. The asking agent holds the bot token and can
+  // delete or edit an ask straight at Telegram, unseen here, so an answer that doesn't reply binds to nothing.
   if (typeof bound === "string") {
     if (bound !== "not-a-reply") await logEvent(db, botId, bound, nowMs);
     notices.push(async () => {
@@ -386,9 +407,14 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     });
     return;
   }
+  const replyTo = `telegram:${botId}:${chatId}:${bound.message_id}`;
+  const cnt = await db.prepare(`SELECT COUNT(*) AS n FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND status = 'open'
+    AND expires_at_ms > ?`).bind(botId, chatId, nowMs).first<number>("n");
+  const pendingCount = Math.max(Number(cnt ?? 1), 1);
   const ask: Ask = {
-    requestId: `telegram:${botId}:${chatId}:${bound.message_id}`, chatId, askedAtMs: Number(bound.asked_at_ms),
+    requestId: replyTo, chatId, askedAtMs: Number(bound.asked_at_ms),
     target: bound.target, step: bound.step, question: bound.question, askedBy: bound.asked_by, hardLine: bound.hard_line,
+    expiresAtMs: Number(bound.expires_at_ms), pendingCount,
   };
   const ev: OwnerEvent = {
     chatId, chatType: String(msg?.chat?.type ?? ""), senderId: String(msg?.from?.id ?? ""), messageId: String(messageId),
@@ -396,6 +422,8 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     forwarded: Boolean(msg.forward_origin || msg.forward_from || msg.forward_from_chat || msg.forward_date || msg.forward_sender_name),
     viaBot: Boolean(msg.via_bot || msg?.from?.is_bot || msg.sender_business_bot || msg.business_connection_id),
     edited: Boolean(edited || msg.edit_date),
+    inbound: true,
+    replyTo,
   };
   let risk: "low" | "hard_line";
   try {

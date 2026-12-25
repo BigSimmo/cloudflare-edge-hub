@@ -16,6 +16,7 @@ function d1(db: DatabaseSync) {
   const bound = (sql: string, args: (string | number | null)[]) => ({
     async run() { return { meta: { changes: Number(db.prepare(sql).run(...args).changes) } }; },
     async first(column?: string) { const row = db.prepare(sql).get(...args) as Record<string, unknown> | undefined; return (column ? row?.[column] : row) ?? null; },
+    async all() { return { results: db.prepare(sql).all(...args) }; },
   });
   return {
     prepare: (sql: string) => ({ ...bound(sql, []), bind: (...args: (string | number | null)[]) => bound(sql, args) }),
@@ -105,7 +106,7 @@ it("each refusal gets its own plain reason and signs nothing", async () => {
     [ASK, /wasn't a clear yes/, "yes but wait"],
     [ASK, /forwarded message/, "yes", { forward_origin: { type: "user" } }],
     [ASK, /can't be approved here/, "yes and release the estop"],
-    [ASK, /wasn't a clear yes/, "\u{1F44D}"],
+    [ASK, /wasn't a clear yes/, "yes, I guess"],
   ];
   for (const [text, reason, answer, extra] of cases) {
     const n = setup();
