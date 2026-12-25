@@ -416,10 +416,12 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     }
     pendingCount = open.length;
     const msgText = typeof msg.text === "string" ? msg.text : "";
-    // An answer that doesn't reply binds only to a question asked within the hour before it was sent, so an old
-    // or hidden ask can't catch an unrelated "yes, restart it" later. Anything older still takes a direct reply.
+    // An answer that doesn't reply binds only to a question sent within the hour before it, so an old or hidden ask
+    // can't catch an unrelated "yes, restart it" later. An edited ask keeps its place far up the chat and its row holds
+    // the edit time, not when he saw it arrive, so it also takes a direct reply, as every ask did before this.
     const sentAtMs = Number(msg?.date) * 1000;
-    const recent = (row: AskRow) => Number(row.asked_at_ms) > sentAtMs - UNREPLIED_WINDOW_MS && Number(row.asked_at_ms) <= sentAtMs;
+    const recent = (row: AskRow) => Number(row.edit_date) === 0
+      && Number(row.asked_at_ms) > sentAtMs - UNREPLIED_WINDOW_MS && Number(row.asked_at_ms) <= sentAtMs;
     let chosen: AskRow | undefined;
     if (open.length === 1) {
       chosen = recent(open[0]) ? open[0] : undefined;

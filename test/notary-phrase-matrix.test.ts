@@ -399,7 +399,7 @@ it("binds an answer that doesn't reply only to a question asked within the hour 
   const seed = createHash("sha256").update("synthetic unlinked window key").digest().toString("base64");
   const realFetch = globalThis.fetch;
   try {
-    const run = async (askAgeMs: number, text: string, linked: boolean, extraAgeMs?: number) => {
+    const run = async (askAgeMs: number, text: string, linked: boolean, extraAgeMs?: number, editedAgeMs?: number) => {
       const db = new DatabaseSync(":memory:");
       const env: NotaryEnv = {
         OPS_DB: makeD1(db), NOTARY_SIGNING_KEY: seed, NOTARY_KEY_ID: "notary-window",
@@ -422,7 +422,13 @@ it("binds an answer that doesn't reply only to a question asked within the hour 
         chat: { id: owner, type: "private" }, from: { id: Number(bot), is_bot: true },
         text: "Restart prod-api?\nApproval ref: target=prod-api step=restart",
       };
-      await call("sendMessage", { ok: true, result: askMsg });
+      if (editedAgeMs === undefined) {
+        await call("sendMessage", { ok: true, result: askMsg });
+      } else {
+        // An ordinary message from long ago, edited into an ask a few minutes ago.
+        await call("sendMessage", { ok: true, result: { ...askMsg, text: "Morning." } });
+        await call("editMessageText", { ok: true, result: { ...askMsg, edit_date: Math.floor((NOW_MS - editedAgeMs) / 1000) } });
+      }
       if (extraAgeMs !== undefined) {
         await call("sendMessage", { ok: true, result: {
           message_id: 11, date: Math.floor((NOW_MS - extraAgeMs) / 1000),
@@ -434,7 +440,7 @@ it("binds an answer that doesn't reply only to a question asked within the hour 
         message_id: 50, date: Math.floor((NOW_MS - 60_000) / 1000),
         chat: { id: owner, type: "private" }, from: { id: owner, is_bot: false }, text,
       };
-      if (linked) msg.reply_to_message = askMsg;
+      if (linked) msg.reply_to_message = editedAgeMs === undefined ? askMsg : { ...askMsg, edit_date: Math.floor((NOW_MS - editedAgeMs) / 1000) };
       await call("getUpdates", { ok: true, result: [{ update_id: 500, message: msg }] });
       return (db.prepare("SELECT record_json FROM approvals").all() as unknown[]).length;
     };
@@ -447,6 +453,11 @@ it("binds an answer that doesn't reply only to a question asked within the hour 
     assert.equal(await run(23 * 3600_000, "yes, restart prod-api", false, 2 * 60_000), 0);
     // A direct reply to the older question is unchanged.
     assert.equal(await run(23 * 3600_000, "yes, restart it", true), 1);
+    // An edited ask takes a direct reply, as every ask did before, so an old message edited into an ask catches nothing.
+    assert.equal(await run(23 * 3600_000, "yes, restart it", false, undefined, 5 * 60_000), 0);
+    assert.equal(await run(2 * 60_000, "yes, restart prod-api", false, undefined, 60_000 + 30_000), 0);
+    // A direct reply to an edited ask still works.
+    assert.equal(await run(23 * 3600_000, "yes, restart it", true, undefined, 5 * 60_000), 1);
   } finally {
     globalThis.fetch = realFetch;
   }
