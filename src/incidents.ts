@@ -9,12 +9,13 @@ import { RULES_SOURCE_ID } from "./rulesCheckin";
 import { findPlaybook, playbookDetail, type Playbook } from "./playbooks";
 import { OutageGroups } from "./outageGroup";
 import { lastChangeLine } from "./lastChange";
+import { collectPcObservations, pcWording, perthClock } from "./pcAlerts";
 
 /**
  * Repair then alert (B8 gate; plan F78/F79/F111/I87): "a broken connection raises exactly one alert, after one
  * automatic repair attempt".
  *
- * Rules (one incident per key; a key is `monitor:<target>` or `checkin:<agent>`):
+ * Rules (one incident per key; a key is `monitor:<target>`, `checkin:<agent>` or `pc:<fault>`):
  *  1. First failed observation opens an incident and returns "repair" (once per incident, never retried).
  *  2. The next observation decides: ok -> the repair worked, close quietly (repaired_at recorded, NO alert: the
  *     self-check proves the fix). Still failing -> "alert", exactly once per incident however long it stays down.
@@ -363,12 +364,14 @@ export function checkinIncidentKey(agent: string): string {
   return `checkin:${agent}`;
 }
 
-export async function collectCheckinObservations(env: Env, nowMs: number): Promise<Array<{ key: string; ok: boolean }>> {
+export async function collectCheckinObservations(env: Env, nowMs: number, probes: ProbeResult[] = []): Promise<Array<{ key: string; ok: boolean }>> {
   const rows = (await listCheckins(env, nowMs, { includeRetiredProof: true }).catch(() => null)) ?? [];
+  const pc = await collectPcObservations(env, rows, probes, nowMs);
   return rows
     // Only the ai-rules source heartbeat; phase-N gate check-ins are also kind "source" but are one-off, never alerted.
     .filter((c) => c.kind === "connection" || c.kind === "service" || (c.kind === "source" && c.agent === RULES_SOURCE_ID))
-    .map((c) => ({ key: checkinIncidentKey(c.agent), ok: c.observed === "ok" || c.observed === "warn" }));
+    .map((c) => ({ key: checkinIncidentKey(c.agent), ok: c.observed === "ok" || c.observed === "warn" }))
+    .concat(pc);
 }
 
 export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybook: (key: string) => Playbook = findPlaybook): IncidentDeps {
@@ -391,11 +394,14 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
       }
     },
     async alert(inc, kind) {
-      const title = kind === "flapping"
-        ? `Connection flapping: ${inc.key}`
-        : `Connection down after one repair attempt: ${inc.key}`;
-      const impact = `If this is down: ${incidentKeyImpact(inc.key)}.`;
-      const detail = (kind === "flapping"
+      const pc = pcWording(inc.key);
+      const title = pc
+        ? (kind === "flapping" ? `${pc.down}, and it keeps coming and going` : pc.down)
+        : kind === "flapping"
+          ? `Connection flapping: ${inc.key}`
+          : `Connection down after one repair attempt: ${inc.key}`;
+      const impact = `${pc ? "What it means" : "If this is down"}: ${incidentKeyImpact(inc.key)}.`;
+      const detail = pc ? `Noticed at ${perthClock(inc.opened_at, inc.alerted_at ?? inc.opened_at)}.` : (kind === "flapping"
         ? `${inc.key} has failed repeatedly in 24 hours (alert cap reached). Latest failure at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried: ${inc.repair_result ?? "unknown"}.`
         : `${inc.key} failed at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried (${inc.repair_result ?? "unknown"}) and it was still failing afterwards.`);
       const change = await lastChangeLine(env, inc.key, inc.opened_at);
@@ -429,9 +435,11 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
       await page();
     },
     async recovered(inc) {
+      const pc = pcWording(inc.key);
+      const okText = `OK: ${pc ? pc.back : `${cleanText(inc.key, 80)} recovered`}.`;
       if (!viaPaperclip) {
         if (await groups.recovered(inc.key)) return;
-        if (!(await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage", fullText: inc.key }))) throw new Error("telegram send failed");
+        if (!(await sendTelegramAlert(env, okText, { category: "outage", fullText: inc.key }))) throw new Error("telegram send failed");
         return;
       }
       // Always resolve: the engine can alert after a single failed cron probe (re-probe in the same cycle), before the
@@ -441,14 +449,15 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
         eventId: `${eventBase(inc)}:recovered`,
         sourceKey: sourceKey(inc.key),
         op: "resolve", kind: "monitor_down", priority: "high",
-        title: cleanText(`Connection recovered: ${inc.key}`, 140),
-        detail: cleanText(`${inc.key} is reachable again.`, 200),
+        title: cleanText(pc ? `Fixed: ${pc.back}` : `Connection recovered: ${inc.key}`, 140),
+        detail: cleanText(pc ? okText : `${inc.key} is reachable again.`, 200),
       });
-      try { if (!(await groups.recovered(inc.key))) await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage", fullText: inc.key }); } catch { /* best effort */ }
+      try { if (!(await groups.recovered(inc.key))) await sendTelegramAlert(env, okText, { category: "outage", fullText: inc.key }); } catch { /* best effort */ }
     },
     finish: () => groups.finish((text) => sendTelegramAlert(env, text, { category: "outage", fullText: text })),
     async flapResolved(inc) {
-      const text = `OK: ${cleanText(inc.key, 80)} stable again.`;
+      const pc = pcWording(inc.key);
+      const text = pc ? `OK: ${pc.back} (steady for a day).` : `OK: ${cleanText(inc.key, 80)} stable again.`;
       if (!viaPaperclip) {
         if (!(await sendTelegramAlert(env, text, { category: "outage", fullText: inc.key }))) throw new Error("telegram send failed");
         return;
@@ -458,7 +467,7 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
         eventId: `incident-flap:${inc.key}:${flapAt}:resolved`,
         sourceKey: flapSourceKey(inc.key),
         op: "resolve", kind: "monitor_down", priority: "high",
-        title: cleanText(`Connection stable again: ${inc.key}`, 140),
+        title: cleanText(pc ? `Fixed: ${pc.back}` : `Connection stable again: ${inc.key}`, 140),
         detail: cleanText(`${inc.key} has had no new incidents for 24 hours.`, 200),
       });
       try { await sendTelegramAlert(env, text, { category: "outage", fullText: inc.key }); } catch { /* best effort */ }
@@ -476,7 +485,7 @@ export async function runRepairThenAlert(
     const estop = await readStopGate(env, nowMs);
     const observations = [
       ...probes.filter((p) => !tooSoon.has(p.target)).map((p) => ({ key: monitorIncidentKey(p.target), ok: p.ok })),
-      ...(await collectCheckinObservations(env, nowMs)),
+      ...(await collectCheckinObservations(env, nowMs, probes)),
     ];
     return await runIncidentCycle(env, observations, createDefaultDeps(env, probes), {
       nowMs,

@@ -125,6 +125,26 @@ const PLAYBOOKS: Array<{ match: (key: string) => boolean; playbook: Playbook }> 
   },
 ];
 
+const PC_DRIVE_STEPS: Playbook = {
+  id: "pc-drive-missing",
+  title: "PC drive missing",
+  steps: [
+    "In Windows Disk Management, check whether D: is offline, locked or has lost its letter. Don't format or initialise it.",
+    "If the disk isn't listed at all, ask Josh to shut the PC down and check the disk's connection.",
+    "Hold jobs that use D: until it is back.",
+  ],
+};
+
+const PC_REPORTS_STEPS: Playbook = {
+  id: "pc-health-reports-stopped",
+  title: "PC health reports stopped",
+  steps: [
+    "In Windows Task Scheduler, check the PcHealthMetrics task is enabled, and read its last run time and result.",
+    "Run the task once and confirm the hub shows a new report.",
+    "Check its check-in address and key are still set; do not paste the key anywhere.",
+  ],
+};
+
 const GENERIC: Playbook = {
   id: "generic",
   title: "Unclassified incident",
@@ -137,6 +157,8 @@ const GENERIC: Playbook = {
 
 /** Maps an incident key to its playbook; unknown key shapes get the generic steps-only playbook. */
 export function findPlaybook(key: string): Playbook {
+  if (key === "pc:drive-d") return PC_DRIVE_STEPS;
+  if (key === "pc:health-reports") return PC_REPORTS_STEPS;
   for (const p of PLAYBOOKS) if (p.match(key)) return p.playbook;
   return GENERIC;
 }
