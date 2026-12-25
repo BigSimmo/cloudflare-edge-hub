@@ -302,6 +302,11 @@ export function isToolAllowedForClient(
   return allowlist.has(toolName);
 }
 
+/** The general inbox may queue PC mail commands only for callers that hold the PC command tool itself. */
+export function isInboxTargetAllowedForClient(client: ClientProfileId, target: unknown, env?: Pick<Env, "ENABLE_READONLY_PC_CMD">): boolean {
+  return target !== "pc-mail-cmd" || isToolAllowedForClient(client, "edge_pc_cmd_enqueue", env);
+}
+
 export function validateReadonlyPcCommand(input: unknown): { cmd: ReadonlyPcCommandName } {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new Error("readonly pc-cmd payload must be a JSON object");

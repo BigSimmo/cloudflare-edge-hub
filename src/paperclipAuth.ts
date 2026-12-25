@@ -19,7 +19,7 @@ export async function observePaperclipAuth(
   try {
     if (await getHubState(env).recordPaperclipAuth(source, rejected, startedAt)) {
       // A refused key is a security warning, so silencing "Something is down" can't hide it.
-      if (!await sendTelegramAlert(env, PAPERCLIP_KEY_REJECTED, { category: "guard_trip" })) {
+      if (!await sendTelegramAlert(env, PAPERCLIP_KEY_REJECTED, { category: "guard_trip", retryRefused: true })) {
         console.warn("[paperclip-auth] alert delivery unconfirmed");
       }
     }

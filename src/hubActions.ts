@@ -17,6 +17,8 @@ import type { Env } from "./types";
 export const ACTION_HEADER = "x-hub-action";
 export const DEDUPE_TTL_S = 3600;
 export const RATE_MAX_PER_HOUR = 20;
+/** Shown on the page as is: a task may exist, but no task id came back to prove it. */
+export const NOT_CONFIRMED = "not confirmed, check Paperclip";
 
 export const ACTION_VERBS = {
   retry: { label: "Ask an agent to retry", prefix: "Retry" },
@@ -89,8 +91,9 @@ async function createPaperclipTask(env: Env, task: { title: string; description:
     }, env);
     if (!resp.ok) return { ok: false, error: `paperclip_http_${resp.status}`, ambiguous: resp.status >= 500 };
     try {
-      const created = (await resp.json()) as { id?: string; identifier?: string };
-      return { ok: true, ref: clean(created.identifier || created.id || "created", 40) };
+      const created = (await resp.json()) as { id?: unknown; identifier?: unknown } | null;
+      const ref = [created?.identifier, created?.id].find((v) => typeof v === "string" && v.trim() !== "");
+      return ref ? { ok: true, ref: clean(ref, 40) } : { ok: false, error: "paperclip_no_task_id", ambiguous: true };
     } catch {
       return { ok: false, error: "paperclip_response_unreadable", ambiguous: true };
     }
@@ -128,7 +131,15 @@ export async function handleHubAction(request: Request, env: Env, summaryFn: (en
   if (!item) return jsonResponse({ ok: false, error: "unknown_item" }, 404, headers);
 
   const dedupeKey = `hub-action:${await sha256Hex(`${id}|${verb}`)}`;
-  if (await kv.get(dedupeKey)) return jsonResponse({ ok: true, duplicate: true, created: false }, 200, headers);
+  // Its own key: KV refuses a second write to the claim within a second.
+  const madeKey = `${dedupeKey}:made`;
+  if (await kv.get(dedupeKey)) {
+    // "Already created" only when the first press got a task id back.
+    const task = await kv.get(madeKey);
+    return task
+      ? jsonResponse({ ok: true, duplicate: true, created: false, task }, 200, headers)
+      : jsonResponse({ ok: false, error: NOT_CONFIRMED, may_have_been_created: true }, 409, headers);
+  }
   const rateKey = `hub-action-rate:${Math.floor(Date.now() / 3600000)}`;
   const used = Number((await kv.get(rateKey)) || 0);
   if (used >= RATE_MAX_PER_HOUR) return jsonResponse({ ok: false, error: "rate_limited" }, 429, { ...headers, "retry-after": "3600" });
@@ -142,7 +153,8 @@ export async function handleHubAction(request: Request, env: Env, summaryFn: (en
   const made = await createPaperclipTask(env, buildActionTask(verb as ActionVerb, item), await actionIdempotencyKey(id, verb, Date.now()));
   if (!made.ok) {
     if (!made.ambiguous) await kv.delete(dedupeKey).catch(() => undefined);
-    return jsonResponse({ ok: false, error: made.error ?? "create_failed", ...(made.ambiguous ? { may_have_been_created: true } : {}) }, 502, headers);
+    return jsonResponse({ ok: false, error: made.ambiguous ? NOT_CONFIRMED : made.error ?? "create_failed", ...(made.ambiguous ? { reason: made.error, may_have_been_created: true } : {}) }, 502, headers);
   }
+  await kv.put(madeKey, made.ref ?? "", { expirationTtl: DEDUPE_TTL_S }).catch(() => undefined);
   return jsonResponse({ ok: true, created: true, task: made.ref }, 200, headers);
 }

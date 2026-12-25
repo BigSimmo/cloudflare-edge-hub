@@ -1,5 +1,6 @@
 /**
- * Hub "Ledger" view: a read-only window on the system work ledger (views/ledger.json in the private BigSimmo/system-ledger repo, main).
+ * Hub "Ledger" view: a read-only window on the system work ledger (views/ledger.json in the private BigSimmo/system-ledger repo,
+ * branch ledger-data; main until that branch exists).
  * Fetched from the GitHub contents API, validated defensively, cached about 10 minutes in OAUTH_KV.
  * A missing branch/file (404) is a calm "not published yet" state, never an error. Nothing is written back.
  * Token: optional read-only GitHub token held on Cloudflare (GITHUB_LEDGER_READ_TOKEN or Secrets Store SS_GITHUB_LEDGER_READ_TOKEN),
@@ -8,7 +9,9 @@
 import type { Env } from "./types";
 import { checkStoreSendPatientData, redactSecrets, resolveSecret } from "./security";
 
-export const LEDGER_URL = "https://api.github.com/repos/BigSimmo/system-ledger/contents/views/ledger.json?ref=main";
+export const LEDGER_URL = "https://api.github.com/repos/BigSimmo/system-ledger/contents/views/ledger.json?ref=ledger-data";
+/** Where the daily job wrote before it moved to ledger-data. Read only while that branch does not exist yet (404). */
+export const LEDGER_FALLBACK_URL = "https://api.github.com/repos/BigSimmo/system-ledger/contents/views/ledger.json?ref=main";
 export const LEDGER_CACHE_KEY = "hub-ledger:v1";
 export const LEDGER_CACHE_TTL_MS = 10 * 60 * 1000;
 export const LEDGER_FETCH_TIMEOUT_MS = 8_000;
@@ -149,7 +152,9 @@ export async function loadLedger(env: Env, nowMs = Date.now()): Promise<LedgerVi
       "x-github-api-version": "2022-11-28",
     };
     if (token) headers.authorization = `Bearer ${token}`;
-    const res = await fetch(LEDGER_URL, { headers, signal: AbortSignal.timeout(LEDGER_FETCH_TIMEOUT_MS) });
+    const signal = AbortSignal.timeout(LEDGER_FETCH_TIMEOUT_MS);
+    let res = await fetch(LEDGER_URL, { headers, signal });
+    if (res.status === 404) res = await fetch(LEDGER_FALLBACK_URL, { headers, signal });
     if (res.status === 404) {
       const view: LedgerView = { state: "not_published", message: LEDGER_NOT_PUBLISHED_MESSAGE, fetched_at: nowIso };
       await writeCache(env, nowMs, view);

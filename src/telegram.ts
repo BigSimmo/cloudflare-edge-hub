@@ -14,7 +14,7 @@ export function getApprovalTelegramChatId(env: Env): string {
 export async function sendTelegramMessage(
   env: Env,
   text: string,
-  options: { replyMarkup?: Record<string, unknown>; botToken?: string; chatId?: string } = {},
+  options: { replyMarkup?: Record<string, unknown>; botToken?: string; chatId?: string; timeoutMs?: number } = {},
 ): Promise<{ ok: boolean; messageId?: number; error?: string }> {
   const token = options.botToken ?? (await resolveSecret(env.TELEGRAM_BOT_TOKEN, env.SS_TELEGRAM_BOT_TOKEN));
   const chatId = (options.chatId ?? env.TELEGRAM_CHAT_ID ?? "").trim();
@@ -29,6 +29,7 @@ export async function sendTelegramMessage(
     }
     const resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: "POST",
+      ...(options.timeoutMs ? { signal: AbortSignal.timeout(options.timeoutMs) } : {}),
       headers: { "content-type": "application/json; charset=utf-8" },
       body: JSON.stringify(payload),
     });

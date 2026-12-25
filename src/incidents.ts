@@ -467,11 +467,15 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
 }
 
 /** Cron entry point: never throws. */
-export async function runRepairThenAlert(env: Env, probes: ProbeResult[], nowMs = Date.now()): Promise<IncidentCycleResult | null> {
+export async function runRepairThenAlert(
+  env: Env, probes: ProbeResult[], nowMs = Date.now(),
+  /** Targets failing, but not yet for long enough to count. Neither a failure nor a recovery is recorded for them. */
+  tooSoon: ReadonlySet<string> = new Set(),
+): Promise<IncidentCycleResult | null> {
   try {
     const estop = await readStopGate(env, nowMs);
     const observations = [
-      ...probes.map((p) => ({ key: monitorIncidentKey(p.target), ok: p.ok })),
+      ...probes.filter((p) => !tooSoon.has(p.target)).map((p) => ({ key: monitorIncidentKey(p.target), ok: p.ok })),
       ...(await collectCheckinObservations(env, nowMs)),
     ];
     return await runIncidentCycle(env, observations, createDefaultDeps(env, probes), {

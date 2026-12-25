@@ -1,9 +1,10 @@
-import { buildGithubAlertEvents } from "./alertEvents";
+import { SECURITY_OPEN, buildGithubAlertEvents } from "./alertEvents";
 import type { Env, IntakeMessage, WebhookEventRecord } from "./types";
 import {
   PayloadTooLargeError,
   jsonResponse,
   matchesClinicalPolicy,
+  noticeBlocked,
   readBoundedBytes,
   redactSecrets,
   resolveSecret,
@@ -12,9 +13,9 @@ import {
 } from "./security";
 import { getHubState } from "./state";
 import { notifyGithubWorkflow, sendTelegramAlert } from "./monitor";
-import { applyPriorityFloor, classifyWebhookAlertCategory } from "./alertBudget";
+import { applyPriorityFloor, classifyWebhookAlertCategory, dispatchTelegramAlert } from "./alertBudget";
 import { logWebhookAudit } from "./opsDb";
-import { summarizeNonClinicalTriage } from "./triage";
+import { raiseToFloor, summarizeNonClinicalTriage, urgencyByWords } from "./triage";
 import { handleBotCallbackQuery, handleBotMessage } from "./botCommands";
 import { recordGithubChange } from "./hubChanges";
 
@@ -28,6 +29,8 @@ interface ClassifiedWebhook {
   priority: IntakeMessage["priority"];
   title: string;
   summary: string;
+  /** The AI can rank it higher than this, never lower. Unset = the AI decides. */
+  floor?: IntakeMessage["priority"];
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -83,6 +86,7 @@ function classifyGithub(request: Request, body: Record<string, unknown>): Classi
 
   let accepted = false;
   let priority: IntakeMessage["priority"] = "normal";
+  let floor: IntakeMessage["priority"] | undefined;
   let detail = action;
 
   if (ghEvent === "ping" || ghEvent === "star" || ghEvent === "fork" || ghEvent === "watch") {
@@ -93,6 +97,9 @@ function classifyGithub(request: Request, body: Record<string, unknown>): Classi
     detail = conclusion || action;
     accepted = conclusion === "failure" || conclusion === "timed_out" || conclusion === "action_required";
     priority = "high";
+    // Only the run itself: its check events report the same failure, and feature branches stay with the AI.
+    const branch = asString(nested?.head_branch);
+    if (ghEvent === "workflow_run" && branch && branch === (asString(repoObj?.default_branch) || "main")) floor = "high";
   } else if (ghEvent === "pull_request") {
     accepted =
       action === "opened" ||
@@ -108,6 +115,7 @@ function classifyGithub(request: Request, body: Record<string, unknown>): Classi
   ) {
     accepted = true;
     priority = "high";
+    if (SECURITY_OPEN.has(action)) floor = "high";
   }
 
   const pr = asRecord(body.pull_request);
@@ -144,6 +152,7 @@ function classifyGithub(request: Request, body: Record<string, unknown>): Classi
     accepted,
     eventType,
     priority,
+    floor,
     title,
     summary: summaryParts.join(" | "),
   };
@@ -289,6 +298,56 @@ function classifyWebhook(
   }
 }
 
+const DELIVERY_UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** A notice whose text is withheld must still page when it reports an outage or an emergency stop. */
+function withheldPriority(notice: Pick<ClassifiedWebhook, "eventType" | "title" | "summary"> & { priority?: IntakeMessage["priority"] }): IntakeMessage["priority"] {
+  const stored = `${notice.eventType}\n${notice.title}\n${notice.summary}`;
+  // Machine names join words, as in "service_down", "serviceDown", "APIDown" and "db2Down". Each way of
+  // splitting them is read as well as the stored text, so splitting can only add a word.
+  const joined = stored.replace(/_/g, " ").replace(/([a-z\d])([A-Z])/g, "$1 $2");
+  const split = joined.replace(/([A-Z])([A-Z][a-z])/g, "$1 $2");
+  const text = `${stored}\n${joined}\n${split}`;
+  if (/\be[\s-]?stop(?!pel)|\bemergency[\s-]*stop|\b(?:outages|offline|unreachable|unhealthy|unavailable|downtime)\b/i.test(text)) return "critical";
+  return raiseToFloor(urgencyByWords(text), notice.priority ?? "normal");
+}
+
+/**
+ * Text of a notice as it may be stored, queued or sent. Screened before any of those, on the full text and again
+ * as cut to its stored length, because a cut can bring a name and a number together. The stored record leaves out the
+ * title, so it is screened in that shape too, with the caller's delivery id. When the clinical policy matches, or the
+ * check itself fails, a neutral stub goes out in its place so the alert is still delivered.
+ */
+export function screenWebhookNotice(
+  source: WebhookSource,
+  notice: Pick<ClassifiedWebhook, "eventType" | "title" | "summary">,
+  isBlocked: (text: string) => boolean = matchesClinicalPolicy,
+  deliveryId = "",
+): { eventType: string; title: string; summary: string; withheld: boolean } {
+  const blocked = (n: typeof notice) => noticeBlocked(`${n.eventType}\n${n.title}\n${n.summary}`, isBlocked);
+  if (!blocked(notice)) {
+    const cut = {
+      eventType: notice.eventType.slice(0, 80),
+      title: redactSecrets(notice.title).slice(0, 200),
+      summary: redactSecrets(notice.summary).slice(0, 2000),
+    };
+    if (!blocked(cut) && !noticeBlocked(`${deliveryId}\n${cut.eventType}\n${cut.summary}`, isBlocked)) return { ...cut, withheld: false };
+  }
+  // GitHub event types come from its fixed event, action and conclusion names. The others can be free text.
+  const eventType = source === "github" && /^[a-z_.]{1,80}$/.test(notice.eventType) ? notice.eventType : "notice";
+  return {
+    eventType,
+    title: `[${source}] ${eventType} (details withheld)`,
+    summary: `${withheldPriority(notice) === "critical" ? "It has an urgent word, such as outage, down or emergency stop. " : ""}Details withheld by the privacy filter. Open ${source} to see this notice.`,
+    withheld: true,
+  };
+}
+
 export async function handleTelegramWebhook(request: Request, env: Env): Promise<Response> {
   // Telegram has its own secret. There is no fallback to the shared WEBHOOK_SECRET: these buttons can stop and resume agents.
   const expectedSecret = await resolveSecret(env.TELEGRAM_WEBHOOK_SECRET, env.SS_TELEGRAM_WEBHOOK_SECRET);
@@ -340,6 +399,15 @@ async function resolveCloudflareWebhookSecret(env: Env): Promise<string> {
   return await resolveSecret(env.WEBHOOK_SECRET, env.SS_WEBHOOK_SECRET);
 }
 
+/** Cloudflare's own fields (data.tunnel_id, data.new_status), never its wording. Null for anything else, which stays instant. */
+function tunnelNotice(alertType: string, data: unknown): { id: string; status: "healthy" | "degraded" | "down" } | null {
+  const d = asRecord(data);
+  const id = asString(d?.tunnel_id).toLowerCase();
+  const status = asString(d?.new_status).toLowerCase().replace(/^tunnel_status_type_/, "");
+  if (alertType !== "tunnel_health_event" || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) return null;
+  return status === "healthy" || status === "degraded" || status === "down" ? { id, status } : null;
+}
+
 /**
  * Handles Cloudflare Alerting v3 webhook notifications (`POST /webhooks/cloudflare`).
  * Authenticates `cf-webhook-auth` header (timing-safe) against CF_WEBHOOK_AUTH_SECRET (fallback WEBHOOK_SECRET/SS_WEBHOOK_SECRET).
@@ -384,7 +452,6 @@ export async function handleCloudflareWebhook(request: Request, env: Env): Promi
 
   const eventId = `wh_cloudflare_${crypto.randomUUID()}`;
   const receivedAt = new Date().toISOString();
-  const eventType = (alertType || (isVerification ? "verification_test" : "alert")).slice(0, 80);
 
   const rawSummary = [
     name ? `name=${name}` : "",
@@ -394,7 +461,12 @@ export async function handleCloudflareWebhook(request: Request, env: Env): Promi
   ]
     .filter(Boolean)
     .join(" | ");
-  const safeSummary = matchesClinicalPolicy(rawSummary)
+  const headerTitle = name || alertType || "Cloudflare Alert";
+  // One answer for the record, the audit row and the alert. When it matches, none of the sender's text is used, the
+  // alert type included. Redaction shortens text, which can bring a name and a number together, so both forms are checked.
+  const clinicalBlocked = [`${headerTitle}\n${text}`, rawSummary].some((t) => noticeBlocked(t) || noticeBlocked(redactSecrets(t)));
+  const eventType = ((!clinicalBlocked && alertType) || (isVerification ? "verification_test" : "alert")).slice(0, 80);
+  const safeSummary = clinicalBlocked
     ? "[REDACTED_CLINICAL_POLICY]"
     : redactSecrets(rawSummary).slice(0, 2000);
 
@@ -426,22 +498,34 @@ export async function handleCloudflareWebhook(request: Request, env: Env): Promi
     return jsonResponse({ ok: true, accepted: true, verification: true, eventId }, 200);
   }
 
-  const headerTitle = name || alertType || "Cloudflare Alert";
-  // Never echo the title/name when clinical policy matches: it may carry patient identifiers.
-  const clinicalBlocked = matchesClinicalPolicy(`${headerTitle}\n${text}`) || matchesClinicalPolicy(rawSummary);
   const safeMsg = clinicalBlocked
     ? "[CLOUDFLARE] [REDACTED_CLINICAL_POLICY]"
     : redactSecrets(`[CLOUDFLARE] ${headerTitle}\n${text || safeSummary}`).slice(0, 3500);
-  const cfCategory = clinicalBlocked
+  let cfCategory = clinicalBlocked
     ? "phi_stop"
     : classifyWebhookAlertCategory("cloudflare", eventType, `${headerTitle} ${text}`);
-  const alertSent = await sendTelegramAlert(env, safeMsg, { category: cfCategory });
-  if (!alertSent) {
+  // Nothing in the hub says which tunnel serves which monitored service, so a tunnel going down always alerts, once per
+  // outage. Going from degraded to down alerts again. Repeats and recoveries go in the morning digest.
+  const tunnel = cfCategory === "outage" ? tunnelNotice(alertType, body.data) : null;
+  let newOutage = false;
+  if (tunnel?.status === "healthy") {
+    await state.noteTunnelOutage(tunnel.id, null).catch(() => {});
+    cfCategory = "routine_notice";
+  } else if (tunnel) {
+    const told = await state.tunnelOutage(tunnel.id).catch(() => null);
+    newOutage = told !== "down" && told !== tunnel.status;
+    if (!newOutage) cfCategory = "routine_notice";
+  }
+  const res = await dispatchTelegramAlert(env, safeMsg, {
+    category: cfCategory, ...(cfCategory === "routine_notice" ? { digestText: safeMsg } : {}),
+  });
+  if (!res.sent && !res.queued && !res.heldBySettings) {
     await record("alert_forward_failed", 0);
     return jsonResponse({ ok: false, accepted: false, verification: false, alertSent: false, eventId, error: "telegram_forward_failed" }, 502);
   }
-  await record("alert_forwarded", 1);
-  return jsonResponse({ ok: true, accepted: true, verification: false, alertSent: true, eventId }, 200);
+  if (tunnel && tunnel.status !== "healthy" && newOutage) await state.noteTunnelOutage(tunnel.id, tunnel.status).catch(() => {});
+  await record(res.queued ? "alert_in_digest" : "alert_forwarded", 1);
+  return jsonResponse({ ok: true, accepted: true, verification: false, alertSent: !res.queued, eventId }, 200);
 }
 
 /**
@@ -501,7 +585,19 @@ export async function handleWebhook(request: Request, env: Env, source: string):
     ? githubWorkflowCompletionId(request, body) : null;
   const rawDeliveryId =
     (request.headers.get("x-github-delivery") || request.headers.get("x-idempotency-key") || "").trim();
-  const safeDeliveryId = rawDeliveryId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
+  const cleanDeliveryId = rawDeliveryId.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64);
+  // The caller chooses this header. A value that matches with the notice, as sent or as cleaned for storage (cleaning
+  // can join up a number that was split), is hashed, so repeats are still recognised without storing it. With no id
+  // there is nothing to hash, and each notice keeps its own random id. GitHub's own ids are UUIDs, which hold nothing
+  // to hide and must stay readable.
+  const hideDeliveryId = cleanDeliveryId !== "" &&
+    !DELIVERY_UUID_RE.test(rawDeliveryId) &&
+    [rawDeliveryId, cleanDeliveryId].some((id) =>
+      noticeBlocked(`${id}\n${classified.eventType}\n${classified.title}\n${classified.summary}`));
+  const safeDeliveryId = hideDeliveryId
+    ? await sha256Hex(rawDeliveryId)
+    : cleanDeliveryId;
+  const screenedId = hideDeliveryId || DELIVERY_UUID_RE.test(rawDeliveryId) ? "" : cleanDeliveryId;
   const deliveryEventId = !githubId && safeDeliveryId ? `wh_${typedSource}_del_${safeDeliveryId}` : null;
   const eventId = githubId ?? deliveryEventId ?? `wh_${typedSource}_${crypto.randomUUID()}`;
 
@@ -532,15 +628,21 @@ export async function handleWebhook(request: Request, env: Env, source: string):
     }
   }
 
-  const safeTitle = redactSecrets(classified.title).slice(0, 200);
-  const safeSummary = redactSecrets(classified.summary).slice(0, 2000);
+  const { eventType: safeEventType, title: safeTitle, summary: safeSummary, withheld } =
+    screenWebhookNotice(typedSource, classified, matchesClinicalPolicy, screenedId);
   const reason = !classified.accepted ? "filtered_noise" : dryRun ? "dry_run" : githubLogOnly ? "logged_only" : "queued";
   const receivedAt = new Date().toISOString();
 
   let triage: { urgency: IntakeMessage["priority"]; summary: string; model: string } | null = null;
   async function tryTriage(input: { source: string; title: string; text: string }) {
+    // A stub has nothing to assess; its priority is set below from the full notice.
+    if (withheld) return null;
     try {
-      return await summarizeNonClinicalTriage(env, input);
+      const result = await summarizeNonClinicalTriage(env, input);
+      // The assessment can put a name and a number side by side that were far apart in the notice.
+      return [input.title, `${screenedId}\n${safeEventType}`]
+        .some((lead) => noticeBlocked(`${lead}\n${result.summary}\n${input.text}`)) ? null
+        : classified.floor ? { ...result, urgency: raiseToFloor(result.urgency, classified.floor) } : result;
     } catch {
       return null;
     }
@@ -553,18 +655,20 @@ export async function handleWebhook(request: Request, env: Env, source: string):
     id: eventId,
     received_at: receivedAt,
     source: typedSource,
-    event_type: classified.eventType.slice(0, 80),
+    event_type: safeEventType,
     accepted: classified.accepted ? 1 : 0,
     reason,
     summary: (triage ? `[${triage.urgency}] ${triage.summary} | ${safeSummary}` : safeSummary).slice(0, 300),
   };
-  if (!githubId) await state.recordWebhook(webhookRecord);
+  // Recording a delivery marks it as seen, so one bound for the queue is recorded only once it is there (below).
+  const willQueue = reason === "queued";
+  if (!githubId && !willQueue) await state.recordWebhook(webhookRecord);
 
   const writeAudit = (fallbackSummary = safeSummary) => logWebhookAudit(env, {
     id: eventId,
     received_at: receivedAt,
     source: typedSource,
-    event_type: classified.eventType.slice(0, 80),
+    event_type: safeEventType,
     accepted: classified.accepted ? 1 : 0,
     reason: githubId ? "workflow_completion" : reason,
     triage_urgency: triage?.urgency ?? classified.priority,
@@ -572,9 +676,9 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   });
   // Skip persisting filtered_noise rows to D1 webhook_audit (emit Workers Log instead to bound D1 growth).
   if (!githubId && classified.accepted) {
-    await writeAudit();
+    if (!willQueue) await writeAudit();
   } else if (!classified.accepted) {
-    console.log(JSON.stringify({ event: "webhook_filtered_noise", source: typedSource, eventType: classified.eventType, eventId }));
+    console.log(JSON.stringify({ event: "webhook_filtered_noise", source: typedSource, eventType: safeEventType, eventId }));
   }
 
   if (!classified.accepted) {
@@ -590,7 +694,8 @@ export async function handleWebhook(request: Request, env: Env, source: string):
   }
 
   const initialItem: IntakeMessage = {
-    id: eventId, source: typedSource, title: safeTitle, body: safeSummary, priority: classified.priority,
+    id: eventId, source: typedSource, title: safeTitle, body: safeSummary,
+    priority: withheld ? withheldPriority(classified) : classified.priority,
     target: body.target === "paperclip" ? "paperclip" : "inbox",
   };
   function buildDispatch(assessment: typeof triage, base: IntakeMessage) {
@@ -665,7 +770,18 @@ export async function handleWebhook(request: Request, env: Env, source: string):
       duplicate: admission.duplicate, alert }, confirmed ? 202 : 503);
   }
 
-  await env.INTAKE_QUEUE.send(item);
+  try {
+    await env.INTAKE_QUEUE.send(item);
+  } catch {
+    return jsonResponse({ ok: false, accepted: true, queued: false, eventId, reason: "queue_admission_failed" }, 503);
+  }
+  try {
+    await state.recordWebhook(webhookRecord);
+  } catch (err) {
+    // It is queued, so the alert below must still go out.
+    console.error(`[webhook] ${eventId} queued but not recorded: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
+  }
+  await writeAudit();
   if (notify) {
     // A notice triaged `critical` is never deferred to the digest.
     const webhookCategory = applyPriorityFloor(
@@ -674,7 +790,8 @@ export async function handleWebhook(request: Request, env: Env, source: string):
     );
     await sendTelegramAlert(env, alertText, {
       category: webhookCategory,
-      digestText: `${typedSource} notice: ${classified.eventType.slice(0, 60)}`,
+      digestText: `${typedSource} notice: ${safeEventType.slice(0, 60)}`,
+      retryRefused: true,
     });
   }
 

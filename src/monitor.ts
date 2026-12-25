@@ -1,14 +1,16 @@
 import type { Env, InboxItem, PcMailCommand, ProbeResult, ProbeStatus, ProbeTarget, RealActionCheck } from "./types";
 import { matchesClinicalPolicy, redactSecrets, resolveSecret, validatePcMailCommand } from "./security";
 import { getHubState } from "./state";
-import { logMonitorHistory } from "./opsDb";
+import { ensureOpsSchema, logMonitorHistory } from "./opsDb";
 import { HELD_BY_STOP_ERROR, heldByStop, readEstopState, readStopGate } from "./estop";
-import { bridgeInboxAlerts, type BridgeRunResult } from "./alertBridge";
+import { bridgeInboxAlerts, tellStuckAlerts, type BridgeRunResult } from "./alertBridge";
 import { collectHealth, evaluateHealthAlerts, type HealthAlertRun } from "./health";
 import { isHealthOnly } from "./alertEvents";
 import { runRepairThenAlert } from "./incidents";
+import { PC_LINK_TARGETS, failuresBeforeAlert } from "./pcLink";
 import { saveAgentAnswers } from "./agentAnswers";
 import { dispatchTelegramAlert, type AlertBudgetOptions } from "./alertBudget";
+import { queueTelegramRetry } from "./telegramRetry";
 import {
   answerTelegramCallback,
   editApprovalTelegramMessage,
@@ -513,9 +515,11 @@ export async function evaluateCloudDeadManAlarm(
 export async function sendTelegramAlert(
   env: Env,
   text: string,
-  options?: AlertBudgetOptions,
+  /** `retryRefused`: for callers that don't send it again themselves. */
+  options?: AlertBudgetOptions & { retryRefused?: boolean },
 ): Promise<boolean> {
   const res = await dispatchTelegramAlert(env, text, options);
+  if (options?.retryRefused && res.action === "failed") await queueTelegramRetry(env, text);
   return res.sent || res.heldBySettings === true; // held by Josh's settings counts as handled, so callers don't retry
 }
 
@@ -525,6 +529,8 @@ export async function notifyGithubWorkflow(env: Env, id: string, alertText: stri
   if (!token) return status;
   const receipt = await sendTelegramMessage(env, alertText);
   const outcome = receipt.ok && Number.isSafeInteger(receipt.messageId) ? "sent" : "uncertain";
+  // Only a plain refusal: after a lost answer the message may have arrived.
+  if (receipt.error?.startsWith("Telegram HTTP")) await queueTelegramRetry(env, alertText);
   await state.finishGithubWorkflowEffect(id, "telegram", token, outcome);
   return outcome;
 }
@@ -747,9 +753,27 @@ export async function drainExpiredInboxItems(
   };
 }
 
+const MOSTLY_FAILING_WINDOW_MS = 2 * 3_600_000;
+
+/** Of these targets, all failing now, those that failed at least 6 of their last 12 checks, this one included. */
+async function mostlyFailing(env: Env, targets: ReadonlySet<string>): Promise<string[]> {
+  try {
+    const db = targets.size ? await ensureOpsSchema(env) : null;
+    if (!db) return [];
+    const names = [...targets];
+    const { results } = await db
+      .prepare(`SELECT target, ok FROM monitor_history WHERE checked_at >= ? AND target IN (${names.map(() => "?").join(",")}) ORDER BY checked_at DESC, id DESC`)
+      .bind(new Date(Date.now() - MOSTLY_FAILING_WINDOW_MS).toISOString(), ...names)
+      .all<{ target: string; ok: number }>();
+    return names.filter((t) => (results ?? []).filter((r) => r.target === t).slice(0, 11).filter((r) => !r.ok).length >= 5);
+  } catch {
+    return []; // the third failure in a row still alerts
+  }
+}
+
 export async function runMonitorCycle(
   env: Env,
-  options: { flushInboxIfHealthy?: boolean; notifyOnTransition?: boolean; repairThenAlert?: boolean } = {},
+  options: { flushInboxIfHealthy?: boolean; notifyOnTransition?: boolean; repairThenAlert?: boolean; onLostAlert?: () => void } = {},
 ): Promise<{
   results: ProbeResult[];
   alertsSent: string[];
@@ -759,6 +783,8 @@ export async function runMonitorCycle(
   alertBridge: BridgeRunResult | null;
   healthAlerts: HealthAlertRun | null;
   githubArchived: number | null;
+  /** Alert jobs that failed in this cycle, or stuck alerts Josh could not be told about. Fixed names only. */
+  failedJobs: string[];
 }> {
   const targets = await buildMonitorTargetsAsync(env);
   const results = await Promise.all(targets.map((t) => probeEndpoint(t, env)));
@@ -769,23 +795,31 @@ export async function runMonitorCycle(
   const engine = options.repairThenAlert === true &&
     (await readEstopState(env).then((e) => !e.stopped && !e.corrupt).catch(() => false));
 
+  const tooSoon = new Set<string>();
   for (const r of results) {
     // Repair-then-alert owns down/recovered alerts: no Telegram and no direct alert event from the monitor.
     const { row, transition } = await state.updateMonitorResult(r, { quiet: engine });
+    if (!r.ok && PC_LINK_TARGETS.has(r.target) && row.consecutive_failures < failuresBeforeAlert(r.target)) tooSoon.add(r.target);
     if (options.notifyOnTransition !== false && !engine) {
       if (transition === "down_alert") {
         const msg = `RED: ${r.target} unreachable from Cloudflare Edge. Where: ${r.url} (code=${r.code}, err=${r.error || "timeout"}, failures=${row.consecutive_failures}).`;
-        if (await sendTelegramAlert(env, msg, { category: "outage" })) alertsSent.push(msg);
+        if (await sendTelegramAlert(env, msg, { category: "outage", retryRefused: true })) alertsSent.push(msg);
       } else if (transition === "recovered_alert") {
         const msg = `OK: ${r.target} recovered. Where: ${r.url} (HTTP ${r.code}, ${r.latencyMs}ms).`;
-        if (await sendTelegramAlert(env, msg, { category: "outage" })) alertsSent.push(msg);
+        if (await sendTelegramAlert(env, msg, { category: "outage", retryRefused: true })) alertsSent.push(msg);
       }
     }
   }
 
+  // A link that keeps dropping and coming back never fails three times in a row, so half of the last hour counts too.
+  if (engine) for (const target of await mostlyFailing(env, tooSoon)) tooSoon.delete(target);
   await logMonitorHistory(env, results);
   await recordCloudHeartbeat(env, "monitor-cycle").catch(() => {});
-  if (engine) await runRepairThenAlert(env, results); // never throws; skips itself under ESTOP
+  const failedJobs: string[] = [];
+  if (engine) {
+    const incidents = await runRepairThenAlert(env, results, Date.now(), tooSoon); // never throws; skips itself under ESTOP
+    if (!incidents || incidents.errors > 0) failedJobs.push("outage-alerts");
+  }
 
   let inboxFlush: { checked: number; delivered: number; failed: number } | null = null;
   let pcCmdFlush: { checked: number; delivered: number; failed: number } | null = null;
@@ -817,6 +851,10 @@ export async function runMonitorCycle(
         console.log(`[alert-bridge] failed: ${err instanceof Error ? err.message : String(err)}`);
         return null;
       });
+      if (!healthAlerts || healthAlerts.errors.length > 0) failedJobs.push("health-alerts");
+      if (!alertBridge) failedJobs.push("alert-bridge");
+      // A stuck alert is not a dead hub: Josh is told once. Only when that fails does the outside watch hear.
+      if (!(await tellStuckAlerts(env, Date.now(), options.onLostAlert))) failedJobs.push("alerts-stuck");
       inboxDrain = await drainExpiredInboxItems(env, INBOX_TTL_HOURS);
       if (paperclipOk) {
         inboxFlush = await flushPaperclipInbox(env);
@@ -827,5 +865,5 @@ export async function runMonitorCycle(
     }
   }
 
-  return { results, alertsSent, inboxFlush, pcCmdFlush, inboxDrain, alertBridge, healthAlerts, githubArchived };
+  return { results, alertsSent, inboxFlush, pcCmdFlush, inboxDrain, alertBridge, healthAlerts, githubArchived, failedJobs };
 }

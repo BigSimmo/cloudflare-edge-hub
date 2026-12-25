@@ -7,7 +7,7 @@ import { HUB_HOST, buildHubSummary, handleCheckinGet, handleCheckinPost, handleD
 import { runHubDailyChecks } from "./hubDaily";
 import { HUB_PUBLIC_ASSET_PATHS, servePwaAsset } from "./hubPwa";
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
-import { bridgeInboxAlerts } from "./alertBridge";
+import { bridgeInboxAlerts, clearedAlerts } from "./alertBridge";
 import { flushAlertDigest } from "./alertBudget";
 import { reportEndedSilences, serverAlertSettings } from "./alertSettings";
 import { sendTelegramMessage } from "./telegram";
@@ -45,6 +45,7 @@ import {
   executeReadonlyPcCommand,
   isGrokBoxRouteEnabled,
   isReadonlyPcCmdEnabled,
+  isInboxTargetAllowedForClient,
   isToolAllowedForClient,
   resolveClientProfile,
   authenticateSearchToken,
@@ -68,7 +69,8 @@ import { handleBackupGatePost } from "./backupGate";
 import { handleRegistryStatusPost } from "./registryStatus";
 import { handleTextKey, incidentsResponse } from "./textKey";
 import { checkEstopHttpGate, checkEstopReminderAndExpiry, readAgentStops, readEstopState, readStopGate, setGlobalEstop } from "./estop";
-import { pingOutsideWatch } from "./outsideWatch";
+import { reportRunToOutsideWatch } from "./outsideWatch";
+import { resendRefusedAlerts } from "./telegramRetry";
 
 export { EdgeHubState, EdgeJobWorkflow };
 
@@ -194,7 +196,7 @@ export default {
       const keyed = authError.status === 401 ? await authorizeCheckinKey(request, env, path) : null;
       if (!keyed) return authError;
       console.log(JSON.stringify({ event: "checkin_key_used", agent: keyed.agent }));
-      return await handleCheckinPost(keyed.request, env);
+      return await handleCheckinPost(keyed.request, env, true);
     }
 
     if (path === "/mcp") {
@@ -209,6 +211,11 @@ export default {
     if (method === "GET" && path === "/api/alert-settings") {
       const settings = await serverAlertSettings(env).catch(() => null);
       return jsonResponse(settings ?? { error: "settings_unavailable" }, settings ? 200 : 503, { "cache-control": "no-store" });
+    }
+    // The Paperclip server's sweeper reads this and closes the tasks, because Paperclip lets the hub open a task but not close it.
+    if (method === "GET" && path === "/api/alerts/cleared") {
+      const list = await clearedAlerts(env).catch(() => null);
+      return jsonResponse(list ?? { error: "cleared_alerts_unavailable" }, list ? 200 : 503, { "cache-control": "no-store" });
     }
     if (method === "POST" && path === "/api/checkin") {
       return await handleCheckinPost(request, env);
@@ -345,6 +352,13 @@ export default {
         body.target !== "pc-mail-cmd"
       ) {
         return jsonResponse({ error: "invalid_request", detail: "target must be 'inbox', 'paperclip', or 'pc-mail-cmd'" }, 400);
+      }
+      const clientProfile = resolveClientProfile(request);
+      if (!isInboxTargetAllowedForClient(clientProfile, body.target, env)) {
+        return jsonResponse(
+          { error: "client_tool_denied", detail: `Client '${clientProfile}' is not allowlisted for pc-cmd enqueue` },
+          403,
+        );
       }
       if (
         body.priority !== undefined &&
@@ -886,9 +900,24 @@ export default {
       );
       return;
     }
+    // Jobs whose errors are caught below so the others can go on. The outside watch must still hear about them.
+    const failedJobs: string[] = [];
+    // For a failure the next run can't show again: a lost alert, or a step that runs only once an hour.
+    let failNow = false;
     ctx.waitUntil(
       Promise.allSettled([
-        hubV3Cycle(env, { hourly: new Date(controller.scheduledTime).getUTCMinutes() < 5 }).catch(async (err) => {
+        // Beside the monitor cycle, so a slow Telegram never delays it, and ahead of it, so the list is read before this run adds to it.
+        // If the list can't be read, the state object is down and the monitor cycle below reports that.
+        resendRefusedAlerts(env).catch(() => true).then((ok) => {
+          if (ok) return;
+          failNow = true;
+          failedJobs.push("telegram-retry");
+        }),
+        hubV3Cycle(env, {
+          hourly: new Date(controller.scheduledTime).getUTCMinutes() < 5,
+          onHourlyFailure: () => { failNow = true; },
+        }).catch(async (err) => {
+          failedJobs.push("hub-v3");
           await reportWorkerCrash(env, "josh-edge-hub", err, {
             path: "scheduled:hub_v3",
             status: 500,
@@ -911,15 +940,20 @@ export default {
               `[estop] Scheduled monitor cycle running with flush disabled (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
             );
           }
-          await flushAlertDigest(env, controller.scheduledTime, Date.now()).catch(async (err) => {
+          const digest = await flushAlertDigest(env, controller.scheduledTime, Date.now()).catch(async (err) => {
+            failedJobs.push("alert-digest");
             await reportWorkerCrash(env, "josh-edge-hub", err, {
               path: "scheduled:alert_digest",
               status: 500,
               outcome: "exception",
             });
           });
+          if (digest?.error) failedJobs.push("alert-digest");
           await reportEndedSilences(env, async (text) => (await sendTelegramMessage(env, text)).ok, Date.now());
-          const cycle = await runMonitorCycle(env, { flushInboxIfHealthy, notifyOnTransition: true, repairThenAlert: true });
+          const cycle = await runMonitorCycle(env, {
+            flushInboxIfHealthy, notifyOnTransition: true, repairThenAlert: true, onLostAlert: () => { failNow = true; },
+          });
+          failedJobs.push(...cycle.failedJobs);
           if (cycle.inboxDrain && cycle.githubArchived !== null) {
             await env.OAUTH_KV?.put(INBOX_DRAIN_PULSE_KEY, new Date().toISOString());
           }
@@ -945,7 +979,10 @@ export default {
         runDependencyWatchIfDue(env, controller.scheduledTime).catch((err) => {
           console.log(`[dependency-watch] failed: ${err instanceof Error ? err.message : String(err)}`);
         }),
-      ]).then((results) => pingOutsideWatch(env, results.every((r) => r.status === "fulfilled"))),
+      ]).then((results) => {
+        if (failedJobs.length) console.error(`[scheduled] failed jobs: ${failedJobs.join(", ")}`);
+        return reportRunToOutsideWatch(env, !failedJobs.length && results.every((r) => r.status === "fulfilled"), failNow);
+      }),
     );
   },
 

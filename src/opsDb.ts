@@ -243,6 +243,10 @@ export function validateReadOnlySelectSql(rawSql: string, requestedLimit?: numbe
   if (/\bnotary_\w+/i.test(trimmed)) {
     throw new Error("The approval notary tables are not readable through this tool");
   }
+  // A share token is the link's only lock. The names are refused anywhere, quoted or not; sqlite_dbpage reads raw pages.
+  if (/share_links|r2_key|sqlite_dbpage/i.test(trimmed)) {
+    throw new Error("Share links are not readable through this tool");
+  }
   const limit =
     typeof requestedLimit === "number" && Number.isFinite(requestedLimit)
       ? Math.max(1, Math.min(50, Math.floor(requestedLimit)))

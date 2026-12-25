@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { LEDGER_CACHE_KEY, LEDGER_NOT_PUBLISHED_MESSAGE, LEDGER_URL, loadLedger, refToUrl, validateLedger } from "../src/hubLedger.ts";
+import { LEDGER_CACHE_KEY, LEDGER_FALLBACK_URL, LEDGER_NOT_PUBLISHED_MESSAGE, LEDGER_URL, loadLedger, refToUrl, validateLedger } from "../src/hubLedger.ts";
 import { HUB_JS } from "../src/hubPage.ts";
 import { hubHostRouteAllowed } from "../src/hub.ts";
 import type { Env } from "../src/types.ts";
@@ -58,6 +58,26 @@ describe("hub ledger", () => {
     assert.equal(seen.length, 1);
     await loadLedger(env, 1_000 + 11 * 60_000);
     assert.equal(seen.length, 2);
+  });
+
+  it("reads the ledger-data branch, and main only while that branch does not exist", async () => {
+    assert.match(LEDGER_URL, /ref=ledger-data$/);
+    assert.match(LEDGER_FALLBACK_URL, /ref=main$/);
+    const urls: string[] = [];
+    let dataStatus = 200;
+    globalThis.fetch = (async (input: unknown) => {
+      urls.push(String(input));
+      const status = String(input) === LEDGER_URL ? dataStatus : 200;
+      return new Response(JSON.stringify(sample), { status });
+    }) as typeof fetch;
+    assert.equal((await loadLedger(mkEnv(), 1)).state, "ok");
+    assert.deepEqual(urls.splice(0), [LEDGER_URL]);
+    dataStatus = 404;
+    assert.equal((await loadLedger(mkEnv(), 1)).state, "ok");
+    assert.deepEqual(urls.splice(0), [LEDGER_URL, LEDGER_FALLBACK_URL]);
+    dataStatus = 500; // any other failure must not quietly fall back to old data
+    assert.equal((await loadLedger(mkEnv(), 1)).state, "error");
+    assert.deepEqual(urls, [LEDGER_URL]);
   });
 
   it("404 is a calm not-published state", async () => {

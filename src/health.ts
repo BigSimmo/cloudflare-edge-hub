@@ -1,10 +1,11 @@
 import type { Env } from "./types";
+import { sendTelegramAlert } from "./monitor";
 import { PARKED_AGENTS } from "./hubPlan";
 import { getHubState } from "./state";
 import { observedMonitorStatus } from "./monitorStatus";
 import { checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { listPaperclipAgents } from "./alertBridge";
-import { pcLinkDown } from "./pcLink";
+import { failuresBeforeAlert, pcLinkDown } from "./pcLink";
 import { lastChangeLine } from "./lastChange";
 import { PAPERCLIP_CACHE_MAX_AGE_MS, readPaperclipIssueCache, type PaperclipIssueCache } from "./paperclipIssueCache";
 import { buildStalledInboxAlert, INBOX_STALLED_MINUTES, isHealthOnly, isAlertsToPaperclipEnabled, type AlertEventInput } from "./alertEvents";
@@ -222,6 +223,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
       const status = AGENT_STATUSES.has(rawStatus) ? rawStatus : "unknown";
       const error = status === "error";
       const statusHealthy = HEALTHY_STATUSES.has(status);
+      if (status === "unknown") problems.push(`agent ${name} status unknown`);
       const lastHeartbeatAt = toIso(a.lastHeartbeatAt);
       const hbMs = lastHeartbeatAt ? Date.parse(lastHeartbeatAt) : NaN;
       const heartbeatAgeMs = Number.isFinite(hbMs) ? Math.max(0, nowMs - hbMs) : null;
@@ -284,6 +286,9 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   } else {
     problems.push(`agent status unavailable (${agentRes.error})`);
   }
+  // An empty list means nothing was seen, never "all clear".
+  const agentsError = !agentRes.ok ? agentRes.error : agentRes.agents.length === 0 ? "empty_agent_list" : null;
+  if (agentRes.ok && agentsError) problems.push(`agent status unavailable (${agentsError})`);
   const inError = items.filter((a) => a.error).length;
   for (const a of items) if (a.error) problems.push(`agent ${a.name} in error${a.errorForMinutes ? ` for ${a.errorForMinutes}m` : ""}`);
   const silentNames = items.filter((a) => a.silent).map((a) => a.name);
@@ -322,7 +327,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   // views use the same historical, stale and current classifications.
   const monitors = summary.monitors.map((m) => {
     if (persist) {
-      const down = m.consecutive_failures >= (isHealthOnly(env) ? 2 : 1);
+      const down = m.consecutive_failures >= (isHealthOnly(env) ? failuresBeforeAlert(m.target) : 1);
       return { target: m.target, status: m.last_ok ? "up" : down ? "down" : "unknown" };
     }
     const status = observedMonitorStatus(m, nowMs);
@@ -337,7 +342,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   return {
     ok: problems.length === 0,
     generatedAt: new Date(nowMs).toISOString(),
-    agents: { ok: agentRes.ok, ...(agentRes.ok ? {} : { error: agentRes.error }), items, inError, silent: silentNames, asleep: items.filter((a) => a.asleep).map((a) => a.name), idleInteractive: items.filter((a) => a.idleInteractive).map((a) => a.name) },
+    agents: { ok: agentsError === null, ...(agentsError === null ? {} : { error: agentsError }), items, inError, silent: silentNames, asleep: items.filter((a) => a.asleep).map((a) => a.name), idleInteractive: items.filter((a) => a.idleInteractive).map((a) => a.name) },
     pc,
     backup: {
       ageHours: backupAge,
@@ -348,8 +353,8 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
     },
     inbox: { queued, overLimit, known: summaryRes.ok, stalledWithoutAttempts },
     monitors,
-    // Two misses in a row, the same bar as the alert for a single monitor.
-    pcLinkDown: pcLinkDown(summary.monitors.map((m) => ({ target: m.target, ok: Boolean(m.last_ok) || m.consecutive_failures < 2, code: m.last_code }))),
+    // The same bar as the alert for a single monitor.
+    pcLinkDown: pcLinkDown(summary.monitors.map((m) => ({ target: m.target, ok: Boolean(m.last_ok) || m.consecutive_failures < failuresBeforeAlert(m.target), code: m.last_code }))),
     problems,
   };
 }
@@ -361,6 +366,32 @@ export interface HealthAlertRun {
   errors: string[];
 }
 
+const AGENT_LIST_KEY = "health:agent-list-unreadable";
+const AGENT_LIST_UNREADABLE_MS = 60 * 60_000;
+
+/**
+ * An unread or empty agent list hides every silent or failing agent. Told once per episode, by Telegram: a list
+ * Paperclip won't hand over usually means it won't take a task about it either.
+ */
+async function watchAgentList(env: Env, report: HealthReport, nowMs: number): Promise<void> {
+  const kv = env.OAUTH_KV;
+  if (!kv) return;
+  const raw = await kv.get(AGENT_LIST_KEY);
+  const [since, told] = (raw ?? "").split("|");
+  const readable = report.agents.ok && report.agents.items.length > 0;
+  // While Paperclip itself is down, its own alert covers this, so the hour starts once it is back.
+  const paperclipDown = report.monitors.some((m) => m.target === "paperclip-hub" && m.status === "down");
+  if (readable || (paperclipDown && !told)) {
+    if (raw) await kv.delete(AGENT_LIST_KEY);
+    return;
+  }
+  if (!raw) return await kv.put(AGENT_LIST_KEY, `${nowMs}|`);
+  if (told || nowMs - Number(since) < AGENT_LIST_UNREADABLE_MS) return;
+  const text = `RED: The hub has not been able to read the agent list for ${Math.floor((nowMs - Number(since)) / 60_000)} minutes ` +
+    `(${report.agents.error ?? "empty list"}). Silent or failing agents can't be seen until it can.`;
+  if (await sendTelegramAlert(env, text, { category: "outage", nowMs })) await kv.put(AGENT_LIST_KEY, `${since}|told`);
+}
+
 /**
  * Emit one durable alert event per incident TRANSITION (ok->bad opens, bad->ok resolves). Unchanged samples add
  * nothing, so a scheduled unhealthy sample never produces another Paperclip action. Local only; the bridge
@@ -369,6 +400,7 @@ export interface HealthAlertRun {
 export async function evaluateHealthAlerts(env: Env, report: HealthReport, nowMs = Date.now()): Promise<HealthAlertRun> {
   const out: HealthAlertRun = { enabled: isAlertsToPaperclipEnabled(env), raised: [], resolved: [], errors: [] };
   if (!out.enabled) return out;
+  await watchAgentList(env, report, nowMs).catch(() => { out.errors.push("agent-list: watch_failed"); });
 
   const checks: Array<{ key: string; bad: boolean; title: string; detail: string; recovered: string }> = [];
   const recoveryMs = HEALTH_RECOVERY_MINUTES * 60000;

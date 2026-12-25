@@ -14,8 +14,7 @@
  *   dropped. Never the query text or any result.
  */
 import type { Env } from "./types";
-import { isWithheldChunk } from "./withheldCharts";
-import { cleanChunks } from "./withheldPassages";
+import { readLibraryHides, searchLibrary } from "./libraryHides";
 import { checkStoreSendPatientData, matchesClinicalPolicy, redactSecrets as redactGatewaySecrets, resolveSecret } from "./security";
 import { readEstopState } from "./estop";
 import { fetchTarget, resolveAccessAndBridgeAuth } from "./monitor";
@@ -60,6 +59,13 @@ export interface SearchEverywhereOutput {
   note?: string;
 }
 
+/**
+ * The cloud door searches only the small public part of the clinical library, so "0 results" there says nothing about
+ * the full library. Said on every answer that includes it: a false "nothing found" is worse than an error.
+ */
+export const CLINICAL_RAG_COVERAGE =
+  "Partial: only the small public collection was searched, NOT the main clinical library. No match here does not mean the library has nothing. Search the main library with clinical_rag_search_clinical_library if you have it; otherwise tell the user it was not searched.";
+
 export interface SearchAdapterArgs {
   query: string;
   limit: number;
@@ -98,7 +104,7 @@ export interface RunSearchOptions {
 export const SEARCH_EVERYWHERE_TOOL = {
   name: "search_everywhere",
   description:
-    "Read-only search across Josh's sources reachable from the cloud gateway (Notion, Google Drive, OneDrive, Zotero, Crosswalk, Paperclip, Clinical RAG, mail, Outlook calendars, files on Josh's PC by name, Supermemory, GitHub). Returns one merged list of short, filtered results (source, title, snippet, link, date; Supermemory hits name their space; PC and OneDrive files give name and path only) plus a status for each source; filter with sources, since and until. Open a result with that source's own tool. DoH OneDrive is never searched from the cloud; results carrying patient details are dropped and counted.",
+    "Read-only search across Josh's sources reachable from the cloud gateway (Notion, Google Drive, OneDrive, Zotero, Crosswalk, Paperclip, the small public part of the clinical library (never the main library), mail, Outlook calendars, files on Josh's PC by name, Supermemory, GitHub). Returns one merged list of short, filtered results (source, title, snippet, link, date; Supermemory hits name their space; PC and OneDrive files give name and path only) plus a status for each source; filter with sources, since and until. Open a result with that source's own tool. DoH OneDrive is never searched from the cloud; results carrying patient details are dropped and counted.",
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   inputSchema: {
     type: "object",
@@ -237,8 +243,36 @@ class SearchTimeoutError extends Error {
 /** The PC did not answer (unreachable or a 5xx). A refusal (4xx) is not this: it must stay a refusal. */
 class PcDoorDownError extends Error {}
 
+/** The PC is on but has no working route to this source, so it reads `unavailable`; a direct route may still answer. */
+class PcSourceUnavailableError extends PcDoorDownError {}
+
 /** No route to this source right now, reported as `unavailable` rather than `error`. */
 class SourceUnavailableError extends Error {}
+
+/**
+ * The PC door answers for all its sources in one reply and gives each its own status. A source that failed there has no
+ * rows, which must not read as "searched, nothing found" (24 Dec 2026: Drive showed 0 for files that were there). A
+ * failure or timeout counts as the PC not answering for that source, so its direct route, where it has one, is tried.
+ * A stop or a refusal on the PC stays a refusal. The PC door states a status for every source it searched, and leaves it
+ * out when it is stopped (its bridge does not pass the stop flag on), so no status means no answer and no other route. Fixed messages only: the PC's own reason can quote upstream text.
+ */
+function checkPcSourceAnswered(reply: unknown, source: SearchSourceName, hubOwner: boolean): void {
+  const statuses = isRecord(reply) && isRecord(reply.sources) ? reply.sources : {};
+  const entry = statuses[source];
+  const status = isRecord(entry) ? entry.status : undefined;
+  // The owner's hub page needs a stated "ok" and shows anything else as an error, with no second route.
+  if (hubOwner) {
+    if (status !== "ok") throw new Error("PC source unavailable");
+    return;
+  }
+  if (isRecord(reply) && reply.estop === true) throw new SourceUnavailableError("ESTOP is on at the PC");
+  if (status === "ok") return;
+  if (status === undefined) throw new SourceUnavailableError("the PC did not search this source; it may be stopped");
+  if (status === "timeout") throw new SearchTimeoutError();
+  if (status === "excluded" || status === "unknown_source") throw new SourceUnavailableError("the PC door does not search this source");
+  if (status === "unavailable") throw new PcSourceUnavailableError("the PC has no route to this source right now");
+  throw new PcDoorDownError("the PC could not search this source");
+}
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -327,7 +361,7 @@ export async function runSearchEverywhere(
         return {
           name,
           error: err instanceof SearchTimeoutError ? ("timeout" as const)
-            : err instanceof SourceUnavailableError ? ("unavailable" as const) : ("error" as const),
+            : err instanceof SourceUnavailableError || err instanceof PcSourceUnavailableError ? ("unavailable" as const) : ("error" as const),
           why: redactSearchSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200),
         };
       }
@@ -385,7 +419,7 @@ export async function runSearchEverywhere(
       pool.push(item);
       count += 1;
     }
-    sources[r.name] = { status: "ok", count };
+    sources[r.name] = r.name === "clinical_rag" ? { status: "ok", count, reason: CLINICAL_RAG_COVERAGE } : { status: "ok", count };
   }
 
   // Rank within each source, then take turns between sources (best source first) so one busy source cannot fill
@@ -421,7 +455,12 @@ export async function runSearchEverywhere(
     returned: results.length,
     dropped,
   });
-  return { results, sources, dropped };
+  return {
+    results,
+    sources,
+    dropped,
+    ...(sources.clinical_rag ? { note: sources.clinical_rag.status === "ok" ? CLINICAL_RAG_COVERAGE : "The clinical library gave no answer, so nothing here says what it holds." } : {}),
+  };
 }
 
 const AUDIT_TTL_SECONDS = 30 * 24 * 3600;
@@ -607,7 +646,12 @@ export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean
           // The PC wait can be long, so ESTOP is read again before anything new is contacted.
           if (await isGatewayEstopOn(env)) throw new SourceUnavailableError("ESTOP is on");
           if (matchesClinicalPolicy(args.query)) throw new Error("query not sent: direct routes take no patient details");
-          return visible(await route.search(args));
+          const rows = visible(await route.search(args));
+          // The direct Drive route sees only the agents' own folder, so finding nothing there is not "not in Drive".
+          if (source === "drive" && !rows.length && !options.hubOwner) {
+            throw new SourceUnavailableError("the PC did not answer, and the direct route covers only the agents' folder, where nothing matched");
+          }
+          return rows;
         }
       },
       { timeoutMs: configured ? PC_THEN_DIRECT_TIMEOUT_MS : PC_BRIDGE_TIMEOUT_MS },
@@ -673,11 +717,7 @@ export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean
         source,
         async (args: SearchAdapterArgs) => {
           const reply = await searchPc(args);
-          if (options.hubOwner) {
-            const statuses = isRecord(reply) && isRecord(reply.sources) ? reply.sources : {};
-            const status = statuses[source];
-            if (!isRecord(status) || status.status !== "ok") throw new Error("PC source unavailable");
-          }
+          checkPcSourceAnswered(reply, source, Boolean(options.hubOwner));
           return extractRecords(reply)
             .filter((o) => o.source === source)
             // Second wall behind the PC's own filter: no GitHub result from an excluded repo (PsychSift).
@@ -734,12 +774,13 @@ export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean
       // Public RAG is outside Josh's own systems: never send it a query that looks like patient details,
       // matching the /rag bot command's input check.
       if (matchesClinicalPolicy(query)) throw new Error("query not sent: Public RAG takes no patient details");
-      const res = await rag.search({
-        query,
-        ai_search_options: { retrieval: { max_num_results: Math.min(limit, 25), return_on_failure: true }, ...(live ? { cache: { enabled: false } } : {}) },
-      });
-      const chunks = Array.isArray(res.chunks) ? (res.chunks as Array<Record<string, unknown>>) : [];
-      return cleanChunks(chunks.filter((c) => !isWithheldChunk(c))).chunks.map((c) => {
+      const hides = await readLibraryHides(env);
+      const chunks = await searchLibrary(hides, Math.min(limit, 25), (places) =>
+        rag.search({
+          query,
+          ai_search_options: { retrieval: { max_num_results: places, return_on_failure: true }, ...(live ? { cache: { enabled: false } } : {}) },
+        }));
+      return chunks.map((c) => {
         const item = (c.item && typeof c.item === "object" ? c.item : {}) as Record<string, unknown>;
         const meta = (item.metadata && typeof item.metadata === "object" ? item.metadata : {}) as Record<string, unknown>;
         const title = [meta.title, meta.doc_id, item.key, c.filename].find((v) => typeof v === "string" && v) as

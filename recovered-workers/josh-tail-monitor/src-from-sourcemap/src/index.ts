@@ -8,9 +8,37 @@ export interface Env {
   TELEGRAM_BOT_TOKEN_STORE?: SecretsStoreLike;
   TELEGRAM_CHAT_ID: string;
   THROTTLE_WINDOW_SECONDS?: string;
+  /** The hub's existing intake queue. Agents get each error there first; without it, or if it refuses, Josh does. */
+  INTAKE_QUEUE?: Queue<AgentTask>;
+  /** The hub's public stop state. While the stop is on, the hub drops queued tasks after a few tries. */
+  STOP_URL?: string;
 }
 
-const DEFAULT_THROTTLE_SECONDS = 900;
+/** The fields of the hub's IntakeMessage (src/types.ts) that this Worker fills in. */
+export interface AgentTask {
+  id: string;
+  source: string;
+  title: string;
+  body: string;
+  priority: "normal";
+  target: "paperclip";
+}
+
+// One report per program in this time, however many errors it has, so a program stuck in a loop can't start hundreds of
+// agent tasks. The task sends the agent to that program's logs, which hold every error.
+const DEFAULT_THROTTLE_SECONDS = 6 * 60 * 60;
+// Agents' tasks pass through these two, so neither can be trusted to deliver news of its own errors.
+const HUB = "josh-edge-hub";
+const TASK_ROUTE = [HUB, "paperclip-hub"];
+const PERTH_OFFSET_HOURS = 8;
+
+const PLAIN_NAMES: Record<string, string> = {
+  [HUB]: "the hub",
+  "josh-mcp-gateway": "the tool gateway",
+  "paperclip-hub": "the Paperclip web address",
+  "josh-telegram-bots": "the Telegram bots",
+  "josh-approval-notary": "the approval checker",
+};
 const INTERNAL_INGEST_HOST = "tail-monitor.internal";
 const INTERNAL_SOURCE_HEADER = "x-tail-monitor-source";
 
@@ -103,14 +131,14 @@ export function classifyTraceItem(item: TraceItem): DetectedFailure | null {
   const scriptName = (item.scriptName || "unknown-worker").trim();
   const outcome = (item.outcome || "unknown").trim();
   const exceptions = Array.isArray(item.exceptions) ? item.exceptions : [];
-  const fetchStatus = isFetchEvent(item.event) ? item.event.response?.status : undefined;
 
+  // A 5xx answer alone is not a crash. The hub, the tool gateway and the Paperclip address send hundreds on purpose
+  // (PC asleep, stop on, slow upstream), and the hub's own checks already watch those services.
   const isCpuOrMem = outcome === "exceededCpu" || outcome === "exceededMemory";
   const hasException = exceptions.length > 0 || outcome === "exception";
-  const is5xx = typeof fetchStatus === "number" && fetchStatus >= 500;
   const isOtherFatal = outcome === "scriptNotFound" || outcome === "internalError";
 
-  if (!isCpuOrMem && !hasException && !is5xx && !isOtherFatal) {
+  if (!isCpuOrMem && !hasException && !isOtherFatal) {
     return null;
   }
 
@@ -129,11 +157,6 @@ export function classifyTraceItem(item: TraceItem): DetectedFailure | null {
     kind = `exception:${exName}`;
     signature = `${exName}:${exMsg.slice(0, 100)}`;
     detail = exMsg ? `${exName}: ${exMsg}` : exName;
-  } else if (is5xx) {
-    kind = `http_${fetchStatus}`;
-    const triggerPath = isFetchEvent(item.event) ? sanitizeUrlPath(item.event.request?.url) : "";
-    signature = `http_${fetchStatus}:${triggerPath}`;
-    detail = `Unhandled HTTP ${fetchStatus} response`;
   } else {
     kind = outcome;
     signature = outcome;
@@ -162,9 +185,7 @@ export interface IngestPayload {
 
 export function classifyIngestPayload(payload: IngestPayload): DetectedFailure | null {
   const scriptName =
-    typeof payload.script === "string" && payload.script.trim()
-      ? firstLine(payload.script, 64)
-      : "unknown-worker";
+    typeof payload.script === "string" && /^[a-z0-9-]{1,63}$/.test(payload.script) ? payload.script : "unknown-worker";
   const outcome =
     typeof payload.outcome === "string" && payload.outcome.trim()
       ? firstLine(payload.outcome, 64)
@@ -204,16 +225,16 @@ export function classifyIngestPayload(payload: IngestPayload): DetectedFailure |
     kind,
     signature,
     summary: redactSecrets(summary).slice(0, 240),
-    trigger: `${safePath}${typeof status === "number" ? ` -> ${status}` : ""}`,
+    trigger: Number.isInteger(status) && Number(status) >= 100 && Number(status) <= 599 ? `HTTP ${status}` : "not given", // the path is the caller's free text
     cpuMs: 0,
     wallMs: 0,
   };
 }
 
-async function throttleKey(scriptName: string, signature: string): Promise<string> {
+async function throttleKey(scriptName: string): Promise<string> {
   const digest = await crypto.subtle.digest(
     "SHA-256",
-    new TextEncoder().encode(`${scriptName}\0${signature}`),
+    new TextEncoder().encode(scriptName),
   );
   const hex = Array.from(new Uint8Array(digest))
     .slice(0, 16)
@@ -222,12 +243,12 @@ async function throttleKey(scriptName: string, signature: string): Promise<strin
   return `tail:throttle:${hex}`;
 }
 
-async function shouldAlertAndRecord(
+async function shouldAlert(
   env: Env,
   failure: DetectedFailure,
   windowSeconds: number,
 ): Promise<boolean> {
-  const key = await throttleKey(failure.scriptName, failure.signature);
+  const key = await throttleKey(failure.scriptName);
   const now = Date.now();
   const cachedUntil = localThrottleUntil.get(key) || 0;
   if (now < cachedUntil) {
@@ -242,11 +263,11 @@ async function shouldAlertAndRecord(
   }
 
   try {
-    const existing = await env.THROTTLE_KV.get(key);
+    const existing = Number(await env.THROTTLE_KV.get(key));
     if (existing) {
+      localThrottleUntil.set(key, Math.min(existing, now) + windowSeconds * 1000); // the rest of that window, not a new one
       return false;
     }
-    await env.THROTTLE_KV.put(key, String(now), { expirationTtl: Math.max(60, windowSeconds) });
   } catch {
     // Fall back to isolate-local throttle if KV is momentarily unavailable.
   }
@@ -266,27 +287,96 @@ async function resolveTelegramToken(env: Env): Promise<string> {
   return (env.TELEGRAM_BOT_TOKEN || "").trim();
 }
 
+const plainName = (scriptName: string) => PLAIN_NAMES[scriptName] || `a Cloudflare program (${scriptName})`;
+
+/** What went wrong in everyday words. The error's own text is never used: it can hold private details. */
+export function plainReason(kind: string): string {
+  if (kind === "exceededCpu") return "It ran out of processing time.";
+  if (kind === "exceededMemory") return "It ran out of memory.";
+  if (kind.startsWith("http_")) return "It could not answer a request.";
+  return "It hit an error it could not handle.";
+}
+
+/** The kind of page only. The rest of an address can be a private link. */
+const pageGroup = (trigger: string) => trigger.replace(/(https?:\/\/[^/\s]+)?(\/[^/\s]+)\/\S+/, "$1$2/...");
+
+export function agentTask(failure: DetectedFailure, key: string, nowMs: number, windowSeconds: number): AgentTask {
+  const name = plainName(failure.scriptName);
+  return {
+    // The hub ignores an id it already has, so a repeat in the same window adds nothing.
+    id: `err_${key.slice(-32)}_${Math.floor(nowMs / 1000 / windowSeconds)}`,
+    source: "error-watch",
+    title: `Check a hidden error in ${name}`,
+    body: [
+      `${name[0].toUpperCase()}${name.slice(1)} had an error at ${new Date(nowMs).toISOString()}. ${plainReason(failure.kind)}`,
+      `Program: ${failure.scriptName}. Set off by: ${pageGroup(failure.trigger)}.`,
+      `Read that program's logs in Cloudflare for the last ${Math.max(1, Math.round(windowSeconds / 3600))} hours; there may be more than one error. Look only.`,
+      "If it is harmless or already fixed, close this. If it needs a change, use the normal review. Tell Josh, in plain English, only if something in use is broken.",
+    ].join("\n"),
+    priority: "normal",
+    target: "paperclip",
+  };
+}
+
+export function telegramText(failure: DetectedFailure): string {
+  return [
+    `AMBER: Something went wrong in ${plainName(failure.scriptName)}.`,
+    `What it means: ${plainReason(failure.kind)} It may have been a one-off.`,
+    "You need to: nothing yet. If something isn't working, ask Claude in the main chat to check it.",
+  ].join("\n");
+}
+
+/** Only a readable, clear stop state says a queued task will be delivered. */
+async function agentsCanBeTold(env: Env): Promise<boolean> {
+  if (!env.STOP_URL) return false;
+  try {
+    const r = await fetch(env.STOP_URL, { redirect: "manual", signal: AbortSignal.timeout(5000), headers: { "user-agent": "josh-tail-monitor" } });
+    if (!r.ok) return false;
+    const state = (await r.json()) as { stopped?: unknown; corrupt?: unknown };
+    return state.stopped === false && state.corrupt === false;
+  } catch {
+    return false;
+  }
+}
+
+/** Agents first. Josh hears by Telegram only if agents can't be told, or if the error is on the way to them. */
+async function report(env: Env, failure: DetectedFailure, windowSeconds: number): Promise<boolean> {
+  const key = await throttleKey(failure.scriptName);
+  // Recorded only once someone has been told. KV refuses two writes to a key within a second, so a record made first
+  // could not be taken back.
+  const remember = () => env.THROTTLE_KV.put(key, String(Date.now()), { expirationTtl: Math.max(60, windowSeconds) }).catch(() => {});
+  if (env.INTAKE_QUEUE && !TASK_ROUTE.includes(failure.scriptName) && (await agentsCanBeTold(env))) {
+    try {
+      await env.INTAKE_QUEUE.send(agentTask(failure, key, Date.now(), windowSeconds));
+      await remember();
+      return true;
+    } catch {
+      // Fall through to Telegram: an error nobody hears about is what this Worker exists to prevent.
+    }
+  }
+  if (await sendTelegramAlert(env, failure).catch(() => false)) {
+    await remember();
+    return true;
+  }
+  console.error(`could not report an error in ${failure.scriptName}`);
+  localThrottleUntil.delete(key); // nobody was told, so the next error is free to try again
+  return false;
+}
+
 async function sendTelegramAlert(env: Env, failure: DetectedFailure): Promise<boolean> {
   const token = await resolveTelegramToken(env);
   const chatId = (env.TELEGRAM_CHAT_ID || "").trim();
   if (!token || !chatId) return false;
 
-  const lines = [
-    `CF Tail Alert: ${failure.scriptName}`,
-    `Kind: ${failure.kind}`,
-    `Trigger: ${failure.trigger}`,
-    `Detail: ${failure.summary}`,
-    `Timing: cpu=${failure.cpuMs}ms wall=${failure.wallMs}ms (15m dedup)`,
-  ];
-  const safeText = redactSecrets(lines.join("\n")).slice(0, 3500);
-
+  const hour = (new Date().getUTCHours() + PERTH_OFFSET_HOURS) % 24;
   const resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
     method: "POST",
     headers: { "content-type": "application/json; charset=utf-8" },
     body: JSON.stringify({
       chat_id: chatId,
-      text: safeText,
+      text: telegramText(failure),
       disable_web_page_preview: true,
+      disable_notification: hour >= 21 || hour < 7, // arrives without a sound overnight
     }),
   });
   await resp.body?.cancel?.().catch(() => {});
@@ -360,12 +450,12 @@ export default {
       }
 
       const windowSeconds = getWindowSeconds(env);
-      const shouldSend = await shouldAlertAndRecord(env, failure, windowSeconds);
+      const shouldSend = await shouldAlert(env, failure, windowSeconds);
       if (!shouldSend) {
         return jsonReply({ ok: true, alerted: false, throttled: true, script: failure.scriptName }, 200);
       }
 
-      const sent = await sendTelegramAlert(env, failure);
+      const sent = await report(env, failure, windowSeconds);
       return jsonReply({ ok: true, alerted: sent, throttled: false, script: failure.scriptName }, 202);
     }
 
@@ -383,9 +473,9 @@ export default {
         if (item.scriptName === "josh-tail-monitor") continue;
         const failure = classifyTraceItem(item);
         if (!failure) continue;
-        const shouldSend = await shouldAlertAndRecord(env, failure, windowSeconds);
+        const shouldSend = await shouldAlert(env, failure, windowSeconds);
         if (!shouldSend) continue;
-        await sendTelegramAlert(env, failure);
+        await report(env, failure, windowSeconds);
       }
     };
 

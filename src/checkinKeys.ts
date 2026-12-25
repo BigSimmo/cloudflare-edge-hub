@@ -1,3 +1,4 @@
+import { isLiveReport } from "./liveTracker";
 import { isRulesFingerprint } from "./rulesCheckin";
 import { parseBoundedJsonObject, resolveSecret, timingSafeEqualStr } from "./security";
 import type { Env } from "./types";
@@ -43,8 +44,7 @@ export function parseCheckinKeys(raw: string | undefined): Map<string, string> |
  */
 export async function authorizeCheckinKey(request: Request, env: Env, path: string): Promise<{ request: Request; agent: string } | null> {
   if (request.method !== "POST" || path !== "/api/checkin") return null;
-  const keys = parseCheckinKeys(env.HUB_CHECKIN_KEYS);
-  if (!keys) return null;
+  if (!parseCheckinKeys(env.HUB_CHECKIN_KEYS) && !parseCheckinKeys(env.HUB_RECEIPT_KEYS)) return null;
   const match = /^Bearer\s+(.+)$/i.exec((request.headers.get("authorization") || "").trim());
   if (!match) return null;
   const supplied = match[1].trim();
@@ -62,6 +62,9 @@ export async function authorizeCheckinKey(request: Request, env: Env, path: stri
     return null;
   }
   const agent = typeof body.agent === "string" ? body.agent : "";
+  // Live reports have their own key list, so a heartbeat key gains nothing and a receipt key can't send heartbeats.
+  const keys = parseCheckinKeys(isLiveReport(body) ? env.HUB_RECEIPT_KEYS : env.HUB_CHECKIN_KEYS);
+  if (!keys) return null;
   const expected = agent ? keys.get(agent) : undefined;
   // Always hash and compare, so timing does not reveal whether the agent has a key.
   const suppliedHash = await sha256Hex(supplied);

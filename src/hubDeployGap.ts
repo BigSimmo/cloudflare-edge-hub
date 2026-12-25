@@ -143,17 +143,22 @@ export function computeDeployGap(
     }
 
     // Time-based: last production deploy of the default branch, by deploy START time. Can be behind or unknown only.
-    const starts = rows
-      .filter((r) => r.kind === "deploy" && repoMatchesTarget(r.repo, t) && r.ref === t.branch && isProductionDeploy(r))
-      .map((r) => ts(r.started_at))
-      .filter((n): n is number => n !== null);
-    if (!starts.length) return mk("unknown", null, null, `no production deploy of ${t.branch} recorded`);
-    const liveAtMs = Math.max(...starts);
-    const behind = after(liveAtMs);
-    if (behind.length) return mk("behind", null, liveAtMs, "last production deploy started", behind);
+    // An install recorded by hand names the exact commit as its ref (agent-estate docs/record-deploy.md), not the branch.
+    const byCommit = (r: ChangeRow) => shaOf(r.sha).length === 40 && r.ref.trim().toLowerCase() === shaOf(r.sha);
+    const last = rows
+      .filter((r) => r.kind === "deploy" && repoMatchesTarget(r.repo, t) && (r.ref === t.branch || byCommit(r)) && isProductionDeploy(r) && ts(r.started_at) !== null)
+      .sort((a, b) => (ts(b.started_at) ?? 0) - (ts(a.started_at) ?? 0))[0];
+    if (!last) return mk("unknown", null, null, `no production deploy of ${t.branch} recorded`);
+    const liveAtMs = ts(last.started_at) as number;
+    const liveSha = byCommit(last) ? shaOf(last.sha) : "";
+    // Installing an older commit leaves out every merge after that commit, even ones merged before the install began.
+    const ownMerge = liveSha ? merges.find((r) => sameSha(shaOf(r.sha), liveSha)) : undefined;
+    if (liveSha && !ownMerge) return mk("unknown", liveSha.slice(0, 7), liveAtMs, "the installed version isn't among recent merges into " + t.branch);
+    const behind = after(Math.min(liveAtMs, ts(ownMerge?.at) ?? liveAtMs), liveSha);
+    if (behind.length) return mk("behind", liveSha ? liveSha.slice(0, 7) : null, liveAtMs, "last production deploy started", behind);
     return mk(
       "unknown",
-      null,
+      liveSha ? liveSha.slice(0, 7) : null,
       liveAtMs,
       truncated
         ? "change feed truncated; not proven live"

@@ -817,6 +817,15 @@ export function matchesClinicalPolicy(text: string): boolean {
   return checkStoreSendPatientData(text).blocked;
 }
 
+/** Whether the clinical policy matches. Text that could not be checked is treated as matching. */
+export function noticeBlocked(text: string, matches: (text: string) => boolean = matchesClinicalPolicy): boolean {
+  try {
+    return matches(text);
+  } catch {
+    return true;
+  }
+}
+
 export async function resolveSecret(
   directValue: string | undefined,
   storeBinding?: SecretsStoreSecret,

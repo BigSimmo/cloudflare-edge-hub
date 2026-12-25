@@ -28,6 +28,7 @@ import {
   CHECKIN_TOKEN_TOOLS,
   executeReadonlyPcCommand,
   getVerifiedCheckinBinding,
+  isInboxTargetAllowedForClient,
   isReadonlyPcCmdEnabled,
   isSearchTokenRequest,
   isToolAllowedForClient,
@@ -136,7 +137,7 @@ const MCP_TOOLS = [
   {
     name: "edge_inbox_enqueue",
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    description: "Enqueue an item into the persistent edge inbox, Paperclip delivery queue, or strictly allowlisted pc-mail-cmd queue.",
+    description: "Enqueue an item into the persistent edge inbox, Paperclip delivery queue, or (local PC clients only) the strictly allowlisted pc-mail-cmd queue.",
     inputSchema: {
       type: "object",
       properties: {
@@ -294,7 +295,7 @@ const MCP_TOOLS = [
   {
     name: "edge_ops_query",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    description: "Run a strictly read-only SELECT query (max 50 rows) against josh-edge-ops D1 tables (monitor_history, webhook_audit, watcher_snapshots, share_links).",
+    description: "Run a strictly read-only SELECT query (max 50 rows) against josh-edge-ops D1 tables (monitor_history, webhook_audit, watcher_snapshots). Share links are not readable.",
     inputSchema: {
       type: "object",
       properties: {
@@ -786,6 +787,14 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
         jsonrpc: "2.0",
         id,
         error: { code: -32003, message: reason },
+      });
+    }
+
+    if (toolName === "edge_inbox_enqueue" && !isInboxTargetAllowedForClient(clientProfile, args.target, env)) {
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32003, message: `client_tool_denied: client '${clientProfile}' is not allowlisted for 'edge_pc_cmd_enqueue'` },
       });
     }
 

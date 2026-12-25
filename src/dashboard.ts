@@ -57,6 +57,8 @@ export interface DashboardAuthResult {
   ok: true;
   via: "access" | "bearer";
   user: string;
+  /** True only for a person's Access sign-in (it carries an email). Service tokens have none. */
+  person?: boolean;
 }
 
 let certCache: CachedCertSet | null = null;
@@ -201,7 +203,7 @@ async function verifyAccessJwt(
       email ||
       (typeof payload.sub === "string" && payload.sub.trim()) ||
       "access-user";
-    return { ok: true, via: "access", user };
+    return { ok: true, via: "access", user, person: Boolean(email) };
   } catch {
     return null;
   }
@@ -484,11 +486,12 @@ export async function handleDashboardRoute(request: Request, env: Env, url: URL)
     return await handleGlobalStopPost(request, env, auth);
   }
 
-  // Per-agent stop/resume (F42). Stop: Access or Bearer (only adds protection). Resume: Access only. These never touch the global stop record.
+  // Per-agent stop/resume (F42). Stop: Access or Bearer (only adds protection). Resume: a person's Access sign-in only. These never touch the global stop record.
   if (method === "POST" && (path === "/dashboard-api/estop/agents/stop" || path === "/dashboard-api/estop/agents/resume")) {
     // Resume needs the owner's sign-in: agents share the Bearer token, so a stopped agent must not be able to resume itself.
-    if (path.endsWith("/resume") && auth.via !== "access") {
-      return jsonResponse({ error: "forbidden", detail: "resume requires owner sign-in (Access); Bearer token refused" }, 403);
+    // A service token's Access sign-in is a machine too, so it is refused the same way.
+    if (path.endsWith("/resume") && !auth.person) {
+      return jsonResponse({ error: "forbidden", detail: "resume requires owner sign-in (Access); Bearer and service tokens refused" }, 403);
     }
     const cross = crossSiteRefusal(request);
     if (cross) return cross;

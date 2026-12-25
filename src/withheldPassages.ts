@@ -1,15 +1,21 @@
+import { identityOf } from "./withheldCharts";
+import { fingerprints, holdsWrongReading, wrongReadingsIn, type WrongReading, type WrongReadings } from "./withheldReadings";
+
 /**
  * Library passages whose stored words differ from the original page in a way that could change care. Each is replaced by
  * a pointer to the original on every library route; nothing stored is changed, and other text stays word for word.
  *
  * A rule goes when the stored text is corrected. Add one only after the words were compared with the page image.
  *
- * Copied from josh-mcp-gateway src/withheldPassages.ts. Keep the two the same, except for cleanChunks at the end.
+ * Matching is copied from josh-mcp-gateway src/withheldPassages.ts (122ebbae), without its check for text cut short with
+ * "…" (the hub hides on whole passages, before it shortens them) and its match of a rule by stored title (a passage here
+ * comes with its key and metadata, not a title alone). The rules below are only the older ones. The gateway's
+ * full list is kept out of this public repository and read at search time: see libraryHides.ts. Add new rules there.
  */
 export const PASSAGE_NOTICE =
   "[Withheld: the library's copy of this part doesn't match the original page. Open the original document.]";
 
-interface PassageRule {
+export interface PassageRule {
   /** What was checked, for the reader of this file. */
   about: string;
   /** Names the document, for words that could be right elsewhere. */
@@ -26,6 +32,10 @@ interface PassageRule {
   tables?: readonly string[];
   /** "line" hides the matching line; "reading" hides the whole AI reading of that page. "page" and "figure" go by page number, and by the words for a piece cut away from its page marker. */
   hide: "line" | "reading" | "page" | "figure";
+  /** A chart laid out one step per paragraph: in text with no page markers, a match hides all of it, as a page rule does. */
+  wholeWhenUnmarked?: boolean;
+  /** A right warning that shares a line with the wrong wording: it stays, after the notice. */
+  keeps?: RegExp;
 }
 
 /** Every rule was compared with the original page image on 22 Dec 2026. */
@@ -49,6 +59,7 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
   {
     about: "Fiona Stanley clozapine guideline, page 11 chart: wrong blood limits, missed-dose times and side-effect advice",
     document: /33356fd6|clozapine/,
+    wholeWhenUnmarked: true,
     wrong: [
       /\bwbc greater than 3\.5 x 10\W?9 ?\/ ?l and neutrophils ≥ ?1\.5\b/,
       /\bcontact hospital and clozapine monitoring centre\b/,
@@ -88,6 +99,7 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
   {
     about: "Fiona Stanley diabetic ketoacidosis chart, page 12: wrong severity limits and 'clear' written for 'cease' insulin",
     document: /f07a68b2|ketoacidosis|\bdka\b/,
+    wholeWhenUnmarked: true,
     wrong: [/\bglucose ≥ ?17 ?mmol ?\/ ?l or known diabetes\b/, /\bclear iv insulin infusion\b/, /\brecommend usual basal insulin within next meal\b/],
     hide: "reading",
   },
@@ -96,6 +108,7 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
     about: "Immediate-release paracetamol overdose: Yes and No swapped, so 'no treatment' is given when the limits are not met",
     document: /b33eb0d3|guideline summary/,
     mustBeNamed: true,
+    wholeWhenUnmarked: true,
     wrong: [/\bno no further treatment required\b/, /\byes complete standard acetylcysteine infusion\b/],
     hide: "reading",
   },
@@ -104,6 +117,7 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
     about: "Adult acute asthma algorithm: salbutamol 2 x 2.5 mg written for 2 x 5 mg",
     document: /72d3cedb|acute asthma algorithm/,
     mustBeNamed: true,
+    wholeWhenUnmarked: true,
     wrong: [/\b2 x 2\.5 ?mg nebuli?[sz]?\w* via continuous\b/, /\bif patient can breathe through spacer\b/],
     hide: "reading",
   },
@@ -292,6 +306,7 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
   {
     about: "Fiona Stanley clozapine guideline, page 12 chart: a made-up rule for people over 65, and the 25-50 mg steps and 100 mg weekly maximum are missing",
     document: /33356fd6|clozapine/,
+    wholeWhenUnmarked: true,
     wrong: [
       /\b65 years of age must have\b/,
       /\bbaseline monitoring before starting therapy\b/,
@@ -303,6 +318,7 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
     about: "The same chart: a cut-off piece that says the dose may be increased and stops before 'slowly in increments of 25-50 mg (maximum 100 mg/week)'",
     document: /33356fd6/,
     mustBeNamed: true,
+    wholeWhenUnmarked: true,
     wrong: [
       /\bdaily dose may be increased(?! slowly)/,
     ],
@@ -371,6 +387,7 @@ export const PASSAGE_RULES: readonly PassageRule[] = [
     // The article these pages come from may print the same heading, so words inside a text name the document only in its citation header.
     inText: /\bsource: guideline summary\b/,
     mustBeNamed: true,
+    wholeWhenUnmarked: true,
     wrong: [/\bacetylcysteine\b/, /\bnomogram\b/, /\bparacetamol (?:concentrations?|ingestions?|overdoses?)\b/, /\bactivated charcoal\b/, /\bdose ingested\b/, /\bdose second bag\b/, /\b4 hours apart\b/],
     hide: "reading",
   },
@@ -1085,10 +1102,158 @@ const PAGE_START = /^[>\s]*(?:\[\d+\]\s.*\bdoc_id\b|\[Source:|<!--\s*pdf_page:)/
 /** Where an AI reading of a page begins. */
 const READING_START = /\bVisual OCR Rescue\b|^[>\s]*\[AI-EXTRACTED\b/i;
 
-/** Lower case, with markdown marks, dash styles and odd spaces evened out, so layout can't hide a match. */
-const plain = (text: string) =>
-  text.normalize("NFKC").toLowerCase().replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/<br\s*\/?>/g, " ").replace(/>=/g, "≥").replace(/<=/g, "≤").replace(/×/g, "x")
-    .replace(/[\u2010-\u2015\u2212]/g, "-").replace(/[*_`|>#\\]+/g, " ").replace(/\s+/g, " ");
+/** HTML entities a stored or escaped field can use, so "500&nbsp;mg/kg" reads as "500 mg/kg". */
+const ENTITIES: Readonly<Record<string, string>> = {
+  nbsp: " ", shy: "\u00ad", lrm: "\u200e", rlm: "\u200f", zwsp: "\u200b", zwnj: "\u200c", zwj: "\u200d", nobreak: "\u2060", ensp: " ", emsp: " ", thinsp: " ", lt: "<", gt: ">", quot: '"', apos: "'", ge: "≥", le: "≤", deg: "°",
+  micro: "µ", mu: "μ", ndash: "–", mdash: "—", minus: "−", hyphen: "-", times: "×", plusmn: "±", middot: "·", bull: "•",
+  hellip: "…", lsquo: "‘", rsquo: "’", ldquo: "“", rdquo: "”", frac12: "½", frac14: "¼", frac34: "¾", sup2: "²", sup3: "³",
+};
+
+const decodeEntities = (text: string) =>
+  text.replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|([a-z][a-z0-9]{1,7}));/gi, (whole, dec?: string, hex?: string, name?: string) => {
+    if (name) {
+      // "&amp;" goes last and once, so "&amp;lt;" stays the text "&lt;", as a browser shows it.
+      if (name.toLowerCase() === "amp") return "&";
+      return ENTITIES[name] ?? ENTITIES[name.toLowerCase()] ?? whole;
+    }
+    const code = dec !== undefined ? Number(dec) : parseInt(hex ?? "", 16);
+    return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : whole;
+  });
+
+/**
+ * Characters that show nothing, which a stored or pasted text can hold in the middle of a word or a dose: every format
+ * character (soft hyphen, zero-width and direction marks, invisible operators, byte order mark), variation selectors, the
+ * grapheme joiner and the Mongolian vowel separator.
+ */
+const INVISIBLE = /[\p{Cf}\u034f\u180e\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu;
+/** Blank characters that show as a gap, so they can stand for a space or sit inside a word: Hangul fillers and the blank braille cell. */
+const BLANKS = /[\u115f\u1160\u2800\u3164\uffa0]/g;
+/** Combining marks, such as an accent put on a letter of a word, read as the plain letter. */
+const MARKS = /\p{M}+/gu;
+/** Cyrillic and Greek letters that look like Latin ones. Greek mu is left alone: it is a unit. */
+const LOOK_ALIKES: Readonly<Record<string, string>> = {
+  "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u0456": "i",
+  "\u0458": "j", "\u0455": "s", "\u0501": "d", "\u04bb": "h", "\u043a": "k", "\u043c": "m", "\u0442": "t", "\u043d": "h",
+  "\u0432": "b", "\u03bf": "o", "\u03b1": "a", "\u03b9": "i", "\u03ba": "k", "\u03c1": "p", "\u03c5": "u", "\u03bd": "v", "\u0261": "g",
+};
+const LOOK_ALIKE = new RegExp(`[${Object.keys(LOOK_ALIKES).join("")}]`, "g");
+/** Slash shapes other than "/". */
+const SLASHES = /[\u2044\u2215\u29f8\uff0f]/g;
+/** "mg per kg", "mg.kg-1" and "mg kg^-1" read as "mg/kg". */
+const UNIT = String.raw`(mg|mcg|µg|μg|micrograms?|g|ml|units?|mmol|mm ?hg)`;
+const PER_UNIT = new RegExp(String.raw`(?<![a-z])${UNIT} ?(?:per|\/) ?(kg|day|hour|hr|h|min|minute|l|dl|ml|m2|24 ?hours?)\b`, "g");
+const UNIT_TO_MINUS_ONE = new RegExp(String.raw`(?<![a-z])${UNIT} ?[.·]? ?(kg|day|hour|hr|h|min|l|dl|ml) ?\^? ?-1\b`, "g");
+
+/** A ">" that compares, as in "ALT > 50" or "ALT>50", stays; any other (an arrow's head, a leftover mark) is layout. */
+const keepComparison = (text: string) =>
+  text.replace(/>+/g, (sign: string, at: number) => {
+    const before = text[at - 1] === " " ? text[at - 2] : text[at - 1];
+    const after = text[at + sign.length] === " " ? text[at + sign.length + 1] : text[at + sign.length];
+    return sign.length === 1 && /\w/.test(before ?? "") && /\w/.test(after ?? "") ? ">" : " ";
+  });
+
+/**
+ * Lower case, with entities (twice, for "&amp;nbsp;"), invisible characters, HTML tags, blockquote marks, markdown marks,
+ * dash styles and odd spaces evened out, so layout can't hide a match. Used for matching only. Lines are best passed joined
+ * with "\n", so a blockquote mark at a line's start is known from a comparison sign.
+ */
+export const plain = (text: string) => {
+  // Each step runs only on text that can need it, so a large document is screened quickly.
+  let t = text.includes("&") ? decodeEntities(decodeEntities(text)) : text;
+  // JSON escapes left in a stored field: "\n", "\t", "\/" and "\u00b5" read as what they stand for.
+  if (t.includes("\\")) {
+    t = t
+      .replace(/\\u([0-9a-f]{4})/gi, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+      .replace(/\\[nrt]/g, "\n")
+      .replace(/\\\//g, "/");
+  }
+  t = t.replace(INVISIBLE, "");
+  // Kept as a mark that matching reads both as a space and as nothing, since it can stand between words or inside one.
+  if (/[\u115f\u1160\u2800\u3164\uffa0]/.test(t)) t = t.replace(BLANKS, "\u0001");
+  if (/[^\x00-\x7f]/.test(t)) t = t.normalize("NFKD").replace(MARKS, "").normalize("NFKC");
+  t = t.toLowerCase();
+  if (/[^\x00-\x7f]/.test(t)) t = t.replace(LOOK_ALIKE, (c) => LOOK_ALIKES[c]).replace(SLASHES, "/");
+  // Markdown links read as their words, and HTML comments as a space.
+  if (t.includes("](")) t = t.replace(/\[([^\]\n]{0,300})\]\([^)\s]{0,500}\)/g, "$1");
+  if (t.includes("<!--")) t = t.replace(/<!--[\s\S]{0,500}?-->/g, " ");
+  if (t.includes("<")) t = t.replace(/<br\s*\/?>/g, " ").replace(/<\/?[a-z][a-z0-9]*(?:\s[^<>]*)?\/?>/g, " ").replace(/<=/g, "≤");
+  if (t.includes(">")) t = keepComparison(t.replace(/^[ \t]*(?:>[ \t]*)+/gm, "").replace(/>=/g, "≥").replace(/\s+/g, " "));
+  t = t.replace(/×/g, "x").replace(/[\u2010-\u2015\u2212]/g, "-").replace(/[*_`|#\\]+/g, " ").replace(/\s+/g, " ");
+  if (/ per |-1\b/.test(t)) t = t.replace(PER_UNIT, "$1/$2").replace(UNIT_TO_MINUS_ONE, "$1/$2");
+  return t;
+};
+
+/**
+ * Whether plain text holds any of a rule's wrong wording. Rules written before ">" was kept as a comparison sign expect it
+ * gone ("break >3 months" read as "break 3 months"), so text holding one is also read that way.
+ */
+const hasWrong = (rule: PassageRule, text: string): boolean => {
+  if (text.includes("\u0001")) {
+    const spaced = text.replace(/\u0001/g, " ").replace(/ {2,}/g, " ");
+    return hasWrong(rule, spaced) || hasWrong(rule, text.replace(/ ?\u0001 ?/g, ""));
+  }
+  const without = text.includes(">") ? text.replace(/>/g, " ").replace(/ {2,}/g, " ") : null;
+  // A word broken at a line's end with a hyphen ("investi-\ngations") is also read joined.
+  const joined = /\p{L}- \p{L}/u.test(text) ? text.replace(/(\p{L})- (\p{L})/gu, "$1$2") : null;
+  return rule.wrong.some((re) => re.test(text) || (without !== null && re.test(without)) || (joined !== null && re.test(joined)));
+};
+
+/** Unmarked text up to this long is one piece, such as a search result or excerpt, and goes whole; longer is a whole document opened without page markers. */
+const PIECE_CHARS = 4000;
+/** The most lines or paragraphs read together when looking for the smallest part that holds the wrong words. */
+const MOST_TOGETHER = 12;
+
+/**
+ * Hides the smallest runs of units (each a range of lines) in which the words are wrong, and reports whether it found any.
+ * Joining more units only adds text, so one pass that moves both ends forward finds every smallest run.
+ */
+function hideSmallest(isWrong: (text: string) => boolean, units: ReadonlyArray<readonly [number, number]>, lines: string[], hidden: boolean[]): boolean {
+  const texts = units.map(([from, to]) => plain(lines.slice(from, to).join("\n")));
+  const read = (i: number, j: number) => texts.slice(i, j + 1).join(" ").replace(/ {2,}/g, " ");
+  const ends: number[] = new Array(units.length).fill(-1);
+  for (let i = 0, j = 0; i < units.length; i += 1) {
+    if (j < i) j = i;
+    while (j < units.length && j - i < MOST_TOGETHER && !isWrong(read(i, j))) j += 1;
+    if (j < units.length && j - i < MOST_TOGETHER) ends[i] = j;
+  }
+  let found = false;
+  for (let i = 0; i < units.length; i += 1) {
+    // A run is smallest when the run starting one unit later doesn't end at the same place.
+    if (ends[i] < 0 || (i + 1 < units.length && ends[i + 1] === ends[i])) continue;
+    for (let n = units[i][0]; n < units[ends[i]][1]; n += 1) hidden[n] = true;
+    found = true;
+  }
+  return found;
+}
+
+/** Ranges of consecutive lines that aren't blank, from `start` up to `end`. */
+function paragraphs(lines: string[], start: number, end: number): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  for (let i = start; i < end; ) {
+    while (i < end && !lines[i].trim()) i += 1;
+    const from = i;
+    while (i < end && lines[i].trim()) i += 1;
+    if (i > from) out.push([from, i]);
+  }
+  return out;
+}
+
+/**
+ * Text with no page or reading markers, for "reading" rules: a short piece goes whole, but a long document loses only the paragraph with the
+ * wrong words (or the line, where it has no blank lines), and the whole text only when nothing smaller holds them.
+ */
+function hideUnmarked(isWrong: (text: string) => boolean, lines: string[], hidden: boolean[]): void {
+  const hideAll = (): void => {
+    hidden.fill(true);
+  };
+  if (lines.join("\n").length <= PIECE_CHARS) return hideAll();
+  const paras = paragraphs(lines, 0, lines.length);
+  const units = paras.length > 1 ? paras : paras.flatMap(([from, to]) => Array.from({ length: to - from }, (_, k): [number, number] => [from + k, from + k + 1]));
+  if (!hideSmallest(isWrong, units, lines, hidden)) hideAll();
+}
+
+/** Whether any line marks a page, a figure or table, or an AI reading. */
+const hasMarkers = (lines: string[]) => lines.some((line) => pageStart(line, null) !== null);
 
 interface PageStart {
   /** First and last page, or null when the text doesn't say. */
@@ -1131,7 +1296,13 @@ function pageStart(line: string, before: PageStart | null): PageStart | null {
 const overlaps = (rule: PassageRule, pages: readonly [number, number] | null) =>
   pages !== null && (rule.pages ?? []).some((n) => n >= pages[0] && n <= pages[1]);
 
-function hideByPage(rule: PassageRule, isWrong: (text: string) => boolean, lines: string[], hidden: boolean[]): void {
+function hideByPage(rule: PassageRule, isWrong: (text: string) => boolean, lines: string[], hidden: boolean[], marked: boolean): void {
+  // Without page markers there is no telling which page a line is on, and a whole page or figure is wrong, including
+  // lines that look harmless on their own ("Yes -> discharge home"), so all of the text goes.
+  if (!marked) {
+    if (isWrong(plain(lines.join("\n")))) hidden.fill(true);
+    return;
+  }
   let at = pageStart(lines[0], null);
   for (let start = 0; start < lines.length; ) {
     let end = start + 1;
@@ -1139,9 +1310,13 @@ function hideByPage(rule: PassageRule, isWrong: (text: string) => boolean, lines
     while (end < lines.length && !(next = pageStart(lines[end], at))) end += 1;
     const listed = overlaps(rule, at?.pages ?? null) && (rule.hide === "page" || at?.reading === true);
     // The words count only where nothing says which page this is: the document's other pages can rightly use some of them.
-    if (listed || (!at?.pages && isWrong(plain(lines.slice(start, end).join(" "))))) {
+    if (listed || (!at?.pages && isWrong(plain(lines.slice(start, end).join("\n"))))) {
       const from = at?.marker && !isWrong(plain(lines[start])) ? start + 1 : start;
-      for (let i = from; i < end; i += 1) hidden[i] = true;
+      // A heading just above the next page's own marker belongs to that page.
+      let to = end;
+      while (next?.marker && to > from && !lines[to - 1].trim()) to -= 1;
+      to = next?.marker && to > from && /^#{1,3} /.test(lines[to - 1]) && !isWrong(plain(lines[to - 1])) ? to - 1 : end;
+      for (let i = from; i < to; i += 1) hidden[i] = true;
     }
     start = end;
     at = next;
@@ -1149,9 +1324,9 @@ function hideByPage(rule: PassageRule, isWrong: (text: string) => boolean, lines
 }
 
 /** Whether a search row or an opened table comes from a page that is hidden, going by its own page number or table name. */
-export function isWithheldRow(row: Record<string, unknown>, named: string): boolean {
+export function isWithheldRow(row: Record<string, unknown>, named: string, more: readonly PassageRule[] = []): boolean {
   const names = plain(named);
-  const rules = PASSAGE_RULES.filter((rule) => (rule.pages || rule.tables) && rule.document?.test(names));
+  const rules = [...PASSAGE_RULES, ...more].filter((rule) => (rule.pages || rule.tables) && rule.document?.test(names));
   if (rules.length === 0) return false;
   const table = typeof row.table_id === "string" ? row.table_id.toLowerCase() : "";
   // A bare "pages" can be how many pages the document has, so it counts only as a list.
@@ -1167,26 +1342,49 @@ export function isWithheldRow(row: Record<string, unknown>, named: string): bool
   );
 }
 
-function hideInText(rule: PassageRule, lines: string[], hidden: boolean[]): void {
-  const isWrong = (text: string) => rule.wrong.some((re) => re.test(text));
-  if (rule.hide === "page" || rule.hide === "figure") return hideByPage(rule, isWrong, lines, hidden);
+function hideInText(rule: PassageRule, lines: string[], hidden: boolean[], marked: boolean): void {
+  const isWrong = (text: string) => hasWrong(rule, text);
+  if (rule.hide === "page" || rule.hide === "figure") return hideByPage(rule, isWrong, lines, hidden, marked);
   if (rule.hide === "line") {
     // Two lines are read together, because a stored line can be wrapped in the middle of a dose.
+    const mine: boolean[] = new Array(lines.length).fill(false);
     for (let i = 0; i < lines.length; i += 1) {
       const one = plain(lines[i]);
-      if (isWrong(one)) hidden[i] = true;
+      if (isWrong(one)) mine[i] = true;
       else if (i + 1 < lines.length && !PAGE_START.test(lines[i + 1])) {
         const next = plain(lines[i + 1]);
-        if (!isWrong(next) && isWrong(`${one} ${next}`)) hidden[i] = hidden[i + 1] = true;
+        if (!isWrong(next) && isWrong(`${one} ${next}`)) mine[i] = mine[i + 1] = true;
       }
     }
+    // Wording wrapped over three or more lines: the smallest run of the lines left that holds it, within one page.
+    for (let start = 0; start < lines.length; ) {
+      while (start < lines.length && mine[start]) start += 1;
+      let end = start + 1;
+      while (end < lines.length && !mine[end] && !PAGE_START.test(lines[end])) end += 1;
+      if (start < lines.length && end - start > 2 && isWrong(plain(lines.slice(start, end).join("\n")))) {
+        const units = Array.from({ length: end - start }, (_, k): [number, number] => [start + k, start + k + 1]).filter(([n]) => lines[n].trim());
+        if (!hideSmallest(isWrong, units, lines, mine)) for (let i = start; i < end; i += 1) mine[i] = true;
+      }
+      start = end;
+    }
+    // Wording only found across a page marker, or in a way no run of lines shows: the whole passage.
+    if (!mine.includes(true) && isWrong(plain(lines.join("\n")))) {
+      const units = lines.map((_, k): [number, number] => [k, k + 1]).filter(([n]) => lines[n].trim());
+      if (!hideSmallest(isWrong, units, lines, mine)) mine.fill(true);
+    }
+    mine.forEach((m, i) => { if (m) hidden[i] = true; });
     return;
   }
+  if (!marked && rule.wholeWhenUnmarked) {
+    if (isWrong(plain(lines.join("\n")))) hidden.fill(true);
+    return;
+  }
+  if (!marked) return hideUnmarked(isWrong, lines, hidden);
   const starts = (i: number) => PAGE_START.test(lines[i]) || READING_START.test(lines[i]);
   for (let start = 0; start < lines.length; ) {
     let end = start + 1;
     while (end < lines.length && !starts(end)) end += 1;
-    if (isWrong(plain(lines.slice(start, end).join(" ")))) {
+    if (isWrong(plain(lines.slice(start, end).join("\n")))) {
       // The page's own marker or citation header stays, unless the wrong words are on it.
       const from = PAGE_START.test(lines[start]) && !isWrong(plain(lines[start])) ? start + 1 : start;
       for (let i = from; i < end; i += 1) hidden[i] = true;
@@ -1195,17 +1393,48 @@ function hideInText(rule: PassageRule, lines: string[], hidden: boolean[]): void
   }
 }
 
-/** `named` is whatever identifies the document the text came from; leave it empty when that isn't known. */
-export function withholdWrongPassages(text: string, named = ""): { text: string; withheld: number } {
+/** Whether a rule applies to text from the document `names` names (both already plain). */
+const appliesTo = ({ document, inText, mustBeNamed }: PassageRule, whole: string, names: string) =>
+  !document || document.test(names) || (inText ?? document).test(whole) || (!mustBeNamed && !names.trim());
+
+/** Marks each line that holds wording of a wrong reading, and the few words a cut left over at either end beside one. */
+function markWrongReadings(lines: string[], hidden: boolean[], readings: readonly WrongReading[]): void {
+  lines.forEach((line, i) => { hidden[i] = holdsWrongReading(plain(line), readings); });
+  const filled = lines.flatMap((line, i) => (line.trim() ? [i] : []));
+  for (const [edge, beside] of [[filled[0], filled[1]], [filled[filled.length - 1], filled[filled.length - 2]]]) {
+    if (edge !== undefined && beside !== undefined && hidden[beside] && fingerprints(plain(lines[edge])).length <= 1 && !PAGE_START.test(lines[edge]) && !/^#/.test(lines[edge])) hidden[edge] = true;
+  }
+}
+
+/** `named` is whatever identifies the document the text came from; leave it empty when that isn't known. `more` is the private list's rules. */
+export function withholdWrongPassages(text: string, named = "", more: readonly PassageRule[] = []): { text: string; withheld: number } {
   const whole = plain(text);
   const names = plain(named);
-  const applies = ({ document, inText, mustBeNamed }: PassageRule) =>
-    !document || document.test(names) || (inText ?? document).test(whole) || (!mustBeNamed && !names.trim());
-  const rules = PASSAGE_RULES.filter((rule) => (rule.pages !== undefined || rule.wrong.some((re) => re.test(whole))) && applies(rule));
+  const rules = [...PASSAGE_RULES, ...more].filter((rule) => (rule.pages !== undefined || hasWrong(rule, whole)) && appliesTo(rule, whole, names));
   if (rules.length === 0) return { text, withheld: 0 };
   const lines = text.split("\n");
   const hidden: boolean[] = new Array(lines.length).fill(false);
-  for (const rule of rules) hideInText(rule, lines, hidden);
+  const marked = hasMarkers(lines);
+  for (const rule of rules) hideInText(rule, lines, hidden, marked);
+  const keeps = rules.flatMap((rule) => rule.keeps ?? []);
+  return withNotices(text, lines, hidden, keeps);
+}
+
+/**
+ * Hides wording of whole AI readings found wrong, for text cut away from its page marker. Run it after the chart rule, which
+ * needs to see a chart whole.
+ */
+export function withholdWrongReadings(text: string, named: string, list: WrongReadings): { text: string; withheld: number } {
+  const readings = wrongReadingsIn(plain(named), text, list);
+  if (readings.length === 0) return { text, withheld: 0 };
+  const lines = text.split("\n");
+  const hidden: boolean[] = new Array(lines.length).fill(false);
+  markWrongReadings(lines, hidden, readings);
+  return withNotices(text, lines, hidden, []);
+}
+
+/** Puts one notice where each run of hidden lines was. */
+function withNotices(text: string, lines: string[], hidden: boolean[], keeps: readonly RegExp[]): { text: string; withheld: number } {
   const out: string[] = [];
   let withheld = 0;
   lines.forEach((line, i) => {
@@ -1214,22 +1443,77 @@ export function withholdWrongPassages(text: string, named = ""): { text: string;
       out.push(PASSAGE_NOTICE);
       withheld += 1;
     }
+    if (hidden[i]) for (const re of keeps) {
+      const kept = re.exec(line)?.[0];
+      if (kept && out[out.length - 1] !== kept) out.push(kept);
+    }
   });
   return withheld === 0 ? { text, withheld } : { text: out.join("\n"), withheld };
 }
 
+/** How much of each passage is read when two are joined: longer than any wrong wording. */
+const JOIN_CHARS = 500;
+
+/**
+ * Passages of one document whose join holds wrong wording that neither holds alone. The library cuts pages anywhere, and
+ * a search can return the pieces in any order, so each is tried before each of the others.
+ */
+function splitWording(texts: ReadonlyArray<{ text: string; named: string; document: string }>, more: readonly PassageRule[]): Set<number> {
+  const wrong = new Set<number>();
+  const pieces = texts.map(({ text, named, document }, i) => {
+    // Long gaps are closed first, so they can't push the words out of what is read.
+    const close = text.replace(/(?:\s|&nbsp;|&#160;|&#xa0;)+/gi, (gap) => (gap.includes("\n") ? "\n" : " ")).trim();
+    const [start, end] = [close.slice(0, JOIN_CHARS), close.slice(-JOIN_CHARS)];
+    return { i, named, document, start, end, plainStart: plain(start), plainEnd: plain(end) };
+  });
+  for (const document of new Set(pieces.map((p) => p.document))) {
+    const own = pieces.filter((p) => p.document === document);
+    if (!document || own.length < 2) continue;
+    const names = plain(own.map((p) => p.named).join(" "));
+    const all = own.map((p) => p.plainStart + p.plainEnd).join(" ");
+    // Joined before they are read, because a sign or mark at the cut means something only with both sides. Joined with and
+    // without a space, because the cut can fall between words or inside one.
+    const pairs = own.flatMap((a) => own.filter((b) => b !== a).map((b) => ({ a, b, joined: ["", " ", "\n"].map((gap) => plain(a.end + gap + b.start)) })));
+    for (const rule of [...PASSAGE_RULES, ...more].filter((r) => r.wrong.length > 0 && appliesTo(r, all, names))) {
+      const alone = new Map(own.map((p) => [p.i, { start: hasWrong(rule, p.plainStart), end: hasWrong(rule, p.plainEnd) }]));
+      for (const { a, b, joined } of pairs) {
+        if (!alone.get(a.i)!.end && !alone.get(b.i)!.start && joined.some((text) => hasWrong(rule, text))) wrong.add(a.i).add(b.i);
+      }
+    }
+  }
+  return wrong;
+}
+
+/** What identifies the document one AI Search result came from. A synced copy keeps its code only in its metadata, such as "origin". */
+export function namesOf(chunk: Record<string, unknown>): string {
+  const item = (chunk.item && typeof chunk.item === "object" ? chunk.item : {}) as Record<string, unknown>;
+  const meta = (item.metadata && typeof item.metadata === "object" ? item.metadata : {}) as Record<string, unknown>;
+  return [item.key, chunk.filename, ...identityOf(meta), chunk.id, item.id, meta.id, meta.chunk_id, meta.passage_id].filter((v) => typeof v === "string").join(" ");
+}
+
 /** The same AI Search results with wrong passages replaced by the notice, and whether any were. */
-export function cleanChunks(chunks: Array<Record<string, unknown>>): { chunks: Array<Record<string, unknown>>; changed: boolean } {
-  let changed = false;
-  const clean = chunks.map((chunk) => {
-    if (typeof chunk.text !== "string") return chunk;
+export function cleanChunks(
+  chunks: Array<Record<string, unknown>>,
+  more: readonly PassageRule[] = [],
+): { chunks: Array<Record<string, unknown>>; changed: boolean } {
+  const read = chunks.map((chunk) => {
     const item = (chunk.item && typeof chunk.item === "object" ? chunk.item : {}) as Record<string, unknown>;
     const meta = (item.metadata && typeof item.metadata === "object" ? item.metadata : {}) as Record<string, unknown>;
-    const named = [item.key, chunk.filename, meta.title, meta.doc_id].filter((v) => typeof v === "string").join(" ");
-    const result = isWrongPassageId(chunk.id) ? { text: PASSAGE_NOTICE, withheld: 1 } : withholdWrongPassages(chunk.text, named);
-    if (result.withheld === 0) return chunk;
+    const ids = [chunk.id, item.id, meta.id, meta.chunk_id, meta.passage_id];
+    const named = namesOf(chunk);
+    const document = [item.key, chunk.filename, meta.doc_id, meta.origin].find((v) => typeof v === "string" && v) as string | undefined;
+    if (typeof chunk.text !== "string") return { chunk, named, document: "", text: "", clean: null };
+    const clean = ids.some(isWrongPassageId) || isWithheldRow({ ...meta, ...chunk }, named, more)
+      ? { text: PASSAGE_NOTICE, withheld: 1 }
+      : withholdWrongPassages(chunk.text, named, more);
+    return { chunk, named, document: document ?? "", text: clean.text, clean };
+  });
+  const split = splitWording(read, more);
+  let changed = false;
+  const clean = read.map(({ chunk, clean }, i) => {
+    if (!clean || (clean.withheld === 0 && !split.has(i))) return chunk;
     changed = true;
-    return { ...chunk, text: result.text };
+    return { ...chunk, text: split.has(i) ? PASSAGE_NOTICE : clean.text };
   });
   return { chunks: clean, changed };
 }

@@ -1,3 +1,5 @@
+import { LIBRARY_HIDES_KEY, LIBRARY_READINGS_KEY } from "../src/libraryHides.ts";
+import { MADE_UP_LIST, MADE_UP_READINGS } from "./libraryHidesFixture.ts";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { expiryTasks, outOfDateTask, perthDay, readHubDailyReport, runHubDailyChecks, versionReport } from "../src/hubDaily.ts";
@@ -72,6 +74,8 @@ describe("Hub daily checks", () => {
       }),
       OAUTH_KV: {
         get(key: string, type?: string) {
+          if (key === LIBRARY_HIDES_KEY) return JSON.stringify(MADE_UP_LIST);
+          if (key === LIBRARY_READINGS_KEY) return JSON.stringify(MADE_UP_READINGS);
           const value = stored.get(key);
           return value && type === "json" ? JSON.parse(value) : value ?? null;
         },

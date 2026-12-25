@@ -1,6 +1,5 @@
 import type { Env, IntakeMessage } from "./types";
-import { isWithheldChunk } from "./withheldCharts";
-import { cleanChunks } from "./withheldPassages";
+import { LibraryHidesError, readLibraryHides, searchLibrary, showLibraryChunks } from "./libraryHides";
 import {
   jsonResponse,
   matchesClinicalPolicy,
@@ -234,7 +233,7 @@ async function buildStatusCard(env: Env, recheck: boolean): Promise<string> {
     const targets = await buildMonitorTargetsAsync(env);
     const results = await Promise.all(targets.map((t) => probeEndpoint(t, env)));
     for (const r of results) {
-      await state.updateMonitorResult(r);
+      await state.updateMonitorResult(r, { lookOnly: true });
     }
     await logMonitorHistory(env, results);
   }
@@ -352,10 +351,6 @@ function formatRagAnswer(raw: Record<string, unknown>): string {
   return redactSecrets(parts.join("\n\n")).slice(0, 3600);
 }
 
-function withoutWithheldCharts(chunks: unknown): Array<Record<string, unknown>> {
-  return Array.isArray(chunks) ? (chunks as Array<Record<string, unknown>>).filter((chunk) => !isWithheldChunk(chunk)) : [];
-}
-
 async function handleRagCommand(env: Env, question: string): Promise<{ blocked?: boolean }> {
   const trimmed = question.trim();
   if (!trimmed) {
@@ -402,24 +397,25 @@ async function handleRagCommand(env: Env, question: string): Promise<{ blocked?:
 
   await sendApprovalChatAction(env);
   try {
-    const retrieval = { max_num_results: 5, return_on_failure: true };
+    const hides = await readLibraryHides(env);
+    const places = 5;
+    const retrieval = { max_num_results: places, return_on_failure: true };
     const answersOff = (env.RAG_WRITTEN_ANSWERS ?? "").trim().toLowerCase() === "off";
-    const passagesOnly = async (): Promise<Record<string, unknown>> => {
-      const found = await env.PUBLIC_RAG_SEARCH!.search({ query: trimmed, ai_search_options: { retrieval } });
-      return { chunks: cleanChunks(withoutWithheldCharts(found.chunks)).chunks };
-    };
+    const passagesOnly = async (): Promise<Record<string, unknown>> => ({
+      chunks: await searchLibrary(hides, places, (max_num_results) =>
+        env.PUBLIC_RAG_SEARCH!.search({ query: trimmed, ai_search_options: { retrieval: { ...retrieval, max_num_results } } })),
+    });
     let res = answersOff
       ? await passagesOnly()
       : ((await env.PUBLIC_RAG_SEARCH.chatCompletions({
           messages: [{ role: "user", content: trimmed }],
           ai_search_options: { retrieval },
         })) as Record<string, unknown>);
-    const allowed = withoutWithheldCharts(res.chunks);
-    // An answer written with a hidden flowchart in view may repeat its wrong steps. One with no sources, or a source with
-    // no name, can't be checked for that. In all these cases only the passages from named sources are shown.
+    // An answer written with a hidden document in view may repeat its wrong steps or doses. One with no sources, or a source
+    // with no name, can't be checked for that. In all these cases only the passages from named sources are shown.
     // The same goes for one written with a wrong passage in view.
-    const clean = cleanChunks(allowed);
-    if (clean.changed || allowed.length === 0 || allowed.length < (res.chunks as unknown[]).length) res = { chunks: clean.chunks };
+    const shown = showLibraryChunks(hides, res.chunks);
+    if (!shown.complete || shown.chunks.length === 0) res = shown.hidden > 0 ? await passagesOnly() : { chunks: shown.chunks };
     const choices = Array.isArray(res.choices) ? res.choices : [];
     const chunks = Array.isArray(res.chunks) ? res.chunks : [];
     const hasAnswer =
@@ -440,6 +436,10 @@ async function handleRagCommand(env: Env, question: string): Promise<{ blocked?:
     }
     await sendApprovalTelegramMessage(env, formatted);
   } catch (err) {
+    if (err instanceof LibraryHidesError) {
+      await sendApprovalTelegramMessage(env, "The library is paused: the list of its wrong pages can't be read, so nothing is shown. Open the original documents instead.");
+      return {};
+    }
     const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 180);
     await sendApprovalTelegramMessage(env, `Public RAG query failed: ${detail}`);
   }
