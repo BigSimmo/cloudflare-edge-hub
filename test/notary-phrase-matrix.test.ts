@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { it } from "node:test";
-import { checkTelegramEvent, Declined, explicitTargetConflict, type Ask, type OwnerEvent } from "../src/notaryRules.ts";
+import { checkTelegramEvent, Declined, explicitTargetConflict, meantYes, onlyCourtesy, type Ask, type OwnerEvent } from "../src/notaryRules.ts";
 import worker, { type NotaryEnv } from "../src/notaryWorker.ts";
 
 const MATRIX = JSON.parse(readFileSync(new URL("./fixtures/approval-phrase-matrix.json", import.meta.url), "utf8"));
@@ -525,4 +525,69 @@ it("a direct reply may carry courtesy around its yes, and nothing else changes (
   const great = ask("great-db", "delete", "Delete great-db?", "unrecoverable-delete");
   assert.equal(result("yes delete great-db", great), "hard_line");
   assert.equal(result("yes delete -db", great), "refused");
+});
+
+it("a thank-you after the yes withdraws nothing, and courtesy stays narrow (review 26 Dec 2026)", async (t) => {
+  t.mock.method(Date, "now", () => NOW_MS);
+  const owner = Number(MATRIX.synthetic_owner_id);
+  const bot = "1111111";
+  const token = `${bot}:AAsyntheticTokenForTestsOnly_1234567`;
+  const seed = createHash("sha256").update("synthetic courtesy key").digest().toString("base64");
+  const realFetch = globalThis.fetch;
+  try {
+    const run = async (followUp: string) => {
+      const db = new DatabaseSync(":memory:");
+      const env: NotaryEnv = {
+        OPS_DB: makeD1(db), NOTARY_SIGNING_KEY: seed, NOTARY_KEY_ID: "notary-courtesy",
+        NOTARY_BOTS: JSON.stringify({ [bot]: "hermes-cloud" }), NOTARY_OWNER_TELEGRAM_IDS: String(owner),
+      };
+      const pending: Promise<unknown>[] = [];
+      const ctx = { waitUntil(p: Promise<unknown>) { pending.push(p); }, passThroughOnException() {} } as unknown as ExecutionContext;
+      let nextReply: unknown = { ok: true, result: [] };
+      globalThis.fetch = (async () => new Response(JSON.stringify(nextReply), {
+        status: 200, headers: { "content-type": "application/json", "content-length": "1" },
+      })) as typeof fetch;
+      const call = async (method: string, reply: unknown) => {
+        nextReply = reply;
+        const res = await worker.fetch(new Request(`https://notary.example/bot${token}/${method}`, { method: "POST", body: "{}" }), env, ctx);
+        await res.text();
+        await Promise.all(pending.splice(0));
+      };
+      const askMsg = {
+        message_id: 10, date: Math.floor((NOW_MS - 120_000) / 1000),
+        chat: { id: owner, type: "private" }, from: { id: Number(bot), is_bot: true },
+        text: "Merge PR 12?\nApproval ref: target=pr-12 step=merge",
+      };
+      await call("sendMessage", { ok: true, result: askMsg });
+      const say = (id: number, text: string, offsetS: number) => call("getUpdates", { ok: true, result: [{ update_id: id, message: {
+        message_id: id, date: Math.floor((NOW_MS - offsetS * 1000) / 1000),
+        chat: { id: owner, type: "private" }, from: { id: owner, is_bot: false }, text, reply_to_message: askMsg,
+      } }] });
+      await say(50, "yes merge 12", 60);
+      await say(51, followUp, 30);
+      const live = db.prepare("SELECT 1 FROM approvals a WHERE NOT EXISTS (SELECT 1 FROM notary_withdrawn w WHERE w.rec_id = a.id)").all();
+      return live.length;
+    };
+    for (const f of ["thanks!", "\u{1F44D}", "lgtm", "cheers \u{1F64F}"]) assert.equal(await run(f), 1, f);
+    for (const f of ["no thanks", "thanks but no", "wait", "\u{1F44E}"]) assert.equal(await run(f), 0, f);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  const o = String(MATRIX.synthetic_owner_id);
+  const result = (text: string, step: string, question: string) => {
+    const a: Ask = { requestId: "req1", chatId: o, askedAtMs: NOW_MS - 120_000, target: "pr-12", step, question, askedBy: "hermes-cloud", hardLine: null };
+    const ev: OwnerEvent = { chatId: o, chatType: "private", senderId: o, messageId: "m", text, sentAtMs: NOW_MS - 60_000,
+      forwarded: false, viaBot: false, edited: false, inbound: true, replyTo: "req1" };
+    try { return checkTelegramEvent(ev, a, new Set([o]), NOW_MS); } catch (err) { if (err instanceof Declined) return "refused"; throw err; }
+  };
+  assert.equal(result("ship it", "merge", "Merge PR 12?"), "low");
+  for (const [step, q] of [["close", "Close PR 12 without merging?"], ["revert", "Revert PR 12?"], ["hold", "Hold PR 12?"]]) {
+    assert.equal(result("ship it", step, q), "refused", step);
+    assert.equal(result("approved, ship it", step, q), "refused", step);
+  }
+  assert.equal(result("ok cool it", "merge", "Merge PR 12?"), "refused");
+  for (const m of ["lgtm", "looks good", "sounds good"]) assert.ok(meantYes(m), m);
+  assert.equal(onlyCourtesy("thanks"), true);
+  assert.equal(onlyCourtesy("no thanks"), false);
+  assert.equal(onlyCourtesy(""), false);
 });

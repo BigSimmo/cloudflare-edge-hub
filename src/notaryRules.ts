@@ -125,7 +125,7 @@ export function affirmative(text: string, action = ""): boolean {
     (n.match(CONTRARY_RE) ?? []).every((w) => asked.has(w));
 }
 
-const MEANT_YES_RE = /^(i (do )?(approve|agree|confirm)|absolutely|definitely|yup|agreed|fine)\b/;
+const MEANT_YES_RE = /^(i (do )?(approve|agree|confirm)|absolutely|definitely|yup|agreed|fine|lgtm|looks good|sounds good|ship it)\b/;
 
 /** He meant yes, whether or not it counts: wider than affirmative(), and used only to tell him when it did not count. */
 export function meantYes(text: string): boolean {
@@ -419,7 +419,17 @@ export function namesTheAction(
 const POS_EMOJI_RE = /[\u{1F44D}\u{1F44C}\u2705\u2714\u{1F64F}\u{1F642}\u{1F60A}\u{1F600}\u{1F603}\u{1F604}\u{1F389}\u{1F4AF}\u263A]/gu;
 const EMOJI_MOD_RE = /[\u{1F3FB}-\u{1F3FF}\uFE0F]/gu;
 const AGREE_ALONE_RE = /^(?:lgtm|looks good(?: to me)?|sounds good|all good)$/;
-const COURTESY_RE = /(?<![\w./#:-])(?:thanks|thank you|thx|ty|cheers|ta|great|perfect|cool|nice|fine|lgtm|looks good(?: to me)?|sounds good|all good)(?![\w./#:-])/giu;
+const COURTESY_RE = /(?<![\w./#:-])(?:thanks|thank you|thx|ty|cheers|ta|great|perfect|nice|fine|lgtm|looks good(?: to me)?|sounds good|all good)(?![\w./#:-])/giu;
+
+const SHIP_STEPS = new Set(["merge", "deploy", "release", "publish", "push", "ship"]);
+
+/** Only courtesy or positive emoji ("thanks", "👍"): neither a yes nor a no, so a follow-up like it withdraws nothing. */
+export function onlyCourtesy(text: string): boolean {
+  const raw = String(text ?? "").replace(EMOJI_MOD_RE, "");
+  if (!raw.trim()) return false;
+  const left = raw.replace(POS_EMOJI_RE, " ").replace(COURTESY_RE, " ").replace(/[\s,.!]+/g, "");
+  return left === "";
+}
 
 export function withoutCourtesy(text: string, ask: Pick<Ask, "target" | "step">, hard: boolean): string {
   const raw = String(text ?? "").replace(EMOJI_MOD_RE, "");
@@ -427,9 +437,11 @@ export function withoutCourtesy(text: string, ask: Pick<Ask, "target" | "step">,
   POS_EMOJI_RE.lastIndex = 0;
   let t = raw.replace(POS_EMOJI_RE, " ");
   const plain = t.toLowerCase().replace(/[\s,.!]+/g, " ").trim();
-  if ((!plain && hadEmoji) || AGREE_ALONE_RE.test(plain) || (!hard && plain === "ship it")) return "ok";
+  // "ship it" means go only for a step that ships something, never for close, revert or hold.
+  const ships = !hard && norm(ask.step).split(" ").some((w) => SHIP_STEPS.has(w));
+  if ((!plain && hadEmoji) || AGREE_ALONE_RE.test(plain) || (ships && plain === "ship it")) return "ok";
   t = t.replace(COURTESY_RE, " ");
-  if (!hard) t = t.replace(/(?<![\w./#:-])ship it(?![\w./#:-])/giu, " ");
+  if (ships) t = t.replace(/(?<![\w./#:-])ship it(?![\w./#:-])/giu, " ");
   // "go ahead and merge": "and" joining the asked step.
   const step = norm(ask.step);
   if (step) t = t.replace(new RegExp(`(?<![\\w-])and\\s+(?=${step.split(" ").join("[\\s-]+")}(?![\\w-]))`, "giu"), " ");
