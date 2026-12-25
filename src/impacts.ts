@@ -37,6 +37,9 @@ export const IMPACTS: Readonly<Record<string, string>> = Object.freeze({
   sentry: "Error reports can't be read by agents",
   onepassword: "Agents can't fetch stored credentials",
   "openclaw-tray": "OpenClaw's PC link stops",
+  // PC faults (src/pcAlerts.ts)
+  "drive-d": "Agent work folders on D: can't be used, and jobs that need them fail",
+  "health-reports": "A full disk, a missing drive or an overloaded PC won't be noticed",
 });
 
 export function impactFor(id: string): string {

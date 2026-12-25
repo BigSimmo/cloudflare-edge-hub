@@ -10,6 +10,7 @@ export type SleepState = (typeof SLEEP_STATES)[number];
 
 export const METRICS_MAX_HELPERS = 20;
 export const METRICS_HELPER_VERSION_MAX = 40;
+export const METRICS_MAX_DRIVES = 5;
 const HELPER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 const HELPER_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9 ._:+@/()-]*$/;
 /** Metrics older than this are not shown as current. */
@@ -22,6 +23,8 @@ export interface PcMetrics {
   sleep_state?: SleepState;
   uptime_hours?: number;
   helpers?: Record<string, string>;
+  /** Letters of drives the PC should have but can't see. Empty means it looked and all are there. */
+  missing_drives?: string[];
   /** Server receive time (ISO). Added by the hub, never trusted from the body. */
   at?: string;
 }
@@ -47,6 +50,11 @@ export function validateMetrics(raw: unknown): Omit<PcMetrics, "at"> | null {
   if (m.sleep_state !== undefined && m.sleep_state !== null) {
     if (typeof m.sleep_state !== "string" || !(SLEEP_STATES as readonly string[]).includes(m.sleep_state)) throw new Error("invalid_metrics");
     out.sleep_state = m.sleep_state as SleepState;
+  }
+  if (m.missing_drives !== undefined && m.missing_drives !== null) {
+    const d = m.missing_drives;
+    if (!Array.isArray(d) || d.length > METRICS_MAX_DRIVES || !d.every((x) => typeof x === "string" && /^[A-Z]$/.test(x))) throw new Error("invalid_metrics");
+    out.missing_drives = [...new Set(d as string[])].sort();
   }
   if (m.helpers !== undefined && m.helpers !== null) {
     const h = m.helpers;
