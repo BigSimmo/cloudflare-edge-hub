@@ -341,11 +341,11 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     // An edited later reply to an approved ask reads like a new one: a "thanks" he edits into "no wait" withdraws it.
     const repliedTo = msg?.reply_to_message?.message_id;
     if (repliedTo !== undefined && repliedTo !== null) {
-      const row = await db.prepare(`SELECT record_id, target, step FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
+      const row = await db.prepare(`SELECT record_id, target, step, question FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
         AND status IN ('used', 'revoked')`).bind(botId, chatId, String(repliedTo))
-        .first<{ record_id: string | null; target: string; step: string }>();
+        .first<{ record_id: string | null; target: string; step: string; question: string }>();
       const n = typeof msg.text === "string" ? msg.text : "";
-      if (row?.record_id && row.record_id !== editedId && withdraws(n, `${row.target} ${row.step}`)) {
+      if (row?.record_id && row.record_id !== editedId && withdraws(n, row)) {
         await revoke(db, botId, row.record_id, "revoked-by-edit", nowMs);
       }
     }
@@ -365,15 +365,15 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
   const replied = msg?.reply_to_message;
   if (replied && typeof replied === "object") {
     // A negative reply to an ask he already approved withdraws that approval.
-    const answered = await db.prepare(`SELECT record_id, status, target, step FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
+    const answered = await db.prepare(`SELECT record_id, status, target, step, question FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
       AND status IN ('used', 'revoked')`).bind(botId, chatId, String(replied.message_id))
-      .first<{ record_id: string; status: string; target: string; step: string }>();
+      .first<{ record_id: string; status: string; target: string; step: string; question: string }>();
     const used = answered?.record_id;
     if (used) {
       const n = (typeof msg.text === "string" ? msg.text : "");
       const id = await recordIdFor(botId, chatId, messageId);
-      // A thank-you after the yes ("thanks", "👍") is neither, so it withdraws nothing.
-      if (withdraws(n, `${answered.target} ${answered.step}`)) {
+      // Only a thank-you or a plain repeat of the yes keeps it.
+      if (withdraws(n, answered)) {
         await revoke(db, botId, used, "revoked-by-reply", nowMs);
         notices.push(() => tellRefused(db, botId, msg, id, "ask-withdrawn", tell, nowMs));
       } else {

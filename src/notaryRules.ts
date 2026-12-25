@@ -419,17 +419,20 @@ export function namesTheAction(
 const POS_EMOJI_RE = /[\u{1F44D}\u{1F44C}\u2705\u2714\u{1F64F}\u{1F642}\u{1F60A}\u{1F600}\u{1F603}\u{1F604}\u{1F389}\u{1F4AF}\u263A]/gu;
 const EMOJI_MOD_RE = /[\u{1F3FB}-\u{1F3FF}\uFE0F]/gu;
 const AGREE_ALONE_RE = /^(?:lgtm|looks good(?: to me)?|sounds good|all good)$/;
-const COURTESY_RE = /(?<![\w./#:-])(?:thanks|thank you|thx|ty|cheers|ta|great|perfect|nice|fine|lgtm|looks good(?: to me)?|sounds good|all good)(?![\w/#:-]|\.\w)/giu;
+const COURTESY_RE = /(?<![\w./#:-])(?:thanks|thank you|thx|ty|cheers|ta|great|perfect|nice|fine|(?<!\bask\s(?:me\s)?)again|still|lgtm|looks good(?: to me)?|sounds good|all good)(?![\w/#:-]|\.\w)/giu;
 
 const SHIP_STEPS = new Set(["merge", "deploy", "release", "publish", "push", "ship"]);
 
-// A follow-up that undoes the step ("yes, roll it back", "ok revert it") is a withdrawal, however it starts.
-const UNDO_RE = /\b(revert|reverted|reverting|rollback|roll (?:it |that |this )?back|back (?:it |that |this )?out|undo|undone)\b/;
-
-/** True when a later reply to an approved ask takes it back: anything but a yes or only courtesy, or a yes that undoes it. */
-export function withdraws(text: string, action: string): boolean {
+/**
+ * True when a later reply to an approved ask takes it back. Only a thank-you or a plain repeat of the yes keeps it
+ * ("thanks", "👍", "yes, merge it"); anything else ("ok, I changed my mind", "ok revert it") withdraws it.
+ */
+export function withdraws(text: string, ask: Pick<Ask, "target" | "step" | "question">): boolean {
   if (onlyCourtesy(text)) return false;
-  return !affirmative(text, action) || (UNDO_RE.test(norm(text)) && !UNDO_RE.test(norm(action)));
+  const t = withoutCourtesy(text, ask, true);
+  const plainYes = affirmative(t, `${ask.target} ${ask.step}`) && isPlainApproval(t, ask)
+    && !explicitTargetConflict(t, ask) && !recipientConflict(t, ask);
+  return !plainYes;
 }
 
 /** Only courtesy or positive emoji ("thanks", "👍"): neither a yes nor a no, so a follow-up like it withdraws nothing. */

@@ -582,7 +582,8 @@ it("a thank-you after the yes withdraws nothing, and courtesy stays narrow (revi
     assert.equal(await run("\u{1F44D}", "stop"), 0);
     assert.equal(await run("yes", "no"), 0);
     // A yes that undoes the step takes the approval back.
-    for (const f of ["yes roll it back", "ok revert it", "yes, back it out", "ok undo that"]) assert.equal(await run(f), 0, f);
+    for (const f of ["yes roll it back", "ok revert it", "yes, back it out", "ok undo that", "ok i changed my mind"]) assert.equal(await run(f), 0, f);
+    assert.equal(await run("thanks", "ok i changed my mind"), 0);
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -606,8 +607,14 @@ it("a thank-you after the yes withdraws nothing, and courtesy stays narrow (revi
   assert.equal(onlyCourtesy("thanks"), true);
   assert.equal(onlyCourtesy("no thanks"), false);
   assert.equal(onlyCourtesy(""), false);
-  assert.equal(withdraws("yes, revert it", "pr-12 revert"), false);
-  assert.equal(withdraws("yes, revert it", "pr-12 merge"), true);
+  const merge = { target: "pr-12", step: "merge", question: "Merge PR 12?" };
+  const revert = { target: "pr-12", step: "revert", question: "Revert PR 12?" };
+  assert.equal(withdraws("yes, revert it", revert), false);
+  assert.equal(withdraws("yes, revert it", merge), true);
+  for (const f of ["thanks", "\u{1F44D}", "yes", "yes, merge it", "yes merge PR 12, thanks", "ok"]) assert.equal(withdraws(f, merge), false, f);
+  for (const f of ["ok i changed my mind", "ok take it back", "ok reverse that", "ok unmerge it", "ok, scrap that", "ok close it",
+    "yes, roll the merge back", "ok rolled back please", "ok re-vert it", "yes merge PR 13", ""]) assert.equal(withdraws(f, merge), true, f);
+  assert.equal(withdraws("ok revert it", { target: "revert-tool", step: "merge", question: "Merge revert-tool?" }), true);
   assert.equal(result("ship it", "deploy-shutdown", "Deploy the shutdown of PR 12?"), "refused");
   assert.equal(result("ship it", "push-reset", "Push the reset of PR 12?"), "refused");
 });
