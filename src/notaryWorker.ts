@@ -416,12 +416,20 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     }
     pendingCount = open.length;
     const msgText = typeof msg.text === "string" ? msg.text : "";
+    // An answer that doesn't reply binds only to a question asked within the hour before it was sent, so an old
+    // or hidden ask can't catch an unrelated "yes, restart it" later. Anything older still takes a direct reply.
+    const sentAtMs = Number(msg?.date) * 1000;
+    const recent = (row: AskRow) => Number(row.asked_at_ms) > sentAtMs - UNREPLIED_WINDOW_MS && Number(row.asked_at_ms) <= sentAtMs;
     let chosen: AskRow | undefined;
     if (open.length === 1) {
-      chosen = open[0];
+      chosen = recent(open[0]) ? open[0] : undefined;
+      if (!chosen) {
+        if (affirmative(msgText)) await logEvent(db, botId, "not-linked-to-request", nowMs);
+        return;
+      }
     } else {
       const matches = open.filter((row) => namesTheAction(msgText, { target: row.target, step: row.step, question: row.question, hardLine: row.hard_line }, false));
-      if (matches.length !== 1) {
+      if (matches.length !== 1 || !recent(matches[0])) {
         if (affirmative(msgText)) await logEvent(db, botId, "ambiguous-pending", nowMs);
         notices.push(async () => {
           if (await unboundReason(db, botId, chatId, msg)) await tellRefused(db, botId, msg, recId, "ambiguous-pending", tell, nowMs);

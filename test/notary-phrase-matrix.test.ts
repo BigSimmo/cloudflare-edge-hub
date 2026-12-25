@@ -390,3 +390,64 @@ it("refuses look-alike targets, extra wording, contrary words, look-alike letter
     assert.equal(checkTelegramEvent(ev("yes send discharge-summary to Dr Smith"), ds, owners, NOW_MS), hardLine ? "hard_line" : "low");
   }
 });
+
+it("binds an answer that doesn't reply only to a question asked within the hour (review 25 Dec 2026)", async (t) => {
+  t.mock.method(Date, "now", () => NOW_MS);
+  const owner = Number(MATRIX.synthetic_owner_id);
+  const bot = "1111111";
+  const token = `${bot}:AAsyntheticTokenForTestsOnly_1234567`;
+  const seed = createHash("sha256").update("synthetic unlinked window key").digest().toString("base64");
+  const realFetch = globalThis.fetch;
+  try {
+    const run = async (askAgeMs: number, text: string, linked: boolean, extraAgeMs?: number) => {
+      const db = new DatabaseSync(":memory:");
+      const env: NotaryEnv = {
+        OPS_DB: makeD1(db), NOTARY_SIGNING_KEY: seed, NOTARY_KEY_ID: "notary-window",
+        NOTARY_BOTS: JSON.stringify({ [bot]: "hermes-cloud" }), NOTARY_OWNER_TELEGRAM_IDS: String(owner),
+      };
+      const pending: Promise<unknown>[] = [];
+      const ctx = { waitUntil(p: Promise<unknown>) { pending.push(p); }, passThroughOnException() {} } as unknown as ExecutionContext;
+      let nextReply: unknown = { ok: true, result: [] };
+      globalThis.fetch = (async () => new Response(JSON.stringify(nextReply), {
+        status: 200, headers: { "content-type": "application/json", "content-length": "1" },
+      })) as typeof fetch;
+      const call = async (method: string, reply: unknown) => {
+        nextReply = reply;
+        const res = await worker.fetch(new Request(`https://notary.example/bot${token}/${method}`, { method: "POST", body: "{}" }), env, ctx);
+        await res.text();
+        await Promise.all(pending.splice(0));
+      };
+      const askMsg = {
+        message_id: 10, date: Math.floor((NOW_MS - askAgeMs) / 1000),
+        chat: { id: owner, type: "private" }, from: { id: Number(bot), is_bot: true },
+        text: "Restart prod-api?\nApproval ref: target=prod-api step=restart",
+      };
+      await call("sendMessage", { ok: true, result: askMsg });
+      if (extraAgeMs !== undefined) {
+        await call("sendMessage", { ok: true, result: {
+          message_id: 11, date: Math.floor((NOW_MS - extraAgeMs) / 1000),
+          chat: { id: owner, type: "private" }, from: { id: Number(bot), is_bot: true },
+          text: "Merge PR 13?\nApproval ref: target=pr-13 step=merge",
+        } });
+      }
+      const msg: Record<string, unknown> = {
+        message_id: 50, date: Math.floor((NOW_MS - 60_000) / 1000),
+        chat: { id: owner, type: "private" }, from: { id: owner, is_bot: false }, text,
+      };
+      if (linked) msg.reply_to_message = askMsg;
+      await call("getUpdates", { ok: true, result: [{ update_id: 500, message: msg }] });
+      return (db.prepare("SELECT record_json FROM approvals").all() as unknown[]).length;
+    };
+    // A fresh question still takes a named answer without a reply.
+    assert.equal(await run(2 * 60_000, "yes, restart it", false), 1);
+    // A question from 23 hours ago does not catch an unrelated answer that doesn't reply.
+    assert.equal(await run(23 * 3600_000, "yes, restart it", false), 0);
+    assert.equal(await run(23 * 3600_000, "yes, restart prod-api", false), 0);
+    // With a newer question also waiting, naming the old one still needs a reply.
+    assert.equal(await run(23 * 3600_000, "yes, restart prod-api", false, 2 * 60_000), 0);
+    // A direct reply to the older question is unchanged.
+    assert.equal(await run(23 * 3600_000, "yes, restart it", true), 1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
