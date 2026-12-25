@@ -12,8 +12,9 @@ const nc = (will_show: string): Connectable => ({ connected: false, will_show })
 
 export interface ThreadItem { id: string; title: string; status: string; owner: string | null; updated_at: string | null }
 
-/** Open threads = issues that are in progress, blocked or in review. Owner only when the cache carries it. */
-export function openThreads(issues: CachedIssue[], limit = 40): { total: number; items: ThreadItem[]; owners_connected: boolean } {
+/** Open threads = issues that are in progress, blocked or in review. Owner only when the cache carries it.
+ * known = false when there was no list to read, so an empty result is never shown as "none open". */
+export function openThreads(issues: CachedIssue[], limit = 40, known = true): { known: boolean; total: number; items: ThreadItem[]; owners_connected: boolean } {
   const open = issues.filter((i) => i.status === "in_progress" || i.status === "blocked" || i.status === "in_review");
   const rank: Record<string, number> = { blocked: 0, in_review: 1, in_progress: 2 };
   open.sort((a, b) => (rank[a.status ?? ""] ?? 9) - (rank[b.status ?? ""] ?? 9) || String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")));
@@ -24,7 +25,7 @@ export function openThreads(issues: CachedIssue[], limit = 40): { total: number;
     owner: i.assignee ?? null,
     updated_at: i.updatedAt ?? null,
   }));
-  return { total: open.length, items, owners_connected: issues.some((i) => Boolean(i.assignee)) };
+  return { known, total: open.length, items, owners_connected: issues.some((i) => Boolean(i.assignee)) };
 }
 
 export interface WeeklyReview {
@@ -60,7 +61,7 @@ export function weeklyReview(input: {
     text: docs.total === 0 ? "No documents registered yet." : `${docs.total} documents; ${docs.overdue} overdue, ${docs.due_soon} due within 14 days.`,
   });
   lines.push({ area: "Agents", status: input.agentsFailing ? "bad" : input.agentsStale ? "warn" : "ok", text: `${input.agentsFailing} failing, ${input.agentsStale} stale.` });
-  lines.push({ area: "Open threads", status: threads.items.some((t) => t.status === "blocked") ? "warn" : "ok", text: `${threads.total} open (blocked first).` });
+  lines.push({ area: "Open threads", status: !threads.known ? "off" : threads.items.some((t) => t.status === "blocked") ? "warn" : "ok", text: threads.known ? `${threads.total} open (blocked first).` : "Not known: the Paperclip list could not be read." });
   lines.push({ area: "Backups", status: input.backupAgeHours === null ? "off" : input.backupAgeHours <= 36 ? "ok" : "bad", text: input.backupAgeHours === null ? "No backup record found." : `Newest backup ${input.backupAgeHours} h old.` });
   lines.push({ area: "ESTOP", status: input.estopStopped ? "bad" : "ok", text: input.estopStopped ? "Stop is ON." : "Clear." });
   return { as_of: input.nowIso, headline: lines.some((l) => l.status === "bad" || l.status === "warn") ? "attention" : "ok", lines };

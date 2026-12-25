@@ -109,6 +109,12 @@ describe("hub ledger", () => {
     assert.equal((await loadLedger(mkEnv(), 1)).state, "error");
   });
 
+  it("keeps each item's kind, and says null when the file has none", () => {
+    const row = { agent: "a", title: "ok", date: "2026-12-02" };
+    const d = validateLedger({ recent: [{ ...row, kind: "pr" }, row, { ...row, kind: 7 }] });
+    assert.deepEqual(d?.recent.map((r) => r.kind), ["pr", null, null]);
+  });
+
   it("drops malformed rows, bounds strings and caps arrays", () => {
     const long = "x".repeat(5000);
     const d = validateLedger({

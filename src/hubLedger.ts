@@ -22,7 +22,7 @@ export const LEDGER_MAX_RECENT = 40;
 export const LEDGER_NOT_PUBLISHED_MESSAGE = "Ledger not reachable yet: needs a read key for the system-ledger repo (refreshed daily at 07:00 AWST)";
 
 export interface LedgerAgent { id: string; status: string; lastWork: string | null; n7: number; n30: number; quiet: boolean }
-export interface LedgerRecent { date: string; agent: string; where: string; ref: string; refUrl: string | null; title: string }
+export interface LedgerRecent { kind: string | null; date: string; agent: string; where: string; ref: string; refUrl: string | null; title: string }
 export interface LedgerData {
   generatedAt: string | null;
   counts: { total: number; pr: number; push: number; backup: number; edit: number; task: number };
@@ -106,7 +106,7 @@ export function validateLedger(raw: unknown): LedgerData | null {
     if (!title || !agent || !date) continue;
     const where = guardText(str(r.where, 100), "");
     const ref = guardText(str(r.ref, 300), "");
-    recent.push({ date, agent, where, ref, refUrl: refToUrl(ref, where), title });
+    recent.push({ kind: guardText(str(r.kind, 40), "") || null, date, agent, where, ref, refUrl: refToUrl(ref, where), title });
   }
   return {
     generatedAt: dateOrNull(raw.generatedAt),

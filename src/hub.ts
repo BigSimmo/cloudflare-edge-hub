@@ -433,12 +433,13 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   };
 
   const stuckV = stuckRes.value;
-  const inbox: Tile & { queued: number | null; stuck: { count: number; oldest_age_min: number | null }; stuck_breakdown: InboxStuckBreakdown } = {
-    ok: summary.value !== null && (summary.value.inboxQueued ?? 0) <= 50 && !(stuckV && stuckV.count > 0),
+  const inbox: Tile & { queued: number | null; stuck: { count: number | null; oldest_age_min: number | null }; stuck_breakdown: InboxStuckBreakdown | null } = {
+    ok: summary.value !== null && (summary.value.inboxQueued ?? 0) <= 50 && stuckV?.count === 0,
     as_of: nowIso,
     queued: summary.value?.inboxQueued ?? null,
-    stuck: { count: stuckV?.count ?? 0, oldest_age_min: stuckV?.oldestAgeMs == null ? null : Math.round(stuckV.oldestAgeMs / 60000) },
-    stuck_breakdown: stuckV?.breakdown ?? { paperclip: 0, pc_mail_cmd: 0, alert_events_pending: 0, alert_sources: [] },
+    // null = the check failed; never report that as 0 stuck.
+    stuck: { count: stuckV?.count ?? null, oldest_age_min: stuckV?.oldestAgeMs == null ? null : Math.round(stuckV.oldestAgeMs / 60000) },
+    stuck_breakdown: stuckV?.breakdown ?? null,
   };
 
   const estopTile: Tile & { stopped: boolean; reason: string | null } = {
@@ -607,7 +608,7 @@ export async function buildHubV3(env: Env, nowMs = Date.now()) {
   const db = await rulesDb(env).catch(() => null);
   const shaRows = db ? ((await db.prepare("SELECT path, sha FROM rule_source WHERE stale = 0 LIMIT 600").all<{ path: string; sha: string }>()).results ?? []) : [];
   const docs = await safe(() => loadDocsReport(env, new Map(shaRows.map((r) => [r.path, r.sha] as const)), nowMs));
-  const threads = openThreads(issues);
+  const threads = openThreads(issues, 40, cache.value != null);
   const newest = backups.value?.[0] ?? null;
   const agentItems = rows.filter((a) => a.kind === "agent" || a.kind === "host" || a.kind === "timer");
   const review =
