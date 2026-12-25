@@ -467,6 +467,22 @@ export function withoutCourtesy(text: string, ask: Pick<Ask, "target" | "step">,
   return t || (hadEmoji ? "ok" : String(text ?? ""));
 }
 
+// A stop typed without Reply ("no wait", "hold on", "don't merge", "I changed my mind"). Everyday "no worries" or
+// "no need to ask" is not a stop. Used only to withdraw, never to approve.
+const STOP_LEAD_RE = /^(?:no|nope|nah|wait|stop|hold on|hold off|hold it|hold that|cancel|dont|don t|do not|undo|revert|scrap that|scratch that|abort|never ?mind|nvm|hang on|actually no|not yet)\b/;
+const STOP_ANY_RE = /\b(?:changed my mind|take (?:it|that) back|cancel (?:it|that|the \w+)|undo (?:it|that)|stop (?:it|that)|(?:don t|dont|do not) (?:merge|deploy|delete|send|push|run|restart|release|publish|approve|go ahead|do (?:it|that|this)))\b/;
+const NOT_STOP_RE = /^(?:no (?:worries|worry|problem|problems|probs|dramas|drama|rush|need|stress|biggie)|nope all good|no thanks needed)\b/;
+
+export function meansStop(text: string): boolean {
+  const raw = String(text ?? "");
+  if (raw.length > 400 || QUOTE_RE.test(raw.trim())) return false;
+  const n = norm(raw);
+  // A thumbs-down or other "no" sign sent on its own is a stop too.
+  if (!n) return NEG_EMOJI_RE.test(raw);
+  if (NOT_STOP_RE.test(n)) return false;
+  return STOP_LEAD_RE.test(n) || STOP_ANY_RE.test(n);
+}
+
 export class Declined extends Error {
   readonly code: string;
   constructor(code: string) { super(code); this.code = code; }

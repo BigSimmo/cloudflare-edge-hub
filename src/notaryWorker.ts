@@ -16,7 +16,7 @@
 
 import { canonicalJson } from "./approvals";
 import {
-  affirmative, AGENTS, awst, checkTelegramEvent, Declined, HARD_TTL_MS, isoUtc, LOW_TTL_MS, meantYes, parseAsk, withdraws,
+  affirmative, AGENTS, awst, checkTelegramEvent, Declined, HARD_TTL_MS, isoUtc, LOW_TTL_MS, meansStop, meantYes, parseAsk, withdraws,
   type Ask, type OwnerEvent,
 } from "./notaryRules";
 
@@ -325,6 +325,44 @@ async function revoke(db: D1Database, botId: string, recId: string, code: string
   if (gone?.meta?.changes) await logEvent(db, botId, code, nowMs);
 }
 
+// A stop typed without Reply withdraws only approvals he gave in the ten minutes before it.
+const STOP_WINDOW_MS = 10 * 60_000;
+const WITHDRAWN_NOTE = "\u21a9\ufe0f Withdrawn. Your yes from just now no longer approves anything. Please have the agent ask you again.";
+
+/** "no wait" typed without Reply: withdraw his approvals in this chat from the last ten minutes, and tell him once. */
+async function stopRecent(db: D1Database, botId: string, chatId: string, msg: TgMessage, nowMs: number, notices: Notice[],
+                          tell?: TellOwner): Promise<boolean> {
+  // An edit is said when he edits it.
+  const sentAtMs = Number(msg?.edit_date || msg?.date) * 1000;
+  if (!Number.isFinite(sentAtMs) || !meansStop(typeof msg?.text === "string" ? msg.text : "")) return false;
+  const rows = (await db.prepare(`SELECT n.record_id AS record_id, a.record_json AS record_json FROM notary_asks n
+      JOIN approvals a ON a.id = n.record_id WHERE n.bot_id = ? AND n.chat_id = ? AND n.status = 'used'`)
+    .bind(botId, chatId).all<{ record_id: string; record_json: string }>()).results ?? [];
+  const recent = rows.filter((r) => {
+    let saidAt = NaN;
+    try { saidAt = Date.parse(String(JSON.parse(r.record_json)?.said_at ?? "")); } catch { /* unreadable: leave it */ }
+    return saidAt <= sentAtMs && saidAt > sentAtMs - STOP_WINDOW_MS;
+  });
+  if (!recent.length) return false;
+  for (const r of recent) await revoke(db, botId, r.record_id, "revoked-by-stop", nowMs);
+  const noteId = `${await recordIdFor(botId, chatId, Number(msg.message_id))}:stop`;
+  notices.push(async () => {
+    if (!tell || msg?.chat?.type !== "private" || chatId !== String(msg?.from?.id ?? "")) return;
+    try {
+      const claimed = await db.prepare("INSERT OR IGNORE INTO notary_told (bot_id, note_id, at_ms) VALUES (?, ?, ?)")
+        .bind(botId, noteId, nowMs).run();
+      if (!claimed.meta?.changes) return;
+      try {
+        await tell(chatId, Number(msg.message_id), WITHDRAWN_NOTE);
+      } catch {
+        await db.prepare("DELETE FROM notary_told WHERE bot_id = ? AND note_id = ?").bind(botId, noteId).run();
+        await logEvent(db, botId, "notice-failed", nowMs);
+      }
+    } catch { /* the notice is a courtesy */ }
+  });
+  return true;
+}
+
 async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent: string, update: TgMessage,
                            owners: Set<string>, nowMs: number, editedInBatch: Set<string>, notices: Notice[],
                            tell?: TellOwner): Promise<void> {
@@ -359,6 +397,8 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
           .bind(botId, chatId, String(msg?.reply_to_message?.message_id ?? "")).first("w");
       if (wasAnswer) await tellRefused(db, botId, msg, `${editedId}:${Number(msg.edit_date) || 0}`, "edited", tell, nowMs);
     });
+    // An unlinked message he edits into a stop ("ok" into "no wait") withdraws his recent yes too.
+    if (!msg?.reply_to_message) await stopRecent(db, botId, chatId, msg, nowMs, notices, tell);
     return;
   }
   if (editedInBatch.has(`${chatId}:${messageId}`)) {
@@ -391,6 +431,7 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
       return;
     }
   }
+  if (!(replied && typeof replied === "object") && await stopRecent(db, botId, chatId, msg, nowMs, notices, tell)) return;
   const recId = await recordIdFor(botId, chatId, messageId);
   if (await db.prepare("SELECT 1 AS w FROM notary_withdrawn WHERE bot_id = ? AND rec_id = ?").bind(botId, recId).first("w")) {
     await logEvent(db, botId, "withdrawn", nowMs);

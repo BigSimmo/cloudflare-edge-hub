@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { it } from "node:test";
-import { checkTelegramEvent, Declined, explicitTargetConflict, meantYes, onlyCourtesy, withdraws, type Ask, type OwnerEvent } from "../src/notaryRules.ts";
+import { checkTelegramEvent, Declined, explicitTargetConflict, meansStop, meantYes, onlyCourtesy, withdraws, type Ask, type OwnerEvent } from "../src/notaryRules.ts";
 import worker, { type NotaryEnv } from "../src/notaryWorker.ts";
 
 const MATRIX = JSON.parse(readFileSync(new URL("./fixtures/approval-phrase-matrix.json", import.meta.url), "utf8"));
@@ -629,4 +629,85 @@ it("a thank-you after the yes withdraws nothing, and courtesy stays narrow (revi
   assert.equal(withdraws("ok revert it", { target: "revert-tool", step: "merge", question: "Merge revert-tool?" }), true);
   assert.equal(result("ship it", "deploy-shutdown", "Deploy the shutdown of PR 12?"), "refused");
   assert.equal(result("ship it", "push-reset", "Push the reset of PR 12?"), "refused");
+});
+
+it("a stop typed without Reply withdraws his yes from the last ten minutes (Josh, 26 Dec 2026)", async (t) => {
+  t.mock.method(Date, "now", () => NOW_MS);
+  const owner = Number(MATRIX.synthetic_owner_id);
+  const bot = "1111111";
+  const token = `${bot}:AAsyntheticTokenForTestsOnly_1234567`;
+  const seed = createHash("sha256").update("synthetic stop key").digest().toString("base64");
+  const realFetch = globalThis.fetch;
+  try {
+    const run = async (stop: string, opts: { yesAgoS?: number; stopAgoS?: number; editFrom?: string } = {}) => {
+      const db = new DatabaseSync(":memory:");
+      const env: NotaryEnv = {
+        OPS_DB: makeD1(db), NOTARY_SIGNING_KEY: seed, NOTARY_KEY_ID: "notary-stop",
+        NOTARY_BOTS: JSON.stringify({ [bot]: "hermes-cloud" }), NOTARY_OWNER_TELEGRAM_IDS: String(owner),
+      };
+      const pending: Promise<unknown>[] = [];
+      const ctx = { waitUntil(p: Promise<unknown>) { pending.push(p); }, passThroughOnException() {} } as unknown as ExecutionContext;
+      const sent: string[] = [];
+      let nextReply: unknown = { ok: true, result: [] };
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.includes("/sendMessage") && init?.body) sent.push(String(init.body));
+        return new Response(JSON.stringify(nextReply), { status: 200, headers: { "content-type": "application/json", "content-length": "1" } });
+      }) as typeof fetch;
+      const call = async (method: string, reply: unknown) => {
+        nextReply = reply;
+        const res = await worker.fetch(new Request(`https://notary.example/bot${token}/${method}`, { method: "POST", body: "{}" }), env, ctx);
+        await res.text();
+        await Promise.all(pending.splice(0));
+      };
+      const yesAgoS = opts.yesAgoS ?? 120;
+      const stopAgoS = opts.stopAgoS ?? 30;
+      const askMsg = {
+        message_id: 10, date: Math.floor((NOW_MS - (yesAgoS + 60) * 1000) / 1000),
+        chat: { id: owner, type: "private" }, from: { id: Number(bot), is_bot: true },
+        text: "Merge PR 12?\nApproval ref: target=pr-12 step=merge",
+      };
+      t.mock.method(Date, "now", () => NOW_MS - (yesAgoS - 5) * 1000);
+      await call("sendMessage", { ok: true, result: askMsg });
+      await call("getUpdates", { ok: true, result: [{ update_id: 50, message: {
+        message_id: 50, date: Math.floor((NOW_MS - yesAgoS * 1000) / 1000),
+        chat: { id: owner, type: "private" }, from: { id: owner, is_bot: false }, text: "yes merge 12", reply_to_message: askMsg,
+      } }] });
+      t.mock.method(Date, "now", () => NOW_MS);
+      const before = (db.prepare("SELECT 1 FROM approvals").all() as unknown[]).length;
+      const base = { message_id: 51, date: Math.floor((NOW_MS - stopAgoS * 1000) / 1000), chat: { id: owner, type: "private" },
+        from: { id: owner, is_bot: false } };
+      if (opts.editFrom !== undefined) {
+        await call("getUpdates", { ok: true, result: [{ update_id: 51, message: { ...base, text: opts.editFrom } }] });
+        await call("getUpdates", { ok: true, result: [{ update_id: 52, edited_message: { ...base, text: stop,
+          edit_date: Math.floor((NOW_MS - 5_000) / 1000) } }] });
+      } else {
+        await call("getUpdates", { ok: true, result: [{ update_id: 51, message: { ...base, text: stop } }] });
+      }
+      const after = (db.prepare("SELECT 1 FROM approvals").all() as unknown[]).length;
+      return { before, after, told: sent.filter((b) => b.includes("Withdrawn")).length };
+    };
+    for (const s of ["no wait", "No, wait!", "wait", "stop", "hold on", "don't merge", "dont merge it", "do not merge",
+      "I changed my mind", "actually no", "cancel that", "nvm", "\u{1F44E}", "hang on a sec"]) {
+      const r = await run(s);
+      assert.equal(r.before, 1, s);
+      assert.equal(r.after, 0, s);
+      assert.equal(r.told, 1, s);
+    }
+    // Everyday chat that isn't a stop leaves the yes alone, and says nothing.
+    for (const s of ["no worries", "no problem, thanks", "thanks", "ok", "great", "sounds good", "no need to ask again", "noted"]) {
+      const r = await run(s);
+      assert.deepEqual([r.before, r.after, r.told], [1, 1, 0], s);
+    }
+    // Only a yes from the last ten minutes, and only one he gave before the stop.
+    assert.equal((await run("no wait", { yesAgoS: 11 * 60, stopAgoS: 30 })).after, 1);
+    assert.equal((await run("no wait", { yesAgoS: 9 * 60, stopAgoS: 30 })).after, 0);
+    // An unlinked message he edits into a stop withdraws too.
+    assert.equal((await run("no wait, don't merge", { editFrom: "ok" })).after, 0);
+    assert.equal((await run("ok thanks", { editFrom: "ok" })).after, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  for (const s of ["no", "nope", "wait!", "hold off", "please don't deploy", "take it back"]) assert.ok(meansStop(s), s);
+  for (const s of ["no worries", "> no wait", "yes", "no need to ask again", "", "now merge it", "nowhere near done"]) assert.ok(!meansStop(s), s);
 });
