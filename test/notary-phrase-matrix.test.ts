@@ -717,9 +717,11 @@ it("a stop typed without Reply withdraws his yes from the last ten minutes (Josh
   }
   for (const s of ["no", "nope", "wait!", "hold off", "please don't deploy", "take it back", "yes stop", "fine, stop", "stop, I'll do it",
     "lgtm but wait", "merge it - no wait", "approved... wait no", "no, that's not fine", "don't proceed", "don't ship it", "yeah nah",
-    "nooo stop", "noooo", "wait on second thought", "cancel the merge", "nope, not yet", "no, don't merge it"]) assert.ok(meansStop(s), s);
+    "nooo stop", "noooo", "wait on second thought", "cancel the merge", "nope, not yet", "no, don't merge it", "Stop, I didn't say yes",
+    "No, I didn't approve that", "No, I never said yes", "no I haven't approved it", "No, that isn't fine"]) assert.ok(meansStop(s), s);
   for (const s of ["no worries", "> no wait", "yes", "no need to ask again", "", "now merge it", "nowhere near done", "no that's it",
     "nope, that's all", "no more questions", "no changes needed", "no comment", "don't stop", "don't cancel", "don't hesitate",
     "cancel my 3pm", "pause the music", "stop by later", "nvm found it", "wrong chat sorry", "wait, why?", "hold on, what PR is this?",
-    "go ahead, no rush", "no wait, yes merge it", "wait, actually fine"]) assert.ok(!meansStop(s), s);
+    "go ahead, no rush", "no wait, yes merge it", "wait, actually fine", "Yes, no need to wait", "Go ahead, don't wait for me",
+    "Thanks, wait for CI then merge", "yes but wait for CI"]) assert.ok(!meansStop(s), s);
 });

@@ -482,7 +482,7 @@ const NOT_STOP_RE = new RegExp(String.raw`^(?:no+ (?:worries|worry|problem|probl
 // "cancel the meeting" or "pause the music" is an errand; "cancel the merge" is a stop.
 const ERRAND_RE = /^(?:cancel|pause|stop|hold|halt) the (?!merge|deploy|deployment|release|push|pr\b|build|rollout|change|upgrade|restart|delete|send|approval|job|run\b)\w+/;
 // A go-ahead he negates ("don't merge it", "not fine") is no go-ahead.
-const GO_AHEAD_RE = /(?<!\b(?:don t|dont|do not|never|not) )\b(?:yes|yeah|yep|go ahead|proceed|ship it|merge it|fine|all good|approved?|lgtm|looks good|that s ok)\b/g;
+const GO_AHEAD_RE = /(?<!\b(?:\w+ t|dont|didnt|isnt|havent|wasnt|not|never)(?: \w+)? )\b(?:yes|yeah|yep|go ahead|proceed|ship it|merge it|fine|all good|approved?|approve|lgtm|looks good|that s ok)\b/g;
 
 function lastIndex(re: RegExp, text: string): number {
   let last = -1;
@@ -496,7 +496,9 @@ export function meansStop(text: string): boolean {
   const n0 = norm(raw);
   // A thumbs-down or other "no" sign sent on its own is a stop too.
   if (!n0) return NEG_EMOJI_RE.test(raw);
-  const n = n0.replace(/\byeah nah\b/g, "nah").replace(STOP_FILLER_RE, "");
+  // "no need to wait", "don't wait for me" and "wait for CI" anywhere are not stops.
+  const n = n0.replace(/\byeah nah\b/g, "nah").replace(/\bnever ?mind\b/g, "nvm").replace(STOP_FILLER_RE, "")
+    .replace(/\b(?:no need to|don t|dont|do not|needn t) (?:wait|stop|hold|pause)\b|\bwait (?:for|until|till)\b/g, " ").replace(/\s+/g, " ").trim();
   if (!n || NOT_STOP_RE.test(n) || ERRAND_RE.test(n)) return false;
   if (!STRONG_STOP_RE.test(n) && !STOP_LEAD_RE.test(n) && !/\b(?:wait|stop)\b/.test(n)) return false;
   // The later of a stop and a go-ahead is what he means.
