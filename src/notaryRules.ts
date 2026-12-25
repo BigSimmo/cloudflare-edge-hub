@@ -413,6 +413,35 @@ export function namesTheAction(
   return false;
 }
 
+// Courtesy a direct reply may carry around its yes ("yes, merge it, thanks!", "ok 👍"). Only a direct reply proves
+// which question he answered, so only then is it set aside. A reply of only a sign of agreement ("lgtm", "👍") reads
+// as "ok", which still needs the target and operation named on a hard line. Negative signs stay and still refuse.
+const POS_EMOJI_RE = /[\u{1F44D}\u{1F44C}\u2705\u2714\u{1F64F}\u{1F642}\u{1F60A}\u{1F600}\u{1F603}\u{1F604}\u{1F389}\u{1F4AF}\u263A]/gu;
+const EMOJI_MOD_RE = /[\u{1F3FB}-\u{1F3FF}\uFE0F]/gu;
+const AGREE_ALONE_RE = /^(?:lgtm|looks good(?: to me)?|sounds good|all good)$/;
+const COURTESY_RE = /(?<![\w./#:-])(?:thanks|thank you|thx|ty|cheers|ta|great|perfect|cool|nice|fine|lgtm|looks good(?: to me)?|sounds good|all good)(?![\w./#:-])/giu;
+
+export function withoutCourtesy(text: string, ask: Pick<Ask, "target" | "step">, hard: boolean): string {
+  const raw = String(text ?? "").replace(EMOJI_MOD_RE, "");
+  const hadEmoji = POS_EMOJI_RE.test(raw);
+  POS_EMOJI_RE.lastIndex = 0;
+  let t = raw.replace(POS_EMOJI_RE, " ");
+  const plain = t.toLowerCase().replace(/[\s,.!]+/g, " ").trim();
+  if ((!plain && hadEmoji) || AGREE_ALONE_RE.test(plain) || (!hard && plain === "ship it")) return "ok";
+  t = t.replace(COURTESY_RE, " ");
+  if (!hard) t = t.replace(/(?<![\w./#:-])ship it(?![\w./#:-])/giu, " ");
+  // "go ahead and merge": "and" joining the asked step.
+  const step = norm(ask.step);
+  if (step) t = t.replace(new RegExp(`(?<![\\w-])and\\s+(?=${step.split(" ").join("[\\s-]+")}(?![\\w-]))`, "giu"), " ");
+  // A bare number that is the asked PR ("yes, merge 12") reads as that PR. Any other number still conflicts.
+  for (const n of new Set(prRefs(ask.target).refs.map((r) => r.num))) {
+    t = t.replace(new RegExp(`(?<![#/\\w-])${n}(?![\\w/-])`, "gu"), (m, at: number, all: string) =>
+      /(?:\bpr|\bpull request|\bpull)[\s#]*$/iu.test(all.slice(0, at)) ? m : `PR ${n}`);
+  }
+  t = t.replace(/[ \t]+/g, " ").replace(/\s*,(\s*[,.!])+/g, ",").replace(/^[\s,.!]+|[\s,]+$/g, "").trim();
+  return t || (hadEmoji ? "ok" : String(text ?? ""));
+}
+
 export class Declined extends Error {
   readonly code: string;
   constructor(code: string) { super(code); this.code = code; }
@@ -444,18 +473,19 @@ export function checkTelegramEvent(ev: OwnerEvent, ask: Ask, ownerIds: Set<strin
       ownerOnly([ev.text, ask.question], [ask.target, ask.step])) throw new Declined("estop-josh-only");
   const hard = hardLineOf(ask);
   if (hard && !HARD_LINES.has(hard)) throw new Declined("unknown-hard-line");
-  if (!affirmative(ev.text, `${ask.target} ${ask.step}`)) throw new Declined("not-affirmative");
-  if (explicitTargetConflict(ev.text, ask) || recipientConflict(ev.text, ask)) throw new Declined("target-mismatch");
-  if (hard && nonAsciiLetters(ev.text)) throw new Declined("hard-line-needs-explicit-words");
   const directReply = Boolean(ev.replyTo && ev.replyTo === ask.requestId);
+  const text = directReply ? withoutCourtesy(ev.text, ask, Boolean(hard)) : ev.text;
+  if (!affirmative(text, `${ask.target} ${ask.step}`)) throw new Declined("not-affirmative");
+  if (explicitTargetConflict(text, ask) || recipientConflict(text, ask)) throw new Declined("target-mismatch");
+  if (hard && nonAsciiLetters(text)) throw new Declined("hard-line-needs-explicit-words");
   // Only a direct reply proves he saw the question, so only then may its words count as plain approval wording.
   const shown = directReply ? ask : { ...ask, question: "" };
-  if (!isPlainApproval(ev.text, shown, Boolean(hard))) throw new Declined(hard ? "hard-line-needs-explicit-words" : "not-affirmative");
+  if (!isPlainApproval(text, shown, Boolean(hard))) throw new Declined(hard ? "hard-line-needs-explicit-words" : "not-affirmative");
   const pendingCount = ask.pendingCount ?? 1;
-  const named = hard ? namesHardLineAction(ev.text, ask) : namesTheAction(ev.text, ask, pendingCount === 1);
+  const named = hard ? namesHardLineAction(text, ask) : namesTheAction(text, ask, pendingCount === 1);
   if (hard && !named) throw new Declined("hard-line-needs-explicit-words");
   if (pendingCount > 1 && !directReply && !named) throw new Declined("ambiguous-pending");
-  if (isBareAffirmative(ev.text) && !directReply) throw new Declined("bare-without-reply");
+  if (isBareAffirmative(text) && !directReply) throw new Declined("bare-without-reply");
   if (!directReply && !named) throw new Declined("not-linked-to-request");
   return hard ? "hard_line" : "low";
 }

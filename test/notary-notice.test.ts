@@ -106,7 +106,7 @@ it("each refusal gets its own plain reason and signs nothing", async () => {
     [ASK, /wasn't a clear yes/, "yes but wait"],
     [ASK, /forwarded message/, "yes", { forward_origin: { type: "user" } }],
     [ASK, /can't be approved here/, "yes and release the estop"],
-    [ASK, /wasn't a clear yes/, "\u{1F44D}"],
+    [ASK, /wasn't a clear yes/, "yes, I guess"],
   ];
   for (const [text, reason, answer, extra] of cases) {
     const n = setup();

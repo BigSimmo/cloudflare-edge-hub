@@ -491,3 +491,38 @@ it("an answer that doesn't reply can't borrow the question's words as plain word
   assert.equal(signs("yes, delete the backup of prod-db", backup, "req1"), true);
   assert.equal(signs("yes, delete prod-db", backup, ""), true);
 });
+
+it("a direct reply may carry courtesy around its yes, and nothing else changes (Josh, 26 Dec 2026)", () => {
+  const owner = String(MATRIX.synthetic_owner_id);
+  const owners = new Set([owner]);
+  const ask = (target: string, step: string, question: string, hardLine: string | null = null): Ask => ({
+    requestId: "req1", chatId: owner, askedAtMs: NOW_MS - 120_000, target, step, question, askedBy: "hermes-cloud", hardLine,
+  });
+  const result = (text: string, a: Ask, replyTo = "req1") => {
+    const ev: OwnerEvent = { chatId: owner, chatType: "private", senderId: owner, messageId: "m", text, sentAtMs: NOW_MS - 60_000,
+      forwarded: false, viaBot: false, edited: false, inbound: true, replyTo };
+    try { return checkTelegramEvent(ev, a, owners, NOW_MS); } catch (err) { if (err instanceof Declined) return "refused"; throw err; }
+  };
+  const pr = ask("pr-12", "merge", "Merge PR 12?");
+  const db = ask("prod-db", "delete", "Delete prod-db?", "unrecoverable-delete");
+  for (const t of ["yes thanks", "ok thank you", "yes, merge it, thanks!", "yes, looks good", "lgtm", "looks good", "approved, ship it",
+    "yes go ahead and merge", "ok \u{1F44D}", "\u{1F44D}", "\u{1F44D}\u{1F3FD}", "yes merge PR 12 \u{1F642}", "yes, merge 12", "ok fine",
+    "great, go ahead", "yes please, cheers", "yes merge pr-12, ty"]) {
+    assert.equal(result(t, pr), "low", t);
+    assert.equal(result(t, pr, ""), "refused", `typed without Reply: ${t}`);
+  }
+  for (const t of ["yes, delete prod-db, thanks", "yes delete prod-db \u{1F44D}"]) assert.equal(result(t, db), "hard_line", t);
+  // Courtesy never stands in for the target and operation on a hard line, or hides a no, a condition or another target.
+  for (const t of ["\u{1F44D}", "lgtm", "yes, delete it", "yes, ship it", "yes delete prod-db and the backups"]) {
+    assert.equal(result(t, db), "refused", t);
+  }
+  for (const t of ["thanks", "nice try", "thanks, no", "yes, looks good but wait", "yes \u{1F44D} not yet", "\u{1F44D} \u{1F44E}",
+    "\u{1F44D} /s", "ok \u{1F44E}", "yes, merge 13", "yes, merge 12 and 13", "yes merge 120", "yes and close PR 12",
+    "yes and delete the branch", "great, now deploy", "ok, ship it to prod", "perfect, close it instead", "\"thanks\" yes"]) {
+    assert.equal(result(t, pr), "refused", t);
+  }
+  // A courtesy word inside a name is part of the name.
+  const great = ask("great-db", "delete", "Delete great-db?", "unrecoverable-delete");
+  assert.equal(result("yes delete great-db", great), "hard_line");
+  assert.equal(result("yes delete -db", great), "refused");
+});
