@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { it } from "node:test";
-import { checkTelegramEvent, Declined, explicitTargetConflict, meantYes, onlyCourtesy, type Ask, type OwnerEvent } from "../src/notaryRules.ts";
+import { checkTelegramEvent, Declined, explicitTargetConflict, meantYes, onlyCourtesy, withdraws, type Ask, type OwnerEvent } from "../src/notaryRules.ts";
 import worker, { type NotaryEnv } from "../src/notaryWorker.ts";
 
 const MATRIX = JSON.parse(readFileSync(new URL("./fixtures/approval-phrase-matrix.json", import.meta.url), "utf8"));
@@ -581,6 +581,8 @@ it("a thank-you after the yes withdraws nothing, and courtesy stays narrow (revi
     assert.equal(await run("thanks", "no wait, don't merge"), 0);
     assert.equal(await run("\u{1F44D}", "stop"), 0);
     assert.equal(await run("yes", "no"), 0);
+    // A yes that undoes the step takes the approval back.
+    for (const f of ["yes roll it back", "ok revert it", "yes, back it out", "ok undo that"]) assert.equal(await run(f), 0, f);
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -604,4 +606,8 @@ it("a thank-you after the yes withdraws nothing, and courtesy stays narrow (revi
   assert.equal(onlyCourtesy("thanks"), true);
   assert.equal(onlyCourtesy("no thanks"), false);
   assert.equal(onlyCourtesy(""), false);
+  assert.equal(withdraws("yes, revert it", "pr-12 revert"), false);
+  assert.equal(withdraws("yes, revert it", "pr-12 merge"), true);
+  assert.equal(result("ship it", "deploy-shutdown", "Deploy the shutdown of PR 12?"), "refused");
+  assert.equal(result("ship it", "push-reset", "Push the reset of PR 12?"), "refused");
 });

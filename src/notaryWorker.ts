@@ -16,7 +16,7 @@
 
 import { canonicalJson } from "./approvals";
 import {
-  affirmative, AGENTS, awst, checkTelegramEvent, Declined, HARD_TTL_MS, isoUtc, LOW_TTL_MS, meantYes, onlyCourtesy, parseAsk,
+  affirmative, AGENTS, awst, checkTelegramEvent, Declined, HARD_TTL_MS, isoUtc, LOW_TTL_MS, meantYes, parseAsk, withdraws,
   type Ask, type OwnerEvent,
 } from "./notaryRules";
 
@@ -345,7 +345,7 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
         AND status IN ('used', 'revoked')`).bind(botId, chatId, String(repliedTo))
         .first<{ record_id: string | null; target: string; step: string }>();
       const n = typeof msg.text === "string" ? msg.text : "";
-      if (row?.record_id && row.record_id !== editedId && !onlyCourtesy(n) && !affirmative(n, `${row.target} ${row.step}`)) {
+      if (row?.record_id && row.record_id !== editedId && withdraws(n, `${row.target} ${row.step}`)) {
         await revoke(db, botId, row.record_id, "revoked-by-edit", nowMs);
       }
     }
@@ -373,9 +373,7 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
       const n = (typeof msg.text === "string" ? msg.text : "");
       const id = await recordIdFor(botId, chatId, messageId);
       // A thank-you after the yes ("thanks", "👍") is neither, so it withdraws nothing.
-      if (onlyCourtesy(n)) {
-        await logEvent(db, botId, "ask-already-used", nowMs);
-      } else if (!affirmative(n, `${answered.target} ${answered.step}`)) {
+      if (withdraws(n, `${answered.target} ${answered.step}`)) {
         await revoke(db, botId, used, "revoked-by-reply", nowMs);
         notices.push(() => tellRefused(db, botId, msg, id, "ask-withdrawn", tell, nowMs));
       } else {

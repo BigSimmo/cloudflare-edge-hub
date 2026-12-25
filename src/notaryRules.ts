@@ -422,8 +422,15 @@ const AGREE_ALONE_RE = /^(?:lgtm|looks good(?: to me)?|sounds good|all good)$/;
 const COURTESY_RE = /(?<![\w./#:-])(?:thanks|thank you|thx|ty|cheers|ta|great|perfect|nice|fine|lgtm|looks good(?: to me)?|sounds good|all good)(?![\w/#:-]|\.\w)/giu;
 
 const SHIP_STEPS = new Set(["merge", "deploy", "release", "publish", "push", "ship"]);
-const UNSHIP_STEPS = new Set(["revert", "rollback", "roll", "undo", "cancel", "block", "hold", "force", "close", "abort",
-  "unpublish", "unrelease", "undeploy", "delete", "remove", "stop", "pause", "disable", "skip"]);
+
+// A follow-up that undoes the step ("yes, roll it back", "ok revert it") is a withdrawal, however it starts.
+const UNDO_RE = /\b(revert|reverted|reverting|rollback|roll (?:it |that |this )?back|back (?:it |that |this )?out|undo|undone)\b/;
+
+/** True when a later reply to an approved ask takes it back: anything but a yes or only courtesy, or a yes that undoes it. */
+export function withdraws(text: string, action: string): boolean {
+  if (onlyCourtesy(text)) return false;
+  return !affirmative(text, action) || (UNDO_RE.test(norm(text)) && !UNDO_RE.test(norm(action)));
+}
 
 /** Only courtesy or positive emoji ("thanks", "👍"): neither a yes nor a no, so a follow-up like it withdraws nothing. */
 export function onlyCourtesy(text: string): boolean {
@@ -441,7 +448,7 @@ export function withoutCourtesy(text: string, ask: Pick<Ask, "target" | "step">,
   const plain = t.toLowerCase().replace(/[\s,.!]+/g, " ").trim();
   // "ship it" means go only for a step that ships something, never for close, revert or hold.
   const stepWords = norm(ask.step).split(" ");
-  const ships = !hard && stepWords.some((w) => SHIP_STEPS.has(w)) && !stepWords.some((w) => UNSHIP_STEPS.has(w));
+  const ships = !hard && stepWords.length > 0 && stepWords.every((w) => SHIP_STEPS.has(w));
   if ((!plain && hadEmoji) || AGREE_ALONE_RE.test(plain) || (ships && plain === "ship it")) return "ok";
   t = t.replace(COURTESY_RE, " ");
   if (ships) t = t.replace(/(?<![\w./#:-])ship it(?![\w/#:-]|\.\w)/giu, " ");
