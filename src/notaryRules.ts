@@ -413,6 +413,20 @@ export function namesTheAction(
   return false;
 }
 
+/**
+ * An answer that doesn't reply carries no copy of the question he saw, so it must say what it approves: the exact
+ * target and the step (hard lines: the exact target and operation). "yes, restart it" needs a direct reply.
+ */
+export function namesTargetAndStep(
+  text: string,
+  ask: Pick<Ask, "target" | "step" | "question"> & { hardLine?: string | null },
+): boolean {
+  if (!namesTheAction(text, ask, false)) return false;
+  const parts = String(ask.step ?? "").toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  const said = ` ${(norm(text).match(/[a-z0-9]+/g) ?? []).join(" ")} `;
+  return parts.length > 0 && said.includes(` ${parts.join(" ")} `);
+}
+
 export class Declined extends Error {
   readonly code: string;
   constructor(code: string) { super(code); this.code = code; }

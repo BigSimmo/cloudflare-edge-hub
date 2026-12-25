@@ -86,7 +86,6 @@ it("drives named-without-reply, unlinked refusal, and direct-reply target-mismat
   const base = MATRIX.base_request;
   const intakeIds = new Set([
     "accept-please-merge-pr12-named",
-    "accept-yes-restart-named",
     "refuse-i-approve-unlinked",
     "refuse-bare-yes-no-reply",
     "refuse-two-pending-generic-step",
@@ -399,7 +398,7 @@ it("binds an answer that doesn't reply only to a question asked within the hour 
   const seed = createHash("sha256").update("synthetic unlinked window key").digest().toString("base64");
   const realFetch = globalThis.fetch;
   try {
-    const run = async (askAgeMs: number, text: string, linked: boolean, extraAgeMs?: number, editedAgeMs?: number) => {
+    const run = async (askAgeMs: number, text: string, linked: boolean, extraAgeMs?: number, editedAgeMs?: number, deleted = false) => {
       const db = new DatabaseSync(":memory:");
       const env: NotaryEnv = {
         OPS_DB: makeD1(db), NOTARY_SIGNING_KEY: seed, NOTARY_KEY_ID: "notary-window",
@@ -429,6 +428,15 @@ it("binds an answer that doesn't reply only to a question asked within the hour 
         await call("sendMessage", { ok: true, result: { ...askMsg, text: "Morning." } });
         await call("editMessageText", { ok: true, result: { ...askMsg, edit_date: Math.floor((NOW_MS - editedAgeMs) / 1000) } });
       }
+      if (deleted) {
+        // The ask is deleted and a different question without a ref shown in its place.
+        await call("deleteMessage", { ok: true, result: true });
+        await call("sendMessage", { ok: true, result: {
+          message_id: 12, date: Math.floor((NOW_MS - 90_000) / 1000),
+          chat: { id: owner, type: "private" }, from: { id: Number(bot), is_bot: true },
+          text: "The dev cache is stuck. Want me to restart it?",
+        } });
+      }
       if (extraAgeMs !== undefined) {
         await call("sendMessage", { ok: true, result: {
           message_id: 11, date: Math.floor((NOW_MS - extraAgeMs) / 1000),
@@ -444,8 +452,12 @@ it("binds an answer that doesn't reply only to a question asked within the hour 
       await call("getUpdates", { ok: true, result: [{ update_id: 500, message: msg }] });
       return (db.prepare("SELECT record_json FROM approvals").all() as unknown[]).length;
     };
-    // A fresh question still takes a named answer without a reply.
-    assert.equal(await run(2 * 60_000, "yes, restart it", false), 1);
+    // A fresh question takes an answer without a reply only when it names the target and the step. The shared
+    // matrix still accepts "yes, restart it" at the rules level; intake can't see what he saw, so it asks for a reply.
+    assert.equal(await run(2 * 60_000, "yes, restart prod-api", false), 1);
+    assert.equal(await run(2 * 60_000, "yes, restart it", false), 0);
+    assert.equal(await run(2 * 60_000, "yes, prod-api", false), 0);
+    assert.equal(await run(2 * 60_000, "ok, close prod-api", false), 0);
     // A question from 23 hours ago does not catch an unrelated answer that doesn't reply.
     assert.equal(await run(23 * 3600_000, "yes, restart it", false), 0);
     assert.equal(await run(23 * 3600_000, "yes, restart prod-api", false), 0);
@@ -456,6 +468,8 @@ it("binds an answer that doesn't reply only to a question asked within the hour 
     // An edited ask takes a direct reply, as every ask did before, so an old message edited into an ask catches nothing.
     assert.equal(await run(23 * 3600_000, "yes, restart it", false, undefined, 5 * 60_000), 0);
     assert.equal(await run(2 * 60_000, "yes, restart prod-api", false, undefined, 60_000 + 30_000), 0);
+    // A deleted ask doesn't catch a yes meant for the question shown in its place.
+    assert.equal(await run(5 * 60_000, "yes, restart it", false, undefined, undefined, true), 0);
     // A direct reply to an edited ask still works.
     assert.equal(await run(23 * 3600_000, "yes, restart it", true, undefined, 5 * 60_000), 1);
   } finally {

@@ -16,7 +16,7 @@
 
 import { canonicalJson } from "./approvals";
 import {
-  affirmative, AGENTS, awst, checkTelegramEvent, Declined, HARD_TTL_MS, isoUtc, LOW_TTL_MS, meantYes, namesTheAction, parseAsk,
+  affirmative, AGENTS, awst, checkTelegramEvent, Declined, HARD_TTL_MS, isoUtc, LOW_TTL_MS, meantYes, namesTargetAndStep, namesTheAction, parseAsk,
   type Ask, type OwnerEvent,
 } from "./notaryRules";
 
@@ -439,6 +439,17 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
         return;
       }
       chosen = matches[0];
+    }
+    if (!namesTargetAndStep(msgText, { target: chosen.target, step: chosen.step, question: chosen.question, hardLine: chosen.hard_line })) {
+      // The agent can delete or edit an ask straight at Telegram, unseen here, so an answer that doesn't reply binds
+      // only when it names what it approves.
+      if (affirmative(msgText)) {
+        await logEvent(db, botId, "not-linked-to-request", nowMs);
+        notices.push(async () => {
+          if (await stillWaiting(db, botId, chatId, chosen, msg)) await tellRefused(db, botId, msg, recId, "not-linked-to-request", tell, nowMs);
+        });
+      }
+      return;
     }
     const key = await macKey(env);
     if (!key) {
