@@ -16,7 +16,7 @@
 
 import { canonicalJson } from "./approvals";
 import {
-  affirmative, AGENTS, awst, checkTelegramEvent, Declined, HARD_TTL_MS, isoUtc, LOW_TTL_MS, meantYes, namesTargetAndStep, namesTheAction, parseAsk,
+  affirmative, AGENTS, awst, checkTelegramEvent, Declined, HARD_TTL_MS, isoUtc, LOW_TTL_MS, meantYes, namesTargetAndStep, parseAsk,
   type Ask, type OwnerEvent,
 } from "./notaryRules";
 
@@ -430,7 +430,7 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
         return;
       }
     } else {
-      const matches = open.filter((row) => namesTheAction(msgText, { target: row.target, step: row.step, question: row.question, hardLine: row.hard_line }, false));
+      const matches = open.filter((row) => namesTargetAndStep(msgText, { target: row.target, step: row.step, question: row.question, hardLine: row.hard_line }));
       if (matches.length !== 1 || !recent(matches[0])) {
         if (affirmative(msgText)) await logEvent(db, botId, "ambiguous-pending", nowMs);
         notices.push(async () => {

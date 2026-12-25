@@ -422,9 +422,18 @@ export function namesTargetAndStep(
   ask: Pick<Ask, "target" | "step" | "question"> & { hardLine?: string | null },
 ): boolean {
   if (!namesTheAction(text, ask, false)) return false;
+  const target = exactTargetMatch(text, ask);
+  if (!target.matched) return false;
+  // PR numbers repeat across repos: when the target names a repo, so must the answer ("edge-platform#167" or a link).
+  const known = prRefs(ask.target).refs;
+  if (known.some((k) => k.repo)) {
+    const said = prRefs(text).refs;
+    const sameRepo = (k: PrRef) => said.some((s) => s.num === k.num && s.repo === k.repo && (s.owner === null || s.owner === k.owner));
+    if (!known.every(sameRepo)) return false;
+  }
+  // The step must be said outside the target, so "yes api-restart-guard" doesn't name "restart".
   const parts = String(ask.step ?? "").toLowerCase().match(/[a-z0-9]+/g) ?? [];
-  const said = ` ${(norm(text).match(/[a-z0-9]+/g) ?? []).join(" ")} `;
-  return parts.length > 0 && said.includes(` ${parts.join(" ")} `);
+  return parts.length > 0 && ` ${target.rest} `.includes(` ${parts.join(" ")} `);
 }
 
 export class Declined extends Error {

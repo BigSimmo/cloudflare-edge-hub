@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { it } from "node:test";
-import { checkTelegramEvent, Declined, explicitTargetConflict, type Ask, type OwnerEvent } from "../src/notaryRules.ts";
+import { checkTelegramEvent, Declined, explicitTargetConflict, namesTargetAndStep, type Ask, type OwnerEvent } from "../src/notaryRules.ts";
 import worker, { type NotaryEnv } from "../src/notaryWorker.ts";
 
 const MATRIX = JSON.parse(readFileSync(new URL("./fixtures/approval-phrase-matrix.json", import.meta.url), "utf8"));
@@ -475,4 +475,31 @@ it("binds an answer that doesn't reply only to a question asked within the hour 
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+it("an answer that doesn't reply names the exact target, its repo and the step said outside the target (review 25 Dec 2026)", () => {
+  const ask = (target: string, step: string, hardLine: string | null = null) => ({ target, step, question: `${step} ${target}?`, hardLine });
+  const yes: [string, ReturnType<typeof ask>][] = [
+    ["yes, restart prod-api", ask("prod-api", "restart")],
+    ["please merge PR 12", ask("pr-12", "merge")],
+    ["yes merge edge-platform#167", ask("BigSimmo/edge-platform#167", "merge")],
+    ["yes merge BigSimmo/edge-platform#167", ask("BigSimmo/edge-platform#167", "merge")],
+    ["yes merge https://github.com/BigSimmo/edge-platform/pull/167", ask("BigSimmo/edge-platform#167", "merge")],
+    ["yes restart api-restart-guard", ask("api-restart-guard", "restart")],
+    ["yes, delete test-db", ask("test-db", "delete", "unrecoverable-delete")],
+  ];
+  const no: [string, ReturnType<typeof ask>][] = [
+    ["yes, restart it", ask("prod-api", "restart")],
+    ["yes, prod-api", ask("prod-api", "restart")],
+    ["yes merge PR 167", ask("BigSimmo/edge-platform#167", "merge")],
+    ["yes, merge #167", ask("BigSimmo/edge-platform#167", "merge")],
+    ["yes merge mcp-servers#167", ask("BigSimmo/edge-platform#167", "merge")],
+    ["yes https://github.com/BigSimmo/edge-platform/pull/167/merge", ask("BigSimmo/edge-platform#167", "merge")],
+    ["yes api-restart-guard", ask("api-restart-guard", "restart")],
+    ["yes restart-queue", ask("restart-queue", "restart")],
+    ["yes, restarted prod-api", ask("prod-api", "restart")],
+    ["yes delete it", ask("test-db", "delete", "unrecoverable-delete")],
+  ];
+  for (const [text, a] of yes) assert.equal(namesTargetAndStep(text, a), true, text);
+  for (const [text, a] of no) assert.equal(namesTargetAndStep(text, a), false, text);
 });
