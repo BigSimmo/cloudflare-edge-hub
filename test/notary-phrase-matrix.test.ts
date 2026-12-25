@@ -535,7 +535,7 @@ it("a thank-you after the yes withdraws nothing, and courtesy stays narrow (revi
   const seed = createHash("sha256").update("synthetic courtesy key").digest().toString("base64");
   const realFetch = globalThis.fetch;
   try {
-    const run = async (followUp: string, editTo?: string) => {
+    const run = async (followUp: string, editTo?: string, underOwnYes = false) => {
       const db = new DatabaseSync(":memory:");
       const env: NotaryEnv = {
         OPS_DB: makeD1(db), NOTARY_SIGNING_KEY: seed, NOTARY_KEY_ID: "notary-courtesy",
@@ -564,7 +564,15 @@ it("a thank-you after the yes withdraws nothing, and courtesy stays narrow (revi
         chat: { id: owner, type: "private" }, from: { id: owner, is_bot: false }, text, reply_to_message: askMsg,
       } }] });
       await say(50, "yes merge 12", 60);
-      await say(51, followUp, 30);
+      if (underOwnYes) {
+        await call("getUpdates", { ok: true, result: [{ update_id: 51, message: {
+          message_id: 51, date: Math.floor((NOW_MS - 30_000) / 1000), chat: { id: owner, type: "private" }, from: { id: owner, is_bot: false },
+          text: followUp, reply_to_message: { message_id: 50, date: Math.floor((NOW_MS - 60_000) / 1000), chat: { id: owner, type: "private" },
+            from: { id: owner, is_bot: false }, text: "yes merge 12", reply_to_message: askMsg },
+        } }] });
+      } else {
+        await say(51, followUp, 30);
+      }
       if (editTo !== undefined) {
         await call("getUpdates", { ok: true, result: [{ update_id: 52, edited_message: {
           message_id: 51, date: Math.floor((NOW_MS - 30_000) / 1000), edit_date: Math.floor((NOW_MS - 10_000) / 1000),
@@ -584,6 +592,10 @@ it("a thank-you after the yes withdraws nothing, and courtesy stays narrow (revi
     // A yes that undoes the step takes the approval back.
     for (const f of ["yes roll it back", "ok revert it", "yes, back it out", "ok undo that", "ok i changed my mind"]) assert.equal(await run(f), 0, f);
     assert.equal(await run("thanks", "ok i changed my mind"), 0);
+    // A no sent as a reply to his own yes takes it back too; a thank-you there keeps it.
+    assert.equal(await run("no wait", undefined, true), 0);
+    assert.equal(await run("don't merge", undefined, true), 0);
+    assert.equal(await run("thanks", undefined, true), 1);
   } finally {
     globalThis.fetch = realFetch;
   }

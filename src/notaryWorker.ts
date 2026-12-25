@@ -341,8 +341,11 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     // An edited later reply to an approved ask reads like a new one: a "thanks" he edits into "no wait" withdraws it.
     const repliedTo = msg?.reply_to_message?.message_id;
     if (repliedTo !== undefined && repliedTo !== null) {
-      const row = await db.prepare(`SELECT record_id, target, step, question FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
-        AND status IN ('used', 'revoked')`).bind(botId, chatId, String(repliedTo))
+      const ownYes = String(msg?.reply_to_message?.from?.id ?? "") === String(msg?.from?.id ?? "") && Number.isSafeInteger(Number(repliedTo))
+        ? await recordIdFor(botId, chatId, Number(repliedTo)) : null;
+      const row = await db.prepare(`SELECT record_id, target, step, question FROM notary_asks WHERE bot_id = ? AND chat_id = ?
+        AND status IN ('used', 'revoked') AND (message_id = ? OR (? IS NOT NULL AND record_id = ?))`)
+        .bind(botId, chatId, String(repliedTo), ownYes, ownYes)
         .first<{ record_id: string | null; target: string; step: string; question: string }>();
       const n = typeof msg.text === "string" ? msg.text : "";
       if (row?.record_id && row.record_id !== editedId && withdraws(n, row)) {
@@ -365,8 +368,12 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
   const replied = msg?.reply_to_message;
   if (replied && typeof replied === "object") {
     // A negative reply to an ask he already approved withdraws that approval.
-    const answered = await db.prepare(`SELECT record_id, status, target, step, question FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
-      AND status IN ('used', 'revoked')`).bind(botId, chatId, String(replied.message_id))
+    // He may reply to the ask, or to his own yes ("no wait" under the yes he sent).
+    const ownYes = String(replied?.from?.id ?? "") === String(msg?.from?.id ?? "") && Number.isSafeInteger(Number(replied.message_id))
+      ? await recordIdFor(botId, chatId, Number(replied.message_id)) : null;
+    const answered = await db.prepare(`SELECT record_id, status, target, step, question FROM notary_asks WHERE bot_id = ? AND chat_id = ?
+      AND status IN ('used', 'revoked') AND (message_id = ? OR (? IS NOT NULL AND record_id = ?))`)
+      .bind(botId, chatId, String(replied.message_id), ownYes, ownYes)
       .first<{ record_id: string; status: string; target: string; step: string; question: string }>();
     const used = answered?.record_id;
     if (used) {
