@@ -1,0 +1,255 @@
+// The owner is told when his yes was not accepted. Synthetic ids and keys only.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { it } from "node:test";
+import { meantYes } from "../src/notaryRules.ts";
+import worker, { notarise, type NotaryEnv } from "../src/notaryWorker.ts";
+
+const OWNER = 5550001;
+const BOT = "1111111";
+const TOKEN = "AAsyntheticTokenForTestsOnly_1234567";
+const T0 = Date.parse("2030-01-01T00:00:00Z");
+const ASK = "Restart the docling worker on the VM?\nApproval ref: target=docling-worker step=restart";
+
+function d1(db: DatabaseSync) {
+  const bound = (sql: string, args: (string | number | null)[]) => ({
+    async run() { return { meta: { changes: Number(db.prepare(sql).run(...args).changes) } }; },
+    async first(column?: string) { const row = db.prepare(sql).get(...args) as Record<string, unknown> | undefined; return (column ? row?.[column] : row) ?? null; },
+  });
+  return {
+    prepare: (sql: string) => ({ ...bound(sql, []), bind: (...args: (string | number | null)[]) => bound(sql, args) }),
+    async batch(statements: { run(): Promise<unknown> }[]) {
+      const out = [];
+      for (const s of statements) out.push(await s.run());
+      return out;
+    },
+  } as unknown as D1Database;
+}
+
+type Msg = Record<string, any>;
+
+function setup() {
+  const db = new DatabaseSync(":memory:");
+  const env: NotaryEnv = {
+    OPS_DB: d1(db), NOTARY_SIGNING_KEY: createHash("sha256").update("synthetic").digest("base64"),
+    NOTARY_BOTS: JSON.stringify({ [BOT]: "hermes-cloud" }), NOTARY_OWNER_TELEGRAM_IDS: String(OWNER),
+  };
+  const told: { chatId: string; replyTo: number; text: string }[] = [];
+  let failing = false;
+  let id = 100;
+  const n = {
+    db, env, told, now: T0,
+    fail(on: boolean) { failing = on; },
+    async see(method: string, result: unknown) {
+      await notarise(env, BOT, method, JSON.stringify({ ok: true, result }), n.now, async (chatId, replyTo, text) => {
+        if (failing) throw new Error("offline");
+        told.push({ chatId, replyTo, text });
+      });
+    },
+    async ask(text = ASK, extra: Msg = {}) {
+      const msg = { message_id: ++id, date: n.now / 1000, chat: { id: OWNER, type: "private" }, from: { id: Number(BOT), is_bot: true }, text, ...extra };
+      await n.see("sendMessage", msg);
+      return msg;
+    },
+    async say(text: string, to?: Msg, extra: Msg = {}) {
+      n.now += 1000;
+      const message = { message_id: ++id, date: n.now / 1000, chat: { id: OWNER, type: "private" }, from: { id: OWNER, is_bot: false }, text,
+        ...(to ? { reply_to_message: to } : {}), ...extra };
+      const update = { update_id: id, message };
+      await n.see("getUpdates", [update]);
+      return update;
+    },
+    count: () => Number((db.prepare("SELECT count(*) c FROM approvals").get() as { c: number }).c),
+    last: () => told.at(-1)?.text ?? "",
+  };
+  return n;
+}
+
+it("an accepted yes, a no, and ordinary chat bring no notice", async () => {
+  const n = setup();
+  await n.say("yes that sounds good");
+  await n.say("yes", { message_id: 5, from: { id: Number(BOT) }, chat: { id: OWNER }, text: "Want a summary?" });
+  const ask = await n.ask();
+  const yes = await n.say("yes", ask);
+  assert.equal(n.count(), 1);
+  await n.see("getUpdates", [yes]);
+  await n.say("yes please", ask);
+  const second = await n.ask();
+  await n.say("no", second);
+  await n.say("what does this do?", second);
+  assert.deepEqual(n.told, []);
+});
+
+it("a yes that is not a reply is explained once, as a reply to it, only while a question is waiting", async () => {
+  const n = setup();
+  await n.ask();
+  const yes = await n.say("yes");
+  assert.equal(n.told.length, 1);
+  assert.deepEqual([n.told[0].chatId, n.told[0].replyTo], [String(OWNER), yes.message.message_id]);
+  assert.match(n.last(), /couldn't accept that message, so it didn't approve anything\. Please reply directly to the question/);
+  await n.see("getUpdates", [yes]);
+  assert.equal(n.told.length, 1, "the same update again says nothing more");
+  await n.say("yes", { message_id: 900, from: { id: Number(BOT) }, chat: { id: OWNER }, text: n.last() });
+  assert.match(n.last(), /not to this message/);
+  n.now += 61 * 60_000;
+  await n.say("yes");
+  assert.equal(n.told.length, 2, "an old question does not turn chat into a refused approval");
+  assert.equal(n.count(), 0);
+});
+
+it("each refusal gets its own plain reason and signs nothing", async () => {
+  const hard = "Buy the extra storage purchase?\nApproval ref: target=storage step=purchase";
+  const cases: [string, RegExp, string, Msg?][] = [
+    [hard, /needs more than a yes/, "yes"],
+    [ASK, /wasn't a clear yes/, "yes but wait"],
+    [ASK, /forwarded message/, "yes", { forward_origin: { type: "user" } }],
+    [ASK, /can't be approved here/, "yes and release the estop"],
+    [ASK, /wasn't a clear yes/, "\u{1F44D}"],
+  ];
+  for (const [text, reason, answer, extra] of cases) {
+    const n = setup();
+    await n.say(answer, await n.ask(text), extra);
+    assert.match(n.last(), reason, answer);
+    assert.equal(n.told.length, 1);
+    assert.equal(n.count(), 0);
+  }
+});
+
+it("late, expired, hidden and changed questions are explained", async () => {
+  const n = setup();
+  let ask = await n.ask();
+  const late = { update_id: 1, message: { message_id: 700, date: n.now / 1000 + 5, chat: { id: OWNER, type: "private" }, from: { id: OWNER }, text: "yes", reply_to_message: ask } };
+  n.now += 20 * 60_000;
+  await n.see("getUpdates", [late]);
+  assert.match(n.last(), /too late/);
+  n.now += 25 * 3600_000;
+  await n.say("yes", ask);
+  assert.match(n.last(), /no longer open/);
+  ask = await n.ask(ASK, { reply_markup: { inline_keyboard: [] } });
+  await n.say("yes", ask);
+  assert.match(n.last(), /didn't check out/);
+  ask = await n.ask();
+  await n.say("yes", { ...ask, text: "Something else\nApproval ref: target=x step=y" });
+  assert.match(n.last(), /didn't check out/);
+  n.env.NOTARY_SIGNING_KEY = "";
+  await n.say("yes", ask);
+  assert.match(n.last(), /has a fault/);
+  assert.equal(n.told.length, 5);
+  assert.equal(n.count(), 0);
+});
+
+it("an edited yes and a yes to a withdrawn approval are explained; an edit of ordinary chat is not", async () => {
+  const n = setup();
+  const ask = await n.ask();
+  const yes = await n.say("yes", ask);
+  const edit = [{ update_id: 1, edited_message: { ...yes.message, text: "yes please", edit_date: n.now / 1000 + 1 } }];
+  await n.see("getUpdates", edit);
+  await n.see("getUpdates", edit);
+  assert.equal(n.count(), 0);
+  assert.equal(n.told.length, 1);
+  assert.match(n.last(), /edited message doesn't count/);
+  await n.see("getUpdates", [yes]);
+  assert.equal(n.told.length, 1);
+  await n.say("yes", ask);
+  assert.match(n.last(), /has been withdrawn/);
+  const chat = await n.say("hello");
+  await n.see("getUpdates", [{ update_id: 2, edited_message: { ...chat.message, text: "yes", edit_date: n.now / 1000 + 1 } }]);
+  assert.equal(n.told.length, 2);
+  assert.equal(n.count(), 0);
+});
+
+it("only the owner in his private chat is told, and a failed notice is tried again on the next fetch", async () => {
+  const n = setup();
+  const ask = await n.ask(ASK.replace("restart", "purchase"));
+  await n.say("yes", ask, { from: { id: 5550002 }, chat: { id: 5550002, type: "private" } });
+  await n.say("yes", ask, { chat: { id: -100, type: "group" } });
+  assert.equal(n.told.length, 0);
+  n.fail(true);
+  const yes = await n.say("yes", ask);
+  assert.equal(n.told.length, 0);
+  n.fail(false);
+  await n.see("getUpdates", [yes]);
+  assert.equal(n.told.length, 1);
+  assert.equal(n.count(), 0);
+});
+
+it("the notice goes straight to Telegram through the same bot and leaves the agent's reply unchanged", async (t) => {
+  const n = setup();
+  t.mock.method(Date, "now", () => T0 + 5000);
+  await n.ask();
+  const body = JSON.stringify({ ok: true, result: [{ update_id: 1, message: { message_id: 7, date: T0 / 1000 + 1, chat: { id: OWNER, type: "private" }, from: { id: OWNER }, text: "yes" } }] });
+  const sent: { url: string; body: string }[] = [];
+  t.mock.method(globalThis, "fetch", (async (url: RequestInfo | URL, init?: RequestInit) => {
+    sent.push({ url: String(url), body: typeof init?.body === "string" ? init.body : "" });
+    return new Response(body, { headers: { "content-type": "application/json" } });
+  }) as typeof fetch);
+  const pending: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (p: Promise<unknown>) => { pending.push(p); } } as unknown as ExecutionContext;
+  const res = await worker.fetch(new Request(`https://notary.example/bot${BOT}:${TOKEN}/getUpdates`), n.env, ctx);
+  assert.equal(await res.text(), body);
+  await Promise.all(pending);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].url, `https://api.telegram.org/bot${BOT}:${TOKEN}/sendMessage`);
+  const notice = JSON.parse(sent[1].body);
+  assert.deepEqual(notice.reply_parameters, { message_id: 7, allow_sending_without_reply: true });
+  assert.equal(notice.chat_id, String(OWNER));
+});
+
+it("recognises an intended yes without treating a no or a question as one", () => {
+  for (const yes of ["I approve the purchase", "Absolutely", "Yup", "Agreed", "yes", "Yes!", "ok do it", "\u{1F44D}", "\u2705 done"]) assert.ok(meantYes(yes), yes);
+  for (const no of ["", "no", "not yet", "why?", "later"]) assert.ok(!meantYes(no), no);
+});
+
+const update = (n: ReturnType<typeof setup>, id: number, text: string, to?: Msg, extra: Msg = {}) => ({
+  update_id: id, message: { message_id: id, date: n.now / 1000, chat: { id: OWNER, type: "private" }, from: { id: OWNER, is_bot: false }, text,
+    ...(to ? { reply_to_message: to } : {}), ...extra },
+});
+
+it("an edited yes is withdrawn even when every read made for the notice fails", async () => {
+  const n = setup();
+  const yes = await n.say("yes", await n.ask());
+  assert.equal(n.count(), 1);
+  const real = n.env.OPS_DB;
+  n.env.OPS_DB = { batch: real.batch.bind(real), prepare(sql: string) {
+    if (/^SELECT 1 AS w FROM notary_asks/.test(sql)) throw new Error("offline");
+    return real.prepare(sql);
+  } } as unknown as D1Database;
+  await n.see("getUpdates", [{ update_id: 1, edited_message: { ...yes.message, text: "no", edit_date: n.now / 1000 + 1 } }]);
+  assert.equal(n.count(), 0);
+});
+
+it("a slow notice holds up nothing: later answers in the batch are handled first", async () => {
+  const n = setup();
+  const a = await n.ask();
+  const b = await n.ask(ASK.replace("restart", "check"));
+  await n.say("yes", a);
+  assert.equal(n.count(), 1);
+  let release = () => {};
+  let started = () => {};
+  const sending = new Promise<void>((r) => { started = r; });
+  const slow = new Promise<void>((r) => { release = r; });
+  const batch = [update(n, 801, "yes but wait", b), update(n, 802, "no", a)];
+  const run = notarise(n.env, BOT, "getUpdates", JSON.stringify({ ok: true, result: batch }), n.now, () => { started(); return slow; });
+  await sending;
+  assert.equal(n.count(), 0, "his no took effect while the notice was still being sent");
+  release();
+  await run;
+});
+
+it("he is not warned about one message when another answer to the same question was accepted", async () => {
+  const n = setup();
+  const open = await n.ask();
+  n.now += 1000;
+  await n.see("getUpdates", [update(n, 801, "yes"), update(n, 802, "yes", open)]);
+  assert.equal(n.count(), 1);
+  assert.deepEqual(n.told, []);
+  const ask = await n.ask();
+  const first = await n.say("yes but wait", ask);
+  assert.equal(n.told.length, 1);
+  await n.say("yes", ask);
+  assert.equal(n.count(), 2);
+  await n.see("getUpdates", [{ update_id: 9, edited_message: { ...first.message, text: "yes", edit_date: n.now / 1000 + 1 } }]);
+  assert.equal(n.count(), 2);
+  assert.equal(n.told.length, 1);
+});
