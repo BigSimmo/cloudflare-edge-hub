@@ -487,6 +487,7 @@ it("an answer that doesn't reply names the exact target, its repo and the step s
     ["yes merge https://github.com/BigSimmo/edge-platform/pull/167", ask("BigSimmo/edge-platform#167", "merge")],
     ["yes restart api-restart-guard", ask("api-restart-guard", "restart")],
     ["yes, delete test-db", ask("test-db", "delete", "unrecoverable-delete")],
+    ["yes delete prod-db-pr-12", ask("prod-db-pr-12", "delete", "unrecoverable-delete")],
   ];
   const no: [string, ReturnType<typeof ask>][] = [
     ["yes, restart it", ask("prod-api", "restart")],
@@ -499,6 +500,12 @@ it("an answer that doesn't reply names the exact target, its repo and the step s
     ["yes restart-queue", ask("restart-queue", "restart")],
     ["yes, restarted prod-api", ask("prod-api", "restart")],
     ["yes delete it", ask("test-db", "delete", "unrecoverable-delete")],
+    ["yes delete PR 12", ask("prod-db-pr-12", "delete", "unrecoverable-delete")],
+    ["yes merge PR 12", ask("pr-12-and-prod-db", "merge")],
+    ["yes merge edge-platform#167", ask("BigSimmo/edge-platform#167-deploy-prod", "merge")],
+    ["yes merge PR 12", ask("pr-12-force", "merge")],
+    ["yes merge PR 12", ask("pr-12:wipe", "merge")],
+    ["yes merge edge-platform#167", ask("edge-platform#167/x", "merge")],
   ];
   for (const [text, a] of yes) assert.equal(namesTargetAndStep(text, a), true, text);
   for (const [text, a] of no) assert.equal(namesTargetAndStep(text, a), false, text);
