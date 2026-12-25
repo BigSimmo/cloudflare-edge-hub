@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { it } from "node:test";
-import { checkTelegramEvent, Declined, explicitTargetConflict, namesTargetAndStep, type Ask, type OwnerEvent } from "../src/notaryRules.ts";
+import { checkTelegramEvent, Declined, explicitTargetConflict, type Ask, type OwnerEvent } from "../src/notaryRules.ts";
 import worker, { type NotaryEnv } from "../src/notaryWorker.ts";
 
 const MATRIX = JSON.parse(readFileSync(new URL("./fixtures/approval-phrase-matrix.json", import.meta.url), "utf8"));
@@ -77,7 +77,7 @@ it("passes the shared approval phrase matrix identically to ai-rules", () => {
   }
 });
 
-it("drives named-without-reply, unlinked refusal, and direct-reply target-mismatch matrix cases through notaryWorker intake", async (t) => {
+it("drives unlinked refusal and direct-reply target-mismatch matrix cases through notaryWorker intake", async (t) => {
   t.mock.method(Date, "now", () => NOW_MS);
   const owner = Number(MATRIX.synthetic_owner_id);
   const bot = "1111111";
@@ -86,6 +86,7 @@ it("drives named-without-reply, unlinked refusal, and direct-reply target-mismat
   const base = MATRIX.base_request;
   const intakeIds = new Set([
     "accept-please-merge-pr12-named",
+    "accept-yes-restart-named",
     "refuse-i-approve-unlinked",
     "refuse-bare-yes-no-reply",
     "refuse-two-pending-generic-step",
@@ -177,7 +178,9 @@ it("drives named-without-reply, unlinked refusal, and direct-reply target-mismat
       if (c.reply_to === "req1") msg.reply_to_message = askMsg;
       await call("getUpdates", { ok: true, result: [{ update_id: 500 + i, message: msg }] });
       const rows = db.prepare("SELECT record_json FROM approvals").all() as { record_json: string }[];
-      if (c.expect === "accept") {
+      // Intake binds only direct replies, so a named answer that doesn't reply is refused here though the
+      // shared matrix accepts it at the rules level.
+      if (c.expect === "accept" && c.reply_to === "req1") {
         assert.equal(rows.length, 1, c.id);
       } else {
         assert.equal(rows.length, 0, c.id);
@@ -390,7 +393,7 @@ it("refuses look-alike targets, extra wording, contrary words, look-alike letter
   }
 });
 
-it("binds an answer that doesn't reply only to a question asked within the hour (review 25 Dec 2026)", async (t) => {
+it("binds only a direct reply, so a deleted, edited or old ask catches no typed answer (review 25 Dec 2026)", async (t) => {
   t.mock.method(Date, "now", () => NOW_MS);
   const owner = Number(MATRIX.synthetic_owner_id);
   const bot = "1111111";
@@ -452,63 +455,19 @@ it("binds an answer that doesn't reply only to a question asked within the hour 
       await call("getUpdates", { ok: true, result: [{ update_id: 500, message: msg }] });
       return (db.prepare("SELECT record_json FROM approvals").all() as unknown[]).length;
     };
-    // A fresh question takes an answer without a reply only when it names the target and the step. The shared
-    // matrix still accepts "yes, restart it" at the rules level; intake can't see what he saw, so it asks for a reply.
-    assert.equal(await run(2 * 60_000, "yes, restart prod-api", false), 1);
+    // An answer that doesn't reply binds to nothing, however fully it names the ask.
+    assert.equal(await run(2 * 60_000, "yes, restart prod-api", false), 0);
     assert.equal(await run(2 * 60_000, "yes, restart it", false), 0);
-    assert.equal(await run(2 * 60_000, "yes, prod-api", false), 0);
-    assert.equal(await run(2 * 60_000, "ok, close prod-api", false), 0);
-    // A question from 23 hours ago does not catch an unrelated answer that doesn't reply.
-    assert.equal(await run(23 * 3600_000, "yes, restart it", false), 0);
     assert.equal(await run(23 * 3600_000, "yes, restart prod-api", false), 0);
-    // With a newer question also waiting, naming the old one still needs a reply.
-    assert.equal(await run(23 * 3600_000, "yes, restart prod-api", false, 2 * 60_000), 0);
-    // A direct reply to the older question is unchanged.
-    assert.equal(await run(23 * 3600_000, "yes, restart it", true), 1);
-    // An edited ask takes a direct reply, as every ask did before, so an old message edited into an ask catches nothing.
-    assert.equal(await run(23 * 3600_000, "yes, restart it", false, undefined, 5 * 60_000), 0);
-    assert.equal(await run(2 * 60_000, "yes, restart prod-api", false, undefined, 60_000 + 30_000), 0);
-    // A deleted ask doesn't catch a yes meant for the question shown in its place.
+    assert.equal(await run(23 * 3600_000, "yes, restart prod-api", false, undefined, 5 * 60_000), 0);
     assert.equal(await run(5 * 60_000, "yes, restart it", false, undefined, undefined, true), 0);
-    // A direct reply to an edited ask still works.
+    // Direct replies sign, to fresh, old and edited asks.
+    assert.equal(await run(2 * 60_000, "yes, restart it", true), 1);
+    assert.equal(await run(23 * 3600_000, "yes, restart it", true), 1);
     assert.equal(await run(23 * 3600_000, "yes, restart it", true, undefined, 5 * 60_000), 1);
   } finally {
     globalThis.fetch = realFetch;
   }
-});
-
-it("an answer that doesn't reply names the exact target, its repo and the step said outside the target (review 25 Dec 2026)", () => {
-  const ask = (target: string, step: string, hardLine: string | null = null) => ({ target, step, question: `${step} ${target}?`, hardLine });
-  const yes: [string, ReturnType<typeof ask>][] = [
-    ["yes, restart prod-api", ask("prod-api", "restart")],
-    ["please merge PR 12", ask("pr-12", "merge")],
-    ["yes merge edge-platform#167", ask("BigSimmo/edge-platform#167", "merge")],
-    ["yes merge BigSimmo/edge-platform#167", ask("BigSimmo/edge-platform#167", "merge")],
-    ["yes merge https://github.com/BigSimmo/edge-platform/pull/167", ask("BigSimmo/edge-platform#167", "merge")],
-    ["yes restart api-restart-guard", ask("api-restart-guard", "restart")],
-    ["yes, delete test-db", ask("test-db", "delete", "unrecoverable-delete")],
-    ["yes delete prod-db-pr-12", ask("prod-db-pr-12", "delete", "unrecoverable-delete")],
-  ];
-  const no: [string, ReturnType<typeof ask>][] = [
-    ["yes, restart it", ask("prod-api", "restart")],
-    ["yes, prod-api", ask("prod-api", "restart")],
-    ["yes merge PR 167", ask("BigSimmo/edge-platform#167", "merge")],
-    ["yes, merge #167", ask("BigSimmo/edge-platform#167", "merge")],
-    ["yes merge mcp-servers#167", ask("BigSimmo/edge-platform#167", "merge")],
-    ["yes https://github.com/BigSimmo/edge-platform/pull/167/merge", ask("BigSimmo/edge-platform#167", "merge")],
-    ["yes api-restart-guard", ask("api-restart-guard", "restart")],
-    ["yes restart-queue", ask("restart-queue", "restart")],
-    ["yes, restarted prod-api", ask("prod-api", "restart")],
-    ["yes delete it", ask("test-db", "delete", "unrecoverable-delete")],
-    ["yes delete PR 12", ask("prod-db-pr-12", "delete", "unrecoverable-delete")],
-    ["yes merge PR 12", ask("pr-12-and-prod-db", "merge")],
-    ["yes merge edge-platform#167", ask("BigSimmo/edge-platform#167-deploy-prod", "merge")],
-    ["yes merge PR 12", ask("pr-12-force", "merge")],
-    ["yes merge PR 12", ask("pr-12:wipe", "merge")],
-    ["yes merge edge-platform#167", ask("edge-platform#167/x", "merge")],
-  ];
-  for (const [text, a] of yes) assert.equal(namesTargetAndStep(text, a), true, text);
-  for (const [text, a] of no) assert.equal(namesTargetAndStep(text, a), false, text);
 });
 
 it("an answer that doesn't reply can't borrow the question's words as plain wording (review 25 Dec 2026)", () => {

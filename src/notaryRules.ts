@@ -413,40 +413,6 @@ export function namesTheAction(
   return false;
 }
 
-/**
- * An answer that doesn't reply carries no copy of the question he saw, so it must say what it approves: the exact
- * target and the step (hard lines: the exact target and operation). "yes, restart it" needs a direct reply.
- */
-export function namesTargetAndStep(
-  text: string,
-  ask: Pick<Ask, "target" | "step" | "question"> & { hardLine?: string | null },
-): boolean {
-  if (!namesTheAction(text, ask, false)) return false;
-  const targetText = String(ask.target ?? "").trim();
-  const ref = prRefs(targetText);
-  let rest: string;
-  if (ref.refs.length > 0 && !norm(ref.rest)) {
-    // A target that is only a PR reference. PR numbers repeat across repos, so when it names a repo, so must the
-    // answer ("edge-platform#167" or the PR link).
-    const target = exactTargetMatch(text, ask);
-    if (!target.matched) return false;
-    const said = prRefs(text).refs;
-    const sameRepo = (k: PrRef) => said.some((s) => s.num === k.num && s.repo === k.repo && (s.owner === null || s.owner === k.owner));
-    if (ref.refs.some((k) => k.repo) && !ref.refs.every(sameRepo)) return false;
-    rest = target.rest;
-  } else {
-    // Anything else, such as "prod-db-pr-12", must be named whole: "PR 12" is not "prod-db-pr-12".
-    const parts = norm(targetText).split(" ").filter(Boolean);
-    if (!parts.length || GENERIC_NAMES.has(targetText.toLowerCase()) || GENERIC_NAMES.has(parts.join("-"))) return false;
-    const cleaned = cleanRefText(text);
-    if (!exactTargetRe(targetText).test(cleaned)) return false;
-    rest = norm(cleaned.replace(exactTargetRe(targetText, "g"), " "));
-  }
-  // The step must be said outside the target, so "yes api-restart-guard" doesn't name "restart".
-  const step = String(ask.step ?? "").toLowerCase().match(/[a-z0-9]+/g) ?? [];
-  return step.length > 0 && ` ${rest} `.includes(` ${step.join(" ")} `);
-}
-
 export class Declined extends Error {
   readonly code: string;
   constructor(code: string) { super(code); this.code = code; }
