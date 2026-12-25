@@ -718,7 +718,8 @@ it("a stop typed without Reply withdraws his yes from the last ten minutes (Josh
   for (const s of ["no", "nope", "wait!", "hold off", "please don't deploy", "take it back", "yes stop", "fine, stop", "stop, I'll do it",
     "lgtm but wait", "merge it - no wait", "approved... wait no", "no, that's not fine", "don't proceed", "don't ship it", "yeah nah",
     "nooo stop", "noooo", "wait on second thought", "cancel the merge", "nope, not yet", "no, don't merge it", "Stop, I didn't say yes",
-    "No, I didn't approve that", "No, I never said yes", "no I haven't approved it", "No, that isn't fine"]) assert.ok(meansStop(s), s);
+    "No, I didn't approve that", "No, I never said yes", "no I haven't approved it", "No, that isn't fine", "no no", "no no no",
+    "no that's wrong", "no, I said no", "no, not that", "no not that one", "no, not 167", "no, the other one"]) assert.ok(meansStop(s), s);
   for (const s of ["no worries", "> no wait", "yes", "no need to ask again", "", "now merge it", "nowhere near done", "no that's it",
     "nope, that's all", "no more questions", "no changes needed", "no comment", "don't stop", "don't cancel", "don't hesitate",
     "cancel my 3pm", "pause the music", "stop by later", "nvm found it", "wrong chat sorry", "wait, why?", "hold on, what PR is this?",
