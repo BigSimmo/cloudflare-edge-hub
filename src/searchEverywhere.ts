@@ -104,7 +104,7 @@ export interface RunSearchOptions {
 export const SEARCH_EVERYWHERE_TOOL = {
   name: "search_everywhere",
   description:
-    "Read-only search across Josh's sources reachable from the cloud gateway (Notion, Google Drive, OneDrive, Zotero, Crosswalk, Paperclip, the small public part of the clinical library (never the main library), mail, Outlook calendars, files on Josh's PC by name, Supermemory, GitHub). Returns one merged list of short, filtered results (source, title, snippet, link, date; Supermemory hits name their space; PC and OneDrive files give name and path only) plus a status for each source; filter with sources, since and until. Open a result with that source's own tool. DoH OneDrive is never searched from the cloud; results carrying patient details are dropped and counted.",
+    "Read-only search across Josh's sources reachable from the cloud gateway (Notion, Google Drive, OneDrive, Zotero, Crosswalk, Paperclip, the small public part of the clinical library (never the main library), mail, Outlook calendars, files on Josh's PC by name, Supermemory, GitHub). Returns one merged list of short, filtered results (source, title, snippet, link, date; Supermemory hits name their space; PC and OneDrive files give name and path only) plus a status for each source; filter with sources, since and until. Open a result with that source's own tool. DoH OneDrive is never searched from the cloud. Results with a patient number beside a likely name are masked or dropped, and only dropped ones are counted. Names and clinical details without a number can still appear.",
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   inputSchema: {
     type: "object",
