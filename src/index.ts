@@ -1,5 +1,5 @@
 import { getAgentBrief } from "./agentBrief";
-import { authorizeAskKey, authorizeCheckinKey } from "./checkinKeys";
+import { authorizeAskKey, authorizeCheckinKey, authorizeTextKey, authorizeVoiceKey } from "./checkinKeys";
 import { askResponse, cachedAskSummary } from "./hubAsk";
 import { handleAdminAuditGet } from "./adminAudit";
 import { approvalKeyStatus, handleApprovals, purgeExpiredApprovals } from "./approvals";
@@ -7,8 +7,10 @@ import { HUB_HOST, buildHubSummary, handleCheckinGet, handleCheckinPost, handleD
 import { runHubDailyChecks } from "./hubDaily";
 import { HUB_PUBLIC_ASSET_PATHS, servePwaAsset } from "./hubPwa";
 import type { BackupUploadRequest, EmailIngestInput, Env, IntakeMessage, JobPayload } from "./types";
-import { bridgeInboxAlerts } from "./alertBridge";
+import { bridgeInboxAlerts, clearedAlerts } from "./alertBridge";
 import { flushAlertDigest } from "./alertBudget";
+import { reportEndedSilences, serverAlertSettings } from "./alertSettings";
+import { sendTelegramMessage } from "./telegram";
 import { collectHealth } from "./health";
 import { resolvePaperclipKeySource } from "./paperclipKey";
 import {
@@ -43,6 +45,7 @@ import {
   executeReadonlyPcCommand,
   isGrokBoxRouteEnabled,
   isReadonlyPcCmdEnabled,
+  isInboxTargetAllowedForClient,
   isToolAllowedForClient,
   resolveClientProfile,
   authenticateSearchToken,
@@ -64,8 +67,10 @@ import { runDependencyWatchIfDue } from "./dependencyWatch";
 import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
 import { handleBackupGatePost } from "./backupGate";
 import { handleRegistryStatusPost } from "./registryStatus";
-import { checkEstopReminderAndExpiry, readAgentStops, readEstopState, setGlobalEstop } from "./estop";
-import { pingOutsideWatch } from "./outsideWatch";
+import { handleTextKey, incidentsResponse } from "./textKey";
+import { checkEstopHttpGate, checkEstopReminderAndExpiry, readAgentStops, readEstopState, readStopGate, setGlobalEstop } from "./estop";
+import { reportRunToOutsideWatch } from "./outsideWatch";
+import { resendRefusedAlerts } from "./telegramRetry";
 
 export { EdgeHubState, EdgeJobWorkflow };
 
@@ -77,23 +82,6 @@ function parseJsonObject(request: Request, maxBytes = 131072): Promise<Record<st
 
 /** The hub replaced the old Edge Hub dashboard page; /dashboard and / on the edge host redirect here. */
 const HUB_URL = "https://hub.joshsimpson.me";
-
-async function checkEstopHttpGate(env: Env): Promise<Response | null> {
-  const estop = await readEstopState(env);
-  if (estop.stopped || estop.corrupt) {
-    return jsonResponse(
-      {
-        error: estop.corrupt ? "estop_corrupt_stop" : "estop_active",
-        detail: estop.corrupt
-          ? "Global ESTOP state is corrupt/unavailable (fail-closed STOP)"
-          : `Global ESTOP is active: ${estop.reason || "Manual emergency stop"}`,
-        estop: { stopped: estop.stopped, corrupt: estop.corrupt, effective_expiry: estop.effective_expiry },
-      },
-      423,
-    );
-  }
-  return null;
-}
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -132,10 +120,11 @@ export default {
 
     // Public, read-only ESTOP state for the Paperclip VM relay. Edge host only (the hub host never reaches here except /health).
     // Exposes only the four fields below: no reason, state record or actor. Fails closed (stopped + corrupt) if the read throws.
+    // readStopGate, not readEstopState: a stop pressed moments ago (KV not caught up) or an uncheckable newest stop reads as stopped.
     if (path === "/api/estop/state" && url.hostname !== HUB_HOST) {
       if (method !== "GET") return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "GET" });
       try {
-        const ev = await readEstopState(env);
+        const ev = await readStopGate(env);
         return jsonResponse({ stopped: ev.stopped, corrupt: ev.corrupt, effective_expiry: ev.effective_expiry ?? null, server_time: new Date().toISOString() });
       } catch {
         return jsonResponse({ stopped: true, corrupt: true, effective_expiry: null, server_time: new Date().toISOString() });
@@ -194,10 +183,20 @@ export default {
         console.log(JSON.stringify({ event: "ask_key_used", agent: asker.agent }));
         return askResponse(await cachedAskSummary(asker.agent, async () => (await buildHubSummary(env)) as Record<string, any>), url.searchParams.get("q"));
       }
+      const voice = authError.status === 401 ? await authorizeVoiceKey(request, env, path) : null;
+      if (voice) {
+        console.log(JSON.stringify({ event: "voice_key_used", device: voice.device }));
+        return await handleVoiceNote(request, env, url, { phoneOnly: true });
+      }
+      const texter = authError.status === 401 ? await authorizeTextKey(request, env, path) : null;
+      if (texter) {
+        console.log(JSON.stringify({ event: "text_key_used", agent: texter.agent, path }));
+        return await handleTextKey(env, path, texter.agent, ctx);
+      }
       const keyed = authError.status === 401 ? await authorizeCheckinKey(request, env, path) : null;
       if (!keyed) return authError;
       console.log(JSON.stringify({ event: "checkin_key_used", agent: keyed.agent }));
-      return await handleCheckinPost(keyed.request, env);
+      return await handleCheckinPost(keyed.request, env, true);
     }
 
     if (path === "/mcp") {
@@ -208,6 +207,16 @@ export default {
       throw new Error("Synthetic tail-monitor verification error (POST /api/test-tail-error)");
     }
 
+    // The Paperclip server's copy of Josh's alert choices, so they still apply when the hub is unreachable.
+    if (method === "GET" && path === "/api/alert-settings") {
+      const settings = await serverAlertSettings(env).catch(() => null);
+      return jsonResponse(settings ?? { error: "settings_unavailable" }, settings ? 200 : 503, { "cache-control": "no-store" });
+    }
+    // The Paperclip server's sweeper reads this and closes the tasks, because Paperclip lets the hub open a task but not close it.
+    if (method === "GET" && path === "/api/alerts/cleared") {
+      const list = await clearedAlerts(env).catch(() => null);
+      return jsonResponse(list ?? { error: "cleared_alerts_unavailable" }, list ? 200 : 503, { "cache-control": "no-store" });
+    }
     if (method === "POST" && path === "/api/checkin") {
       return await handleCheckinPost(request, env);
     }
@@ -235,6 +244,8 @@ export default {
     if (method === "GET" && path === "/api/brief") {
       return jsonResponse(await getAgentBrief(env));
     }
+
+    if (method === "GET" && path === "/api/incidents") return await incidentsResponse(env);
 
     if (method === "GET" && path === "/api/estop") {
       const ev = await readEstopState(env);
@@ -290,6 +301,8 @@ export default {
 
     const browserMatch = /^\/api\/browser\/(markdown|content|screenshot|pdf|links)$/.exec(path);
     if (browserMatch && method === "POST") {
+      const estopBlocked = await checkEstopHttpGate(env);
+      if (estopBlocked) return estopBlocked;
       const body = await parseJsonObject(request);
       if (!body || typeof body.url !== "string" || !body.url.trim()) {
         return jsonResponse({ error: "invalid_request", detail: "JSON body with non-empty url is required" }, 400);
@@ -339,6 +352,13 @@ export default {
         body.target !== "pc-mail-cmd"
       ) {
         return jsonResponse({ error: "invalid_request", detail: "target must be 'inbox', 'paperclip', or 'pc-mail-cmd'" }, 400);
+      }
+      const clientProfile = resolveClientProfile(request);
+      if (!isInboxTargetAllowedForClient(clientProfile, body.target, env)) {
+        return jsonResponse(
+          { error: "client_tool_denied", detail: `Client '${clientProfile}' is not allowlisted for pc-cmd enqueue` },
+          403,
+        );
       }
       if (
         body.priority !== undefined &&
@@ -412,7 +432,7 @@ export default {
           403,
         );
       }
-      const estop = await readEstopState(env);
+      const estop = await readStopGate(env);
       if (estop.stopped || estop.corrupt) {
         return jsonResponse(
           {
@@ -537,7 +557,7 @@ export default {
     }
 
     if (method === "POST" && path === "/api/pc-cmd/flush") {
-      const estop = await readEstopState(env);
+      const estop = await readStopGate(env);
       if (estop.stopped || estop.corrupt) {
         return jsonResponse(
           {
@@ -608,7 +628,7 @@ export default {
     }
 
     if (method === "POST" && path === "/api/workflows/run") {
-      const estop = await readEstopState(env);
+      const estop = await readStopGate(env);
       if (estop.stopped || estop.corrupt) {
         return jsonResponse(
           {
@@ -769,6 +789,8 @@ export default {
     }
 
     if (method === "POST" && path === "/api/share/create") {
+      const estopBlocked = await checkEstopHttpGate(env);
+      if (estopBlocked) return estopBlocked;
       const body = await parseJsonObject(request, 7_500_000);
       if (!body) {
         return jsonResponse({ error: "invalid_request", detail: "Valid JSON object required" }, 400);
@@ -878,9 +900,24 @@ export default {
       );
       return;
     }
+    // Jobs whose errors are caught below so the others can go on. The outside watch must still hear about them.
+    const failedJobs: string[] = [];
+    // For a failure the next run can't show again: a lost alert, or a step that runs only once an hour.
+    let failNow = false;
     ctx.waitUntil(
       Promise.allSettled([
-        hubV3Cycle(env, { hourly: new Date(controller.scheduledTime).getUTCMinutes() < 5 }).catch(async (err) => {
+        // Beside the monitor cycle, so a slow Telegram never delays it, and ahead of it, so the list is read before this run adds to it.
+        // If the list can't be read, the state object is down and the monitor cycle below reports that.
+        resendRefusedAlerts(env).catch(() => true).then((ok) => {
+          if (ok) return;
+          failNow = true;
+          failedJobs.push("telegram-retry");
+        }),
+        hubV3Cycle(env, {
+          hourly: new Date(controller.scheduledTime).getUTCMinutes() < 5,
+          onHourlyFailure: () => { failNow = true; },
+        }).catch(async (err) => {
+          failedJobs.push("hub-v3");
           await reportWorkerCrash(env, "josh-edge-hub", err, {
             path: "scheduled:hub_v3",
             status: 500,
@@ -896,21 +933,27 @@ export default {
           throw err;
         }),
         (async () => {
-          const estop = await readEstopState(env);
+          const estop = await readStopGate(env);
           const flushInboxIfHealthy = !(estop.stopped || estop.corrupt);
           if (!flushInboxIfHealthy) {
             console.log(
               `[estop] Scheduled monitor cycle running with flush disabled (${estop.corrupt ? "corrupt_fail_closed" : estop.reason || "active"})`,
             );
           }
-          await flushAlertDigest(env, controller.scheduledTime, Date.now()).catch(async (err) => {
+          const digest = await flushAlertDigest(env, controller.scheduledTime, Date.now()).catch(async (err) => {
+            failedJobs.push("alert-digest");
             await reportWorkerCrash(env, "josh-edge-hub", err, {
               path: "scheduled:alert_digest",
               status: 500,
               outcome: "exception",
             });
           });
-          const cycle = await runMonitorCycle(env, { flushInboxIfHealthy, notifyOnTransition: true, repairThenAlert: true });
+          if (digest?.error) failedJobs.push("alert-digest");
+          await reportEndedSilences(env, async (text) => (await sendTelegramMessage(env, text)).ok, Date.now());
+          const cycle = await runMonitorCycle(env, {
+            flushInboxIfHealthy, notifyOnTransition: true, repairThenAlert: true, onLostAlert: () => { failNow = true; },
+          });
+          failedJobs.push(...cycle.failedJobs);
           if (cycle.inboxDrain && cycle.githubArchived !== null) {
             await env.OAUTH_KV?.put(INBOX_DRAIN_PULSE_KEY, new Date().toISOString());
           }
@@ -936,13 +979,16 @@ export default {
         runDependencyWatchIfDue(env, controller.scheduledTime).catch((err) => {
           console.log(`[dependency-watch] failed: ${err instanceof Error ? err.message : String(err)}`);
         }),
-      ]).then((results) => pingOutsideWatch(env, results.every((r) => r.status === "fulfilled"))),
+      ]).then((results) => {
+        if (failedJobs.length) console.error(`[scheduled] failed jobs: ${failedJobs.join(", ")}`);
+        return reportRunToOutsideWatch(env, !failedJobs.length && results.every((r) => r.status === "fulfilled"), failNow);
+      }),
     );
   },
 
   async queue(batch: MessageBatch<IntakeMessage>, env: Env, ctx: ExecutionContext): Promise<void> {
     const state = getHubState(env);
-    const estop = await readEstopState(env);
+    const estop = await readStopGate(env);
     for (const msg of batch.messages) {
       try {
         if ((estop.stopped || estop.corrupt) && !msg.body.dryRun) {

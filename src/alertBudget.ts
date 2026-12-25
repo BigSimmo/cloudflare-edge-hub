@@ -11,6 +11,7 @@ import {
 import { getHubState } from "./state";
 import { ensureOpsSchema } from "./opsDb";
 import { shouldHold } from "./quietHours";
+import { decideHubAlert, keepHeldAlert, noteHubAlert } from "./alertSettings";
 
 /**
  * Alert budget (B11 F22, JOSA-1070). The digest queue and the sent-date marker live in D1 OPS_DB
@@ -19,7 +20,7 @@ import { shouldHold } from "./quietHours";
  * Keeps ALL Telegram routes; changes timing only.
  *
  * - INSTANT (sent immediately, exactly as today):
- *   outage, estop, guard_trip, phi_stop, secret_leak, failed_backup, failed_restore,
+ *   outage, dead_man, estop, guard_trip, phi_stop, secret_leak, failed_backup, failed_restore,
  *   plus any unclear/unrecognised type (fail-safe to INSTANT).
  * - ROUTINE (stored in D1 alert_digest_queue as short fixed text with no payloads):
  *   guideline_update, health_audit, url_research, email_notice, routine_notice.
@@ -31,13 +32,18 @@ import { shouldHold } from "./quietHours";
 export const AWST_OFFSET_MS = 8 * 3600 * 1000;
 export const DIGEST_HOUR_AWST = 7;
 export const DIGEST_MINUTE_AWST = 30;
-const MAX_DIGEST_ITEMS = 50;
+const MAX_DIGEST_CHARS = 3500;
+/** Most digest messages in one morning. Lines that don't fit stay queued for the next day. */
+const MAX_DIGEST_PARTS = 4;
+/** Just under one 5-minute tick, so a run that is still sending is never taken over. */
+const DIGEST_CLAIM_STALE_MS = 4 * 60_000;
 const MAX_ITEM_TEXT_LEN = 120;
 
 export type AlertUrgency = "INSTANT" | "ROUTINE";
 
 export type InstantAlertType =
   | "outage"
+  | "dead_man"
   | "estop"
   | "guard_trip"
   | "phi_stop"
@@ -57,6 +63,7 @@ export type AlertCategory = InstantAlertType | RoutineAlertType;
 
 const INSTANT_CATEGORIES = new Set<string>([
   "outage",
+  "dead_man",
   "estop",
   "guard_trip",
   "phi_stop",
@@ -81,14 +88,18 @@ export interface AlertBudgetOptions {
   digestText?: string;
   /** Optional clock override for deterministic tests. */
   nowMs?: number;
+  /** The untruncated source when `text` was shortened. Only checked for protected wording; never sent or stored. */
+  fullText?: string;
 }
 
 export interface AlertDispatchResult {
   urgency: AlertUrgency;
   category: AlertCategory;
-  action: "sent_instant" | "sent_estop" | "queued_digest" | "failed";
+  action: "sent_instant" | "sent_estop" | "queued_digest" | "silenced" | "page_only" | "failed";
   sent: boolean;
   queued: boolean;
+  /** Josh's own settings kept this off his phone. It is recorded, and must not be retried as a failed send. */
+  heldBySettings?: boolean;
   error?: string;
 }
 
@@ -125,6 +136,17 @@ function normalizeCategory(category?: string | null): AlertCategory {
 export function classifyAlert(category?: string | null): AlertUrgency {
   const norm = normalizeCategory(category);
   return ROUTINE_CATEGORIES.has(norm) ? "ROUTINE" : "INSTANT";
+}
+
+/** Cloudflare's own alert_type for Universal SSL and certificate packs. Certificate transparency and expiry alerts have others. */
+const CERTIFICATE_EVENTS = new Set(["universal_ssl_event_type", "dedicated_ssl_certificate_event_type"]);
+const CERTIFICATE_DONE = /\b(re-?issued|issued|renewed|updated)\b/;
+const CERTIFICATE_NEEDS_LOOK =
+  /fail|error|expir|invalid|unable|cannot|n['\u2019]t\b|\bnot\b|validate\b|validation|verif|pending|await|waiting|requir|action|must|revok|delet|remov|problem|warning|manual|tim(ed?|ing)[ _-]?out|disabl|unknown|\boff\b|client|mtls/;
+
+/** On one of those events, a certificate that was issued, renewed or updated needs nothing. Any hint of trouble keeps the notice instant. */
+function isRoutineCertificateNotice(alertType: string, text: string): boolean {
+  return CERTIFICATE_EVENTS.has(alertType) && /certificate/.test(text) && CERTIFICATE_DONE.test(text) && !CERTIFICATE_NEEDS_LOOK.test(text);
 }
 
 /** Classify webhook alert types into alert budget categories; unclear defaults to unknown (INSTANT). */
@@ -165,6 +187,7 @@ export function classifyWebhookAlertCategory(
   if (src === "github" && (ev.startsWith("pull_request.") || ev.startsWith("issues."))) {
     return "routine_notice";
   }
+  if (src === "cloudflare" && isRoutineCertificateNotice(ev, combined)) return "routine_notice";
   return "unknown";
 }
 
@@ -268,12 +291,53 @@ async function queueRoutineDigestItem(
  * - ROUTINE under active/corrupt ESTOP sends immediately as today.
  * - ROUTINE otherwise inserts short fixed text into D1 for the 07:30 AWST daily digest.
  * - ROUTINE with D1 unavailable sends immediately (fail-safe).
+ * - Josh's own settings (alertSettings.ts) come first, except while the emergency stop is on. They can never hold a
+ *   safety, emergency stop or security alert.
  */
 export async function dispatchTelegramAlert(
   env: Env,
   text: string,
   options: AlertBudgetOptions = {},
 ): Promise<AlertDispatchResult> {
+  const nowMs = options.nowMs ?? Date.now();
+  const category = normalizeCategory(options.category);
+  const res = (await applyAlertSettings(env, text, category, options.digestText, nowMs, options.fullText)) ?? (await dispatchByBudget(env, text, options));
+  await noteHubAlert(env, category, res.action, nowMs);
+  return res;
+}
+
+/** Returns null when the settings leave this alert as it was. */
+async function applyAlertSettings(
+  env: Env,
+  text: string,
+  category: AlertCategory,
+  digestText: string | undefined,
+  nowMs: number,
+  fullText?: string,
+): Promise<AlertDispatchResult | null> {
+  if (!env.OPS_DB) return null;
+  const { decision, name } = await decideHubAlert(env, category, text, nowMs, async () => {
+    const stop = await readEstopState(env, nowMs).catch(() => null);
+    return !stop || stop.stopped || Boolean(stop.corrupt);
+  }, fullText);
+  if (decision === "default") return null;
+  const urgency = classifyAlert(category);
+  // Same patient and secret filter as the brief. What it withholds stays withheld; the alert's name still shows.
+  const kept = decision !== "send" && (await keepHeldAlert(env, category, formatRoutineDigestText("routine_notice", text), nowMs));
+  if (decision === "page" && !kept) return null; // nowhere to show it, so it goes out as it did before
+  if (decision === "silenced" || decision === "page") {
+    return { urgency, category, action: decision === "page" ? "page_only" : "silenced", sent: false, queued: false, heldBySettings: true };
+  }
+  if (decision === "brief") {
+    // Urgent text can quote an upstream system, so the brief gives the alert's fixed name unless the caller gave fixed text. The page has the detail.
+    const queued = await queueRoutineDigestItem(env, urgency === "ROUTINE" ? (category as RoutineAlertType) : "routine_notice", digestText ?? name, nowMs);
+    if (queued) return { urgency, category, action: "queued_digest", sent: false, queued: true, heldBySettings: true };
+  }
+  const res = await sendTelegramMessage(env, text);
+  return { urgency, category, action: res.ok ? "sent_instant" : "failed", sent: res.ok, queued: false, ...(res.error ? { error: res.error } : {}) };
+}
+
+async function dispatchByBudget(env: Env, text: string, options: AlertBudgetOptions): Promise<AlertDispatchResult> {
   const category = normalizeCategory(options.category);
   const urgency = classifyAlert(category);
   const nowMs = options.nowMs ?? Date.now();
@@ -326,9 +390,11 @@ export async function dispatchTelegramAlert(
 
 /**
  * Daily 07:30 AWST (23:30 UTC) digest flush, called from the existing 5-minute cron.
- * 1. Atomically claims the date (INSERT OR IGNORE into alert_digest_sent, check changes) BEFORE sending.
- * 2. Reads items with id <= max id, sends ONE Telegram message + records ONE Paperclip alert event.
- * 3. Deletes only the ids it read. If Telegram fails, deletes the date marker so the next tick retries.
+ * 1. Atomically claims the date in alert_digest_sent BEFORE sending. A claim left unfinished by a crash is taken over
+ *    by the next tick.
+ * 2. Reads items with id <= max id, sends one Telegram message (more when it is too long) + ONE Paperclip alert event.
+ * 3. Deletes only the ids in messages Telegram confirmed. If one fails, deletes the date marker so the next tick sends
+ *    the rest.
  * Empty days send nothing and perform zero writes.
  */
 export async function flushAlertDigest(
@@ -348,11 +414,15 @@ export async function flushAlertDigest(
   try {
     db = await ensureOpsSchema(env);
   } catch {
-    return none(true);
+    return none(true, "digest_store_unavailable");
   }
   if (!db) return none(true);
 
   let claimed = false;
+  let anySent = false;
+  // claimed_at 0 = finished. Anything else is a run still going, or one that crashed part-way.
+  const finishClaim = () =>
+    db!.prepare("UPDATE alert_digest_sent SET claimed_at = 0 WHERE awst_date = ?").bind(awstDate).run().catch(() => undefined);
   const releaseClaim = async () => {
     try {
       await db!.prepare("DELETE FROM alert_digest_sent WHERE awst_date = ?").bind(awstDate).run();
@@ -368,8 +438,12 @@ export async function flushAlertDigest(
     if (!pending || Number(pending.n) === 0) return none(true);
 
     const claim = await db
-      .prepare("INSERT OR IGNORE INTO alert_digest_sent (awst_date, claimed_at) VALUES (?, ?)")
-      .bind(awstDate, nowMs)
+      .prepare(
+        `INSERT INTO alert_digest_sent (awst_date, claimed_at) VALUES (?, ?)
+         ON CONFLICT(awst_date) DO UPDATE SET claimed_at = excluded.claimed_at
+         WHERE alert_digest_sent.claimed_at > 0 AND alert_digest_sent.claimed_at <= ?`,
+      )
+      .bind(awstDate, dispatchNowMs, dispatchNowMs - DIGEST_CLAIM_STALE_MS)
       .run();
     if (Number(claim.meta?.changes ?? 0) !== 1) return none(true); // already claimed/sent today
     claimed = true;
@@ -390,21 +464,31 @@ export async function flushAlertDigest(
     }
 
     // Collapse identical lines, keep first-seen order.
-    const grouped = new Map<string, { text: string; count: number }>();
+    const grouped = new Map<string, { text: string; ids: number[] }>();
     for (const r of rows) {
       const key = `${r.category}\u0000${r.text}`;
       const g = grouped.get(key);
-      if (g) g.count++;
-      else grouped.set(key, { text: r.text, count: 1 });
+      if (g) g.ids.push(r.id);
+      else grouped.set(key, { text: r.text, ids: [r.id] });
     }
-    const all = [...grouped.values()];
-    const shown = all.slice(0, MAX_DIGEST_ITEMS);
-    const overflow = all.slice(MAX_DIGEST_ITEMS).reduce((n, g) => n + g.count, 0);
     const totalCount = rows.length;
-    const header = `Daily Edge Hub digest (${awstDate} 07:30 AWST, ${totalCount} ${totalCount === 1 ? "item" : "items"}):`;
-    const lines = shown.map((g) => (g.count > 1 ? `- ${g.text} (x${g.count})` : `- ${g.text}`));
-    if (overflow > 0) lines.push(`- +${overflow} more`);
-    const digestText = [header, ...lines].join("\n").slice(0, 3500);
+    const header = `Daily Edge Hub digest (${awstDate} 07:30 AWST, ${totalCount} ${totalCount === 1 ? "item" : "items"})`;
+    const all: Array<{ lines: string[]; size: number; ids: number[] }> = [];
+    for (const g of grouped.values()) {
+      const line = g.ids.length > 1 ? `- ${g.text} (x${g.ids.length})` : `- ${g.text}`;
+      let part = all[all.length - 1];
+      if (!part || part.size + line.length + 1 > MAX_DIGEST_CHARS) {
+        part = { lines: [], size: header.length + 60, ids: [] }; // room for the part number and the "tomorrow" line
+        all.push(part);
+      }
+      part.lines.push(line);
+      part.size += line.length + 1;
+      part.ids.push(...g.ids);
+    }
+    const parts = all.slice(0, MAX_DIGEST_PARTS);
+    const later = all.slice(MAX_DIGEST_PARTS).reduce((n, p) => n + p.ids.length, 0);
+    if (later > 0) parts[parts.length - 1].lines.push(`- +${later} more in tomorrow's digest`);
+    const texts = parts.map((p, i) => [`${header}${parts.length > 1 ? `, part ${i + 1} of ${parts.length}` : ""}:`, ...p.lines].join("\n"));
 
     let paperclipRecorded = false;
     try {
@@ -420,7 +504,7 @@ export async function flushAlertDigest(
             kind: "digest",
             priority: "medium",
             title: cleanText(`Daily Edge Hub alert digest (${awstDate})`, 140),
-            detail: cleanText(digestText, 3500),
+            detail: cleanText(texts[0], 3500),
           };
           await hubState.recordAlertEvent(ev, { suppressRepeatOpen: true });
           paperclipRecorded = true;
@@ -430,28 +514,30 @@ export async function flushAlertDigest(
       // A Paperclip failure must not block the Telegram digest.
     }
 
-    let tgRes: { ok: boolean; error?: string };
-    try {
-      tgRes = await sendTelegramMessage(env, digestText);
-    } catch (err) {
-      tgRes = { ok: false, error: err instanceof Error ? err.message : "telegram_error" };
+    for (const [i, { ids }] of parts.entries()) {
+      let tgRes: { ok: boolean; error?: string };
+      try {
+        tgRes = await sendTelegramMessage(env, texts[i]);
+      } catch (err) {
+        tgRes = { ok: false, error: err instanceof Error ? err.message : "telegram_error" };
+      }
+      if (!tgRes.ok) {
+        await releaseClaim(); // unsent items stay queued; next tick retries them
+        claimed = false;
+        return { awstDate, due: true, sent: false, itemCount: rows.length, telegramSent: anySent, paperclipRecorded, error: tgRes.error || "telegram_error" };
+      }
+      claimed = false; // sent: the marker must stay even if cleanup below fails
+      anySent = true;
+      // Delete only the ids that were sent; anything queued meanwhile has a higher id and stays.
+      for (let j = 0; j < ids.length; j += 50) {
+        const chunk = ids.slice(j, j + 50);
+        await db
+          .prepare(`DELETE FROM alert_digest_queue WHERE id IN (${chunk.map(() => "?").join(",")})`)
+          .bind(...chunk)
+          .run();
+      }
     }
-    if (!tgRes.ok) {
-      await releaseClaim(); // items stay queued; next tick retries
-      claimed = false;
-      return { awstDate, due: true, sent: false, itemCount: rows.length, telegramSent: false, paperclipRecorded, error: tgRes.error };
-    }
-
-    claimed = false; // sent: the marker must stay even if cleanup below fails
-    // Delete only the ids that were sent; anything queued meanwhile has a higher id and stays.
-    const ids = rows.map((r) => r.id);
-    for (let i = 0; i < ids.length; i += 50) {
-      const chunk = ids.slice(i, i + 50);
-      await db
-        .prepare(`DELETE FROM alert_digest_queue WHERE id IN (${chunk.map(() => "?").join(",")})`)
-        .bind(...chunk)
-        .run();
-    }
+    await finishClaim();
     try {
       await db
         .prepare("DELETE FROM alert_digest_sent WHERE awst_date < ?")
@@ -463,6 +549,7 @@ export async function flushAlertDigest(
     return { awstDate, due: true, sent: true, itemCount: rows.length, telegramSent: true, paperclipRecorded };
   } catch (err) {
     if (claimed) await releaseClaim();
+    else if (anySent) await finishClaim(); // sent but not tidied up: don't send the same lines every tick
     return none(true, err instanceof Error ? err.message : "digest_error");
   }
 }

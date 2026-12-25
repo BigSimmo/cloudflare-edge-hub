@@ -1,5 +1,5 @@
 import { defineConfig, bindings, exports, triggers } from "cf/config";
-import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
+import * as entrypoint from "./src/entry.ts" with { type: "cf-worker" };
 import { resolveBuildInfo } from "./src/buildInfo.ts";
 
 /**
@@ -59,6 +59,9 @@ export default defineConfig({
       OPS_DB: bindings.d1({ id: "fc69c9a3-d747-49cc-a134-f20b766b6829" }),
       AI: bindings.ai(),
       PUBLIC_RAG_SEARCH: bindings.aiSearch({ name: "josh-public-rag" }),
+      // josh, 22 Dec 2026, 20:54 AWST: /rag writes no answers until the wrong-patient-group dose fault is fixed.
+      // Turning this back on needs his own typed approval.
+      RAG_WRITTEN_ANSWERS: bindings.text("off"),
       PAPERCLIP_SERVICE: bindings.worker({ worker: "paperclip-hub" }),
       TAIL_MONITOR: bindings.worker({ worker: "josh-tail-monitor" }),
       EDGE_HUB_TOKEN: bindings.secret(),
@@ -67,6 +70,8 @@ export default defineConfig({
       WEBHOOK_SECRET: bindings.secret(),
       CF_WEBHOOK_AUTH_SECRET: bindings.secret(),
       TELEGRAM_BOT_TOKEN: bindings.secret(),
+      // Secret token Telegram sends with each update to the hub stop bot. Bound live; webhooks.ts has no fallback.
+      TELEGRAM_WEBHOOK_SECRET: bindings.secret(),
       PAPERCLIP_API_KEY: bindings.secret(),
       PAPERCLIP_COMPANY_ID: bindings.secret(),
       CF_ACCESS_CLIENT_ID: bindings.secret(),
@@ -106,6 +111,8 @@ export default defineConfig({
       TELEGRAM_CHAT_ID: bindings.text("-1003978991425"),
       TELEGRAM_APPROVAL_CHAT_ID: bindings.text("7094862245"),
       ALERTS_TO_PAPERCLIP: bindings.text("health-only"),
+      // The hub closes its own outage tickets after 20 clear minutes. Remove this line to close them by hand again.
+      HUB_ALERT_AUTOCLOSE: bindings.text("on"),
       PAPERCLIP_SPEND_HUB_ISSUE_ID: bindings.text("1d8d34cd-3510-40ca-a6b7-622bcd6be3cf"),
       AGENT_WEEKLY_WARN: bindings.text(JSON.stringify({ default: { tokens: 10000000, usd: 5 } })),
       // JOSA-1286: leave per-agent cost reports before this time out of the 7-day tile (inflated pre-29beda0 Codex events). Remove after 27 Dec 2026.

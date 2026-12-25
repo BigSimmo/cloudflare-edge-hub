@@ -5,8 +5,15 @@ const TRIAGE_MODEL = "@cf/ibm-granite/granite-4.0-h-micro";
 const TRIAGE_TIMEOUT_MS = 4000;
 const VALID_URGENCIES = new Set<TriageResult["urgency"]>(["low", "normal", "high", "critical"]);
 
-function deterministicTriage(input: { title: string; text: string }): TriageResult {
-  const combined = `${input.title}\n${input.text}`;
+const URGENCY_ORDER: ReadonlyArray<TriageResult["urgency"]> = ["low", "normal", "high", "critical"];
+
+/** The AI may raise an urgency, never take it below the floor. */
+export function raiseToFloor(urgency: TriageResult["urgency"], floor: TriageResult["urgency"]): TriageResult["urgency"] {
+  return URGENCY_ORDER.indexOf(urgency) >= URGENCY_ORDER.indexOf(floor) ? urgency : floor;
+}
+
+/** Urgency by fixed words only, with no AI and nothing kept from the text. */
+export function urgencyByWords(combined: string): TriageResult["urgency"] {
   let urgency: TriageResult["urgency"] = "normal";
   if (/\b(critical|fatal|outage|down|breach|502|503|504)\b/i.test(combined)) {
     urgency = "critical";
@@ -15,6 +22,11 @@ function deterministicTriage(input: { title: string; text: string }): TriageResu
   } else if (/\b(info|notice|resolved|succeeded)\b/i.test(combined)) {
     urgency = "low";
   }
+  return urgency;
+}
+
+function deterministicTriage(input: { title: string; text: string }): TriageResult {
+  const urgency = urgencyByWords(`${input.title}\n${input.text}`);
   const cleanLine = redactSecrets(input.title || input.text || "Non-clinical ops event")
     .replace(/\s+/g, " ")
     .trim()

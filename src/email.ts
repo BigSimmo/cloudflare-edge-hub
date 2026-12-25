@@ -3,7 +3,7 @@ import { matchesClinicalPolicy, redactSecrets } from "./security";
 import { getHubState } from "./state";
 import { sendTelegramAlert } from "./monitor";
 import { applyPriorityFloor, classifyWebhookAlertCategory } from "./alertBudget";
-import { summarizeNonClinicalTriage } from "./triage";
+import { raiseToFloor, summarizeNonClinicalTriage } from "./triage";
 
 const MARKETING_NOISE_PATTERNS: RegExp[] = [
   /\bunsubscribe\b/i,
@@ -15,6 +15,37 @@ const MARKETING_NOISE_PATTERNS: RegExp[] = [
   /\bspecial\s+offer\b/i,
   /\bdiscount\s+code\b/i,
 ];
+
+/** Plain reports of a fault. Narrower than the alert words below, which sales mail also uses ("Urgent", "prices down"). */
+const BROKEN_SUBJECT_PATTERN =
+  /\b(?:fail(?:ed|ure|ures|ing)?|errors?|outage|(?:is|are|was|went|site|server|service|host|monitor) down|offline|unreachable|crash(?:ed)?|timed out|breach(?:ed)?|vulnerabilit(?:y|ies)|cve-\d+|suspended|did not (?:complete|finish|run|start)|not responding|backup (?:was )?missed|missed backup|(?:certificate|domain|key|token|password)\b.{0,40}\bexpir(?:ed|es|ing))\b/i;
+
+/**
+ * Counts of nothing: "no errors", "12 ok, 0 failed", "errors: 0", "0 of 12 jobs failed". A 0 can also be a name or a
+ * bad result ("Node-0 failed", "Disk: 0 failed", "Backup error: 0 files copied"), so when in doubt it stays a fault.
+ */
+const NOTHING_WRONG_PATTERNS: RegExp[] = [
+  /\b(?:no|zero|without)(?: (?:new|known|critical|reported|security))? (?:failed|failures?|errors?|outages?|vulnerabilit(?:y|ies)|breach(?:es)?)\b/gi,
+  /(?:^\s*|[,;(]\s*|\b(?:with|and)\s+|\b(?:ok|passed|succeeded|completed?|finished|done)\s*[:/-]?\s*)0 (?:failed|failures?|errors?|vulnerabilities)\b/gi,
+  /(?::|\s-)\s+0 (?:failures|errors|vulnerabilities)\b/gi,
+  /\b(?:failed|failures|errors)\s*[:=]\s*0(?=\s*(?:\.?\s*$|[,;|)\]]|\w+\s*[:=]))/gi,
+  /\b0 (?:out )?of \d+ (?:\w+ ){0,3}(?:failed|failures?|errors?)\b/gi,
+  /(?:^\s*|[,;:(]\s*|\s-\s+)0\/\d+ (?:\w+ ){0,3}(?:failed|failures?|errors?)\b/gi,
+  /\b(?:error|failure)-free\b/gi,
+  /\b(?:incident|outage|issue|problem|alert|downtime)\s+(?:(?:is|was|has|been|now)\s+)*(?:resolved|recovered|restored|fixed|cleared|over(?=\s*(?:$|[.,;:!)])))\b/gi,
+];
+const RESOLVED_SUBJECT_PATTERN =
+  /^[^a-z0-9[]*(?:(?:re|fwd?)\s*:\s*|\[[^\]]*\]\s*)*(?:\[(?:resolved|recovered|restored|fixed)\]|(?:(?:incident|outage|issue|problem|alert|downtime)\s+)?(?:resolved|recovered|restored|fixed)(?:\s*[:|]|\s+-\s))/i;
+const NOT_OVER_PATTERN = /\b(?:still|again|remains|new:)(?!\w)/i;
+const BACK_UP_PATTERN = /\bis (?:now )?(?:back )?(?:up|online)\b/i;
+
+/** The subject itself reports something broken now. */
+function reportsFault(subject: string): boolean {
+  if (RESOLVED_SUBJECT_PATTERN.test(subject) && !NOT_OVER_PATTERN.test(subject)) return false;
+  let text = NOTHING_WRONG_PATTERNS.reduce((t, re) => t.replace(re, " "), subject);
+  if (BACK_UP_PATTERN.test(text)) text = text.replace(/\((?:it )?was (?:down|offline|unreachable)\b/gi, " ");
+  return BROKEN_SUBJECT_PATTERN.test(text);
+}
 
 const ACTIONABLE_ALERT_PATTERNS: RegExp[] = [
   /\b(error|fail|failed|failure|down|outage|alert|critical|urgent|warning|exception|crash|timeout)\b/i,
@@ -62,6 +93,9 @@ function hasClinicalPolicyViolation(
 }
 
 function isMarketingNoise(subject: string, bodyText: string, headers: Record<string, string>): boolean {
+  if (MARKETING_NOISE_PATTERNS.some((re) => re.test(subject))) return true;
+  // Backup and uptime services send through bulk mailers, so neither that nor an unsubscribe line drops a plain fault.
+  if (BROKEN_SUBJECT_PATTERN.test(subject)) return false;
   if (headers["list-unsubscribe"] || headers["list-unsubscribe-post"]) {
     return true;
   }
@@ -69,8 +103,7 @@ function isMarketingNoise(subject: string, bodyText: string, headers: Record<str
   if (precedence === "bulk" || precedence === "list" || precedence === "junk") {
     return true;
   }
-  const combined = `${subject}\n${bodyText}`;
-  return MARKETING_NOISE_PATTERNS.some((re) => re.test(combined));
+  return MARKETING_NOISE_PATTERNS.some((re) => re.test(bodyText));
 }
 
 function determinePriority(subject: string, bodyText: string): IntakeMessage["priority"] {
@@ -82,6 +115,21 @@ function determinePriority(subject: string, bodyText: string): IntakeMessage["pr
     return "high";
   }
   return "normal";
+}
+
+const REFUSED_NOTICE_KEY = "email:refused-notice";
+const REFUSED_NOTICE_GAP_SECONDS = 6 * 3600;
+
+/** Says that a clinical email was refused, with nothing from it. At most once in 6 hours, so a run of them can't flood. */
+async function alertRefusedEmail(env: Env): Promise<boolean> {
+  if (await env.OAUTH_KV?.get(REFUSED_NOTICE_KEY).catch(() => null)) return false;
+  const sent = await sendTelegramAlert(
+    env,
+    "AMBER: The hub refused an email because it may hold patient details.\nDetails withheld: nothing from it was kept or sent on.\nIf you were expecting a notice, check with the service that sends it. More refused emails in the next 6 hours won't be announced.",
+    { category: "phi_stop", retryRefused: true },
+  ).catch(() => false);
+  if (sent) await env.OAUTH_KV?.put(REFUSED_NOTICE_KEY, "1", { expirationTtl: REFUSED_NOTICE_GAP_SECONDS }).catch(() => {});
+  return sent;
 }
 
 export async function ingestStructuredEmail(env: Env, input: EmailIngestInput): Promise<EmailIngestResult> {
@@ -118,7 +166,7 @@ export async function ingestStructuredEmail(env: Env, input: EmailIngestInput): 
       reason: "blocked_clinical_policy",
       queued: false,
       dryRun,
-      alertSent: false,
+      alertSent: dryRun ? false : await alertRefusedEmail(env),
       event,
     };
   }
@@ -152,7 +200,7 @@ export async function ingestStructuredEmail(env: Env, input: EmailIngestInput): 
     };
   }
 
-  const isActionable = ACTIONABLE_ALERT_PATTERNS.some((re) => re.test(`${subject}\n${rawBody}`));
+  const isActionable = reportsFault(subject) || ACTIONABLE_ALERT_PATTERNS.some((re) => re.test(`${subject}\n${rawBody}`));
   if (!isActionable) {
     const event: EmailEventRow = {
       id,
@@ -182,7 +230,9 @@ export async function ingestStructuredEmail(env: Env, input: EmailIngestInput): 
     title: safeSubject,
     text: safeBody,
   });
-  const priority = triage.urgency || determinePriority(subject, rawBody);
+  const assessed = triage.urgency || determinePriority(subject, rawBody);
+  // The AI may not rank a plain fault low enough to go unseen.
+  const priority = reportsFault(subject) ? raiseToFloor(assessed, "high") : assessed;
   const reason = dryRun ? "dry_run" : "queued";
   const summaryText = `[${priority}] from=${safeFrom} | ${safeSubject} | ${triage.summary}`.slice(0, 300);
 
@@ -238,6 +288,9 @@ export async function ingestStructuredEmail(env: Env, input: EmailIngestInput): 
       {
         category,
         digestText: `${priority === "critical" ? "Critical" : "High-priority"} inbound email queued in inbox`,
+        // The subject above is cut at 200 characters; protected wording anywhere in it still counts.
+        fullText: `${subject ?? ""} ${triage.summary}`,
+        retryRefused: true,
       },
     );
   }

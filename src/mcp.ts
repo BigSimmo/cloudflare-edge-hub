@@ -21,13 +21,14 @@ import { checkPaperclipBackupFreshness } from "./paperclipBackups";
 import { runReadOnlyOpsQuery } from "./opsDb";
 import { checkWatchers, listWatchers } from "./watchers";
 import { createShareLink, revokeShareLink } from "./shares";
-import { readEstopState } from "./estop";
+import { readStopGate } from "./estop";
 import {
   authenticateCheckinMcpToken,
   authenticateSearchToken,
   CHECKIN_TOKEN_TOOLS,
   executeReadonlyPcCommand,
   getVerifiedCheckinBinding,
+  isInboxTargetAllowedForClient,
   isReadonlyPcCmdEnabled,
   isSearchTokenRequest,
   isToolAllowedForClient,
@@ -136,7 +137,7 @@ const MCP_TOOLS = [
   {
     name: "edge_inbox_enqueue",
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    description: "Enqueue an item into the persistent edge inbox, Paperclip delivery queue, or strictly allowlisted pc-mail-cmd queue.",
+    description: "Enqueue an item into the persistent edge inbox, Paperclip delivery queue, or (local PC clients only) the strictly allowlisted pc-mail-cmd queue.",
     inputSchema: {
       type: "object",
       properties: {
@@ -294,7 +295,7 @@ const MCP_TOOLS = [
   {
     name: "edge_ops_query",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    description: "Run a strictly read-only SELECT query (max 50 rows) against josh-edge-ops D1 tables (monitor_history, webhook_audit, watcher_snapshots, share_links).",
+    description: "Run a strictly read-only SELECT query (max 50 rows) against josh-edge-ops D1 tables (monitor_history, webhook_audit, watcher_snapshots). Share links are not readable.",
     inputSchema: {
       type: "object",
       properties: {
@@ -335,7 +336,7 @@ const MCP_TOOLS = [
   {
     name: "edge_share_create",
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    description: "Create an expiring non-clinical R2 share link (1-72h TTL, max 5 MiB) returning https://edge.joshsimpson.me/s/<token>.",
+    description: "Create an expiring non-clinical R2 share link (1-72h TTL, max 5 MiB) returning https://edge.joshsimpson.me/s/<token>. For a PDF or Word file, read `warning` if present: the file may hold patient details or could not be fully checked.",
     inputSchema: {
       type: "object",
       properties: {
@@ -401,20 +402,6 @@ const MCP_TOOLS = [
     },
   },
   {
-    name: "mail_outlook_read",
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    description: "Read an Outlook mail item via mail-mcp (allowlisted clients only; store/send patient filter applied).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        id: { type: "string", description: "Message ID" },
-        mailbox: { type: "string", description: "Optional mailbox identifier" },
-      },
-      required: ["id"],
-      additionalProperties: false,
-    },
-  },
-  {
     name: "mail_outlook_search",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     description: "Search Outlook mail headers/summaries via mail-mcp (allowlisted clients only; store/send patient filter applied).",
@@ -425,21 +412,6 @@ const MCP_TOOLS = [
         limit: { type: "integer", minimum: 1, maximum: 25, description: "Max results (1-25)" },
       },
       required: ["query"],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "mail_outlook_draft",
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    description: "Create a Draft-Only Outlook message via mail-mcp (never sends; allowlisted clients only).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        to: { type: "string", description: "Recipient address" },
-        subject: { type: "string", description: "Draft subject" },
-        body: { type: "string", description: "Draft body text" },
-      },
-      required: ["to", "subject", "body"],
       additionalProperties: false,
     },
   },
@@ -476,7 +448,6 @@ const ESTOP_GATED_MCP_TOOLS = new Set([
   "edge_pc_cmd_enqueue",
   "edge_pc_readonly_cmd",
   "edge_share_create",
-  "mail_outlook_draft",
 ]);
 
 function buildWorkflowParams(args: Record<string, unknown>): JobPayload {
@@ -490,7 +461,7 @@ async function executeTool(
   client: string = "anonymous",
 ): Promise<unknown> {
   if (ESTOP_GATED_MCP_TOOLS.has(name)) {
-    const estop = await readEstopState(env);
+    const estop = await readStopGate(env);
     if (estop.stopped || estop.corrupt) {
       const code = estop.corrupt ? "estop_corrupt_stop" : "estop_active";
       const detail = estop.corrupt
@@ -673,9 +644,7 @@ async function executeTool(
       return { ok: true, id, summary, unresolved };
     }
 
-    case "mail_outlook_read":
-    case "mail_outlook_search":
-    case "mail_outlook_draft": {
+    case "mail_outlook_search": {
       const auth = await resolveAccessAndBridgeAuth(env);
       if (!auth.mailMcpToken) {
         throw new Error("MAIL_MCP_TOKEN not configured");
@@ -687,13 +656,8 @@ async function executeTool(
       };
       if (auth.accessClientId) headers["CF-Access-Client-Id"] = auth.accessClientId;
       if (auth.accessClientSecret) headers["CF-Access-Client-Secret"] = auth.accessClientSecret;
-      const endpoint =
-        name === "mail_outlook_read"
-          ? "/api/mail/read"
-          : name === "mail_outlook_search"
-            ? "/api/mail/search"
-            : "/api/mail/draft";
-      const resp = await fetch(`${baseUrl}${endpoint}`, {
+      // The mail server serves only search to the hub; reading and drafting go through the Josh Mail gateway.
+      const resp = await fetch(`${baseUrl}/api/mail/search`, {
         method: "POST",
         redirect: "manual",
         headers,
@@ -823,6 +787,14 @@ export async function handleMcp(request: Request, env: Env): Promise<Response> {
         jsonrpc: "2.0",
         id,
         error: { code: -32003, message: reason },
+      });
+    }
+
+    if (toolName === "edge_inbox_enqueue" && !isInboxTargetAllowedForClient(clientProfile, args.target, env)) {
+      return jsonResponse({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32003, message: `client_tool_denied: client '${clientProfile}' is not allowlisted for 'edge_pc_cmd_enqueue'` },
       });
     }
 

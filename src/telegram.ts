@@ -14,7 +14,7 @@ export function getApprovalTelegramChatId(env: Env): string {
 export async function sendTelegramMessage(
   env: Env,
   text: string,
-  options: { replyMarkup?: Record<string, unknown>; botToken?: string; chatId?: string } = {},
+  options: { replyMarkup?: Record<string, unknown>; botToken?: string; chatId?: string; timeoutMs?: number } = {},
 ): Promise<{ ok: boolean; messageId?: number; error?: string }> {
   const token = options.botToken ?? (await resolveSecret(env.TELEGRAM_BOT_TOKEN, env.SS_TELEGRAM_BOT_TOKEN));
   const chatId = (options.chatId ?? env.TELEGRAM_CHAT_ID ?? "").trim();
@@ -29,6 +29,7 @@ export async function sendTelegramMessage(
     }
     const resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: "POST",
+      ...(options.timeoutMs ? { signal: AbortSignal.timeout(options.timeoutMs) } : {}),
       headers: { "content-type": "application/json; charset=utf-8" },
       body: JSON.stringify(payload),
     });
@@ -95,6 +96,24 @@ export async function editApprovalTelegramMessage(
         text: redactSecrets(text).slice(0, 3800),
         reply_markup: replyMarkup,
       }),
+    });
+    await resp.body?.cancel?.().catch(() => {});
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Shows "typing…" in the approval chat while slow work runs. Best effort: a failure changes nothing. */
+export async function sendApprovalChatAction(env: Env, action: "typing" | "upload_document" = "typing"): Promise<boolean> {
+  const token = await getApprovalTelegramToken(env);
+  const chatId = getApprovalTelegramChatId(env);
+  if (!token || !chatId) return false;
+  try {
+    const resp = await fetch(`https://api.telegram.org/bot${token}/sendChatAction`, {
+      method: "POST",
+      headers: { "content-type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ chat_id: chatId, action }),
     });
     await resp.body?.cancel?.().catch(() => {});
     return resp.ok;

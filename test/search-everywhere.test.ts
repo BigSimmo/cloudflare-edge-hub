@@ -1,4 +1,5 @@
 // search_everywhere cloud door tests. All data below is made up; no real mail, clinical or patient data.
+import { withLibraryHides } from "./libraryHidesFixture.ts";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { handleHubSearch } from "../src/hubSearch.ts";
@@ -198,6 +199,7 @@ describe("search_everywhere: filtering", () => {
     const queries: string[] = [];
     const fakeEnv = {
       ...env,
+      OAUTH_KV: withLibraryHides(env.OAUTH_KV),
       PUBLIC_RAG_SEARCH: {
         search: async (req: { query: string }) => {
           queries.push(req.query);
@@ -220,6 +222,51 @@ describe("search_everywhere: filtering", () => {
     );
     assert.equal(ok.sources.clinical_rag.status, "ok");
     assert.deepEqual(queries, ["lithium monitoring"]);
+  });
+
+  it("replaces a wrong library passage with a pointer to the original, and keeps the text around it", async () => {
+    const { env } = createEnv();
+    const text = "Lithium intro.\nFor atrial fibrillation: ≥50 mL/min - 150mg twice daily, <75 years & ≤49 mL/min - 110mg twice daily.\nLithium end.";
+    const fakeEnv = { ...env, OAUTH_KV: withLibraryHides(env.OAUTH_KV), PUBLIC_RAG_SEARCH: { search: async () => ({ chunks: [{ text, item: { key: "DOAC_Algorithm.md" } }] }) } } as unknown as Env;
+    const { adapters } = buildCloudSearchAdapters(fakeEnv);
+    const out = JSON.stringify(await runSearchEverywhere(
+      fakeEnv,
+      { query: "lithium", sources: ["clinical_rag"] },
+      { client: "openclaw", adapters, isEstopOn: noEstop, audit: () => {} },
+    ));
+    assert.ok(!out.includes("75 years"));
+    assert.match(out, /Lithium intro\..*Withheld: the library's copy.*Lithium end\./);
+  });
+
+  it("never returns the hidden depression flowcharts from Public RAG, by any identifier", async () => {
+    const { env } = createEnv();
+    const text = "No: address the illness.";
+    const fakeEnv = {
+      ...env,
+      OAUTH_KV: withLibraryHides(env.OAUTH_KV),
+      PUBLIC_RAG_SEARCH: {
+        search: async () => ({
+          chunks: [
+            { text, item: { key: "library__b1__Depression_Algorithm.md" } },
+            { text, filename: "MDD_Episode_Algorithm.md", item: { key: "opaque.md" } },
+            { text, item: { key: "opaque2.md", metadata: { title: "Depression Algorithms" } } },
+            { text, item: { key: "Depression Algorithm v2.pdf" } },
+            { text, item: { key: "guides/Depression Algorithm_final.pdf" } },
+            { text, item: { key: "opaque3.md", metadata: { title: "Depression Algorithm (RANZCP)" } } },
+            { text, item: { key: "opaque4.md", metadata: { title: "MDD Episode Algorithm - 2026" } } },
+            { text: "Lithium levels every 3 months. See Depression_Algorithm.md", item: { key: "guides/lithium.pdf" } },
+          ],
+        }),
+      },
+    } as unknown as Env;
+    const { adapters } = buildCloudSearchAdapters(fakeEnv);
+    const out = await runSearchEverywhere(
+      fakeEnv,
+      { query: "lithium depression", sources: ["clinical_rag"] },
+      { client: "openclaw", adapters, isEstopOn: noEstop, audit: () => {} },
+    );
+    assert.deepEqual(out.results.map((r) => r.title), ["guides/lithium.pdf"]);
+    assert.ok(!JSON.stringify(out).includes("address the illness"));
   });
 
   it("never calls cloud-excluded sources, even when named and even if an adapter exists", async () => {
@@ -422,6 +469,7 @@ describe("search_everywhere: MCP wiring and client allow-list", () => {
               { source: "supermemory", title: "[wardflow_design] Roster note (made-up)", snippet: "x", space: "wardflow_design" },
               { source: "github", title: "BigSimmo/demo#1 Roster script (made-up)", snippet: "y", url: "https://github.com/BigSimmo/demo/issues/1" },
             ],
+            sources: Object.fromEntries(["zotero", "notion", "supermemory", "github"].map((s) => [s, { status: "ok", count: 1 }])),
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );

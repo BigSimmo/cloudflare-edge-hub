@@ -15,7 +15,11 @@ function memKV(over: Partial<KVNamespace> = {}): KVNamespace {
   } as unknown as KVNamespace;
 }
 const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
-const mk = (kv: KVNamespace) => ({ OAUTH_KV: kv, EDGE_HUB_TOKEN: "fixture-main-token" }) as unknown as Env;
+const mk = (kv: KVNamespace, recentStop: () => Promise<string | null> = async () => null) => ({
+  OAUTH_KV: kv,
+  EDGE_HUB_TOKEN: "fixture-main-token",
+  HUB_STATE: { idFromName: () => "primary", get: () => ({ recentStop }) },
+}) as unknown as Env;
 const get = (e: Env, method = "GET", host = "edge.joshsimpson.me") =>
   worker.fetch(new Request(`https://${host}/api/estop/state`, { method, ...(method === "POST" ? { body: "{}" } : {}) }), e, ctx);
 const FIELDS = ["corrupt", "effective_expiry", "server_time", "stopped"];
@@ -40,6 +44,15 @@ describe("GET /api/estop/state (public, read-only)", () => {
     assert.deepEqual(Object.keys(j).sort(), FIELDS);
     assert.equal(j.stopped, true);
     assert.doesNotMatch(text, /secret-reason-text|someone/);
+  });
+  it("a stop pressed moments ago, before KV catches up, reads as stopped", async () => {
+    const j = (await (await get(mk(memKV(), async () => "fresh-stop-tag"))).json()) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(j).sort(), FIELDS);
+    assert.equal(j.stopped, true);
+  });
+  it("a newest stop that cannot be checked reads as stopped", async () => {
+    const j = (await (await get(mk(memKV(), async () => { throw new Error("state unavailable"); }))).json()) as Record<string, unknown>;
+    assert.equal(j.stopped, true);
   });
   it("refuses non-GET methods with 405", async () => {
     for (const m of ["POST", "PUT", "DELETE"]) assert.equal((await get(mk(memKV()), m)).status, 405, m);

@@ -1,5 +1,6 @@
+import { isLiveReport } from "./liveTracker";
 import { isRulesFingerprint } from "./rulesCheckin";
-import { parseBoundedJsonObject, timingSafeEqualStr } from "./security";
+import { parseBoundedJsonObject, resolveSecret, timingSafeEqualStr } from "./security";
 import type { Env } from "./types";
 
 /**
@@ -43,8 +44,7 @@ export function parseCheckinKeys(raw: string | undefined): Map<string, string> |
  */
 export async function authorizeCheckinKey(request: Request, env: Env, path: string): Promise<{ request: Request; agent: string } | null> {
   if (request.method !== "POST" || path !== "/api/checkin") return null;
-  const keys = parseCheckinKeys(env.HUB_CHECKIN_KEYS);
-  if (!keys) return null;
+  if (!parseCheckinKeys(env.HUB_CHECKIN_KEYS) && !parseCheckinKeys(env.HUB_RECEIPT_KEYS)) return null;
   const match = /^Bearer\s+(.+)$/i.exec((request.headers.get("authorization") || "").trim());
   if (!match) return null;
   const supplied = match[1].trim();
@@ -62,6 +62,9 @@ export async function authorizeCheckinKey(request: Request, env: Env, path: stri
     return null;
   }
   const agent = typeof body.agent === "string" ? body.agent : "";
+  // Live reports have their own key list, so a heartbeat key gains nothing and a receipt key can't send heartbeats.
+  const keys = parseCheckinKeys(isLiveReport(body) ? env.HUB_RECEIPT_KEYS : env.HUB_CHECKIN_KEYS);
+  if (!keys) return null;
   const expected = agent ? keys.get(agent) : undefined;
   // Always hash and compare, so timing does not reveal whether the agent has a key.
   const suppliedHash = await sha256Hex(supplied);
@@ -93,4 +96,41 @@ export async function authorizeAskKey(request: Request, env: Env, path: string):
   const suppliedHash = await sha256Hex(supplied);
   const ok = timingSafeEqualStr(suppliedHash, expected ?? "0".repeat(64)) && expected !== undefined;
   return ok ? { agent } : null;
+}
+
+/**
+ * Voice-only key for the iPhone shortcut. HUB_VOICE_KEYS has the shape of HUB_CHECKIN_KEYS; the name is a device label.
+ * Honoured for POST /api/voice-note and nothing else, so a lost phone never exposes the hub's main key. A key that is
+ * the main key, or listed under two names, is refused.
+ */
+export async function authorizeVoiceKey(request: Request, env: Env, path: string): Promise<{ device: string } | null> {
+  if (request.method !== "POST" || path !== "/api/voice-note") return null;
+  const device = await soleKeyHolder(request, env, env.HUB_VOICE_KEYS);
+  return device ? { device } : null;
+}
+
+/** Everything the Hermes text key opens. Anything not listed is refused, lifting the stop included. */
+const TEXT_KEY_ROUTES: ReadonlySet<string> = new Set(["GET /api/brief", "GET /api/incidents", "POST /api/estop/stop"]);
+
+/**
+ * Narrow key for controlling Hermes by text: read the brief and open incidents, and press the emergency stop.
+ * HUB_TEXT_KEYS has the shape of HUB_CHECKIN_KEYS.
+ */
+export async function authorizeTextKey(request: Request, env: Env, path: string): Promise<{ agent: string } | null> {
+  if (!TEXT_KEY_ROUTES.has(`${request.method} ${path}`)) return null;
+  const agent = await soleKeyHolder(request, env, env.HUB_TEXT_KEYS);
+  return agent ? { agent } : null;
+}
+
+/** The one name whose hash matches the Bearer key. The hub's main key, or a key listed under two names, matches nobody. */
+async function soleKeyHolder(request: Request, env: Env, list: string | undefined): Promise<string | null> {
+  const keys = parseCheckinKeys(list);
+  if (!keys) return null;
+  const supplied = /^Bearer\s+(.+)$/i.exec((request.headers.get("authorization") || "").trim())?.[1].trim() ?? "";
+  if (!supplied) return null;
+  const main = [await resolveSecret(env.EDGE_HUB_TOKEN, env.SS_EDGE_HUB_TOKEN), (env.EDGE_HUB_TOKEN_NEXT || "").trim()];
+  if (main.some((t) => t && timingSafeEqualStr(supplied, t))) return null;
+  const suppliedHash = await sha256Hex(supplied);
+  const matches = [...keys].filter(([, hash]) => timingSafeEqualStr(suppliedHash, hash));
+  return matches.length === 1 ? matches[0][0] : null;
 }

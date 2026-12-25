@@ -145,3 +145,94 @@ export function allowedRedirect(bot: BotId, raw: unknown): URL | null {
     return null;
   }
 }
+
+// ---- Richer replies: formatting, quick-reply buttons -----------------------------------------------------------
+
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/** Inline Markdown on one line of already-escaped text: code, links, bold, italic, strikethrough. */
+function inline(line: string): string {
+  const kept: string[] = [];
+  const keep = (html: string) => `\u0000${kept.push(html) - 1}\u0000`;
+  let s = line.replace(/`([^`\n]+)`/g, (_m, c: string) => keep(`<code>${c}</code>`));
+  s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, t: string, u: string) => keep(`<a href="${u.replace(/"/g, "&quot;")}">${t}</a>`));
+  s = s
+    .replace(/\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*/g, "<b>$1</b>")
+    .replace(/(^|[^\w])__(?!\s)([^_\n]+?)(?<!\s)__(?!\w)/g, "$1<b>$2</b>")
+    .replace(/~~(?!\s)([^~\n]+?)(?<!\s)~~/g, "<s>$1</s>")
+    .replace(/(^|[^\w*])\*(?![\s*])([^*\n]+?)(?<![\s*])\*(?![\w*])/g, "$1<i>$2</i>")
+    .replace(/(^|[^\w])_(?![\s_])([^_\n]+?)(?<![\s_])_(?!\w)/g, "$1<i>$2</i>");
+  return s.replace(/\u0000(\d+)\u0000/g, (_m, i: string) => kept[Number(i)]);
+}
+
+/**
+ * Turns the Markdown that assistants usually write into Telegram's HTML: bold, italics, strikethrough, inline code,
+ * code blocks, links, headings (as bold), bullets and quotes. Long quotes fold away (expandable).
+ * Anything it doesn't know stays as plain, escaped text, so the worst case is the original text.
+ */
+export function markdownToTelegramHtml(md: string): string {
+  const out: string[] = [];
+  const lines = md.replace(/\r\n?/g, "\n").split("\n");
+  let quote: string[] = [];
+  const flushQuote = () => {
+    if (!quote.length) return;
+    const body = quote.join("\n");
+    out.push(`<blockquote${quote.length > 6 || body.length > 600 ? " expandable" : ""}>${body}</blockquote>`);
+    quote = [];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fence = /^\s*```\s*([\w+#.-]{0,20})\s*$/.exec(line);
+    if (fence) {
+      flushQuote();
+      const code: string[] = [];
+      for (i++; i < lines.length && !/^\s*```\s*$/.test(lines[i]); i++) code.push(lines[i]);
+      const lang = fence[1] ? ` class="language-${fence[1]}"` : "";
+      out.push(`<pre><code${lang}>${esc(code.join("\n"))}</code></pre>`);
+      continue;
+    }
+    const q = /^\s*>\s?(.*)$/.exec(line);
+    if (q) {
+      quote.push(inline(esc(q[1])));
+      continue;
+    }
+    flushQuote();
+    const h = /^\s*#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
+    if (h) {
+      out.push(`<b>${inline(esc(h[1]))}</b>`);
+      continue;
+    }
+    const b = /^(\s*)[-*+]\s+(.*)$/.exec(line);
+    if (b) {
+      out.push(`${b[1]}• ${inline(esc(b[2]))}`);
+      continue;
+    }
+    out.push(/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line) ? "──────" : inline(esc(line)));
+  }
+  flushQuote();
+  return out.join("\n");
+}
+
+/** When a split lands inside a code block, close it at the end of one part and reopen it at the start of the next. */
+export function balanceFences(parts: string[]): string[] {
+  const out = [...parts];
+  for (let i = 0; i < out.length; i++) {
+    const fences = out[i].split("\n").filter((l) => /^\s*```/.test(l)).length;
+    if (fences % 2 === 1) {
+      out[i] += "\n```";
+      if (i + 1 < out.length) out[i + 1] = "```\n" + out[i + 1];
+    }
+  }
+  return out;
+}
+
+export const MAX_BUTTONS = 6;
+
+/** Quick replies an assistant may offer: 1 to 6 short, single-line labels. Returns null when they aren't usable. */
+export function cleanButtons(v: unknown): string[] | null {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v) || v.length > MAX_BUTTONS) return null;
+  const labels = v.map((x) => (typeof x === "string" ? x.trim() : ""));
+  if (labels.some((l) => !l || l.length > 40 || /[\n\r]/.test(l))) return null;
+  return [...new Set(labels)];
+}

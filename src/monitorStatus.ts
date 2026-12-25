@@ -4,7 +4,7 @@ export type MonitorHealthStatus = "up" | "degraded" | "down" | "unknown" | "stal
 
 /**
  * Stored monitor classification, matching the monitor's own alerting rule: a target is only alerted
- * down after 2 consecutive failures, so a single failure is reported as degraded.
+ * down after 2 consecutive failures (3 for the PC tunnel targets, see pcLink.ts), so a single failure is reported as degraded.
  */
 export function classifyMonitor(row: Pick<MonitorRow, "last_ok" | "consecutive_failures">): MonitorHealthStatus {
   if (row.last_ok) return "up";

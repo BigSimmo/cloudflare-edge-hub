@@ -3,8 +3,9 @@
  * receives. Read-only on the dashboard; no outbound calls and no new secrets.
  */
 import type { Env } from "./types";
-import { checkStoreSendPatientData, redactSecrets } from "./security";
+import { noticeBlocked, redactSecrets } from "./security";
 import { ensureOpsSchema } from "./opsDb";
+import { DEPLOY_TARGETS } from "./hubDeployGap";
 
 export interface ChangeRow {
   id: string;
@@ -52,10 +53,26 @@ const validTime = (v: string): string | null => (v && Number.isFinite(Date.parse
 
 function safeText(text: string, fallback: string): string {
   const clean = text.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
-  if (!clean || checkStoreSendPatientData(clean).blocked) return fallback;
+  if (!clean || noticeBlocked(clean)) return fallback;
   const redacted = redactSecrets(clean);
-  if (checkStoreSendPatientData(redacted).blocked) return fallback;
+  if (noticeBlocked(redacted)) return fallback;
   return redacted.slice(0, 100);
+}
+
+const KEPT_BRANCHES = new Set(["main", "master", ...DEPLOY_TARGETS.map((t) => t.branch)]);
+
+/**
+ * Fill in the branch, title and environment. When the filter matches them together, as they arrived, all three are
+ * dropped, except a branch name the deploy-gap panel tracks (or a plain main or master), so the panel stays right.
+ */
+function screenRow(row: Omit<ChangeRow, "ref" | "title">, raw: { ref: string; title: string; env?: string }, plainTitle: string): ChangeRow {
+  const together = noticeBlocked([row.repo, raw.ref, raw.title, raw.env ?? ""].join("\n"));
+  return {
+    ...row,
+    ref: together && !KEPT_BRANCHES.has(raw.ref) ? "" : safeText(raw.ref, "").slice(0, 60),
+    title: together ? plainTitle : safeText(raw.title, plainTitle),
+    ...(raw.env === undefined ? {} : { env: together ? "" : safeText(raw.env, "").slice(0, 60) }),
+  };
 }
 
 /** Pure: a GitHub event name and parsed body -> a change row, or null when it is not a merge or successful deploy. */
@@ -69,15 +86,13 @@ export function changeFromGithubEvent(event: string, body: Record<string, unknow
     const n = idPart(pr.number);
     const at = validTime(str(pr.merged_at));
     if (!n || !at) return null;
-    return {
+    return screenRow({
       id: `merge:${repo}#${n}`,
       kind: "merge",
       repo,
-      ref: str(rec(pr.base)?.ref).slice(0, 60),
-      title: safeText(str(pr.title), `PR #${n}`),
       at,
       ...(validSha(pr.merge_commit_sha) ? { sha: validSha(pr.merge_commit_sha) } : {}),
-    };
+    }, { ref: str(rec(pr.base)?.ref), title: str(pr.title) }, `PR #${n}`);
   }
   if (ev === "deployment_status") {
     const st = rec(body.deployment_status);
@@ -86,17 +101,14 @@ export function changeFromGithubEvent(event: string, body: Record<string, unknow
     const id = idPart(dep?.id);
     const at = validTime(str(st.created_at) || str(st.updated_at));
     if (!id || !at) return null;
-    return {
+    return screenRow({
       id: `deploy:${repo}:${id}`,
       kind: "deploy",
       repo,
-      ref: str(dep?.ref).slice(0, 60),
-      title: safeText(str(dep?.environment) || str(st.environment), "deployment"),
       at,
-      env: str(dep?.environment || st.environment).slice(0, 60),
       ...(validTime(str(dep?.created_at)) ? { started_at: validTime(str(dep?.created_at)) } : {}),
       ...(validSha(dep?.sha) ? { sha: validSha(dep?.sha) } : {}),
-    };
+    }, { ref: str(dep?.ref), title: str(dep?.environment) || str(st.environment), env: str(dep?.environment || st.environment) }, "deployment");
   }
   if (ev === "workflow_run") {
     const run = rec(body.workflow_run);
@@ -104,16 +116,14 @@ export function changeFromGithubEvent(event: string, body: Record<string, unknow
     const id = idPart(run.id);
     const at = validTime(str(run.updated_at) || str(run.run_started_at));
     if (!id || !at) return null;
-    return {
+    return screenRow({
       id: `deploy:${repo}:${id}`,
       kind: "deploy",
       repo,
-      ref: str(run.head_branch).slice(0, 60),
-      title: safeText(str(run.name), "deploy workflow"),
       at,
       ...(validTime(str(run.run_started_at)) ? { started_at: validTime(str(run.run_started_at)) } : {}),
       ...(validSha(run.head_sha) ? { sha: validSha(run.head_sha) } : {}),
-    };
+    }, { ref: str(run.head_branch), title: str(run.name) }, "deploy workflow");
   }
   return null;
 }
@@ -237,7 +247,7 @@ export async function listChangeFeedWindow(
       // Current name plus former names (repo renames), so history recorded before a rename still counts.
       const names = [...new Set([t.repo, ...(t.aliases ?? [])].map((n) => n.trim().toLowerCase()).filter(Boolean))];
       const res = await db
-        .prepare(`SELECT ${COLS} FROM change_feed WHERE kind = ? AND lower(repo) IN (${names.map(() => "?").join(", ")}) AND ref = ? AND at >= ? AND at <= ? ORDER BY at DESC LIMIT ?`)
+        .prepare(`SELECT ${COLS} FROM change_feed WHERE kind = ? AND lower(repo) IN (${names.map(() => "?").join(", ")}) AND (ref = ?${kind === "deploy" ? " OR lower(ref) = sha" : ""}) AND at >= ? AND at <= ? ORDER BY at DESC LIMIT ?`)
         .bind(kind, ...names, t.branch, since, until, GAP_ROW_LIMIT + 1)
         .all<ChangeRow>();
       const rows = res.results ?? [];

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
-import { flushPaperclipInbox } from "../src/monitor.ts";
+import { flushPaperclipInbox, flushPcMailCommandQueue } from "../src/monitor.ts";
+import { setGlobalEstop } from "../src/estop.ts";
 import { buildHubSummary } from "../src/hub.ts";
 import { EdgeHubState } from "../src/state.ts";
 import type { Env } from "../src/types.ts";
@@ -57,11 +58,15 @@ function createRealStateFixture() {
     CF_ACCOUNT_ID: "3595a7fd319d3f70688957006273406a",
   } as unknown as Env;
 
+  const kvStorage = new Map<string, unknown>();
   const ctx = {
     blockConcurrencyWhile(fn: () => Promise<void>) {
       return fn();
     },
     storage: {
+      async get(key: string) { return kvStorage.get(key); },
+      async put(key: string, val: unknown) { kvStorage.set(key, val); },
+      async delete(key: string) { kvStorage.delete(key); },
       sql: {
         exec(query: string, ...args: (string | number | null)[]) {
           if (!args.length && /CREATE TABLE/.test(query)) {
@@ -161,6 +166,50 @@ describe("inbox stuck (JOSA-1109 / I23)", () => {
     } finally { restore(); f.db.close(); }
   });
 
+  it("a job already running sends nothing once a stop is pressed, and keeps it queued", async () => {
+    const f = createRealStateFixture();
+    const created: string[] = [];
+    let sent = 0;
+    const restore = stubPaperclip(new Set(), created);
+    const paperclipFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      sent++;
+      const res = await paperclipFetch(input as RequestInfo, init);
+      // The stop lands while the first item is on its way.
+      if (created.length === 1) await setGlobalEstop(f.env, { setBy: "test", source: "telegram" });
+      return res;
+    }) as typeof fetch;
+    try {
+      for (const id of ["a", "b", "c"]) await seed(f, id, "paperclip", 3 * HOUR);
+      await seed(f, "pc", "pc-mail-cmd", 3 * HOUR);
+      assert.equal((await flushPaperclipInbox(f.env)).delivered, 1);
+      const before = sent;
+      await flushPcMailCommandQueue(f.env);
+      await flushPaperclipInbox(f.env);
+      assert.equal(sent, before);
+      assert.equal(["a", "b", "c", "pc"].filter((id) => f.getRow(id)?.status === "queued").length, 3);
+    } finally { restore(); f.db.close(); }
+  });
+
+  it("sends nothing when the stop is pressed during the last lookups before sending", async () => {
+    const f = createRealStateFixture();
+    let sent = 0;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => { sent++; return Response.json({ id: "x" }); }) as typeof fetch;
+    const stop = async () => { await setGlobalEstop(f.env, { setBy: "test", source: "telegram" }); return "fixture"; };
+    try {
+      await seed(f, "p", "paperclip", 3 * HOUR);
+      await seed(f, "pc", "pc-mail-cmd", 3 * HOUR);
+      Object.assign(f.env, { PAPERCLIP_API_KEY: undefined, SS_PAPERCLIP_API_KEY: { get: stop } });
+      assert.equal((await flushPaperclipInbox(f.env)).delivered, 0);
+      await f.env.OAUTH_KV!.delete("estop:global");
+      Object.assign(f.env, { MAIL_MCP_TOKEN: undefined, SS_MAIL_MCP_TOKEN: { get: stop } });
+      assert.equal((await flushPcMailCommandQueue(f.env)).delivered, 0);
+      assert.equal(sent, 0);
+      for (const id of ["p", "pc"]) assert.deepEqual([f.getRow(id)?.status, f.getRow(id)?.attempts], ["queued", 0], id);
+    } finally { globalThis.fetch = realFetch; f.db.close(); }
+  });
+
   it("getInboxStuck and /hub-api summary report count and oldest age only", async () => {
     const f = createRealStateFixture();
     try {
@@ -177,6 +226,17 @@ describe("inbox stuck (JOSA-1109 / I23)", () => {
       assert.equal(summary.tiles.inbox.stuck.oldest_age_min, 180);
       assert.equal(summary.tiles.inbox.ok, false);
       assert.ok(!JSON.stringify(summary.tiles.inbox).includes("t s1"));
+    } finally { f.db.close(); }
+  });
+
+  it("a failed stuck check is reported as unknown, never as 0 stuck", async () => {
+    const f = createRealStateFixture();
+    try {
+      (f.state as unknown as { getInboxStuck: () => Promise<never> }).getInboxStuck = async () => { throw new Error("no such column"); };
+      const { inbox } = (await buildHubSummary(f.env, Date.now())).tiles;
+      assert.equal(inbox.stuck.count, null);
+      assert.equal(inbox.stuck_breakdown, null);
+      assert.equal(inbox.ok, false);
     } finally { f.db.close(); }
   });
 
@@ -205,6 +265,10 @@ describe("inbox stuck (JOSA-1109 / I23)", () => {
       assert.deepEqual(stuck.breakdown.alert_sources.map((g) => [g.source, g.count]), [["github", 2], ["cloud-health", 1], ["nocolon", 1]]);
       const gh = stuck.breakdown.alert_sources.find((g) => g.source === "github");
       assert.equal(Date.parse(gh?.oldest_created_at ?? "") , Date.parse(new Date(now - 6 * HOUR).toISOString()));
+      await f.state.failAlertEvent("e1", "alert_bridge_unconfirmed_create");
+      await f.state.failAlertEvent("e2", "SECRET, alert_bridge_Not A Code");
+      const coded = (await f.state.getInboxStuck(now)).breakdown.alert_sources;
+      assert.deepEqual(coded.map((g) => g.codes), [["unconfirmed_create"], [], []], "fixed codes only");
       const summary = await buildHubSummary(f.env, now);
       assert.equal(summary.tiles.inbox.stuck_breakdown.alert_events_pending, 4);
       assert.equal(summary.tiles.inbox.stuck.count, 7);

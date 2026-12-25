@@ -58,11 +58,15 @@ function createRealStateFixture() {
     CF_ACCOUNT_ID: "3595a7fd319d3f70688957006273406a",
   } as unknown as Env;
 
+  const kvStorage = new Map<string, unknown>();
   const ctx = {
     blockConcurrencyWhile(fn: () => Promise<void>) {
       return fn();
     },
     storage: {
+      async get(key: string) { return kvStorage.get(key); },
+      async put(key: string, val: unknown) { kvStorage.set(key, val); },
+      async delete(key: string) { kvStorage.delete(key); },
       sql: {
         exec(query: string, ...args: (string | number | null)[]) {
           if (!args.length && /CREATE TABLE/.test(query)) {
@@ -231,7 +235,8 @@ describe("Edge Hub 48h inbox TTL drain", () => {
     try {
       globalThis.fetch = async () => new Response(JSON.stringify({ status: "ok", ok: true, com_ok: true, result: { tools: [{ name: "stub" }] } }), { status: 200 });
 
-      await setGlobalEstop(f.env, { reason: "Freeze queue state", setBy: "josh:cli", source: "cli" });
+      const stopRes = await setGlobalEstop(f.env, { reason: "Freeze queue state", setBy: "josh:cli", source: "cli" });
+      assert.equal(stopRes.ok, true);
       const activeCycle = await runMonitorCycle(f.env, { flushInboxIfHealthy: true, notifyOnTransition: false });
       assert.equal(activeCycle.inboxDrain, null);
       assert.equal(f.getRow("inbox-estop-old")?.status, "queued");
@@ -252,8 +257,9 @@ describe("Edge Hub 48h inbox TTL drain", () => {
       assert.equal(corruptCycle.inboxDrain, null);
       assert.equal(f.getRow("inbox-estop-old")?.status, "queued");
 
-      // Clear ESTOP -> POST /api/inbox/drain drains the stale item cleanly
+      // Clear ESTOP (both KV and the DO's recent-stop memory) -> POST /api/inbox/drain drains the stale item cleanly
       await f.oauthKv.delete(ESTOP_KV_KEY);
+      await f.state.forgetStop(stopRes.state.integrity.value.slice(0, 16));
       const drainResp = await worker.fetch(
         new Request("https://edge.joshsimpson.me/api/inbox/drain", {
           method: "POST",

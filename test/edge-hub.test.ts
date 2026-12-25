@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import worker from "../src/index.ts";
+import { EdgeHubState } from "../src/state.ts";
 import {
   buildMonitorTargets,
   buildMonitorTargetsAsync,
@@ -28,6 +29,7 @@ import {
   checkEstopReminderAndExpiry,
   computeEstopDigest,
   readEstopState,
+  estopResumeTag,
   releaseGlobalEstop,
   setGlobalEstop,
 } from "../src/estop.ts";
@@ -41,6 +43,7 @@ import { checkWatchers, listWatchers, normalizePageText } from "../src/watchers.
 import { awstDigestWindow, flushAlertDigest, readAlertDigestState } from "../src/alertBudget.ts";
 import { createShareLink, revokeShareLink, servePublicShare } from "../src/shares.ts";
 import type { Env, InboxItem } from "../src/types.ts";
+import { withLibraryHides } from "./libraryHidesFixture.ts";
 
 function createMemoryD1(): D1Database {
   const db = new DatabaseSync(":memory:");
@@ -146,7 +149,21 @@ function createFakeEnv(overrides: Partial<Env> = {}) {
   const createdWorkflows: Array<{ id: string; params: unknown }> = [];
   const queuedIntake: unknown[] = [];
 
+  let lastStop: { tag: string; at: number; until: number | null } | null = null;
   const stateStub = {
+    async noteStop(tag: string, until: number | null = null) {
+      const standing = lastStop && Date.now() - lastStop.at < 5 * 60_000 ? lastStop.until : until;
+      const longest = until === null || standing === null ? null : Math.max(until, standing);
+      lastStop = { tag, at: Date.now(), until: longest };
+      return longest;
+    },
+    async recentStop() {
+      return lastStop && Date.now() - lastStop.at < 5 * 60_000 ? lastStop.tag : null;
+    },
+    async forgetStop(tag: string) {
+      if (lastStop?.tag === tag) lastStop = null;
+    },
+    async requeueUnsentGithubWorkflow() {},
     async enqueueItem(input: Partial<InboxItem> & { id: string; source: string; title: string; body: string }) {
       const target =
         input.target === "paperclip" || input.target === "pc-mail-cmd" ? input.target : "inbox";
@@ -284,6 +301,7 @@ function createFakeEnv(overrides: Partial<Env> = {}) {
     OAUTH_KV: createMemoryKV(),
     EDGE_HUB_TOKEN: "test-edge-hub-token",
     WEBHOOK_SECRET: "test-webhook-secret",
+    TELEGRAM_WEBHOOK_SECRET: "test-telegram-secret",
     TELEGRAM_BOT_TOKEN: "123456:TEST_BOT_TOKEN",
     PAPERCLIP_API_KEY: "pcp_test_key",
     PAPERCLIP_COMPANY_ID: "comp-1",
@@ -471,7 +489,7 @@ describe("Telegram webhook (approval workflow retired 19 Dec 2026)", () => {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            "x-telegram-bot-api-secret-token": "test-webhook-secret",
+            "x-telegram-bot-api-secret-token": "test-telegram-secret",
           },
           body: JSON.stringify({
             callback_query: {
@@ -962,10 +980,71 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-telegram-bot-api-secret-token": "test-webhook-secret",
+        "x-telegram-bot-api-secret-token": "test-telegram-secret",
       },
       body: JSON.stringify(body),
     });
+
+  it("accepts only Telegram's own secret on the Telegram route, never the shared webhook secret", async () => {
+    const calls: string[] = [];
+    const origFetch = globalThis.fetch;
+    // A resume tap carrying Josh's ids, as a forger who knows the public chat id would send it.
+    const forged = (secret: string) =>
+      new Request("https://edge.joshsimpson.me/webhooks/telegram", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": secret },
+        body: JSON.stringify({
+          callback_query: {
+            id: "cb-forged",
+            from: { id: 7094862245 },
+            message: { message_id: 1, chat: { id: 7094862245 } },
+            data: "bot:estop:go:confirm",
+          },
+        }),
+      });
+    try {
+      globalThis.fetch = async (input) => {
+        calls.push(String(input));
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      };
+      const { env } = createFakeEnv({ TELEGRAM_APPROVAL_CHAT_ID: "7094862245" });
+      assert.equal((await handleWebhook(forged("test-webhook-secret"), env, "telegram")).status, 401);
+
+      // With no Telegram secret set, the route is closed instead of falling back to the shared one.
+      const unset = createFakeEnv({ TELEGRAM_APPROVAL_CHAT_ID: "7094862245", TELEGRAM_WEBHOOK_SECRET: undefined });
+      assert.equal((await handleWebhook(forged("test-webhook-secret"), unset.env, "telegram")).status, 500);
+      assert.equal(calls.length, 0);
+
+      assert.equal((await handleWebhook(forged("test-telegram-secret"), env, "telegram")).status, 200);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("answers commands addressed to the hub's own bot by name, and ignores ones for other bots", async () => {
+    const { env } = createFakeEnv({ TELEGRAM_APPROVAL_CHAT_ID: "7094862245" });
+    const origFetch = globalThis.fetch;
+    let sent = 0;
+    try {
+      globalThis.fetch = async () => {
+        sent += 1;
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      };
+      const send = (text: string) =>
+        handleTelegramWebhook(tgReq({ message: { message_id: 1, chat: { id: 7094862245 }, from: { id: 7094862245 }, text } }), env);
+      for (const name of ["hubstop_8391_bot", "HubStop_8391_Bot", "joshs_antigravity_bot"]) {
+        sent = 0;
+        await send(`/help@${name}`);
+        assert.equal(sent, 1, name);
+      }
+      sent = 0;
+      const other = (await (await send("/help@somebody_elses_bot")).json()) as { reason?: string };
+      assert.equal(other.reason, "other_bot_mention");
+      assert.equal(sent, 0);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 
   it("enforces strict DM lock (chat.id=7094862245 and from.id=7094862245) with zero replies on reject", async () => {
     const { env, webhooks } = createFakeEnv({ TELEGRAM_APPROVAL_CHAT_ID: "7094862245" });
@@ -1130,6 +1209,69 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
     }
   });
 
+  it("/rag never shows a hidden flowchart or an answer written from one, and can show passages only", async () => {
+    const hidden = { text: "No: address the illness.", item: { key: "library__b1__MDD_Episode_Algorithm.md" } };
+    const other = { text: "Lithium levels every 3 months.", item: { key: "guides/lithium.md" } };
+    let answers = 0;
+    const ask = async (chunks: unknown[] | undefined, switchValue?: string, found: unknown[] = chunks ?? [], list?: string | null) => {
+      const { env } = createFakeEnv({
+        TELEGRAM_APPROVAL_CHAT_ID: "7094862245",
+        RAG_WRITTEN_ANSWERS: switchValue,
+        PUBLIC_RAG_SEARCH: {
+          async chatCompletions() {
+            answers += 1;
+            return { choices: [{ message: { content: "WRITTEN ANSWER" } }], chunks };
+          },
+          async search() {
+            return { chunks: found };
+          },
+        } as unknown as Env["PUBLIC_RAG_SEARCH"],
+      });
+      env.OAUTH_KV = withLibraryHides(env.OAUTH_KV, list);
+      const texts: string[] = [];
+      const origFetch = globalThis.fetch;
+      try {
+        globalThis.fetch = async (_input, init) => {
+          const body = JSON.parse(String(init?.body || "{}")) as { text?: string };
+          if (body.text) texts.push(body.text);
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 61 } }), { status: 200 });
+        };
+        await handleTelegramWebhook(
+          tgReq({ message: { message_id: 3, chat: { id: 7094862245 }, from: { id: 7094862245 }, text: "/rag lithium monitoring" } }),
+          env,
+        );
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+      return texts.join("\n");
+    };
+    const mixed = await ask([hidden, other]);
+    assert.doesNotMatch(mixed, /WRITTEN ANSWER|address the illness|MDD_Episode/);
+    assert.match(mixed, /Lithium levels/);
+    assert.doesNotMatch(await ask([hidden]), /WRITTEN ANSWER|address the illness|MDD_Episode/);
+    assert.match(await ask([other]), /WRITTEN ANSWER/);
+    for (const unsourced of [undefined, [], [other, { text: "No name." }], [{ text: "No name.", item: { key: " " } }]]) {
+      const shown = await ask(unsourced, undefined, [hidden, other]);
+      assert.doesNotMatch(shown, /WRITTEN ANSWER|address the illness/);
+      assert.doesNotMatch(shown, /No name/);
+    }
+    // The same for a document on the private list, and for a wrong passage from it.
+    const listed = { text: "Quokka dose.", item: { key: "library__0f0f0f0f0f0f__Quokka.md" } };
+    const refilled = await ask([listed], undefined, [listed, other]);
+    assert.doesNotMatch(refilled, /WRITTEN ANSWER|Quokka/);
+    assert.match(refilled, /Lithium levels/);
+    const wrong = await ask([{ text: "Give 900 mg of eucalyptus.", item: { key: "Wombat_Guide.md" } }, other]);
+    assert.doesNotMatch(wrong, /WRITTEN ANSWER|900 mg/);
+    // Without the list, nothing is asked or shown.
+    answers = 0;
+    for (const list of [null, "{"]) assert.match(await ask([other], undefined, [other], list), /^The library is paused/);
+    assert.equal(answers, 0);
+    const off = await ask([hidden, other], "off");
+    assert.equal(answers, 0);
+    assert.match(off, /Written answers are off[\s\S]*Lithium levels/);
+    assert.doesNotMatch(off, /address the illness/);
+  });
+
   it("handles /rag with clinical policy block before AI Search and strict PHI-only output check", async () => {
     let ragCalled = 0;
     let mockAnswer =
@@ -1156,6 +1298,7 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
         },
       },
     });
+    env.OAUTH_KV = withLibraryHides(env.OAUTH_KV);
     const tgTexts: string[] = [];
     const origFetch = globalThis.fetch;
     try {
@@ -1488,6 +1631,9 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       const stopKeyboard = (tgCalls[0].body.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }).inline_keyboard;
       const confirmData = stopKeyboard[0][0].callback_data;
       assert.match(confirmData, /^bot:estop:stop:confirm:[A-Za-z0-9_-]+$/);
+      // Telegram colours the risky choice red; Cancel keeps the default look.
+      assert.equal((stopKeyboard[0][0] as { style?: string }).style, "danger");
+      assert.equal((stopKeyboard[0][1] as { style?: string }).style, undefined);
 
       // 2. Tap Confirm Global STOP -> writes estop.v2 + disables remote_pc_bridge + writes 6-field audit
       const stopConfirm = await handleTelegramWebhook(
@@ -1534,13 +1680,16 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       );
       assert.equal(goPrompt.status, 200);
 
+      const goMarkup = tgCalls.at(-1)?.body.reply_markup as { inline_keyboard?: Array<Array<{ callback_data?: string }>> } | undefined;
+      const goConfirmData = goMarkup?.inline_keyboard?.[0]?.[0]?.callback_data as string;
+      assert.match(goConfirmData, /^bot:estop:go:confirm:[a-z0-9]{1,24}$/);
       const goConfirm = await handleTelegramWebhook(
         tgReq({
           callback_query: {
             id: "cb-estop-go",
             from: { id: 7094862245, username: "JoshuaSimpson99" },
             message: { message_id: 101, chat: { id: 7094862245 } },
-            data: "bot:estop:go:confirm",
+            data: goConfirmData,
           },
         }),
         env,
@@ -1557,6 +1706,245 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       assert.equal(bridgeAfterGo.remote_pc_bridge_enabled, true);
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it("a Resume button lifts only the stop it was sent for, and /restore and /pc wait for the stop to be lifted", async () => {
+    const oauthKv = createMemoryKV();
+    const { env, items } = createFakeEnv({
+      TELEGRAM_APPROVAL_CHAT_ID: "7094862245",
+      OAUTH_KV: oauthKv,
+      SS_TELEGRAM_APPROVAL_BOT_TOKEN: { async get() { return "222:APPROVAL_BOT"; } },
+    });
+    const sent: Array<Record<string, unknown>> = [];
+    const origFetch = globalThis.fetch;
+    const who = { chat: { id: 7094862245 }, from: { id: 7094862245 } };
+    const say = async (text: string) => {
+      await handleTelegramWebhook(tgReq({ message: { message_id: 1, ...who, text } }), env);
+      return JSON.stringify(sent.at(-1));
+    };
+    const tap = async (data: string) => {
+      const res = await handleTelegramWebhook(tgReq({ callback_query: { id: "cb", from: who.from, message: { message_id: 101, chat: who.chat }, data } }), env);
+      return ((await res.json()) as { action?: string }).action;
+    };
+    const button = (text: string) => /bot:estop:go:confirm:[a-z0-9]+/.exec(text)?.[0] ?? "";
+    const stop = (nowMs?: number) => setGlobalEstop(env, { setBy: "test", source: "telegram", nowMs });
+    const stopped = async () => (await readEstopState(env)).stopped;
+    try {
+      globalThis.fetch = async (_input, init) => {
+        sent.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 101 } }), { status: 200 });
+      };
+      // With no stop on there is nothing to lift, so /go offers no button and leaves a /kill pause alone.
+      const bridgeOn = async () => JSON.parse((await oauthKv.get("config:remote_pc_bridge_enabled"))!).remote_pc_bridge_enabled as boolean;
+      assert.equal(await tap("bot:kill:confirm"), "bot:kill:confirm");
+      const noStop = await say("/go");
+      assert.match(noStop, /isn't on, so nothing was changed/);
+      assert.equal(button(noStop), "");
+      assert.equal(await tap("bot:estop:go:confirm:clear"), "estop_go_not_set");
+      assert.equal(await bridgeOn(), false);
+      const whenClear = "bot:estop:go:confirm:clear";
+      await stop();
+      const first = button(await say("/go"));
+      assert.ok(first && first.length <= 64);
+      assert.equal(await tap(whenClear), "estop_go_stale");
+      assert.equal(await tap("bot:estop:go:confirm"), "estop_go_stale", "a button from before this change is old");
+      await stop();
+      assert.equal(await tap(first), "estop_go_stale");
+      assert.equal(await stopped(), true);
+      assert.equal(JSON.parse((await oauthKv.get("config:remote_pc_bridge_enabled"))!).remote_pc_bridge_enabled, false);
+
+      assert.match(await say("/restore"), /emergency stop is on/);
+      assert.equal(await tap("bot:restore:confirm"), "restore_held");
+      assert.match(await say("/pc"), /emergency stop is on/);
+      assert.equal(await tap("bot:pc:run_catchup"), "pc_held");
+      assert.equal(items.size, 0);
+      assert.equal(JSON.parse((await oauthKv.get("config:remote_pc_bridge_enabled"))!).remote_pc_bridge_enabled, false);
+      assert.equal(await tap("bot:kill:confirm"), "bot:kill:confirm", "pausing the PC still works during a stop");
+
+      // The 12-hour reminder carries the current stop's button, and sending it does not make that button old.
+      const t0 = Date.now() - ESTOP_REMINDER_MS;
+      await stop(t0);
+      const early = button(await say("/go"));
+      assert.equal((await checkEstopReminderAndExpiry(env)).action, "reminder_sent");
+      assert.equal(button(JSON.stringify(sent.at(-1))), early);
+      assert.equal(await tap(early), "estop_go");
+      assert.equal(await stopped(), false);
+      assert.equal(await tap(early), "estop_go_stale", "a used button does nothing the second time");
+      assert.equal(await tap("bot:restore:confirm"), "bot:restore:confirm");
+
+      // An unreadable stop is tied to its exact contents too.
+      await oauthKv.put(ESTOP_KV_KEY, "{broken one");
+      const corrupt = button(await say("/go"));
+      await oauthKv.put(ESTOP_KV_KEY, "{broken two");
+      assert.equal(await tap(corrupt), "estop_go_stale");
+      assert.equal(await tap("bot:restore:confirm"), "restore_held");
+      assert.equal(await tap(button(await say("/go"))), "estop_go");
+      assert.equal(await stopped(), false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("never lifts, or writes over, a newer stop that KV does not show here yet", async () => {
+    const live = createMemoryKV();
+    const old = new Map<string, string>(); // what this location still serves from its cache
+    let readFails = false;
+    let onPut: (() => Promise<unknown>) | null = null;
+    let onBridge: (() => Promise<unknown>) | null = null;
+    const kv = {
+      ...live,
+      async get(k: string) {
+        if (readFails && k === ESTOP_KV_KEY) throw new Error("kv down");
+        return old.get(k) ?? live.get(k);
+      },
+      async put(k: string, v: string, o?: KVNamespacePutOptions) {
+        const bridge = onBridge;
+        if (bridge && k === "config:remote_pc_bridge_enabled") { onBridge = null; await bridge(); }
+        await live.put(k, v, o);
+        const hook = onPut;
+        if (hook && k === ESTOP_KV_KEY) { onPut = null; await hook(); }
+      },
+    } as unknown as KVNamespace;
+    const { env } = createFakeEnv({
+      TELEGRAM_APPROVAL_CHAT_ID: "7094862245",
+      OAUTH_KV: kv,
+      SS_TELEGRAM_APPROVAL_BOT_TOKEN: { async get() { return "222:APPROVAL_BOT"; } },
+    });
+    const truth = async () => JSON.parse((await live.get(ESTOP_KV_KEY))!) as { active: boolean; stop_id: string; mode: string };
+    const tagNow = async () => estopResumeTag(await readEstopState(env));
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      const from = { id: 7094862245 };
+      const tap = async (data: string) => {
+        const res = await handleTelegramWebhook(tgReq({ callback_query: { id: "cb", from, message: { message_id: 1, chat: from }, data } }), env);
+        return { status: res.status, action: ((await res.json()) as { action?: string }).action };
+      };
+
+      // Josh's tap on the older stop's button.
+      await setGlobalEstop(env, { setBy: "test", source: "telegram" });
+      const first = await tagNow();
+      old.set(ESTOP_KV_KEY, (await live.get(ESTOP_KV_KEY))!);
+      const second = await setGlobalEstop(env, { setBy: "test", source: "telegram" });
+      assert.ok(second.ok);
+      assert.equal((await tap(`bot:estop:go:confirm:${first}`)).action, "estop_go_stale");
+      assert.deepEqual([(await truth()).active, (await truth()).stop_id], [true, second.state.stop_id]);
+
+      // A timed stop running out just as a stop with no end is pressed, and its 12-hour reminder.
+      const t0 = Date.now();
+      await setGlobalEstop(env, { setBy: "test", source: "edge-api", durationMs: 13 * 3600_000, nowMs: t0 });
+      old.set(ESTOP_KV_KEY, (await live.get(ESTOP_KV_KEY))!);
+      await setGlobalEstop(env, { setBy: "test", source: "telegram" });
+      assert.equal((await checkEstopReminderAndExpiry(env, t0 + 14 * 3600_000)).action, "active_no_reminder");
+      assert.equal((await checkEstopReminderAndExpiry(env, t0 + 12.5 * 3600_000)).action, "active_no_reminder");
+      assert.deepEqual([(await truth()).active, (await truth()).mode], [true, "until_cleared"]);
+
+      // KV still says "not stopped" here: /restore and /pc wait all the same.
+      old.delete(ESTOP_KV_KEY);
+      await setGlobalEstop(env, { setBy: "test", source: "telegram" });
+      const clearKv = createMemoryKV();
+      const realGet = kv.get;
+      (kv as { get: unknown }).get = async (k: string) => (k === ESTOP_KV_KEY ? clearKv.get(k) : live.get(k));
+      assert.equal((await readEstopState(env)).stopped, false);
+      assert.equal((await tap("bot:restore:confirm")).action, "restore_held");
+      assert.equal((await tap("bot:pc:run_catchup")).action, "pc_held");
+      (kv as { get: unknown }).get = realGet;
+
+      // The state can't be read: no button lifts it, and Telegram is told not to repeat the tap.
+      readFails = true;
+      assert.equal(await tagNow(), "unreadable");
+      assert.deepEqual(await tap("bot:estop:go:confirm:unreadable"), { status: 200, action: "estop_go_unreadable" });
+      readFails = false;
+      assert.equal((await truth()).active, true);
+
+      // The newest stop can't be checked: leave the stop on.
+      const good = env.HUB_STATE;
+      const tag = await tagNow();
+      env.HUB_STATE = undefined as unknown as Env["HUB_STATE"];
+      assert.equal((await releaseGlobalEstop(env, { releasedBy: "josh", source: "telegram", expectTag: tag })).ok, false);
+      assert.equal((await truth()).active, true);
+      assert.equal((await setGlobalEstop(env, { setBy: "test", source: "telegram" })).ok, true, "a stop never needs that check");
+      env.HUB_STATE = good;
+
+      // A stop pressed while the release is being written ends stopped, whichever write lands last.
+      await setGlobalEstop(env, { setBy: "test", source: "telegram" });
+      const current = await tagNow();
+      onPut = async () => {
+        const lifted = (await live.get(ESTOP_KV_KEY))!;
+        await setGlobalEstop(env, { setBy: "test", source: "edge-api" });
+        await live.put(ESTOP_KV_KEY, lifted);
+      };
+      assert.equal((await releaseGlobalEstop(env, { releasedBy: "josh", source: "telegram", expectTag: current })).ok, false);
+      assert.equal((await truth()).active, true);
+      assert.equal(JSON.parse((await live.get("config:remote_pc_bridge_enabled"))!).remote_pc_bridge_enabled, false);
+
+      // The PC link write fails while a newer stop is being overwritten: that stop still comes back.
+      await setGlobalEstop(env, { setBy: "test", source: "telegram" });
+      const failing = await tagNow();
+      onBridge = async () => {
+        const lifted = (await live.get(ESTOP_KV_KEY))!;
+        await setGlobalEstop(env, { setBy: "test", source: "edge-api" });
+        await live.put(ESTOP_KV_KEY, lifted);
+        throw new Error("kv down");
+      };
+      assert.equal((await releaseGlobalEstop(env, { releasedBy: "josh", source: "telegram", expectTag: failing })).ok, false);
+      assert.equal((await truth()).active, true);
+
+      // A 12-hour reminder that still sees a stop Josh has already lifted must not switch it back on.
+      const early = Date.now() - 13 * 3600_000;
+      await setGlobalEstop(env, { setBy: "test", source: "edge-api", nowMs: early });
+      const seen = (await live.get(ESTOP_KV_KEY))!;
+      assert.equal((await tap(`bot:estop:go:confirm:${await tagNow()}`)).action, "estop_go");
+      old.set(ESTOP_KV_KEY, seen);
+      assert.equal((await checkEstopReminderAndExpiry(env)).action, "reminder_sent");
+      old.delete(ESTOP_KV_KEY);
+      assert.equal((await truth()).active, false);
+
+      // A stop pressed while /restore is switching the PC link on leaves it off.
+      await setGlobalEstop(env, { setBy: "test", source: "telegram" });
+      assert.equal((await tap(`bot:estop:go:confirm:${await tagNow()}`)).action, "estop_go");
+      onBridge = () => setGlobalEstop(env, { setBy: "test", source: "telegram" });
+      assert.equal((await tap("bot:restore:confirm")).action, "restore_held");
+      assert.equal(JSON.parse((await live.get("config:remote_pc_bridge_enabled"))!).remote_pc_bridge_enabled, false);
+
+      // A button for an unreadable value is never tied to a newer stop read a moment later.
+      await live.put(ESTOP_KV_KEY, "{broken");
+      const broken = await readEstopState(env);
+      const brokenTag = await estopResumeTag(broken);
+      await setGlobalEstop(env, { setBy: "test", source: "telegram" });
+      assert.equal(await estopResumeTag(broken), brokenTag);
+      assert.equal((await tap(`bot:estop:go:confirm:${brokenTag}`)).action, "estop_go_stale");
+
+      // And Josh can still lift the stop that is really there.
+      assert.equal((await tap(`bot:estop:go:confirm:${await tagNow()}`)).action, "estop_go");
+      assert.equal((await truth()).active, false);
+      assert.equal((await tap("bot:restore:confirm")).action, "bot:restore:confirm");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("the hub's own record of the newest stop forgets only the stop that was lifted, and lapses after five minutes", async () => {
+    const store = new Map<string, unknown>();
+    const storage = { async get(k: string) { return store.get(k); }, async put(k: string, v: unknown) { store.set(k, v); }, async delete(k: string) { return store.delete(k); } };
+    const state = Object.assign(Object.create(EdgeHubState.prototype), { ctx: { storage } }) as EdgeHubState;
+    const origNow = Date.now;
+    try {
+      assert.equal(await state.recentStop(), null);
+      await state.noteStop("aaaa");
+      await state.noteStop("bbbb");
+      await state.forgetStop("aaaa");
+      assert.equal(await state.recentStop(), "bbbb");
+      const at = origNow();
+      Date.now = () => at + 4 * 60_000;
+      assert.equal(await state.recentStop(), "bbbb");
+      Date.now = () => at + 6 * 60_000;
+      assert.equal(await state.recentStop(), null);
+      await state.forgetStop("bbbb");
+      assert.equal(store.size, 0);
+    } finally {
+      Date.now = origNow;
     }
   });
 
@@ -1653,12 +2041,13 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       assert.match(String(tgCalls[0].text), /Global ESTOP Reminder/);
       assert.match(JSON.stringify(tgCalls[0].reply_markup), /bot:estop:go:confirm/);
 
-      // Verify state is STILL valid & active after last_reminded_at update (digest unaffected)
+      // Verify state is STILL valid & active and reminder timestamp is stored separately (estop:global untouched)
       const evAfterReminder = await readEstopState(env, t0 + ESTOP_REMINDER_MS + 60_000);
       assert.equal(evAfterReminder.ok, true);
       assert.equal(evAfterReminder.stopped, true);
       assert.equal(evAfterReminder.corrupt, false);
-      assert.equal(evAfterReminder.state?.last_reminded_at, new Date(t0 + ESTOP_REMINDER_MS).toISOString());
+      const reminded = JSON.parse((await oauthKv.get("estop:last-reminder"))!);
+      assert.equal(reminded.at, new Date(t0 + ESTOP_REMINDER_MS).toISOString());
 
       // T0 + 18h: only 6h since last reminder -> no duplicate
       const r18h = await checkEstopReminderAndExpiry(env, t0 + 18 * 3600 * 1000);
@@ -1685,7 +2074,12 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
       assert.equal(stillActive.state?.released_by, null);
 
       // Only the owner's release clears it
-      const released = await releaseGlobalEstop(env, { releasedBy: "josh", source: "telegram", nowMs: t0 + 400 * 24 * 3600 * 1000 });
+      const released = await releaseGlobalEstop(env, {
+        releasedBy: "josh",
+        source: "telegram",
+        expectTag: await estopResumeTag(stillActive),
+        nowMs: t0 + 400 * 24 * 3600 * 1000,
+      });
       assert.equal(released.ok, true);
       assert.equal((await readEstopState(env, t0 + 401 * 24 * 3600 * 1000)).stopped, false);
     } finally {
@@ -1829,7 +2223,11 @@ describe("Telegram Bot Commands & Voice Notes (DM-locked)", () => {
     assert.equal(retried, 1);
 
     // After human release, /api/workflows/run succeeds again (202)
-    await releaseGlobalEstop(env, { releasedBy: "josh:telegram:7094862245", source: "telegram" });
+    await releaseGlobalEstop(env, {
+      releasedBy: "josh:telegram:7094862245",
+      source: "telegram",
+      expectTag: await estopResumeTag(await readEstopState(env)),
+    });
     const afterRelease = await worker.fetch(
       new Request("https://edge.joshsimpson.me/api/workflows/run", {
         method: "POST",

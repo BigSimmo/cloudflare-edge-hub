@@ -1,8 +1,10 @@
 import type { Env, ShareLinkRow } from "./types";
 import { ensureOpsSchema } from "./opsDb";
-import { jsonResponse, matchesClinicalPolicy } from "./security";
+import { sharedDocumentWarning } from "./shareCheck";
+import { checkCorePatientData, jsonResponse, matchesClinicalPolicy } from "./security";
 
 export const MAX_SHARE_BYTES = 5 * 1024 * 1024; // 5 MiB limit
+export const SHARE_SECRET_REFUSED = "Blocked: this file looks like it holds a password, key or token";
 const TOKEN_RE = /^[A-Za-z0-9_-]{12,80}$/;
 
 function generateShareToken(): string {
@@ -35,6 +37,36 @@ function decodeBase64Bytes(b64: string): Uint8Array {
   return bytes;
 }
 
+/**
+ * Every way the bytes may read as text. The marker at the start can be wrong, and Windows tools often write UTF-16
+ * or an older one-byte encoding with no marker, so the file is checked in each reading that could be the real one.
+ */
+function possibleTexts(bytes: Uint8Array): string[] {
+  const utf8 = new TextDecoder("utf-8").decode(bytes);
+  const texts = [utf8];
+  if (utf8.includes("\ufffd")) texts.push(new TextDecoder("windows-1252").decode(bytes));
+  const nuls = [0, 0];
+  for (let i = 0; i < bytes.length; i++) if (bytes[i] === 0) nuls[i % 2]++;
+  // In UTF-16 text about every second byte is NUL: the odd ones in little-endian, the even ones in big-endian.
+  const many = bytes.length / 8;
+  if ((bytes[0] === 0xff && bytes[1] === 0xfe) || nuls[1] > many) texts.push(new TextDecoder("utf-16le").decode(bytes));
+  if ((bytes[0] === 0xfe && bytes[1] === 0xff) || nuls[0] > many) texts.push(new TextDecoder("utf-16be").decode(bytes));
+  return texts;
+}
+
+/** PDF, zip (Word, Excel), old Office and PNG files, told by how they start: the name alone proves nothing. */
+function hasBinaryHeader(bytes: Uint8Array): boolean {
+  const head = new TextDecoder("latin1").decode(bytes.subarray(0, 16));
+  return /^\s*%PDF-\d\.\d/.test(head) || head.startsWith("PK\x03\x04") || head.startsWith("\xd0\xcf\x11\xe0") || (bytes[0] === 0x89 && head.slice(1, 4) === "PNG");
+}
+
+/** Mostly readable characters. A few NULs prove nothing, so they don't count either way. */
+function readsAsText(text: string): boolean {
+  const chars = text.replaceAll("\0", "");
+  const unreadable = chars.match(/[\x01-\x08\x0e-\x1a\x1c-\x1f\x7f-\x9f\ufffd]/g)?.length ?? 0;
+  return unreadable <= chars.length * 0.05;
+}
+
 function isTextContentType(contentType: string, filename: string): boolean {
   const ct = contentType.toLowerCase();
   if (
@@ -49,6 +81,8 @@ function isTextContentType(contentType: string, filename: string): boolean {
   }
   return /\.(txt|md|json|csv|ya?ml|html?|xml|log|ts|js|py|ps1)$/i.test(filename);
 }
+
+const holdsSecret = (text: string): boolean => checkCorePatientData(text).reasons.includes("secret");
 
 export interface CreateShareInput {
   filename: string;
@@ -75,6 +109,7 @@ export async function createShareLink(env: Env, input: CreateShareInput) {
   if (matchesClinicalPolicy(safeFilename)) {
     throw new Error("Blocked by WA Health / clinical privacy policy");
   }
+  if (holdsSecret(safeFilename)) throw new Error(SHARE_SECRET_REFUSED);
 
   const hasText = typeof input.content === "string" && input.content.length > 0;
   const hasB64 = typeof input.content_base64 === "string" && input.content_base64.trim().length > 0;
@@ -100,13 +135,20 @@ export async function createShareLink(env: Env, input: CreateShareInput) {
         ? "text/plain; charset=utf-8"
         : "application/octet-stream";
 
-  if (hasText || isTextContentType(contentType, safeFilename)) {
-    const decodedText = hasText
-      ? input.content!
-      : new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(bytes);
-    if (matchesClinicalPolicy(decodedText)) {
+  const binary = !hasText && hasBinaryHeader(bytes);
+  const namedAsText = isTextContentType(contentType, safeFilename);
+  const texts = hasText ? [input.content!] : binary && !namedAsText ? [] : possibleTexts(bytes);
+  // Text of any stated type or name (a .env file has none) gets both checks. PDF, Word and other binaries don't.
+  const isText = hasText || (!binary && (namedAsText || texts.some(readsAsText)));
+  // A NUL may split a word (UTF-16) or stand between two, so read it both ways.
+  const readings = [...new Set(texts.flatMap((t) => [t.replaceAll("\0", ""), t.replaceAll("\0", " ")]))];
+  if (isText || namedAsText) {
+    if (readings.some((t) => matchesClinicalPolicy(t))) {
       throw new Error("Blocked by WA Health / clinical privacy policy");
     }
+  }
+  if (isText && readings.some((t) => holdsSecret(t))) {
+    throw new Error(SHARE_SECRET_REFUSED);
   }
 
   const rawTtl =
@@ -140,8 +182,10 @@ export async function createShareLink(env: Env, input: CreateShareInput) {
     )
     .run();
 
+  const warning = await sharedDocumentWarning(env, bytes, safeFilename, contentType);
   return {
     ok: true,
+    ...(warning ? { warning } : {}),
     token,
     url: `https://edge.joshsimpson.me/s/${token}`,
     filename: safeFilename,

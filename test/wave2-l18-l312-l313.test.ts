@@ -43,6 +43,10 @@ function createWave2Env(overrides: Record<string, unknown> = {}) {
   const queued: unknown[] = [];
 
   const stateStub = {
+    async noteStop(_tag: string, until: number | null = null) { return until; },
+    async recentStop() { return null; },
+    async forgetStop() {},
+    async requeueUnsentGithubWorkflow() {},
     async enqueueItem(input: Record<string, unknown>) {
       return {
         id: String(input.id || "item-1"),
@@ -187,10 +191,10 @@ describe("Wave 2 L1.8: Per-client tool allow-lists, readonly PC cmd, and Grok-bo
       assert.equal(httpResp.status, 403);
     }
 
-    // Dot gets Draft-Only mail_outlook_* tools (no send tool exists)
-    assert.equal(isToolAllowedForClient("dot", "mail_outlook_read", env), true);
+    // Dot gets mail search only (no read, draft or send tool exists here)
+    assert.equal(isToolAllowedForClient("dot", "mail_outlook_read", env), false);
     assert.equal(isToolAllowedForClient("dot", "mail_outlook_search", env), true);
-    assert.equal(isToolAllowedForClient("dot", "mail_outlook_draft", env), true);
+    assert.equal(isToolAllowedForClient("dot", "mail_outlook_draft", env), false);
     assert.equal(isToolAllowedForClient("dot", "mail_outlook_send", env), false);
     assert.equal(isToolAllowedForClient("dot", "edge_pc_cmd_enqueue", env), false);
   });
@@ -272,6 +276,7 @@ describe("Wave 2 L3-12: Truthful monitors (200 only, 405=down, tunnel=unknown, d
     assert.ok(targets.every((t) => t.expectedStatuses.length === 1 && t.expectedStatuses[0] === 200));
     assert.ok(targets.some((t) => t.url === "https://psychiatry.tools"));
     assert.ok(targets.some((t) => t.url === "https://bedchart.com/sign-in"));
+    assert.equal(targets.find((t) => t.name === "ward-flow-backend")?.expectJsonStatusOk, true);
     const legacyEnv = { ...env, CROSSWALK_RELAY_URL: "https://retired.invalid/health" };
     assert.deepEqual(buildMonitorTargets(legacyEnv), targets);
     assert.ok(!targets.some((t) => t.name === "crosswalk-relay"));

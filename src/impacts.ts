@@ -16,6 +16,7 @@ export const IMPACTS: Readonly<Record<string, string>> = Object.freeze({
   "zotero-mcp-tools": "Citation and PDF search tools can't be listed or used",
   "psychiatry-tools": "Psychiatry calculators and helper tools are unreachable",
   bedchart: "The bed chart site is unreachable",
+  "ward-flow-backend": "Ward Flow's shared board can't load or save",
   "ward-flow": "The Ward Flow site is unreachable",
   communication: "The Communication site is unreachable",
   "hermes-agent": "Hermes cloud coordination and phone messaging stop",

@@ -68,11 +68,15 @@ function createRealStateFixture() {
     CF_ACCOUNT_ID: "3595a7fd319d3f70688957006273406a",
   } as unknown as Env;
 
+  const kvStorage = new Map<string, unknown>();
   const ctx = {
     blockConcurrencyWhile(fn: () => Promise<void>) {
       return fn();
     },
     storage: {
+      async get(key: string) { return kvStorage.get(key); },
+      async put(key: string, val: unknown) { kvStorage.set(key, val); },
+      async delete(key: string) { kvStorage.delete(key); },
       sql: {
         exec(query: string, ...args: (string | number | null)[]) {
           if (!args.length && /CREATE TABLE/.test(query)) {
@@ -309,6 +313,36 @@ describe("repair then alert in the cron cycle", () => {
     assert.equal(pings.filter((p) => p.startsWith("RED:")).length, 1);
     assert.equal(pings.filter((p) => p.startsWith("OK:")).length, 1);
     assert.equal(pings.length, 2);
+  });
+
+  it("a PC tunnel target alerts on its third failed check in a row; other targets are unchanged", async () => {
+    const { f, h, cycle } = setup();
+    h.healthy = true;
+    f.env.ALERTS_TO_PAPERCLIP = "health-only";
+    const sent: string[] = [];
+    let down = "";
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.includes("api.telegram.org")) { sent.push(String(JSON.parse(String(init?.body)).text)); return Response.json({ ok: true, result: { message_id: 1 } }); }
+      if (down && url.startsWith(down)) return new Response("made up", { status: 530 });
+      return Response.json({ status: "ok", ok: true, com_ok: true, name: "OpenClaw", result: { tools: [{ name: "stub" }] } });
+    }) as typeof fetch;
+    const downTasks = () => (f.db.prepare("SELECT COUNT(*) AS c FROM alert_events WHERE source_key LIKE 'cloud-health:monitor:%' AND op = 'open'").get() as { c: number }).c;
+    const run = async (url: string) => { down = url; await cycle(); return sent.length; };
+    const RAG = "https://clinical-rag.joshsimpson.me/health";
+    assert.equal(await run(RAG), 0);
+    assert.equal(await run(RAG), 0);
+    assert.equal(await run(""), 0, "two failures then a recovery say nothing");
+    assert.equal(await run(RAG), 0);
+    assert.equal(await run(RAG), 0);
+    assert.equal(downTasks(), 0);
+    assert.equal(await run(RAG), 1);
+    assert.match(sent[0], /^RED: .*clinical-rag/);
+    assert.equal(downTasks(), 1);
+    assert.equal(await run(RAG), 1);
+    assert.equal(await run(""), 2);
+    assert.match(sent[1], /^OK: .*clinical-rag/);
+    assert.equal(await run("https://psychiatry.tools"), 3, "alerts in its first failed cycle, as before");
   });
 
   it("a one-cycle outage still closes its task, and a later outage opens a new one", async () => {

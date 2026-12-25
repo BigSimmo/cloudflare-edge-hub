@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { describe, it, afterEach } from "node:test";
+import { after, before, describe, it, afterEach } from "node:test";
 import worker from "../src/index.ts";
 import {
   applyPriorityFloor,
@@ -11,12 +11,14 @@ import {
   readAlertDigestState,
   type InstantAlertType,
 } from "../src/alertBudget.ts";
-import { DEADMAN_KV_KEY, sendTelegramAlert, evaluateCloudDeadManAlarm } from "../src/monitor.ts";
+import { resendRefusedAlerts } from "../src/telegramRetry.ts";
+import { DEADMAN_KV_KEY, runMonitorCycle, sendTelegramAlert, evaluateCloudDeadManAlarm } from "../src/monitor.ts";
 import { createDefaultDeps, runIncidentCycle } from "../src/incidents.ts";
-import { bridgeInboxAlerts } from "../src/alertBridge.ts";
+import { bridgeInboxAlerts, tellStuckAlerts } from "../src/alertBridge.ts";
 import { setGlobalEstop, ESTOP_KV_KEY } from "../src/estop.ts";
 import { EdgeHubState } from "../src/state.ts";
 import { ingestStructuredEmail } from "../src/email.ts";
+import { checkWatchers } from "../src/watchers.ts";
 import { checkPaperclipBackupFreshness } from "../src/paperclipBackups.ts";
 import type { Env } from "../src/types.ts";
 
@@ -158,11 +160,15 @@ function createFixture(overrides: Partial<Env> = {}) {
     ...overrides,
   } as unknown as Env;
 
+  const kvStorage = new Map<string, unknown>();
   const ctx = {
     blockConcurrencyWhile(fn: () => Promise<void>) {
       return fn();
     },
     storage: {
+      async get(key: string) { return kvStorage.get(key); },
+      async put(key: string, val: unknown) { kvStorage.set(key, val); },
+      async delete(key: string) { kvStorage.delete(key); },
       sql: {
         exec(query: string, ...args: (string | number | null)[]) {
           if (!args.length && /CREATE TABLE/.test(query)) {
@@ -694,11 +700,15 @@ describe("alert budget delivery rules", () => {
     assert.equal(f.telegramPings.length, 1);
   });
 
-  it("overflow beyond 50 distinct lines becomes its own '+N more' line; a Paperclip failure does not block Telegram", async () => {
-    const f = createFixture();
-    for (let i = 0; i < 53; i++) {
-      await dispatchTelegramAlert(f.env, "x", { category: "routine_notice", digestText: `Notice number ${i}`, nowMs: Date.parse("2026-12-19T14:00:00Z") + i });
+  const queueNotices = async (f: ReturnType<typeof createFixture>, count: number, text = (i: number) => `Notice number ${i}`) => {
+    for (let i = 0; i < count; i++) {
+      await dispatchTelegramAlert(f.env, "x", { category: "routine_notice", digestText: text(i), nowMs: Date.parse("2026-12-19T14:00:00Z") + i });
     }
+  };
+
+  it("shows every line when more than 50 are queued; a Paperclip failure does not block Telegram", async () => {
+    const f = createFixture();
+    await queueNotices(f, 53);
     (f.state as unknown as { recordAlertEvent: unknown }).recordAlertEvent = async () => {
       throw new Error("paperclip down");
     };
@@ -706,8 +716,58 @@ describe("alert budget delivery rules", () => {
     assert.equal(res.sent, true);
     assert.equal(res.paperclipRecorded, false);
     assert.equal(f.telegramPings.length, 1);
-    assert.match(f.telegramPings[0], /^- \+3 more$/m);
+    for (let i = 0; i < 53; i++) assert.match(f.telegramPings[0], new RegExp(`^- Notice number ${i}$`, "m"));
     assert.equal((await queueRows(f.env)).length, 0);
+  });
+
+  it("splits a long digest and, when a part fails, deletes and repeats nothing wrongly", async () => {
+    const f = createFixture();
+    await queueNotices(f, 60, (i) => `Notice ${i}: ${"made up words ".repeat(9)}`);
+    const inner = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) =>
+      ++calls === 2 ? new Response("telegram error", { status: 500 }) : inner(input, init)) as typeof fetch;
+
+    const first = await flushAlertDigest(f.env, Date.parse("2026-12-19T23:30:00Z"));
+    assert.equal(first.sent, false);
+    assert.equal(first.telegramSent, true);
+    const left = (await queueRows(f.env)).length;
+    assert.ok(left > 0 && left < 60);
+
+    assert.equal((await flushAlertDigest(f.env, Date.parse("2026-12-19T23:35:00Z"))).sent, true);
+    assert.equal((await queueRows(f.env)).length, 0);
+    assert.ok(f.telegramPings.length >= 2);
+    assert.ok(f.telegramPings.every((t) => t.length <= 3500));
+    assert.match(f.telegramPings[0], /part 1 of \d/);
+    const shown = f.telegramPings.join("\n");
+    for (let i = 0; i < 60; i++) assert.equal(shown.split(`- Notice ${i}:`).length, 2, `line ${i} shown once`);
+  });
+
+  it("sends at most four parts a day and keeps the rest for the next one", async () => {
+    const f = createFixture();
+    await queueNotices(f, 200, (i) => `Notice ${i}: ${"made up words ".repeat(9)}`);
+    assert.equal((await flushAlertDigest(f.env, Date.parse("2026-12-19T23:30:00Z"))).sent, true);
+    const left = (await queueRows(f.env)).length;
+    assert.equal(f.telegramPings.length, 4);
+    assert.match(f.telegramPings[3], new RegExp(`\\+${left} more in tomorrow's digest`));
+    assert.equal((await flushAlertDigest(f.env, Date.parse("2026-12-19T23:35:00Z"))).sent, false);
+    assert.equal((await flushAlertDigest(f.env, Date.parse("2026-12-20T23:30:00Z"))).sent, true);
+    assert.ok((await queueRows(f.env)).length < left);
+  });
+
+  it("finishes a digest that a crash cut short, but never takes over one still running", async () => {
+    const f = createFixture();
+    await queueNotices(f, 2);
+    const at = Date.parse("2026-12-19T23:30:00Z");
+    const sqlite = (f.env.OPS_DB as unknown as { sqlite: DatabaseSync }).sqlite;
+    sqlite.prepare("INSERT INTO alert_digest_sent (awst_date, claimed_at) VALUES (?, ?)").run("2026-12-20", at);
+    assert.equal((await flushAlertDigest(f.env, at, at + 60_000)).sent, false);
+    assert.equal((await flushAlertDigest(f.env, at + 300_000, at + 300_000)).sent, true);
+    assert.equal(f.telegramPings.length, 1);
+    // Finished for the day: a later line waits for tomorrow.
+    await queueNotices(f, 1);
+    assert.equal((await flushAlertDigest(f.env, at + 900_000, at + 900_000)).sent, false);
+    assert.equal(f.telegramPings.length, 1);
   });
 
   it("health audit summary: all healthy is routine (queued); any target down is an outage (instant)", async () => {
@@ -734,5 +794,358 @@ describe("alert budget delivery rules", () => {
     assert.equal(down.f.telegramPings.length, 1);
     assert.match(down.f.telegramPings[0], /Health audit: \d+\/\d+ healthy/);
     assert.equal((await queueRows(down.f.env)).length, 0);
+  });
+});
+
+describe("outside watch hears about failed jobs", () => {
+  // Midday in Perth: the digest is held at night, so the real clock would change the result.
+  const realNow = Date.now;
+  const RealDate = Date;
+  before(() => {
+    const midday = Math.floor(realNow() / 86_400_000) * 86_400_000 + 4 * 3_600_000;
+    // `new Date()` has to agree with Date.now(), or the tests fail in the morning in Perth.
+    globalThis.Date = class extends RealDate {
+      constructor(...args: any[]) { super(...((args.length ? args : [Date.now()]) as [number])); }
+    } as DateConstructor;
+    Date.now = () => midday;
+  });
+  after(() => { globalThis.Date = RealDate; });
+
+  /** The pings of `runs` five-minute runs. A run that sends none shows as "none". */
+  async function pingsFor(prepare: (f: ReturnType<typeof createFixture>) => Promise<void> | void, runs = 1, between: (f: ReturnType<typeof createFixture>, run: number) => void = () => {}) {
+    const f = createFixture({ HEALTHCHECKS_HUB_PING_URL: "https://hc-ping.com/11111111-2222-3333-4444-555555555555" } as Partial<Env>);
+    await prepare(f);
+    const inner = globalThis.fetch;
+    const pings: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (!url.startsWith("https://hc-ping.com/")) return inner(input, init);
+      pings.push(url.endsWith("/fail") ? "fail" : "ok");
+      return new Response("OK");
+    }) as typeof fetch;
+    for (let run = 1; run <= runs; run++) {
+      between(f, run);
+      const waited: Promise<unknown>[] = [];
+      await worker.scheduled({ cron: "*/5 * * * *", scheduledTime: Date.now() } as ScheduledController, f.env, {
+        waitUntil: (p: Promise<unknown>) => waited.push(p),
+      } as unknown as ExecutionContext);
+      await Promise.all(waited);
+      if (pings.length < run) pings.push("none");
+    }
+    globalThis.fetch = inner;
+    return pings;
+  }
+  const stuckEvent = async (f: ReturnType<typeof createFixture>, hoursAgo: number) => {
+    await f.state.recordAlertEvent({ eventId: "e1", sourceKey: "ci:made-up", op: "open", kind: "ci", title: "Made up", detail: "Made up", priority: "high" } as Parameters<EdgeHubState["recordAlertEvent"]>[0]);
+    f.db.prepare("UPDATE alert_events SET created_at = ?").run(new Date(Date.now() - hoursAgo * 3_600_000).toISOString());
+    const service = f.env.PAPERCLIP_SERVICE!;
+    f.env.PAPERCLIP_SERVICE = {
+      fetch: async (url: string, init: RequestInit = {}) =>
+        init.method === "POST" ? new Response("no", { status: 500 }) : service.fetch(url, init),
+    } as unknown as Fetcher;
+  };
+
+  /** An alert recorded two hours before `nowMs`. */
+  const addStuck = async (f: ReturnType<typeof createFixture>, id: string, sourceKey: string, nowMs: number) => {
+    f.db.prepare(`INSERT INTO alert_events (event_id, source_key, op, kind, title, detail, priority, created_at)
+      VALUES (?, ?, 'open', 'health', 'Made up', 'Made up', 'high', ?)`).run(id, sourceKey, new Date(nowMs - 2 * 3_600_000).toISOString());
+  };
+
+  it("pings success when the jobs worked", async () => {
+    assert.deepEqual(await pingsFor(() => {}), ["ok"]);
+  });
+
+  it("pings fail when the health alerts, the bridge or the digest failed", async () => {
+    const boom = async () => { throw new Error("made up failure"); };
+    assert.deepEqual(await pingsFor((f) => { (f.state as any).listPendingSourceHeads = boom; }, 3), ["none", "fail", "fail"], "bridge");
+    assert.deepEqual(await pingsFor((f) => {
+      const get = f.env.OAUTH_KV!.get.bind(f.env.OAUTH_KV) as (key: string) => Promise<string | null>;
+      (f.env.OAUTH_KV as any).get = (key: string) => (key === "health:agent-list-unreadable" ? boom() : get(key));
+    }, 2), ["none", "fail"], "health");
+    assert.deepEqual(await pingsFor(async (f) => {
+      await dispatchTelegramAlert(f.env, "x", { category: "routine_notice", digestText: "Notice", nowMs: Date.now() - 2 * 86_400_000 });
+      const db = f.env.OPS_DB as unknown as { sqlite: DatabaseSync };
+      db.sqlite.exec("DROP TABLE alert_digest_sent");
+    }, 2), ["none", "fail"], "digest");
+  });
+
+  it("one brief failed run pages nobody, a good run resets the count, and an unusable count fails at once", async () => {
+    const boom = async () => { throw new Error("made up failure"); };
+    const failOn = (bad: number[]) => (f: ReturnType<typeof createFixture>, run: number) => {
+      if (bad.includes(run)) (f.state as any).alertEventCounts = boom;
+      else delete (f.state as any).alertEventCounts;
+    };
+    assert.deepEqual(await pingsFor(() => {}, 7, failOn([1, 5, 6])), ["none", "ok", "ok", "ok", "none", "fail", "ok"]);
+    assert.deepEqual(await pingsFor(() => {}, 6, failOn([1, 3, 6])), ["none", "ok", "fail", "ok", "ok", "fail"], "failing every second or third run is heard");
+    for (const op of ["get", "put"] as const) {
+      assert.deepEqual(await pingsFor((f) => {
+        const real = f.env.OAUTH_KV![op].bind(f.env.OAUTH_KV) as (...a: any[]) => Promise<unknown>;
+        (f.env.OAUTH_KV as any)[op] = (key: string, ...rest: unknown[]) => (key.startsWith("outside-watch:") ? boom() : real(key, ...rest));
+      }, 1, failOn([1])), ["fail"], op);
+    }
+  });
+
+  it("a failure only in the hourly docs step is reported at once, as the next run skips that step", async () => {
+    const failDocs = async (f: ReturnType<typeof createFixture>) => {
+      const db = f.env.OPS_DB as any;
+      const prepare = db.prepare.bind(db);
+      db.prepare = (sql: string) => {
+        if (/SELECT[\s\S]*FROM doc_register/.test(sql)) throw new Error("made up failure");
+        return prepare(sql);
+      };
+    };
+    const noon = Date.now;
+    try {
+      assert.deepEqual(await pingsFor(failDocs, 2, (_f, run) => { Date.now = () => noon() + (run - 1) * 300_000; }), ["fail", "ok"]);
+    } finally {
+      Date.now = noon;
+    }
+  });
+
+  it("a slow resend is cut off, and alerts not reached in time are kept", async () => {
+    const f = createFixture();
+    f.setTelegramOk(false);
+    for (const n of [1, 2, 3]) await sendTelegramAlert(f.env, `Made-up alert ${n}`, { category: "outage", retryRefused: true });
+    let calls = 0;
+    globalThis.fetch = ((_u: unknown, init?: RequestInit) => new Promise((_ok, fail) => {
+      calls++;
+      const keepAlive = setTimeout(() => {}, 1000);
+      init?.signal?.addEventListener("abort", () => { clearTimeout(keepAlive); fail(new Error("timed out")); });
+    })) as typeof fetch;
+    assert.equal(await resendRefusedAlerts(f.env, { sendMs: 20, runMs: 10 }), false);
+    assert.equal(calls, 1);
+    assert.deepEqual((await f.state.takeTelegramRetries()).texts, ["Made-up alert 2", "Made-up alert 3"]);
+  });
+
+  it("a PC target failing two of every three checks alerts once half of the last 12 have failed", async () => {
+    const f = createFixture();
+    const inner = globalThis.fetch;
+    let down = false;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) =>
+      down && String(input).startsWith("https://clinical-rag.joshsimpson.me/health") ? new Response("made up", { status: 530 }) : inner(input, init)) as typeof fetch;
+    const red = () => f.telegramPings.filter((t) => /^RED: .*clinical-rag/.test(t)).length;
+    const after: number[] = [];
+    for (let run = 1; run <= 8; run++) {
+      down = run % 3 !== 0;
+      await runMonitorCycle(f.env, { flushInboxIfHealthy: false, notifyOnTransition: true, repairThenAlert: true });
+      after.push(red());
+    }
+    assert.deepEqual(after, [0, 0, 0, 0, 0, 0, 0, 1]);
+  });
+
+  it("a stuck alert is told once and is not a dead hub; a new one is told again; a cleared one is forgotten", async () => {
+    let told: string[] = [];
+    const pings = await pingsFor(async (f) => { await stuckEvent(f, 30); told = f.telegramPings; }, 4, (f, run) => {
+      if (run === 3) {
+        f.db.prepare(`INSERT INTO alert_events (event_id, source_key, op, kind, title, detail, priority, created_at)
+          VALUES ('e2', 'cloud-health:health:agent:made-up-agent', 'open', 'health', 'Made up', 'Private detail', 'high', ?)`)
+          .run(new Date(Date.now() - 2 * 3_600_000).toISOString());
+      }
+    });
+    assert.deepEqual(pings, ["ok", "ok", "ok", "ok"]);
+    assert.deepEqual(told.map((t) => t.split(".")[0]), [
+      "AMBER: One hub alert couldn't be filed as a task: ci made-up",
+      "AMBER: One hub alert couldn't be filed as a task: health agent",
+    ]);
+
+    const f = createFixture();
+    await stuckEvent(f, 2);
+    assert.equal(await tellStuckAlerts(f.env), true);
+    assert.equal((await f.state.stuckAlerts(new Date().toISOString()))[0].told, true);
+    f.db.exec("UPDATE alert_events SET status = 'done'");
+    assert.equal(await tellStuckAlerts(f.env), true);
+    f.db.exec("UPDATE alert_events SET status = 'pending'");
+    assert.equal((await f.state.stuckAlerts(new Date().toISOString()))[0].told, false);
+  });
+
+  it("the outside watch still hears about a stuck alert when the message can't be sent, recorded or checked", async () => {
+    assert.deepEqual(await pingsFor(async (f) => { await stuckEvent(f, 2); f.setTelegramOk(false); }, 2), ["none", "fail"]);
+    let sent: string[] = [];
+    for (const method of ["markStuckAlertsTold", "stuckAlerts"]) {
+      assert.deepEqual(await pingsFor(async (f) => {
+        await stuckEvent(f, 2);
+        (f.state as any)[method] = async () => { throw new Error("made up failure"); };
+        sent = f.telegramPings;
+      }, 2), ["none", "fail"], method);
+      assert.deepEqual(sent, [], "nothing is sent that would repeat every run");
+    }
+    assert.deepEqual(await pingsFor((f) => stuckEvent(f, 0)), ["ok"], "under an hour is not stuck");
+  });
+
+  it("a refused message whose claim can't be taken back reaches the outside watch at once, because the next run won't try again", async () => {
+    assert.deepEqual(await pingsFor(async (f) => {
+      await stuckEvent(f, 2);
+      f.setTelegramOk(false);
+      (f.state as any).restoreStuckAlertsTold = async () => { throw new Error("made up failure"); };
+    }, 2), ["fail", "ok"]);
+  });
+
+  it("at night a stuck alert waits for the morning digest", async () => {
+    const f = createFixture();
+    await stuckEvent(f, 40);
+    const night = Math.floor(realNow() / 86_400_000) * 86_400_000 + 16 * 3_600_000; // midnight in Perth
+    assert.equal(await tellStuckAlerts(f.env, night), true);
+    assert.equal(await tellStuckAlerts(f.env, night), true);
+    assert.equal(f.telegramPings.length, 0);
+    assert.deepEqual((await queueRows(f.env)).map((r) => r.text), ["One hub alert couldn't be filed as a task: ci made-up."]);
+  });
+
+  it("at night a guard, security, total outage or unknown alert is told at once, and named first", async () => {
+    const night = Math.floor(realNow() / 86_400_000) * 86_400_000 + 16 * 3_600_000;
+    for (const key of ["cloud-health:monitor:paperclip-vm-guard-lease", "sec:made/up:secret_scanning_alert:1", "cloud-health:approval-forgery:2026-01-01",
+      "cloud-health:health:backup", "cloud-health:monitor:pc-link", "cloud-health:monitor:paperclip-hub", "made-up-new-kind:x"]) {
+      const f = createFixture();
+      for (const [i, k] of ["ci:a", "health:agent:b", "queue", "monitor:bedchart", key].entries()) await addStuck(f, `e${i}`, k, night);
+      assert.equal(await tellStuckAlerts(f.env, night), true);
+      assert.equal(f.telegramPings.length, 1, key);
+      assert.equal((await queueRows(f.env)).length, 0, key);
+      if (!/pc-link|paperclip-hub/.test(key)) assert.match(f.telegramPings[0], new RegExp(`filed as tasks: ${key.replace("cloud-health:", "").split(":").slice(0, 2).join(" ").replace("/", "_")}`));
+    }
+  });
+
+  it("tells each source at most once a day, but every new guard event", async () => {
+    const f = createFixture();
+    const noon = Date.now();
+    const tell = async (id: string, key: string, at: number) => { await addStuck(f, id, key, at); assert.equal(await tellStuckAlerts(f.env, at), true); return f.telegramPings.length; };
+    assert.equal(await tell("e1", "ci:made-up", noon), 1);
+    assert.equal(await tell("e2", "ci:made-up", noon + 3_600_000), 1);
+    f.db.exec("UPDATE alert_events SET status = 'done'");
+    assert.equal(await tellStuckAlerts(f.env, noon + 3_600_000), true);
+    assert.equal(await tell("e3", "ci:made-up", noon + 2 * 3_600_000), 1, "still remembered once it had cleared");
+    assert.equal(await tell("g1", "monitor:made-up-guard", noon + 2 * 3_600_000), 2);
+    assert.equal(await tell("g2", "monitor:made-up-guard", noon + 3 * 3_600_000), 3);
+    assert.equal(await tellStuckAlerts(f.env, noon + 3 * 3_600_000), true);
+    assert.equal(f.telegramPings.length, 3);
+    assert.equal(await tellStuckAlerts(f.env, noon + 25 * 3_600_000), true);
+    assert.equal(f.telegramPings.length, 4);
+  });
+
+  it("a refused message takes its claim back, so the next run tells it", async () => {
+    const f = createFixture();
+    await stuckEvent(f, 2);
+    f.setTelegramOk(false);
+    assert.equal(await tellStuckAlerts(f.env), false);
+    f.setTelegramOk(true);
+    const before = f.telegramPings.length;
+    assert.equal(await tellStuckAlerts(f.env), true);
+    assert.equal(await tellStuckAlerts(f.env), true);
+    assert.equal(f.telegramPings.length, before + 1);
+  });
+
+  it("resends a refused alert once on the next run, and one refused twice reaches the outside watch at once", async () => {
+    const refuse = async (f: ReturnType<typeof createFixture>) => {
+      f.setTelegramOk(false);
+      for (let i = 0; i < 2; i++) await sendTelegramAlert(f.env, "Made-up alert", { category: "outage", retryRefused: true });
+      await sendTelegramAlert(f.env, "Its caller sends this again", { category: "outage" });
+    };
+    let sent: string[] = [];
+    assert.deepEqual(await pingsFor(async (f) => { await refuse(f); f.setTelegramOk(true); sent = f.telegramPings; }, 2), ["ok", "ok"]);
+    assert.deepEqual(sent, ["Made-up alert"]);
+    assert.deepEqual(await pingsFor(refuse, 2), ["fail", "ok"]);
+  });
+
+  it("keeps at most 20 cleaned refused alerts, and counts any beyond that as lost", async () => {
+    const f = createFixture();
+    f.setTelegramOk(false);
+    for (let i = 0; i < 21; i++) await sendTelegramAlert(f.env, `Alert ${i} Bearer ${"a1B2".repeat(12)}`, { category: "outage", retryRefused: true });
+    const kept = await f.state.takeTelegramRetries();
+    assert.equal(kept.texts.length, 20);
+    assert.equal(kept.dropped, 1);
+    assert.doesNotMatch(kept.texts.join(), /a1B2a1B2/);
+    assert.deepEqual(await f.state.takeTelegramRetries(), { texts: [], dropped: 0 });
+  });
+});
+
+describe("email: plain faults and refused clinical mail", () => {
+  const mail = (env: Env, subject: string, text = "See the made-up console.") =>
+    ingestStructuredEmail({ ...env, AI: undefined } as Env, {
+      from: "a@example.com", to: "hub@joshsimpson.me", subject, text,
+      headers: { "list-unsubscribe": "<https://example.test/u>", precedence: "bulk" },
+    } as Parameters<typeof ingestStructuredEmail>[1]);
+
+  it("keeps a plain fault sent through a bulk mailer and still drops marketing", async () => {
+    const f = createFixture();
+    for (const subject of ["Backup failed", "Monitor is DOWN: example.test", "Your domain example.test is expiring in 3 days", "CVE-2026-1234 found in your project"]) {
+      assert.equal((await mail(f.env, subject)).accepted, true, subject);
+    }
+    for (const subject of ["Prices down 50%", "Urgent: last chance", "Weekly security news", "Your GitHub digest", "Special offer: never have a failed backup"]) {
+      assert.equal((await mail(f.env, subject)).accepted, false, subject);
+    }
+  });
+
+  it("never lets the AI rank a plain fault low, whatever its wording, and leaves all-clears alone", async () => {
+    const send = async (subject: string) => {
+      const f = createFixture();
+      const env = { ...f.env, AI: { run: async () => ({ response: JSON.stringify({ urgency: "low", summary: "made up" }) }) } } as unknown as Env;
+      return ingestStructuredEmail(env, { from: "a@example.com", to: "hub@joshsimpson.me", subject, text: "See the console." });
+    };
+    for (const subject of ["Production database backup failed", "Host is unreachable", "Database crashed", "Job timed out", "2 errors in nightly job", "Certificate expires in 3 days",
+      "Disk 0 failed on nas1", "Deploy of v2.0 failed", "3 failed, 0 errors", "Backup failed: database could not be restored", "Server down, not fixed",
+      "Host is unreachable: name could not be resolved", "Error: 0x80070005 in backup",
+      "Node-0 failed", "Pod web-0 failed", "CPU-0 failure", "Disk: 0 failed", "Backup error: 0 files copied", "Failure: 0 backups found", "Port 0/1 failed", "Failed: 0 files copied",
+      "Fixed-schedule backup failed", "Outage not resolved", "Outage resolved, backup failed", "Resolved: outage, but site is down again", "Backup failed: server is up (was down for 5 minutes)",
+      "Outage now over 2 hours: api.example", "Outage has been over 4 hours, no update", "Resolved: disk error. New: backup failed", "Backup failed: 0 - no files copied", "db-1 is up, db-2 was down",
+      "Backup did not complete", "Site not responding"]) {
+      const r = await send(subject);
+      assert.equal(r.accepted, true, subject);
+      assert.match(r.event.summary ?? "", /^\[high\]/, subject);
+    }
+    for (const subject of ["Backup finished with 0 errors", "Resolved: outage on example.test", "[Monitor] RESOLVED: site down", "Nightly backup complete - errors: 0",
+      "Failed: 0, OK: 12", "failures: 0", "0 of 12 jobs failed", "Backup completed error-free", "Scan: no vulnerabilities",
+      "Outage resolved", "Incident resolved: outage on x", "Re: Resolved: outage", "Monitor is UP (was down for 5 minutes)", "Fwd: [Resolved] server down", "Backup: 0 errors", "Backup completed: 0 failed",
+      "errors: 0 warnings: 3", "Jobs: 0/12 failed", "Outage has been resolved on example.test", "Outage is over", "No security vulnerabilities found", "\u2705 Resolved: API outage", "Jobs: 12 ok / 0 failed"]) {
+      assert.doesNotMatch((await send(subject)).event.summary ?? "", /^\[(high|critical)\]/, subject);
+    }
+  });
+
+  it("says once that clinical mail was refused, with nothing from it", async () => {
+    const f = createFixture();
+    const refused = await mail(f.env, "Discharge for UMRN A1234567", "Patient John Citizen, made up");
+    assert.equal(refused.reason, "blocked_clinical_policy");
+    assert.equal(refused.alertSent, true);
+    await mail(f.env, "Another UMRN A7654321", "Patient Jane Citizen, made up");
+    assert.equal(f.telegramPings.length, 1);
+    assert.match(f.telegramPings[0], /details withheld/i);
+    assert.doesNotMatch(f.telegramPings[0], /A1234567|Citizen|Discharge|example\.com/);
+  });
+
+  it("tries the refused-mail alert again if Telegram did not take it", async () => {
+    const f = createFixture();
+    f.setTelegramOk(false);
+    assert.equal((await mail(f.env, "UMRN A1234567")).alertSent, false);
+    f.setTelegramOk(true);
+    assert.equal((await mail(f.env, "UMRN A1234567")).alertSent, true);
+  });
+});
+
+describe("page watchers that stop working", () => {
+  const DAY = 86_400_000;
+  const START = Date.parse("2026-12-01T01:00:00Z");
+  const page = "Public guideline text about a made-up topic. ".repeat(20);
+  async function run(replies: Array<() => Response>) {
+    const f = createFixture();
+    const queued: number[] = [];
+    let last: Awaited<ReturnType<typeof checkWatchers>>;
+    for (const [day, reply] of replies.entries()) {
+      globalThis.fetch = (async () => reply()) as typeof fetch;
+      last = await checkWatchers(f.env, { ids: ["tga-safety-alerts"], nowMs: START + day * DAY });
+      queued.push((await queueRows(f.env)).length);
+    }
+    return { f, queued, last: last! };
+  }
+  const ok = () => new Response(`<main>${page}</main>`);
+  const down = () => new Response("nope", { status: 503 });
+  const blocked = () => new Response(`<main>Checking your browser before you continue. ${"Please wait. ".repeat(20)}</main>`);
+
+  it("tells once after three days of errors, and again only after it has worked", async () => {
+    const { f, queued } = await run([ok, down, down, down, down, ok, down, down, down]);
+    assert.deepEqual(queued, [0, 0, 0, 1, 1, 1, 1, 1, 2]);
+    assert.match((await queueRows(f.env))[0].text, /not readable since 2026-12-02/);
+  });
+
+  it("treats a block page as an error, not as a change", async () => {
+    const { queued, last } = await run([ok, blocked, blocked, blocked, ok]);
+    assert.deepEqual(queued, [0, 0, 0, 1, 1]);
+    assert.equal(last.changed, 0);
   });
 });

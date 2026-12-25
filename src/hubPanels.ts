@@ -28,6 +28,22 @@ export interface NeedItem {
 export interface WaitingOnYou { known: boolean; count: number; ids: string[] }
 export interface NeedsYou { items: NeedItem[]; total: number; hidden: number; waiting: WaitingOnYou }
 
+/** Only fixed display copy and a validated UTC timestamp leave the monitor store. */
+export function switchboardWatchdogPanel(heartbeat: unknown, nowMs: number) {
+  if (!heartbeat || typeof heartbeat !== "object" || !("lastHeartbeatAt" in heartbeat)) return null;
+  const lastHeartbeatAt = heartbeat.lastHeartbeatAt;
+  if (typeof lastHeartbeatAt !== "string") return null;
+  const lastMs = Date.parse(lastHeartbeatAt);
+  if (!Number.isFinite(lastMs) || new Date(lastMs).toISOString() !== lastHeartbeatAt || nowMs - lastMs < 300_000) return null;
+  return { title: "Switchboard watchdog", detail: "No heartbeat for at least five minutes", last_heartbeat_at: lastHeartbeatAt };
+}
+
+export function switchboardPanel(watch: { heartbeat: unknown; backupOverdue: boolean } | null, nowMs: number) {
+  if (!watch) return { title: "Switchboard monitor unreadable", detail: "Its stored state could not be checked" };
+  return switchboardWatchdogPanel(watch.heartbeat, nowMs) ??
+    (watch.backupOverdue ? { title: "Switchboard backup overdue", detail: "No receipt backup for more than 48 hours" } : null);
+}
+
 export const BACKUP_MAX_AGE_H = 36;
 const SEV_RANK: Record<NeedSev, number> = { bad: 0, need: 1, warn: 2 };
 const MAX_ITEMS = 24;

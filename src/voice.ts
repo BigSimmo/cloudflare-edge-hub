@@ -8,6 +8,7 @@ import {
   redactSecrets,
 } from "./security";
 import { getHubState } from "./state";
+import { checkEstopHttpGate } from "./estop";
 import { extractAiText } from "./triage";
 
 const WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo";
@@ -211,7 +212,9 @@ export async function transcribeAndStructureVoice(
 /**
  * Auth-gated 1-tap iPhone voice-to-task endpoint using Workers AI Whisper + clinical policy block.
  */
-export async function handleVoiceNote(request: Request, env: Env, url: URL): Promise<Response> {
+export async function handleVoiceNote(request: Request, env: Env, url: URL, options: { phoneOnly?: boolean } = {}): Promise<Response> {
+  const blocked = await checkEstopHttpGate(env); // before any paid AI call
+  if (blocked) return blocked;
   if (!env.AI || typeof env.AI.run !== "function") {
     return jsonResponse({ error: "ai_binding_unavailable", detail: "Workers AI binding is not configured" }, 503);
   }
@@ -266,6 +269,16 @@ export async function handleVoiceNote(request: Request, env: Env, url: URL): Pro
       return jsonResponse({ error: "payload_too_large", detail: err.message }, 413);
     }
     return jsonResponse({ error: "invalid_request" }, 400);
+  }
+
+  if (options.phoneOnly) {
+    // The phone's own key only leaves a note in the inbox: no task for an agent, no urgency of its own, and a cap on AI use.
+    target = "inbox";
+    deliverAsync = false;
+    priorityHint = "normal";
+    if (!(await getHubState(env).takeVoiceSlot(Date.now()))) {
+      return jsonResponse({ error: "rate_limited", detail: "Too many voice notes this hour. Try again later." }, 429);
+    }
   }
 
   const processed = await transcribeAndStructureVoice(env, audioInput, priorityHint);

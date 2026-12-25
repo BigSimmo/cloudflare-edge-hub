@@ -16,6 +16,8 @@ const MAX_PAGES = 8;
 const FETCH_TIMEOUT_MS = 90_000;
 const SNIPPET_CHARS = 300;
 const SEARCH_TEXT_CHARS = 1500;
+/** The patient check reads this far past the cached text, so a detail cut in half at the end is still seen. */
+const CHECK_MARGIN_CHARS = 300;
 
 export interface CachedIssue {
   id: string;
@@ -80,11 +82,13 @@ export function openWorkId(issue: CachedIssue): string | undefined {
     (issue.has_parent === false || /^(BUILD|PHASE)/.test(issue.title)) ? id : undefined;
 }
 
+const plainDescription = (o: Record<string, unknown>): string => (str(o.description) ?? str(o.body) ?? "").replace(/\s+/g, " ").trim();
+
 export function compactIssue(o: Record<string, unknown>): CachedIssue | null {
   const id = str(o.id) ?? (typeof o.id === "number" ? String(o.id) : undefined) ?? str(o.identifier);
   if (!id) return null;
   const title = str(o.title) ?? "";
-  const description = (str(o.description) ?? str(o.body) ?? "").replace(/\s+/g, " ").trim();
+  const description = plainDescription(o);
   const identifier = str(o.identifier);
   return {
     id,
@@ -151,8 +155,10 @@ export async function buildPaperclipIssueCache(env: Env, now = Date.now()): Prom
       if (!issue || seen.has(issue.id)) continue;
       seen.add(issue.id);
       fresh++;
-      // Same patient check the search applies to every result; flagged issues never enter the cache.
-      if (checkStoreSendPatientData(`${issue.title}\n${issue.snippet}`).blocked) {
+      // Same patient check the search applies to every result, over all the text kept, in its original case (the
+      // name rules need capitals). Flagged issues never enter the cache.
+      const checked = plainDescription(row).slice(0, SEARCH_TEXT_CHARS + CHECK_MARGIN_CHARS);
+      if (checkStoreSendPatientData(`${issue.title}\n${checked}`).blocked) {
         withheld++;
         if (issue.owner_waiting) ownerWithheld.push({ id: issue.id, identifier: issue.identifier, status: issue.status, updatedAt: issue.updatedAt, owner_waiting: true });
         const id = openWorkId(issue);

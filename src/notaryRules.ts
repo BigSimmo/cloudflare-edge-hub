@@ -125,6 +125,14 @@ export function affirmative(text: string, action = ""): boolean {
     (n.match(CONTRARY_RE) ?? []).every((w) => asked.has(w));
 }
 
+const MEANT_YES_RE = /^(i (do )?(approve|agree|confirm)|absolutely|definitely|yup|agreed|fine)\b/;
+
+/** He meant yes, whether or not it counts: wider than affirmative(), and used only to tell him when it did not count. */
+export function meantYes(text: string): boolean {
+  const n = norm(text);
+  return YES_RE.test(n) || MEANT_YES_RE.test(n) || /^\s*(\u{1F44D}|\u{1F44C}|\u2705|\u2714)/u.test(text || "");
+}
+
 const HARD_HINTS: [string, RegExp][] = [
   ["clinical-signoff", /sign[^\n]?off|clinical (note|letter|report)/iu],
   ["wa-health-send", /wa[^\n]?health[^\n]*(send|reply|forward)|(send|reply|forward)[^\n]*wa[^\n]?health/iu],

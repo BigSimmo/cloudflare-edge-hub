@@ -1,4 +1,5 @@
 import type { Env, IntakeMessage } from "./types";
+import { LibraryHidesError, readLibraryHides, searchLibrary, showLibraryChunks } from "./libraryHides";
 import {
   jsonResponse,
   matchesClinicalPolicy,
@@ -21,7 +22,8 @@ import {
 } from "./monitor";
 import { ensureOpsSchema, logMonitorHistory, logWebhookAudit } from "./opsDb";
 import { transcribeAndStructureVoice } from "./voice";
-import { readEstopState, releaseGlobalEstop, setGlobalEstop } from "./estop";
+import { sendApprovalChatAction } from "./telegram";
+import { heldByStop, KV_SAME_KEY_WAIT_MS, readEstopState, releaseGlobalEstop, resumeButtonData, setGlobalEstop, STOP_CHANGED, STOP_NOT_SET, STOP_UNREADABLE } from "./estop";
 
 const MAX_TELEGRAM_AUDIO_BYTES = 8 * 1024 * 1024;
 const KILL_SWITCH_KEY = "config:remote_pc_bridge_enabled";
@@ -43,6 +45,9 @@ interface VoiceDraftRecord {
   priority: IntakeMessage["priority"];
   createdAt: string;
 }
+
+// Lower case. The dedicated hub bot, and the shared bot it replaces.
+const HUB_BOT_USERNAMES = new Set(["hubstop_8391_bot", "joshs_antigravity_bot"]);
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -155,6 +160,9 @@ async function readKillSwitchState(env: Env): Promise<KillSwitchState> {
   }
 }
 
+const NO_STOP_SET = "The emergency stop isn't on, so nothing was changed. If you have only just pressed Stop, wait a few minutes and send /status. To switch a paused PC link back on, send /restore.";
+const HELD_BY_STOP = "The emergency stop is on, so nothing was changed. Send /go first if you want to resume.";
+
 async function writeKillSwitchState(
   env: Env,
   enabled: boolean,
@@ -225,7 +233,7 @@ async function buildStatusCard(env: Env, recheck: boolean): Promise<string> {
     const targets = await buildMonitorTargetsAsync(env);
     const results = await Promise.all(targets.map((t) => probeEndpoint(t, env)));
     for (const r of results) {
-      await state.updateMonitorResult(r);
+      await state.updateMonitorResult(r, { lookOnly: true });
     }
     await logMonitorHistory(env, results);
   }
@@ -322,9 +330,12 @@ function formatRagAnswer(raw: Record<string, unknown>): string {
     if (sources.length >= 5) break;
   }
 
+  // The sources always fit: a long answer is shortened, not the list that lets Josh check it.
+  const sourcesBlock = sources.length > 0 ? `Sources:\n${sources.map((s) => `- ${s}`).join("\n")}` : "";
+  const budget = 3600 - (sourcesBlock ? sourcesBlock.length + 2 : 0);
   const parts: string[] = [];
   if (answerText) {
-    parts.push(answerText);
+    parts.push(answerText.length > budget ? `${answerText.slice(0, budget - 22).trimEnd()}… (answer shortened)` : answerText);
   } else if (chunks.length > 0) {
     const snippets = chunks
       .slice(0, 3)
@@ -335,9 +346,7 @@ function formatRagAnswer(raw: Record<string, unknown>): string {
     parts.push("No matching public guidelines found in josh-public-rag.");
   }
 
-  if (sources.length > 0) {
-    parts.push(`Sources:\n${sources.map((s) => `- ${s}`).join("\n")}`);
-  }
+  if (sourcesBlock) parts.push(sourcesBlock);
 
   return redactSecrets(parts.join("\n\n")).slice(0, 3600);
 }
@@ -386,24 +395,38 @@ async function handleRagCommand(env: Env, question: string): Promise<{ blocked?:
     return {};
   }
 
+  await sendApprovalChatAction(env);
   try {
-    const retrieval = { max_num_results: 5, return_on_failure: true };
-    let res = await env.PUBLIC_RAG_SEARCH.chatCompletions({
-      messages: [{ role: "user", content: trimmed }],
-      ai_search_options: { retrieval },
+    const hides = await readLibraryHides(env);
+    const places = 5;
+    const retrieval = { max_num_results: places, return_on_failure: true };
+    const answersOff = (env.RAG_WRITTEN_ANSWERS ?? "").trim().toLowerCase() === "off";
+    const passagesOnly = async (): Promise<Record<string, unknown>> => ({
+      chunks: await searchLibrary(hides, places, (max_num_results) =>
+        env.PUBLIC_RAG_SEARCH!.search({ query: trimmed, ai_search_options: { retrieval: { ...retrieval, max_num_results } } })),
     });
+    let res = answersOff
+      ? await passagesOnly()
+      : ((await env.PUBLIC_RAG_SEARCH.chatCompletions({
+          messages: [{ role: "user", content: trimmed }],
+          ai_search_options: { retrieval },
+        })) as Record<string, unknown>);
+    // An answer written with a hidden document in view may repeat its wrong steps or doses. One with no sources, or a source
+    // with no name, can't be checked for that. In all these cases only the passages from named sources are shown.
+    // The same goes for one written with a wrong passage in view.
+    const shown = showLibraryChunks(hides, res.chunks);
+    if (!shown.complete || shown.chunks.length === 0) res = shown.hidden > 0 ? await passagesOnly() : { chunks: shown.chunks };
     const choices = Array.isArray(res.choices) ? res.choices : [];
     const chunks = Array.isArray(res.chunks) ? res.chunks : [];
     const hasAnswer =
       Boolean(typeof res.response === "string" && res.response.trim()) ||
       Boolean(typeof (choices[0] as { message?: { content?: unknown } } | undefined)?.message?.content === "string");
     if (!hasAnswer && chunks.length === 0) {
-      res = await env.PUBLIC_RAG_SEARCH.search({
-        query: trimmed,
-        ai_search_options: { retrieval },
-      });
+      res = await passagesOnly();
     }
-    const formatted = formatRagAnswer(res);
+    const formatted = answersOff
+      ? `Written answers are off. These are passages only: check the patient group and the dose in the original.\n\n${formatRagAnswer(res)}`
+      : formatRagAnswer(res);
     if (matchesStrictPhiPolicy(formatted)) {
       await sendApprovalTelegramMessage(
         env,
@@ -413,6 +436,10 @@ async function handleRagCommand(env: Env, question: string): Promise<{ blocked?:
     }
     await sendApprovalTelegramMessage(env, formatted);
   } catch (err) {
+    if (err instanceof LibraryHidesError) {
+      await sendApprovalTelegramMessage(env, "The library is paused: the list of its wrong pages can't be read, so nothing is shown. Open the original documents instead.");
+      return {};
+    }
     const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 180);
     await sendApprovalTelegramMessage(env, `Public RAG query failed: ${detail}`);
   }
@@ -488,6 +515,7 @@ async function handleVoiceMessage(
     return jsonResponse({ ok: true, handled: "voice_download_error" });
   }
 
+  await sendApprovalChatAction(env);
   const processed = await transcribeAndStructureVoice(env, audioBytes);
   if (!processed.ok) {
     if (processed.error === "blocked_clinical_policy") {
@@ -554,7 +582,7 @@ async function handleVoiceMessage(
     replyMarkup: {
       inline_keyboard: [
         [
-          { text: "📌 Send to Paperclip", callback_data: `bot:voice:paperclip:${draftId}` },
+          { text: "📌 Send to Paperclip", callback_data: `bot:voice:paperclip:${draftId}`, style: "primary" },
           { text: "📥 Save to Inbox", callback_data: `bot:voice:inbox:${draftId}` },
         ],
         [{ text: "🗑 Discard", callback_data: `bot:voice:discard:${draftId}` }],
@@ -593,7 +621,7 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
 
   const cmd = cmdMatch[1].toLowerCase();
   const mention = (cmdMatch[2] || "").toLowerCase();
-  if (mention && mention !== "joshs_antigravity_bot") {
+  if (mention && !HUB_BOT_USERNAMES.has(mention)) {
     return jsonResponse({ ok: true, ignored: true, reason: "other_bot_mention" });
   }
   const arg = cmdMatch[3] || "";
@@ -629,7 +657,7 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
         replyMarkup: {
           inline_keyboard: [
             [
-              { text: "🛑 Confirm Global STOP", callback_data: confirmData },
+              { text: "🛑 Confirm Global STOP", callback_data: confirmData, style: "danger" },
               { text: "Cancel", callback_data: "bot:cancel" },
             ],
           ],
@@ -639,6 +667,10 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
     }
     case "go": {
       const current = await readEstopState(env);
+      if (!current.stopped && !current.expired) {
+        await sendApprovalTelegramMessage(env, NO_STOP_SET);
+        return jsonResponse({ ok: true, handled: "go", stopped: false });
+      }
       const currentLabel = current.corrupt
         ? "CORRUPT (STOP)"
         : current.stopped
@@ -649,7 +681,7 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
         replyMarkup: {
           inline_keyboard: [
             [
-              { text: "✅ Confirm Resume (/go)", callback_data: "bot:estop:go:confirm" },
+              { text: "✅ Confirm Resume (/go)", callback_data: await resumeButtonData(current), style: "success" },
               { text: "Cancel", callback_data: "bot:cancel" },
             ],
           ],
@@ -659,6 +691,10 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
     }
     case "kill":
     case "restore": {
+      if (cmd === "restore" && (await heldByStop(env))) {
+        await sendApprovalTelegramMessage(env, HELD_BY_STOP);
+        return jsonResponse({ ok: true, handled: cmd, held: true });
+      }
       const current = await readKillSwitchState(env);
       const currentLabel = current.remote_pc_bridge_enabled ? "ENABLED" : "PAUSED (KILLED)";
       const prompt =
@@ -667,8 +703,8 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
           : `Remote PC Bridge is currently ${currentLabel}.\nConfirm restoring remote PC bridge tool calls?`;
       const confirmBtn =
         cmd === "kill"
-          ? { text: "⚠️ Confirm Kill Switch", callback_data: "bot:kill:confirm" }
-          : { text: "✅ Confirm Restore", callback_data: "bot:restore:confirm" };
+          ? { text: "⚠️ Confirm Kill Switch", callback_data: "bot:kill:confirm", style: "danger" }
+          : { text: "✅ Confirm Restore", callback_data: "bot:restore:confirm", style: "success" };
       await sendApprovalTelegramMessage(env, prompt, {
         replyMarkup: { inline_keyboard: [[confirmBtn, { text: "Cancel", callback_data: "bot:cancel" }]] },
       });
@@ -679,6 +715,10 @@ export async function handleBotMessage(env: Env, msgObj: Record<string, unknown>
       return jsonResponse({ ok: true, handled: "rag", blocked: Boolean(ragRes.blocked) });
     }
     case "pc": {
+      if (await heldByStop(env)) {
+        await sendApprovalTelegramMessage(env, HELD_BY_STOP);
+        return jsonResponse({ ok: true, handled: "pc", held: true });
+      }
       await sendApprovalTelegramMessage(
         env,
         "Select an allowlisted non-patient PC Outlook/mail action (Draft-Only):",
@@ -757,11 +797,33 @@ export async function handleBotCallbackQuery(env: Env, cq: Record<string, unknow
     return jsonResponse({ ok: true, action: "estop_stop", state: res.state, callbackAnswered, messageEdited });
   }
 
-  if (data === "bot:estop:go:confirm") {
+  const goMatch = /^bot:estop:go:confirm(?::([a-z0-9]{1,24}))?$/.exec(data);
+  if (goMatch) {
+    // A button with no tag was sent before tags existed, so it cannot say which stop it is for: treat it as old.
     const res = await releaseGlobalEstop(env, {
       releasedBy: `josh:telegram:${lock.dmId}`,
       source: "telegram",
+      expectTag: goMatch[1] ?? "",
     });
+    if (!res.ok && res.error === STOP_CHANGED) {
+      const { callbackAnswered, messageEdited } = await finishCallback(
+        "Old button: nothing changed",
+        "This Resume button was for an earlier state of the emergency stop, or a newer stop has just been pressed, so nothing was lifted. If you have only just pressed Stop, wait a few minutes. Send /status to check, or /go for a new button.",
+      );
+      return jsonResponse({ ok: true, action: "estop_go_stale", callbackAnswered, messageEdited });
+    }
+    if (!res.ok && res.error === STOP_NOT_SET) {
+      const { callbackAnswered, messageEdited } = await finishCallback("No stop to lift", NO_STOP_SET);
+      return jsonResponse({ ok: true, action: "estop_go_not_set", callbackAnswered, messageEdited });
+    }
+    if (!res.ok && res.error === STOP_UNREADABLE) {
+      // Answered with 200 so that Telegram doesn't deliver this tap again later.
+      const { callbackAnswered, messageEdited } = await finishCallback(
+        "Can't read the stop: nothing changed",
+        "The hub couldn't read the emergency stop, so nothing was changed. Wait a minute, then send /go for a new button.",
+      );
+      return jsonResponse({ ok: true, action: "estop_go_unreadable", callbackAnswered, messageEdited });
+    }
     if (!res.ok) {
       const { callbackAnswered, messageEdited } = await finishCallback("Error", `Failed to clear ESTOP: ${res.error}`);
       return jsonResponse({ ok: false, action: "estop_go", error: res.error, callbackAnswered, messageEdited }, 500);
@@ -773,10 +835,21 @@ export async function handleBotCallbackQuery(env: Env, cq: Record<string, unknow
 
   if (data === "bot:kill:confirm" || data === "bot:restore:confirm") {
     const enable = data === "bot:restore:confirm";
+    if (enable && (await heldByStop(env))) {
+      const { callbackAnswered, messageEdited } = await finishCallback("Emergency stop is on", HELD_BY_STOP);
+      return jsonResponse({ ok: true, action: "restore_held", callbackAnswered, messageEdited });
+    }
     const res = await writeKillSwitchState(env, enable, lock.dmId);
     if (!res.ok) {
       const { callbackAnswered, messageEdited } = await finishCallback("Error", `Failed: ${res.error}`);
       return jsonResponse({ ok: false, action: data, error: res.error, callbackAnswered, messageEdited }, 500);
+    }
+    if (enable && (await heldByStop(env))) {
+      // A stop was pressed while this was being switched on: switch it off again.
+      await new Promise((done) => setTimeout(done, KV_SAME_KEY_WAIT_MS));
+      await writeKillSwitchState(env, false, lock.dmId);
+      const { callbackAnswered, messageEdited } = await finishCallback("Emergency stop is on", HELD_BY_STOP);
+      return jsonResponse({ ok: true, action: "restore_held", callbackAnswered, messageEdited });
     }
     const label = enable ? "RESTORED (ENABLED)" : "PAUSED (KILLED)";
     const msg = `Remote PC Bridge ${label} by ${lock.by} at ${res.state.updated_at}. Audit entry recorded.`;
@@ -790,6 +863,10 @@ export async function handleBotCallbackQuery(env: Env, cq: Record<string, unknow
     if (!ALLOWED_PC_TRIGGERS.has(cmdName)) {
       const { callbackAnswered, messageEdited } = await finishCallback("Rejected", `Rejected disallowed PC command: ${cmdName}`);
       return jsonResponse({ ok: true, action: "pc_rejected", cmd: cmdName, callbackAnswered, messageEdited });
+    }
+    if (await heldByStop(env)) {
+      const { callbackAnswered, messageEdited } = await finishCallback("Emergency stop is on", HELD_BY_STOP);
+      return jsonResponse({ ok: true, action: "pc_held", cmd: cmdName, callbackAnswered, messageEdited });
     }
     const validCmd = validatePcMailCommand({ cmd: cmdName });
     const state = getHubState(env);

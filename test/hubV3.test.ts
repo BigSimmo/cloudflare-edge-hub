@@ -316,6 +316,15 @@ describe("extras and the v3 summary", () => {
     assert.equal(v3.not_connected.pending_prompts.connected, false);
     assert.ok(v3.review);
   });
+  it("says open threads are not known when there is no Paperclip list, and never 'none open'", async () => {
+    const v3 = await buildHubV3(mkEnv(), NOW);
+    assert.equal(v3.threads.known, false);
+    const line = v3.review?.lines.find((l) => l.area === "Open threads");
+    assert.equal(line?.status, "off");
+    assert.match(line?.text ?? "", /^Not known/);
+    assert.equal(openThreads([]).known, true);
+    assert.ok(HUB_JS.includes("Open threads: not known."));
+  });
   it("serves /hub-api/v3 on the hub host and ships a parseable page", () => {
     assert.equal(hubHostRouteAllowed("GET", "/hub-api/v3"), true);
     assert.equal(hubHostRouteAllowed("POST", "/hub-api/v3"), false);

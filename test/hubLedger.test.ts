@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { LEDGER_CACHE_KEY, LEDGER_NOT_PUBLISHED_MESSAGE, LEDGER_URL, loadLedger, refToUrl, validateLedger } from "../src/hubLedger.ts";
+import { LEDGER_CACHE_KEY, LEDGER_FALLBACK_URL, LEDGER_NOT_PUBLISHED_MESSAGE, LEDGER_URL, loadLedger, refToUrl, validateLedger } from "../src/hubLedger.ts";
 import { HUB_JS } from "../src/hubPage.ts";
 import { hubHostRouteAllowed } from "../src/hub.ts";
 import type { Env } from "../src/types.ts";
@@ -60,6 +60,26 @@ describe("hub ledger", () => {
     assert.equal(seen.length, 2);
   });
 
+  it("reads the ledger-data branch, and main only while that branch does not exist", async () => {
+    assert.match(LEDGER_URL, /ref=ledger-data$/);
+    assert.match(LEDGER_FALLBACK_URL, /ref=main$/);
+    const urls: string[] = [];
+    let dataStatus = 200;
+    globalThis.fetch = (async (input: unknown) => {
+      urls.push(String(input));
+      const status = String(input) === LEDGER_URL ? dataStatus : 200;
+      return new Response(JSON.stringify(sample), { status });
+    }) as typeof fetch;
+    assert.equal((await loadLedger(mkEnv(), 1)).state, "ok");
+    assert.deepEqual(urls.splice(0), [LEDGER_URL]);
+    dataStatus = 404;
+    assert.equal((await loadLedger(mkEnv(), 1)).state, "ok");
+    assert.deepEqual(urls.splice(0), [LEDGER_URL, LEDGER_FALLBACK_URL]);
+    dataStatus = 500; // any other failure must not quietly fall back to old data
+    assert.equal((await loadLedger(mkEnv(), 1)).state, "error");
+    assert.deepEqual(urls, [LEDGER_URL]);
+  });
+
   it("404 is a calm not-published state", async () => {
     mockFetch(404, { message: "Not Found" });
     const v = await loadLedger(mkEnv(), 1);
@@ -87,6 +107,12 @@ describe("hub ledger", () => {
     assert.equal((await loadLedger(mkEnv(), 1)).state, "error");
     mockFetch(200, "[1,2]");
     assert.equal((await loadLedger(mkEnv(), 1)).state, "error");
+  });
+
+  it("keeps each item's kind, and says null when the file has none", () => {
+    const row = { agent: "a", title: "ok", date: "2026-12-02" };
+    const d = validateLedger({ recent: [{ ...row, kind: "pr" }, row, { ...row, kind: 7 }] });
+    assert.deepEqual(d?.recent.map((r) => r.kind), ["pr", null, null]);
   });
 
   it("drops malformed rows, bounds strings and caps arrays", () => {

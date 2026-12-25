@@ -6,7 +6,7 @@ import {
   resolveSecret,
   timingSafeEqualStr,
 } from "./security";
-import { readEstopState } from "./estop";
+import { readStopGate } from "./estop";
 import { resolveAccessAndBridgeAuth } from "./monitor";
 import { parseCheckinKeys, sha256Hex } from "./checkinKeys";
 
@@ -46,11 +46,7 @@ const GENERAL_CLOUD_TOOLS = [
   "edge_share_revoke",
 ] as const;
 
-const MAIL_OUTLOOK_DRAFT_ONLY_TOOLS = [
-  "mail_outlook_read",
-  "mail_outlook_search",
-  "mail_outlook_draft",
-] as const;
+const MAIL_SEARCH_TOOLS = ["mail_outlook_search"] as const;
 
 /** Read-only cross-source search (cloud door); allowed for the four cloud agent clients and their search-only labels only. */
 const CLOUD_SEARCH_TOOLS = ["search_everywhere"] as const;
@@ -68,34 +64,34 @@ const LOCAL_ONLY_TOOLS = [
  * L1.8 / L3-13 per-client tool allow-lists.
  * - `anonymous` and all cloud clients (`hermes-cloud`, `openclaw`, `grok`, `dot`) NEVER get `edge_pc_cmd_enqueue` or `patient_lookup`.
  * - `dot` stays off `edge_pc_cmd_enqueue` (uses L1.10 guarded PC door or L1.11 S25 fallback).
- * - `mail_outlook_*` is strictly Draft-Only (no send/reply/forward tool exists).
+ * - Mail here is search only (no read, draft, send, reply or forward tool exists).
  */
 export const CLIENT_TOOL_ALLOWLISTS: Record<ClientProfileId, ReadonlySet<string>> = {
   anonymous: new Set<string>([...GENERAL_CLOUD_TOOLS]),
-  dot: new Set<string>([...BASE_READ_TOOLS, ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS, ...CLOUD_SEARCH_TOOLS]),
+  dot: new Set<string>([...BASE_READ_TOOLS, ...MAIL_SEARCH_TOOLS, ...CLOUD_SEARCH_TOOLS]),
   "hermes-cloud": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
     ...HEARTBEAT_TOOLS,
-    ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
+    ...MAIL_SEARCH_TOOLS,
     ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
   ]),
   openclaw: new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
     ...HEARTBEAT_TOOLS,
-    ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
+    ...MAIL_SEARCH_TOOLS,
     ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
   ]),
   grok: new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
     ...HEARTBEAT_TOOLS,
-    ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
+    ...MAIL_SEARCH_TOOLS,
     ...CLOUD_SEARCH_TOOLS,
     "edge_pc_readonly_cmd",
   ]),
   // Search-only labels (Josh, 13 Dec 2026): a cloud agent can switch on search_everywhere without also gaining
-  // the Outlook draft tools or edge_pc_readonly_cmd that its full label carries. Each adds only the search tool
+  // the mail search tool or edge_pc_readonly_cmd that its full label carries. Each adds only the search tool
   // to what an unlabelled (anonymous) caller already gets; dot-search keeps dot's narrower base set.
   "hermes-cloud-search": new Set<string>([...GENERAL_CLOUD_TOOLS, ...CLOUD_SEARCH_TOOLS]),
   "openclaw-search": new Set<string>([...GENERAL_CLOUD_TOOLS, ...CLOUD_SEARCH_TOOLS]),
@@ -104,31 +100,31 @@ export const CLIENT_TOOL_ALLOWLISTS: Record<ClientProfileId, ReadonlySet<string>
   "pc-operator": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
     ...HEARTBEAT_TOOLS,
-    ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
+    ...MAIL_SEARCH_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "hermes-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
     ...HEARTBEAT_TOOLS,
-    ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
+    ...MAIL_SEARCH_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "antigravity-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
     ...HEARTBEAT_TOOLS,
-    ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
+    ...MAIL_SEARCH_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "claude-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
     ...HEARTBEAT_TOOLS,
-    ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
+    ...MAIL_SEARCH_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
   "codex-local": new Set<string>([
     ...GENERAL_CLOUD_TOOLS,
     ...HEARTBEAT_TOOLS,
-    ...MAIL_OUTLOOK_DRAFT_ONLY_TOOLS,
+    ...MAIL_SEARCH_TOOLS,
     ...LOCAL_ONLY_TOOLS,
   ]),
 };
@@ -306,6 +302,11 @@ export function isToolAllowedForClient(
   return allowlist.has(toolName);
 }
 
+/** The general inbox may queue PC mail commands only for callers that hold the PC command tool itself. */
+export function isInboxTargetAllowedForClient(client: ClientProfileId, target: unknown, env?: Pick<Env, "ENABLE_READONLY_PC_CMD">): boolean {
+  return target !== "pc-mail-cmd" || isToolAllowedForClient(client, "edge_pc_cmd_enqueue", env);
+}
+
 export function validateReadonlyPcCommand(input: unknown): { cmd: ReadonlyPcCommandName } {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new Error("readonly pc-cmd payload must be a JSON object");
@@ -344,7 +345,7 @@ export async function executeReadonlyPcCommand(
   cmd: ReadonlyPcCommandName,
   options: { route?: "primary" | "grok-box"; fetcher?: typeof fetch } = {},
 ): Promise<ReadonlyPcCommandResult> {
-  const estop = await readEstopState(env);
+  const estop = await readStopGate(env);
   if (estop.stopped || estop.corrupt) {
     throw new Error(
       estop.corrupt

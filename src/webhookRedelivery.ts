@@ -1,5 +1,5 @@
 import type { Env } from "./types";
-import { readEstopState } from "./estop";
+import { readStopGate } from "./estop";
 import { getHubState } from "./state";
 import { redactSecrets, resolveSecret } from "./security";
 
@@ -53,7 +53,7 @@ export async function redeliverFailedGithubWebhooks(
   },
 ): Promise<GithubRedeliveryReport> {
   const dryRun = options.dryRun !== false;
-  const estop = await readEstopState(env);
+  const estop = await readStopGate(env);
   if (estop.stopped || estop.corrupt) {
     return {
       ok: false,

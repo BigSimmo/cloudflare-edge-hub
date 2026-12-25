@@ -4,9 +4,11 @@ import { cleanText, isAlertsToPaperclipEnabled, isHealthOnly, type AlertEventInp
 import { listCheckins } from "./hub";
 import { incidentKeyImpact } from "./impacts";
 import { getHubState } from "./state";
-import { readEstopState } from "./estop";
+import { readStopGate } from "./estop";
 import { RULES_SOURCE_ID } from "./rulesCheckin";
 import { findPlaybook, playbookDetail, type Playbook } from "./playbooks";
+import { OutageGroups } from "./outageGroup";
+import { lastChangeLine } from "./lastChange";
 
 /**
  * Repair then alert (B8 gate; plan F78/F79/F111/I87): "a broken connection raises exactly one alert, after one
@@ -38,6 +40,8 @@ const CLOSED_TTL_SECONDS = 2 * 24 * 3600;
 const MAX_OPEN_LISTED = 50;
 /** Alert task detail limit: evidence plus the playbook steps. Bounded; the pager text keeps its own shorter cap. */
 const ALERT_DETAIL_MAX = 700;
+/** Extra room for the "last change and how to undo it" line, so it never pushes out the playbook steps. */
+const CHANGE_LINE_MAX = 300;
 
 /** Head + impact + playbook within `max`. The playbook id and steps are never cut: the impact line is truncated first. */
 export function composeAlertDetail(head: string, impact: string, playbook: string, max = ALERT_DETAIL_MAX): string {
@@ -184,6 +188,27 @@ export async function listOpenIncidents(env: Env): Promise<{
   return { open };
 }
 
+/** Every open incident, for a caller that must not mistake a gap for "nothing open": throws if any record can't be read. */
+export async function listEveryOpenIncident(env: Env): Promise<Array<{ key: string; since: string; state: "repairing" | "alerted" }>> {
+  if (!env.OAUTH_KV) throw new Error("incident store unavailable");
+  const open: Array<{ key: string; since: string; state: "repairing" | "alerted" }> = [];
+  let cursor: string | undefined;
+  do {
+    const page = await env.OAUTH_KV.list({ prefix: INCIDENT_KV_PREFIX, cursor });
+    const raws = await Promise.all(page.keys.map((k) => env.OAUTH_KV!.get(k.name)));
+    raws.forEach((raw, i) => {
+      if (raw === null) return; // closed and cleared since the list was read
+      const inc = JSON.parse(raw) as IncidentState | null;
+      if (inc?.key !== page.keys[i].name.slice(INCIDENT_KV_PREFIX.length)) throw new Error("incident record unreadable");
+      if (inc.phase === "closed") return;
+      if (inc.phase !== "repairing" && inc.phase !== "alerted") throw new Error("incident record unreadable");
+      open.push({ key: inc.key, since: new Date(inc.opened_at).toISOString(), state: inc.phase });
+    });
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return open.sort((a, b) => a.since.localeCompare(b.since));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Engine
 // ---------------------------------------------------------------------------------------------
@@ -194,6 +219,8 @@ export interface IncidentDeps {
   alert(inc: IncidentState, kind: "alert" | "flapping"): Promise<void>;
   recovered(inc: IncidentState): Promise<void>;
   flapResolved?(inc: IncidentState): Promise<void>;
+  /** After every observation: ends shared outage messages whose cause is gone. False means try again next cycle. */
+  finish?(): Promise<boolean>;
 }
 
 export interface IncidentCycleResult {
@@ -316,6 +343,11 @@ export async function runIncidentCycle(
       out.errors++;
     }
   }
+  try {
+    if ((await deps.finish?.()) === false) out.errors++;
+  } catch {
+    out.errors++;
+  }
   return out;
 }
 
@@ -341,6 +373,7 @@ export async function collectCheckinObservations(env: Env, nowMs: number): Promi
 
 export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybook: (key: string) => Playbook = findPlaybook): IncidentDeps {
   const byTarget = new Map(probes.map((p) => [p.target, p]));
+  const groups = new OutageGroups(env, byTarget);
   const viaPaperclip = isAlertsToPaperclipEnabled(env) && !isHealthOnly(env);
   const sourceKey = (key: string) => (key.startsWith("monitor:") ? key.toLowerCase() : `incident:${key}`.toLowerCase());
   const flapSourceKey = (key: string) => `incident-flap:${key}`.toLowerCase();
@@ -365,30 +398,40 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
       const detail = (kind === "flapping"
         ? `${inc.key} has failed repeatedly in 24 hours (alert cap reached). Latest failure at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried: ${inc.repair_result ?? "unknown"}.`
         : `${inc.key} failed at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried (${inc.repair_result ?? "unknown"}) and it was still failing afterwards.`);
+      const change = await lastChangeLine(env, inc.key, inc.opened_at);
       const pagerDetail = `${detail} ${impact}`;
-      const detailWithPlaybook = composeAlertDetail(detail, impact, playbookDetail(inc.key, inc.repair_result, resolvePlaybook));
+      // The change line is added after the cut, so its undo step always arrives whole.
+      const pagerText = `RED: ${cleanText(title, 120)}. ${cleanText(pagerDetail, 300)}${change ? ` ${change}` : ""}`;
+      const fullText = `${title} ${pagerDetail}`;
+      const send = (text: string) => sendTelegramAlert(env, text, { category: "outage", fullText: `${text} ${fullText}` });
+      const shared = () => kind === "alert"
+        ? groups.down(inc.key, send, [impact, change].filter(Boolean).join(" "))
+        : Promise.resolve(false);
+      const steps = playbookDetail(inc.key, inc.repair_result, resolvePlaybook);
+      const detailWithPlaybook = composeAlertDetail(detail, impact, change ? `${change} ${steps}` : steps, change ? ALERT_DETAIL_MAX + CHANGE_LINE_MAX : ALERT_DETAIL_MAX);
       const page = async () => {
         // The Telegram pager route is kept (josh 18:05): one ping per alert, after the idempotent task, best effort,
         // so a failed send is never retried into a second ping.
-        try { await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(pagerDetail, 300)}`, { category: "outage" }); } catch { /* task already holds the alert */ }
+        try { if (!(await shared())) await send(pagerText); } catch { /* task already holds the alert */ }
       };
       if (!viaPaperclip) {
         // Telegram is the only route here: a failed send throws so the alert stays pending and is retried next cycle.
-        if (!(await sendTelegramAlert(env, `RED: ${cleanText(title, 120)}. ${cleanText(pagerDetail, 300)}`, { category: "outage" }))) throw new Error("telegram send failed");
+        if (!(await shared()) && !(await send(pagerText))) throw new Error("telegram send failed");
         return;
       }
       const ev: AlertEventInput = {
         eventId: `${eventBase(inc)}:${kind}`,
         sourceKey: kind === "flapping" ? flapSourceKey(inc.key) : sourceKey(inc.key),
         op: "open", kind: "monitor_down", priority: "high",
-        title: cleanText(title, 140), detail: cleanText(detailWithPlaybook, ALERT_DETAIL_MAX),
+        title: cleanText(title, 140), detail: detailWithPlaybook,
       };
       await getHubState(env).recordAlertEvent(ev, { suppressRepeatOpen: true });
       await page();
     },
     async recovered(inc) {
       if (!viaPaperclip) {
-        if (!(await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage" }))) throw new Error("telegram send failed");
+        if (await groups.recovered(inc.key)) return;
+        if (!(await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage", fullText: inc.key }))) throw new Error("telegram send failed");
         return;
       }
       // Always resolve: the engine can alert after a single failed cron probe (re-probe in the same cycle), before the
@@ -401,12 +444,13 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
         title: cleanText(`Connection recovered: ${inc.key}`, 140),
         detail: cleanText(`${inc.key} is reachable again.`, 200),
       });
-      try { await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage" }); } catch { /* best effort */ }
+      try { if (!(await groups.recovered(inc.key))) await sendTelegramAlert(env, `OK: ${cleanText(inc.key, 80)} recovered.`, { category: "outage", fullText: inc.key }); } catch { /* best effort */ }
     },
+    finish: () => groups.finish((text) => sendTelegramAlert(env, text, { category: "outage", fullText: text })),
     async flapResolved(inc) {
       const text = `OK: ${cleanText(inc.key, 80)} stable again.`;
       if (!viaPaperclip) {
-        if (!(await sendTelegramAlert(env, text, { category: "outage" }))) throw new Error("telegram send failed");
+        if (!(await sendTelegramAlert(env, text, { category: "outage", fullText: inc.key }))) throw new Error("telegram send failed");
         return;
       }
       const flapAt = inc.flap_resolve_pending_at ?? inc.flap_alerted_at ?? inc.opened_at;
@@ -417,17 +461,21 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
         title: cleanText(`Connection stable again: ${inc.key}`, 140),
         detail: cleanText(`${inc.key} has had no new incidents for 24 hours.`, 200),
       });
-      try { await sendTelegramAlert(env, text, { category: "outage" }); } catch { /* best effort */ }
+      try { await sendTelegramAlert(env, text, { category: "outage", fullText: inc.key }); } catch { /* best effort */ }
     },
   };
 }
 
 /** Cron entry point: never throws. */
-export async function runRepairThenAlert(env: Env, probes: ProbeResult[], nowMs = Date.now()): Promise<IncidentCycleResult | null> {
+export async function runRepairThenAlert(
+  env: Env, probes: ProbeResult[], nowMs = Date.now(),
+  /** Targets failing, but not yet for long enough to count. Neither a failure nor a recovery is recorded for them. */
+  tooSoon: ReadonlySet<string> = new Set(),
+): Promise<IncidentCycleResult | null> {
   try {
-    const estop = await readEstopState(env, nowMs);
+    const estop = await readStopGate(env, nowMs);
     const observations = [
-      ...probes.map((p) => ({ key: monitorIncidentKey(p.target), ok: p.ok })),
+      ...probes.filter((p) => !tooSoon.has(p.target)).map((p) => ({ key: monitorIncidentKey(p.target), ok: p.ok })),
       ...(await collectCheckinObservations(env, nowMs)),
     ];
     return await runIncidentCycle(env, observations, createDefaultDeps(env, probes), {
