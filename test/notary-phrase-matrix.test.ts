@@ -535,7 +535,7 @@ it("a thank-you after the yes withdraws nothing, and courtesy stays narrow (revi
   const seed = createHash("sha256").update("synthetic courtesy key").digest().toString("base64");
   const realFetch = globalThis.fetch;
   try {
-    const run = async (followUp: string) => {
+    const run = async (followUp: string, editTo?: string) => {
       const db = new DatabaseSync(":memory:");
       const env: NotaryEnv = {
         OPS_DB: makeD1(db), NOTARY_SIGNING_KEY: seed, NOTARY_KEY_ID: "notary-courtesy",
@@ -565,11 +565,22 @@ it("a thank-you after the yes withdraws nothing, and courtesy stays narrow (revi
       } }] });
       await say(50, "yes merge 12", 60);
       await say(51, followUp, 30);
+      if (editTo !== undefined) {
+        await call("getUpdates", { ok: true, result: [{ update_id: 52, edited_message: {
+          message_id: 51, date: Math.floor((NOW_MS - 30_000) / 1000), edit_date: Math.floor((NOW_MS - 10_000) / 1000),
+          chat: { id: owner, type: "private" }, from: { id: owner, is_bot: false }, text: editTo, reply_to_message: askMsg,
+        } }] });
+      }
       const live = db.prepare("SELECT 1 FROM approvals a WHERE NOT EXISTS (SELECT 1 FROM notary_withdrawn w WHERE w.rec_id = a.id)").all();
       return live.length;
     };
     for (const f of ["thanks!", "\u{1F44D}", "lgtm", "cheers \u{1F64F}"]) assert.equal(await run(f), 1, f);
     for (const f of ["no thanks", "thanks but no", "wait", "\u{1F44E}"]) assert.equal(await run(f), 0, f);
+    for (const f of ["thanks.", "Perfect.", "thanks..."]) assert.equal(await run(f), 1, f);
+    // Editing the thank-you into a no withdraws the approval.
+    assert.equal(await run("thanks", "no wait, don't merge"), 0);
+    assert.equal(await run("\u{1F44D}", "stop"), 0);
+    assert.equal(await run("yes", "no"), 0);
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -581,7 +592,10 @@ it("a thank-you after the yes withdraws nothing, and courtesy stays narrow (revi
     try { return checkTelegramEvent(ev, a, new Set([o]), NOW_MS); } catch (err) { if (err instanceof Declined) return "refused"; throw err; }
   };
   assert.equal(result("ship it", "merge", "Merge PR 12?"), "low");
-  for (const [step, q] of [["close", "Close PR 12 without merging?"], ["revert", "Revert PR 12?"], ["hold", "Hold PR 12?"]]) {
+  assert.equal(result("ship it.", "deploy", "Deploy PR 12?"), "low");
+  for (const [step, q] of [["close", "Close PR 12 without merging?"], ["revert", "Revert PR 12?"], ["hold", "Hold PR 12?"],
+    ["revert-merge", "Revert the merge of PR 12?"], ["rollback-deploy", "Roll back the PR 12 deploy?"], ["force-push", "Force push PR 12?"],
+    ["cancel-release", "Cancel the PR 12 release?"], ["block-merge", "Block merging PR 12?"], ["undo-push", "Undo the PR 12 push?"]]) {
     assert.equal(result("ship it", step, q), "refused", step);
     assert.equal(result("approved, ship it", step, q), "refused", step);
   }

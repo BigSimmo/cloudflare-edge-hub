@@ -338,6 +338,17 @@ async function noteInbound(db: D1Database, env: NotaryEnv, botId: string, agent:
     // An edited answer never counts, and an edit to one that already made a record withdraws it.
     const editedId = await recordIdFor(botId, chatId, messageId);
     await revoke(db, botId, editedId, "revoked-by-edit", nowMs);
+    // An edited later reply to an approved ask reads like a new one: a "thanks" he edits into "no wait" withdraws it.
+    const repliedTo = msg?.reply_to_message?.message_id;
+    if (repliedTo !== undefined && repliedTo !== null) {
+      const row = await db.prepare(`SELECT record_id, target, step FROM notary_asks WHERE bot_id = ? AND chat_id = ? AND message_id = ?
+        AND status IN ('used', 'revoked')`).bind(botId, chatId, String(repliedTo))
+        .first<{ record_id: string | null; target: string; step: string }>();
+      const n = typeof msg.text === "string" ? msg.text : "";
+      if (row?.record_id && row.record_id !== editedId && !onlyCourtesy(n) && !affirmative(n, `${row.target} ${row.step}`)) {
+        await revoke(db, botId, row.record_id, "revoked-by-edit", nowMs);
+      }
+    }
     // Edits of ordinary chat are not answers: only an edit of a message he sent as an answer gets a notice.
     notices.push(async () => {
       const wasAnswer = await db.prepare("SELECT 1 AS w FROM notary_asks WHERE bot_id = ? AND record_id = ?").bind(botId, editedId).first("w")

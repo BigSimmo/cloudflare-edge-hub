@@ -419,9 +419,11 @@ export function namesTheAction(
 const POS_EMOJI_RE = /[\u{1F44D}\u{1F44C}\u2705\u2714\u{1F64F}\u{1F642}\u{1F60A}\u{1F600}\u{1F603}\u{1F604}\u{1F389}\u{1F4AF}\u263A]/gu;
 const EMOJI_MOD_RE = /[\u{1F3FB}-\u{1F3FF}\uFE0F]/gu;
 const AGREE_ALONE_RE = /^(?:lgtm|looks good(?: to me)?|sounds good|all good)$/;
-const COURTESY_RE = /(?<![\w./#:-])(?:thanks|thank you|thx|ty|cheers|ta|great|perfect|nice|fine|lgtm|looks good(?: to me)?|sounds good|all good)(?![\w./#:-])/giu;
+const COURTESY_RE = /(?<![\w./#:-])(?:thanks|thank you|thx|ty|cheers|ta|great|perfect|nice|fine|lgtm|looks good(?: to me)?|sounds good|all good)(?![\w/#:-]|\.\w)/giu;
 
 const SHIP_STEPS = new Set(["merge", "deploy", "release", "publish", "push", "ship"]);
+const UNSHIP_STEPS = new Set(["revert", "rollback", "roll", "undo", "cancel", "block", "hold", "force", "close", "abort",
+  "unpublish", "unrelease", "undeploy", "delete", "remove", "stop", "pause", "disable", "skip"]);
 
 /** Only courtesy or positive emoji ("thanks", "👍"): neither a yes nor a no, so a follow-up like it withdraws nothing. */
 export function onlyCourtesy(text: string): boolean {
@@ -438,10 +440,11 @@ export function withoutCourtesy(text: string, ask: Pick<Ask, "target" | "step">,
   let t = raw.replace(POS_EMOJI_RE, " ");
   const plain = t.toLowerCase().replace(/[\s,.!]+/g, " ").trim();
   // "ship it" means go only for a step that ships something, never for close, revert or hold.
-  const ships = !hard && norm(ask.step).split(" ").some((w) => SHIP_STEPS.has(w));
+  const stepWords = norm(ask.step).split(" ");
+  const ships = !hard && stepWords.some((w) => SHIP_STEPS.has(w)) && !stepWords.some((w) => UNSHIP_STEPS.has(w));
   if ((!plain && hadEmoji) || AGREE_ALONE_RE.test(plain) || (ships && plain === "ship it")) return "ok";
   t = t.replace(COURTESY_RE, " ");
-  if (ships) t = t.replace(/(?<![\w./#:-])ship it(?![\w./#:-])/giu, " ");
+  if (ships) t = t.replace(/(?<![\w./#:-])ship it(?![\w/#:-]|\.\w)/giu, " ");
   // "go ahead and merge": "and" joining the asked step.
   const step = norm(ask.step);
   if (step) t = t.replace(new RegExp(`(?<![\\w-])and\\s+(?=${step.split(" ").join("[\\s-]+")}(?![\\w-]))`, "giu"), " ");
