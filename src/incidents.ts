@@ -401,7 +401,7 @@ export function createDefaultDeps(env: Env, probes: ProbeResult[], resolvePlaybo
           ? `Connection flapping: ${inc.key}`
           : `Connection down after one repair attempt: ${inc.key}`;
       const impact = `${pc ? "What it means" : "If this is down"}: ${incidentKeyImpact(inc.key)}.`;
-      const detail = pc ? `Noticed at ${perthClock(inc.opened_at)}.` : (kind === "flapping"
+      const detail = pc ? `Noticed at ${perthClock(inc.opened_at, inc.alerted_at ?? inc.opened_at)}.` : (kind === "flapping"
         ? `${inc.key} has failed repeatedly in 24 hours (alert cap reached). Latest failure at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried: ${inc.repair_result ?? "unknown"}.`
         : `${inc.key} failed at ${new Date(inc.opened_at).toISOString()}. One automatic repair was tried (${inc.repair_result ?? "unknown"}) and it was still failing afterwards.`);
       const change = await lastChangeLine(env, inc.key, inc.opened_at);

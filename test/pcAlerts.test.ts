@@ -5,6 +5,7 @@ import { recordCheckin, validateCheckin } from "../src/hub.ts";
 import { runRepairThenAlert } from "../src/incidents.ts";
 import { ensureOpsSchema } from "../src/opsDb.ts";
 import { PC_LINK_TARGETS } from "../src/pcLink.ts";
+import { perthClock } from "../src/pcAlerts.ts";
 import type { Env, ProbeResult } from "../src/types.ts";
 
 function memoryD1(): D1Database {
@@ -113,7 +114,7 @@ describe("PC alerts", () => {
     rig.drives = ["D"];
     const down = await rig.minutes(6 * 60);
     assert.equal(down.length, 1);
-    assert.deepEqual(down, ["RED: The PC can't see its D: drive. Noticed at 12:30 pm Perth. What it means: Agent work folders on D: can't be used, and jobs that need them fail."]);
+    assert.deepEqual(down, ["RED: The PC can't see its D: drive. Noticed at 12:45 pm Perth. What it means: Agent work folders on D: can't be used, and jobs that need them fail."]);
     rig.drives = [];
     assert.deepEqual(await rig.minutes(6 * 60), ["OK: the PC can see its D: drive again."]);
   });
@@ -129,7 +130,26 @@ describe("PC alerts", () => {
     rig.uptime = 100;
     await rig.cycle();
     rig.pcOn = false;
-    assert.ok((await rig.minutes(300)).length <= 1);
+    assert.deepEqual(await rig.minutes(300), []);
+  });
+
+  it("one bad reading just after waking is not a missing drive, even hours apart", async () => {
+    await rig.minutes(30);
+    for (let night = 0; night < 3; night++) {
+      rig.pcOn = false;
+      assert.deepEqual(await rig.minutes(8 * 60), []);
+      rig.pcOn = true;
+      rig.drives = ["D"];
+      assert.deepEqual(await rig.minutes(15), []);
+      if (night < 2) rig.drives = [];
+      else rig.pcOn = false;
+      assert.deepEqual(await rig.minutes(60), []);
+    }
+  });
+
+  it("says which day when a fault was first noticed on another day", () => {
+    assert.equal(perthClock(NOON, NOON + 60 * MIN), "12:00 pm Perth");
+    assert.equal(perthClock(NOON, NOON + 24 * 60 * MIN), "12:00 pm on 26 Dec Perth");
   });
 
   it("another missing letter is not D:", async () => {

@@ -23,13 +23,34 @@ const DRIVE_GRACE_HOURS = 0.25;
 
 export type PcObservation = { key: string; ok: boolean };
 
-function driveObservation(row: CheckinView, nowMs: number): PcObservation[] {
+/** The newest report that lacked D:, and whether the report before it lacked D: too. */
+const DRIVE_SEEN_KEY = "pc-alerts:drive-missing:v1";
+
+/**
+ * One bad reading, such as just after the PC wakes, is not a missing drive: two reports in a row must lack it.
+ * Windows' own uptime can't show a wake, as it keeps counting through sleep.
+ */
+async function missingTwice(env: Env, at: string, intervalMin: number): Promise<boolean> {
+  if (!env.OAUTH_KV) return false;
+  let last: { at?: unknown; confirmed?: unknown } | null = null;
+  try { last = JSON.parse((await env.OAUTH_KV.get(DRIVE_SEEN_KEY)) || "null"); } catch { /* start again */ }
+  if (last?.at === at) return last.confirmed === true;
+  const gap = Date.parse(at) - Date.parse(String(last?.at));
+  const confirmed = gap > 0 && gap <= intervalMin * 2 * 60_000;
+  await env.OAUTH_KV.put(DRIVE_SEEN_KEY, JSON.stringify({ at, confirmed }), { expirationTtl: 24 * 3600 });
+  return confirmed;
+}
+
+async function driveObservation(env: Env, row: CheckinView, nowMs: number): Promise<PcObservation[]> {
   const m = row.metrics;
   // The hub keeps old metrics when a check-in carries none, so their own time counts, not the check-in's.
   const age = nowMs - Date.parse(m?.at ?? "");
   if (!m?.missing_drives || !(age >= 0 && age <= row.interval_min * 2 * 60_000)) return [];
   const ok = !m.missing_drives.includes("D");
   if (!ok && (m.uptime_hours ?? Infinity) < DRIVE_GRACE_HOURS) return [];
+  if (ok) {
+    if (await env.OAUTH_KV?.get(DRIVE_SEEN_KEY)) await env.OAUTH_KV!.delete(DRIVE_SEEN_KEY);
+  } else if (!(await missingTwice(env, m.at!, row.interval_min))) return [];
   return [{ key: PC_DRIVE_KEY, ok }];
 }
 
@@ -53,7 +74,7 @@ async function pcOnThroughout(env: Env, probes: ProbeResult[], nowMs: number): P
 export async function collectPcObservations(env: Env, checkins: CheckinView[], probes: ProbeResult[], nowMs: number): Promise<PcObservation[]> {
   const row = checkins.find((c) => c.agent === PC_HEALTH_AGENT);
   if (!row) return [];
-  const drive = driveObservation(row, nowMs);
+  const drive = await driveObservation(env, row, nowMs).catch(() => []);
   const age = nowMs - Date.parse(row.last_seen_at);
   if (observeCheckin(row, nowMs).observed !== "stale") return [{ key: PC_REPORTS_KEY, ok: true }, ...drive];
   if (!(age > REPORTS_QUIET_MS)) return [];
@@ -63,9 +84,12 @@ export async function collectPcObservations(env: Env, checkins: CheckinView[], p
 
 export interface PcWording { down: string; back: string }
 
-/** "1:05 pm Perth" */
-export const perthClock = (ms: number): string =>
-  `${new Date(ms + 8 * 3_600_000).toLocaleTimeString("en-AU", { timeZone: "UTC", hour: "numeric", minute: "2-digit", hour12: true })} Perth`;
+/** "1:05 pm Perth", with the date when it isn't the same Perth day as `nowMs`. */
+export function perthClock(ms: number, nowMs: number): string {
+  const day = (t: number) => new Date(t).toLocaleDateString("en-AU", { timeZone: "Australia/Perth", day: "numeric", month: "short" });
+  const time = new Date(ms).toLocaleTimeString("en-AU", { timeZone: "Australia/Perth", hour: "numeric", minute: "2-digit", hour12: true });
+  return `${time}${day(ms) === day(nowMs) ? "" : ` on ${day(ms)}`} Perth`;
+}
 
 /** Plain wording for these two alerts; null for every other key. */
 export function pcWording(key: string): PcWording | null {
