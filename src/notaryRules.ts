@@ -467,6 +467,54 @@ export function withoutCourtesy(text: string, ask: Pick<Ask, "target" | "step">,
   return t || (hadEmoji ? "ok" : String(text ?? ""));
 }
 
+// A stop typed without Reply ("no wait", "please don't", "I changed my mind"). Everyday chat that starts the same way
+// ("no worries", "no, go ahead", "wait for CI then merge", "cancel my 3pm") is not a stop, nor is a question. When a
+// stop and a go-ahead are both there, the later one is what he means ("no, go ahead" goes on, "yes, stop" stops).
+// Used only to withdraw, never to approve.
+const STOP_FILLER_RE = /^(?:(?:please|pls|plz|oh|ah|actually|hmm+|um+|er+|erm|ok|okay|hey|sorry|so|and|but|on second thoughts?)\s+)+/;
+const STOP_LEAD_RE = /^(?:no+|nope|nah+|wait|stop|hold|hold on|hold off|pause|halt|cancel|dont|don t|do not|undo|revert|withdraw|scrap that|scratch that|abort|never ?mind|nvm|hang on|not yet|not now|wrong|back out|roll (?:it |that )?back)\b/;
+const STOP_WORD_RE = /\b(?:no+|nope|nah+|wait|stop|hold on|hold off|pause|halt|cancel|abort|not yet|not now|changed my mind|take (?:it|that) back|withdraw|undo|roll (?:it |that )?back|(?:don t|dont|do not|never) (?:merge|deploy|delete|send|push|run|restart|release|publish|approve|proceed|ship|go ahead|do (?:it|that|this)))\b/g;
+const OTHER_STOP_RE = /\b(?:wait|stop|hold on|hold off|pause|halt|cancel|abort|not yet|not now|withdraw|undo|roll (?:it |that )?back)\b|\b(?:don t|dont|do not)\s*$|^(?:(?:no+|nope|nah+)\s*)+$|\bwrong\b|\bnot (?:that|this|\d+)(?: one)?\b|\bi said no\b|\b(?:the )?other one\b/;
+const STRONG_STOP_RE = /\b(?:didn t (?:say yes|approve|agree|mean)|never (?:said yes|approved|agreed)|haven t (?:approved|agreed)|(?:isn t|is not|not) (?:fine|right|ok|okay|correct|what i)|changed my mind|take (?:it|that) back|withdraw (?:it|that|my)|cancel (?:it|that)|undo (?:it|that)|stop (?:it|that)|roll (?:it|that) back|wrong (?:pr|one|repo|target)|(?:don t|dont|do not|never) (?:merge|deploy|delete|send|push|run|restart|release|publish|approve|proceed|ship|go ahead|do (?:it|that|this)))\b/;
+const NOT_STOP_RE = new RegExp(String.raw`^(?:no+ (?:worries|worry|problem|problems|probs|dramas|drama|rush|need|stress|biggie|issues|issue|objection|objections|questions|idea|thanks|thank you|doubt|complaints|concerns|more|other|changes|comment|further|hurry)` +
+  String.raw`|(?:no+|nope|nah)(?: that s| thats)? (?:it|all)\b|nope all good|nah (?:all good|it s fine|fine|that s fine)|no thanks needed|wait (?:for|until|till)\b` +
+  String.raw`|(?:don t|dont|do not) (?:worry|forget|bother|ask|wait|stop|cancel|hesitate|hold|need)|stop asking|stop by|undo the revert|not bad|not a problem|nothing else` +
+  String.raw`|(?:cancel|pause|stop|hold) (?:my|by)\b|(?:nvm|never ?mind) (?:found|figured|got|sorted|all good|i got)|wrong (?:chat|person|window|thread))`);
+// "cancel the meeting" or "pause the music" is an errand; "cancel the merge" is a stop.
+const ERRAND_RE = /^(?:cancel|pause|stop|hold|halt) the (?!merge|deploy|deployment|release|push|pr\b|build|rollout|change|upgrade|restart|delete|send|approval|job|run\b)\w+/;
+// A go-ahead he negates ("don't merge it", "not fine") is no go-ahead.
+const GO_AHEAD_RE = /(?<!\b(?:\w+ t|dont|didnt|isnt|havent|wasnt|not|never)(?: \w+)? )\b(?:yes|yeah|yep|go ahead|proceed|ship it|merge it|fine|all good|approved?|approve|lgtm|looks good|that s ok)\b/g;
+
+function lastIndex(re: RegExp, text: string): number {
+  let last = -1;
+  for (const m of text.matchAll(re)) last = m.index ?? last;
+  return last;
+}
+
+export function meansStop(text: string): boolean {
+  const raw = String(text ?? "");
+  if (raw.length > 400 || raw.includes("?") || QUOTE_RE.test(raw.trim())) return false;
+  const n0 = norm(raw);
+  // A thumbs-down or other "no" sign sent on its own is a stop too.
+  if (!n0) return NEG_EMOJI_RE.test(raw);
+  // "no need to wait", "don't wait for me" and "wait for CI" anywhere are not stops.
+  const n = n0.replace(/\byeah nah\b/g, "nah").replace(/\bnever ?mind\b/g, "nvm").replace(STOP_FILLER_RE, "")
+    .replace(/\b(?:no need to|don t|dont|do not|needn t) (?:wait|stop|hold|pause)\b|\bwait (?:for|until|till)\b/g, " ")
+    .replace(/\b(?:i )?(?:don t|dont|do not) mind\b/g, " nomind ").replace(/\s+/g, " ").trim();
+  if (!n || NOT_STOP_RE.test(n) || ERRAND_RE.test(n)) return false;
+  // A "no" with more after it is a stop only when the rest says stop too: "no", "no wait" and "no, not yet" are,
+  // "no, go for it", "no, that's right" and "no, I don't mind" are not.
+  const lead = /^(?:no+|nope|nah+)\b/.exec(n);
+  if (lead) {
+    const rest = n.slice(lead[0].length).trim();
+    if (!rest) return true;
+    if (!STRONG_STOP_RE.test(n) && !OTHER_STOP_RE.test(rest)) return false;
+  }
+  if (!STRONG_STOP_RE.test(n) && !STOP_LEAD_RE.test(n) && !/\b(?:wait|stop)\b/.test(n)) return false;
+  // The later of a stop and a go-ahead is what he means.
+  return lastIndex(STOP_WORD_RE, n) >= lastIndex(GO_AHEAD_RE, n);
+}
+
 export class Declined extends Error {
   readonly code: string;
   constructor(code: string) { super(code); this.code = code; }
