@@ -4,7 +4,8 @@ import { PARKED_AGENTS } from "./hubPlan";
 import { getHubState } from "./state";
 import { observedMonitorStatus } from "./monitorStatus";
 import { checkPaperclipBackupFreshness } from "./paperclipBackups";
-import { listPaperclipAgents } from "./alertBridge";
+import { AgentCredits, type CreditsLogLine, type OutOfCredits } from "./agentCredits";
+import { listPaperclipAgents, paperclipRunReader } from "./alertBridge";
 import { failuresBeforeAlert, pcLinkDown } from "./pcLink";
 import { lastChangeLine } from "./lastChange";
 import { PAPERCLIP_CACHE_MAX_AGE_MS, readPaperclipIssueCache, type PaperclipIssueCache } from "./paperclipIssueCache";
@@ -61,6 +62,8 @@ export interface AgentHealth {
   asleep: boolean;
   /** Parked agent (no credits): never silent or stale (Q44). */
   parked: boolean;
+  /** Its plan or credits ran out: not a fault, so never in error, silent or stale until they are due back. */
+  outOfCredits: OutOfCredits | null;
   /** Quiet, but no work has been waiting for it: neither a fault nor proof that it is up. */
   quietNoWork: boolean;
   /** When the oldest work it has not run for arrived; null when there is none or that is unknown. */
@@ -81,7 +84,7 @@ export interface AgentHealth {
 export interface HealthReport {
   ok: boolean;
   generatedAt: string;
-  agents: { ok: boolean; error?: string; items: AgentHealth[]; inError: number; silent: string[]; asleep: string[]; idleInteractive: string[] };
+  agents: { ok: boolean; error?: string; items: AgentHealth[]; inError: number; silent: string[]; asleep: string[]; idleInteractive: string[]; outOfCredits: string[]; creditsLog: CreditsLogLine[] };
   pc: { status: "unknown" | "ok" | "stale" | "down"; lastSeenAt: string | null; cpuPercent: number | null; reason?: string; source?: string };
   backup: { ageHours: number | null; newestUploadedAt: string | null; problem: string | null; ok: boolean; stale: boolean };
   inbox: { queued: number; overLimit: boolean; known: boolean; stalledWithoutAttempts: number | null };
@@ -215,13 +218,15 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
 
   // Read at most once, and only when a task-woken agent is quiet.
   let taskCopy: Promise<PaperclipIssueCache | null> | undefined;
+  const credits = await AgentCredits.load(env);
+  const runs = persist ? await paperclipRunReader(env) : null;
   const items: AgentHealth[] = [];
   if (agentRes.ok) {
     for (const [index, a] of agentRes.agents.entries()) {
       const name = safeAgentName(a.name, index);
       const rawStatus = typeof a.status === "string" ? a.status.trim().toLowerCase() : "unknown";
       const status = AGENT_STATUSES.has(rawStatus) ? rawStatus : "unknown";
-      const error = status === "error";
+      let error = status === "error";
       const statusHealthy = HEALTHY_STATUSES.has(status);
       if (status === "unknown") problems.push(`agent ${name} status unknown`);
       const lastHeartbeatAt = toIso(a.lastHeartbeatAt);
@@ -254,16 +259,22 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
         if (typeof since === "number") workWaitingSince = new Date(since).toISOString();
         quietNoWork = typeof since !== "number" || nowMs - since <= silentAfterHours * 3_600_000;
       }
-      const silent = quiet && !interactiveExempt && !asleep && !quietNoWork;
+      let silent = quiet && !interactiveExempt && !asleep && !quietNoWork;
       const idleInteractive = quiet && interactiveExempt;
       // An asleep PC agent stays grey however long the PC sleeps; the 24 h stale check does not turn it red.
-      const heartbeatStale = !error && !interactiveExempt && !onDemandOnly && !parked && !asleep && !quietNoWork && statusHealthy && !PARKED_STATUSES.has(status)
+      let heartbeatStale = !error && !interactiveExempt && !onDemandOnly && !parked && !asleep && !quietNoWork && statusHealthy && !PARKED_STATUSES.has(status)
         && (heartbeatAgeMs === null || heartbeatAgeMs > HEALTH_AGENT_HEARTBEAT_MAX_HOURS * 3_600_000);
       // A healthy-looking status with an old or missing heartbeat is not confirmed healthy.
+      // Out of credits is not down. Only the scheduled check asks Paperclip; the read-only views use what it stored.
+      if (runs && typeof a.id === "string" && (error || silent || heartbeatStale || credits.tracked(name))) await credits.refresh(name, a.id, runs, nowMs);
+      const outOfCredits = credits.tracked(name) && !PARKED_STATUSES.has(status)
+        ? credits.state(name, oldestWaitingWork(await (taskCopy ??= readPaperclipIssueCache(env).catch(() => null)), name, heartbeatAgeMs === null ? null : hbMs, nowMs), nowMs)
+        : null;
+      if (outOfCredits) error = silent = heartbeatStale = false;
       // Asleep is a grey display state, not proof of health: it never counts toward recovery, so sleeping alone
       // cannot close an error or silence incident.
       // The same goes for quiet with no work waiting: the hub has not seen the agent run.
-      const confirmedHealthy = statusHealthy && !silent && !heartbeatStale && !asleep && !quietNoWork;
+      const confirmedHealthy = statusHealthy && !silent && !heartbeatStale && !asleep && !quietNoWork && !outOfCredits;
       if (heartbeatStale) {
         problems.push(heartbeatAgeMs !== null
           ? `agent ${name} no heartbeat for ${Math.floor(heartbeatAgeMs / 3_600_000)}h`
@@ -278,11 +289,13 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
         problems.push(`agent timer unavailable (health_timer_unavailable)`);
       }
       items.push({
-        name, status, error, confirmedHealthy, statusHealthy, lastHeartbeatAt, heartbeatAgeHours, silent, asleep, parked, quietNoWork, workWaitingSince, silentAfterHours, idleInteractive,
+        name, status, error, confirmedHealthy, statusHealthy, lastHeartbeatAt, heartbeatAgeHours, silent, asleep, parked, outOfCredits, quietNoWork, workWaitingSince, silentAfterHours, idleInteractive,
         healthyForMs, heartbeatStale,
         errorForMinutes: errorForMs === null ? null : Math.floor(errorForMs / 60000), errorForMs,
       });
     }
+    // A lost save only means the same runs are read again next time.
+    if (persist) await credits.save().catch(() => {});
   } else {
     problems.push(`agent status unavailable (${agentRes.error})`);
   }
@@ -342,7 +355,7 @@ export async function collectHealth(env: Env, options: { nowMs?: number; persist
   return {
     ok: problems.length === 0,
     generatedAt: new Date(nowMs).toISOString(),
-    agents: { ok: agentsError === null, ...(agentsError === null ? {} : { error: agentsError }), items, inError, silent: silentNames, asleep: items.filter((a) => a.asleep).map((a) => a.name), idleInteractive: items.filter((a) => a.idleInteractive).map((a) => a.name) },
+    agents: { ok: agentsError === null, ...(agentsError === null ? {} : { error: agentsError }), items, inError, silent: silentNames, asleep: items.filter((a) => a.asleep).map((a) => a.name), idleInteractive: items.filter((a) => a.idleInteractive).map((a) => a.name), outOfCredits: items.filter((a) => a.outOfCredits).map((a) => a.name), creditsLog: credits.recentLog() },
     pc,
     backup: {
       ageHours: backupAge,
@@ -514,7 +527,7 @@ function esc(s: string): string {
 /** Small server-rendered, script-free read-only page. */
 export function renderHealthHtml(r: HealthReport): Response {
   const row = (k: string, v: string, bad = false, cls = "") => `<tr class="${bad ? "bad" : cls}"><th>${esc(k)}</th><td>${esc(v)}</td></tr>`;
-  const agents = r.agents.items.map((a) => row(`Agent ${a.name}`, `${a.status}${a.errorForMinutes ? ` (${a.errorForMinutes}m)` : ""}${a.silent ? ` · silent ${a.heartbeatAgeHours ?? "?"}h` : a.asleep ? ` · asleep ${a.heartbeatAgeHours ?? "?"}h` : a.quietNoWork ? ` · no overdue work seen, last ran ${a.heartbeatAgeHours === null ? "never" : `${a.heartbeatAgeHours}h ago`}` : a.parked ? " · parked" : a.idleInteractive ? " · idle-interactive" : a.heartbeatStale ? " (no recent heartbeat)" : ""}`, a.error || a.silent || a.heartbeatStale, a.asleep ? "asleep" : "")).join("");
+  const agents = r.agents.items.map((a) => row(`Agent ${a.name}`, `${a.status}${a.errorForMinutes ? ` (${a.errorForMinutes}m)` : ""}${a.outOfCredits ? ` · out of credits, ${a.outOfCredits.dueBack ? "due back now" : a.outOfCredits.until ? `back ${a.outOfCredits.until}` : "return time not given"}` : a.silent ? ` · silent ${a.heartbeatAgeHours ?? "?"}h` : a.asleep ? ` · asleep ${a.heartbeatAgeHours ?? "?"}h` : a.quietNoWork ? ` · no overdue work seen, last ran ${a.heartbeatAgeHours === null ? "never" : `${a.heartbeatAgeHours}h ago`}` : a.parked ? " · parked" : a.idleInteractive ? " · idle-interactive" : a.heartbeatStale ? " (no recent heartbeat)" : ""}`, a.error || a.silent || a.heartbeatStale, a.asleep || a.outOfCredits ? "asleep" : "")).join("");
   const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Edge health</title>
 <style>body{font:15px system-ui;margin:1.5rem;max-width:42rem}h1{font-size:1.2rem}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.35rem .5rem;border-bottom:1px solid #8884}.bad td,.bad th{color:#b00020;font-weight:600}.asleep td,.asleep th{color:#6b7280}</style>
 <h1>${r.ok ? "All clear" : "Needs attention"} <small>${esc(r.generatedAt)}</small></h1>

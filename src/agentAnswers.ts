@@ -6,7 +6,7 @@ import type { Env } from "./types";
  * here is the agent's own work in Paperclip, which the hub already reads every 5 minutes, so it costs no extra run:
  *  - "failing": Paperclip reports it in error, work has waited past its limit with no run, or a run is stuck;
  *  - "answering": it ran within its limit;
- *  - "unproven": quiet with nothing to do, asleep with the PC, or parked. The check-in keeps the last word.
+ *  - "unproven": quiet with nothing to do, asleep with the PC, out of credits, or parked. The check-in keeps the last word.
  */
 export type AgentAnswer = "answering" | "failing" | "unproven";
 export interface AgentAnswers { at: number; agents: Record<string, AgentAnswer> }
@@ -19,7 +19,7 @@ const REFRESH_MS = 30 * 60_000;
 const norm = (name: string) => name.toLowerCase().replace(/[-_ ]/g, "");
 
 export function answerOf(a: AgentHealth): AgentAnswer {
-  if (a.parked) return "unproven";
+  if (a.parked || a.outOfCredits) return "unproven";
   // Quiet alone proves nothing for an agent that isn't woken by tasks, so silence needs waiting work or a stuck run.
   if (a.error || (a.silent && (a.workWaitingSince !== null || a.status === "running"))) return "failing";
   if (a.confirmedHealthy && a.heartbeatAgeHours !== null && a.heartbeatAgeHours <= a.silentAfterHours) return "answering";

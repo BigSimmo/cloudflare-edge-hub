@@ -26,6 +26,8 @@ import { ensureOpsSchema } from "./opsDb";
 import { getHubState } from "./state";
 import { listOpenIncidents } from "./incidents";
 import { MONITOR_MAX_AGE_MS, observedMonitorStatus } from "./monitorStatus";
+import { AgentCredits } from "./agentCredits";
+import { oldestWaitingWork } from "./health";
 import { readAgentAnswers, withAnswer } from "./agentAnswers";
 import { buildMonitorTargets } from "./monitor";
 import { readEstopState } from "./estop";
@@ -362,7 +364,7 @@ async function readTracker(env: Env, checkins: readonly CheckinView[], changes: 
 /** Read-only summary for the hub page. */
 export async function buildHubSummary(env: Env, nowMs = Date.now()) {
   const nowIso = new Date(nowMs).toISOString();
-  const [stuckRes, checkins, summary, estop, backups, cache, changes, changeWindow, incidentList, backupsOpen, realDrill, registryStatus, daily, money, taskAuth, dependencyWatch, answers] = await Promise.all([
+  const [stuckRes, checkins, summary, estop, backups, cache, changes, changeWindow, incidentList, backupsOpen, realDrill, registryStatus, daily, money, taskAuth, dependencyWatch, answers, credits] = await Promise.all([
     safe(() => getHubState(env).getInboxStuck(nowMs)),
     safe(() => listCheckins(env, nowMs)),
     safe(() => getHubState(env).getSummary()),
@@ -380,6 +382,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     safe(() => getHubState(env).paperclipKeyRejected("tasks")),
     safe(() => dependencyWatchForHub(env)),
     readAgentAnswers(env, nowMs),
+    AgentCredits.load(env),
   ]);
 
   const allCheckins = (checkins.value ?? []).map((c) => withAnswer(c, answers));
@@ -508,6 +511,7 @@ export async function buildHubSummary(env: Env, nowMs = Date.now()) {
     incidents: incidentList.value ?? { open: [], ...(incidentList.error ? { error: incidentList.error } : {}) },
     plan: phaseStatus(allCheckins),
     parked_agents: PARKED_AGENTS,
+    credits: { out: credits.current(nowMs, (name, lastRunMs) => oldestWaitingWork(cache.value ?? null, name, lastRunMs, nowMs)), log: credits.recentLog(10) },
     expiry: mergeRegistryExpiry(expiryRadar(registry as unknown as Record<string, unknown>, nowMs), registryStatus),
     changes: changes.value
       ? { ...changes.value, ...(changes.error ? { error: changes.error } : {}) }
