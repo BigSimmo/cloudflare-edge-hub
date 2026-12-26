@@ -123,20 +123,76 @@ it("signs one record for the owner's reply to an open ask, and the hub verifies 
   } finally { n.restore(); }
 });
 
-it("calls only api.telegram.org, passes bodies through unchanged, and an unknown bot leaves no trace", async () => {
+it("calls only api.telegram.org for allowlisted bots, rejects unknown bots with 403, and enforces a 1 MiB body cap", async () => {
   const n = setup({});
   try {
-    await n.ask(ASK);
-    assert.ok(n.calls[0].startsWith(`https://api.telegram.org/bot${TOKEN}/sendMessage`));
+    const { body, res } = await n.call("sendMessage", { ok: true, result: {} });
+    assert.equal(res.status, 403);
+    assert.deepEqual(JSON.parse(body), { ok: false, error_code: 403, description: "Forbidden" });
+    assert.equal(n.calls.length, 0);
     assert.deepEqual(n.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all(), []);
   } finally { n.restore(); }
+  const other = setup({ "2222222": "hermes-cloud" });
+  try {
+    const { res } = await other.call("getUpdates", { ok: true, result: [] });
+    assert.equal(res.status, 403);
+    assert.equal(other.calls.length, 0);
+    const fileRes = await worker.fetch(new Request(`https://notary.example/file/bot${TOKEN}/voice/file_1.oga`), other.env, {} as ExecutionContext);
+    assert.equal(fileRes.status, 403);
+    assert.equal(other.calls.length, 0);
+  } finally { other.restore(); }
   const known = setup();
+  const noopCtx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
   try {
     const reply = { ok: true, result: { message_id: 9, date: 1, chat: { id: OWNER, type: "private" }, text: "hi \u00e9" } };
     const { body, res } = await known.call("sendMessage", reply);
+    assert.equal(res.status, 200);
+    assert.ok(known.calls[0].startsWith(`https://api.telegram.org/bot${TOKEN}/sendMessage`));
     assert.equal(body, JSON.stringify(reply));
     assert.equal(res.headers.get("content-length"), null);
-    const bad = await worker.fetch(new Request("https://notary.example/other"), known.env, {} as ExecutionContext);
+    const callsBeforeOversized = known.calls.length;
+    const tooLargeHeader = await worker.fetch(
+      new Request(`https://notary.example/bot${TOKEN}/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": String(1024 * 1024 + 1) },
+        body: "{}",
+      }),
+      known.env,
+      noopCtx,
+    );
+    assert.equal(tooLargeHeader.status, 413);
+    assert.equal(known.calls.length, callsBeforeOversized);
+    const chunkedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(600 * 1024));
+        controller.enqueue(new Uint8Array(600 * 1024));
+        controller.close();
+      },
+    });
+    const tooLargeStream = await worker.fetch(
+      new Request(`https://notary.example/bot${TOKEN}/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: chunkedStream,
+        duplex: "half",
+      } as RequestInit),
+      known.env,
+      noopCtx,
+    );
+    assert.equal(tooLargeStream.status, 413);
+    assert.equal(known.calls.length, callsBeforeOversized);
+    const exactLimit = await worker.fetch(
+      new Request(`https://notary.example/bot${TOKEN}/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "a".repeat(1024 * 1024),
+      }),
+      known.env,
+      noopCtx,
+    );
+    assert.equal(exactLimit.status, 200);
+    assert.equal(known.calls.length, callsBeforeOversized + 1);
+    const bad = await worker.fetch(new Request("https://notary.example/other"), known.env, noopCtx);
     assert.equal(bad.status, 404);
   } finally { known.restore(); }
 });

@@ -1,7 +1,7 @@
 // Approval notary (JOSA-993, B4): the one place that holds the owner-approval signing key.
 //
 // Agents point their Telegram bot at this Worker as the Bot API base URL (Hermes: telegram extra.base_url).
-// Every Bot API call passes through unchanged to api.telegram.org. On the way back the notary reads:
+// Allowlisted bots' Bot API calls pass through unchanged to api.telegram.org; unknown bots are rejected with 403. On the way back the notary reads:
 //   - the bot's own sent or edited messages: an ask carries one "Approval ref: target=... step=..." line;
 //   - updates fetched with getUpdates: a reply from the owner's allowlisted account, in his private chat, to the ask
 //     exactly as the notary recorded it, is checked with the channel_approval rules and signed into ONE record.
@@ -25,7 +25,7 @@ export interface NotaryEnv {
   /** base64 of the raw 32-byte Ed25519 private seed. Secret; set once, never stored anywhere else. */
   NOTARY_SIGNING_KEY?: string;
   NOTARY_KEY_ID?: string;
-  /** JSON {"<bot numeric id>": "<agent name>"}: bots whose traffic is notarised. Others pass through untouched. */
+  /** JSON {"<bot numeric id>": "<agent name>"}: allowlisted bots whose traffic is proxied and notarised. */
   NOTARY_BOTS?: string;
   /** Comma-separated numeric Telegram user ids of the owner. */
   NOTARY_OWNER_TELEGRAM_IDS?: string;
@@ -36,6 +36,7 @@ const TELEGRAM_API = "https://api.telegram.org";
 const ASK_TTL_MS = 24 * 3600_000;
 const PURGE_AFTER_MS = 30 * 24 * 3600_000;
 const MAX_PARSE_BYTES = 4 * 1024 * 1024;
+const MAX_REQUEST_BYTES = 1024 * 1024; // 1 MiB request body cap
 const BOT_PATH = /^\/(file\/)?bot(\d{3,20}):([A-Za-z0-9_-]{20,80})(\/[A-Za-z0-9_./-]*)?$/;
 // getUpdates (owner replies) and the bot's own text sends and edits (asks).
 const WATCHED = /^(getupdates|sendmessage|editmessagetext)$/;
@@ -558,6 +559,29 @@ export async function notarise(env: NotaryEnv, botId: string, method: string, bo
   if (m === "getupdates" && Math.random() < 0.01) await purgeOld(env.OPS_DB, nowMs).catch(() => undefined);
 }
 
+async function readBoundedBody(body: ReadableStream<Uint8Array>, maxBytes: number): Promise<Uint8Array | null> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 export default {
   async fetch(request: Request, env: NotaryEnv, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -569,11 +593,37 @@ export default {
       status: 404, headers: { "content-type": "application/json" },
     });
     const [, isFile, botId, token, rest = ""] = match;
+    if (!botAgents(env).has(botId)) {
+      return new Response(JSON.stringify({ ok: false, error_code: 403, description: "Forbidden" }), {
+        status: 403, headers: { "content-type": "application/json" },
+      });
+    }
     const upstream = new URL(url.pathname + url.search, TELEGRAM_API);
     const headers = new Headers(request.headers);
     for (const name of [...headers.keys()]) if (name === "host" || name.startsWith("cf-") || name.startsWith("x-forwarded")) headers.delete(name);
     const init: RequestInit = { method: request.method, headers, redirect: "manual" };
-    if (request.method !== "GET" && request.method !== "HEAD") init.body = request.body;
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      const contentLength = request.headers.get("content-length");
+      if (contentLength !== null) {
+        const declared = Number(contentLength);
+        if (Number.isFinite(declared) && declared > MAX_REQUEST_BYTES) {
+          return new Response(JSON.stringify({ ok: false, error_code: 413, description: "Payload Too Large" }), {
+            status: 413, headers: { "content-type": "application/json" },
+          });
+        }
+      }
+      if (request.body) {
+        const bodyBytes = await readBoundedBody(request.body, MAX_REQUEST_BYTES);
+        if (bodyBytes === null) {
+          return new Response(JSON.stringify({ ok: false, error_code: 413, description: "Payload Too Large" }), {
+            status: 413, headers: { "content-type": "application/json" },
+          });
+        }
+        headers.delete("content-length");
+        headers.delete("transfer-encoding");
+        init.body = bodyBytes;
+      }
+    }
     const response = await fetch(upstream.toString(), init);
     const method = rest.replace(/^\//, "").split("/")[0];
     const type = response.headers.get("content-type") || "";
