@@ -625,13 +625,17 @@ function tasks(){if(!D)return loading();const bs=D.tiles.paperclip.by_status||{}
 const g=[];
 g.push(['m',card('Agent tasks (counts)',R.paperclip.age,[R.paperclip.label?G('paperclip'):null,listOf(ks.filter(k=>S.tf==='all'||k===S.tf).map(k=>row('pc-'+k,bs[k]+' task'+(bs[k]===1?'':'s'),null,G('pc-'+k))),R.paperclip.label?'Task counts unavailable.':'No tasks match this filter.'),h('p',{c:'sm',t:R.paperclip.label&&ks.length?'Showing last available counts.':'Counts only. Open Paperclip for task titles and detail.',style:'margin-top:8px'})],R.paperclip.label?'paperclip-rejected':undefined)]);
 g.push(['s',ncCard('suggested')],['s',ncCard('deferred')],['s',ncCard('todoist','Personal to-dos · Todoist')]);return[st,pinCols(g)]}
+const creditsOut=id=>arr(D.credits&&D.credits.out).find(x=>x.agent===String(id).toLowerCase().replace(/[-_ ]/g,''));
+const creditsText=x=>x.dueBack?'Out of credits, due back':x.until?'Out of credits until '+perthStamp(x.until):'Out of credits';
 function agents(){if(!D)return loading();const g=h('div',{c:'ag-grid'}),parkedIds=Array.isArray(D.parked_agents)?D.parked_agents:[];
-agentIds().filter(i=>LF(R[i].lane)).forEach(id=>{const o=R[id],f=k=>(o.facts.find(x=>x[0]===k)||[0,''])[1],rr=R['rules-'+o.agent],pk=parkedIds.includes(o.agent);
+agentIds().filter(i=>LF(R[i].lane)).forEach(id=>{const o=R[id],f=k=>(o.facts.find(x=>x[0]===k)||[0,''])[1],rr=R['rules-'+o.agent],pk=parkedIds.includes(o.agent),oc=creditsOut(o.agent);
 g.append(h('button',{c:'card acard'+(isStale(o)?' stale':''),type:'button','data-d':id},h('div',{c:'ah'},h('div',{},h('b',{t:o.title}),h('div',{c:'sm',t:subLabel(o.kind,f('Host'))})),G(id)),
-h('dl',{c:'kv'},h('dt',{t:'Check-in'}),h('dd',{t:heartbeatFault(o)?'No recent heartbeat':agoS(o.age)}),h('dt',{t:'Last seen'}),h('dd',{t:o.seen?perthStamp(o.seen):'Never reported'}),h('dt',{t:'Lane'}),h('dd',{t:o.lane}),h('dt',{t:'Version'}),h('dd',{c:'mono',t:f('Version')}),h('dt',{t:'Rules'}),h('dd',{},rr?rr.g[1]+' · '+f('Rules version'):'unknown'),h('dt',{t:'Note'}),h('dd',{t:f('Note')})),pk?h('span',{c:'tag park',t:'Parked'}):null))});
+h('dl',{c:'kv'},h('dt',{t:'Check-in'}),h('dd',{t:heartbeatFault(o)?'No recent heartbeat':agoS(o.age)}),h('dt',{t:'Last seen'}),h('dd',{t:o.seen?perthStamp(o.seen):'Never reported'}),h('dt',{t:'Lane'}),h('dd',{t:o.lane}),h('dt',{t:'Version'}),h('dd',{c:'mono',t:f('Version')}),h('dt',{t:'Rules'}),h('dd',{},rr?rr.g[1]+' · '+f('Rules version'):'unknown'),h('dt',{t:'Note'}),h('dd',{t:f('Note')})),oc?h('span',{c:'tag park',t:creditsText(oc)}):pk?h('span',{c:'tag park',t:'Parked'}):null))});
 const reg=Object.keys(R).filter(i=>/^regagent-/.test(i)).sort((a,b)=>(R[a].parked?1:0)-(R[b].parked?1:0)||R[a].title.localeCompare(R[b].title));
 const out=[g.children.length?g:h('p',{c:'empty',t:S.lane==='all'?'No agent heartbeats reported.':'No agents in this lane.'})];
 if(reg.length&&S.lane==='all')out.push(card('In the registry, not checking in',0,listOf(reg.map(i=>row(i,R[i].title,R[i].parked?'Parked on purpose':'No check-in on record',R[i].parked?h('span',{c:'tag park',t:'Parked'}):sg('off','agent'))))));
+const cl=arr(D.credits&&D.credits.log);
+if(cl.length&&S.lane==='all')out.push(card('Out of credits log',0,h('div',{c:'list'},cl.map(x=>h('div',{c:'row'},h('span',{c:'rm'},h('b',{t:humanName(x.agent)+(x.event==='out'?' ran out of credits':x.event==='back'?' is working again':' ran, but failed another way')}),h('small',{t:perthStamp(x.at)+(x.event==='out'?x.until?' · credits return '+perthStamp(x.until):' · return time not given':'')})))))));
 out.push(dailyVersions(),ncCard('board'),h('a',{c:'lnk',href:'#talk',t:'Agent talk'}));return out}
 function dailyVersions(){const daily=D.daily_checks;
 return h('section',{c:'card'},h('h2',{t:'Daily version check'}),h('p',{c:'sm',t:daily?'Perth date '+daily.day:'Waiting for the first configured daily check.'}),

@@ -1,4 +1,5 @@
 import type { Env } from "./types";
+import type { RunReader } from "./agentCredits";
 import { matchesClinicalPolicy, resolveSecret } from "./security";
 import { fetchTarget } from "./monitor";
 import { getHubState, type AlertSourceRow } from "./state";
@@ -96,6 +97,30 @@ export async function listPaperclipAgents(env: Env): Promise<
   } catch (err) {
     return { ok: false, error: upstreamErrorCode(err) };
   }
+}
+
+/** Reads an agent's recent runs, and one run in full (the list leaves out what the run printed). */
+export async function paperclipRunReader(env: Env): Promise<RunReader> {
+  const companyId = (env.PAPERCLIP_COMPANY_ID || "").trim();
+  const apiKey = isHealthOnly(env) && !env.PAPERCLIP_SERVICE ? "" : await resolveApiKey(env);
+  const ctx: PaperclipCtx = { baseUrl: env.PAPERCLIP_PUBLIC_URL.replace(/\/+$/, ""), companyId, apiKey, env };
+  const read = async (path: string): Promise<unknown> => {
+    if (!apiKey || !companyId) return null;
+    const resp = await pcFetch(ctx, path);
+    if (resp.ok) return await resp.json();
+    await drop(resp);
+    return null;
+  };
+  return {
+    async list(agentId) {
+      const v = await read(`/api/companies/${encodeURIComponent(companyId)}/heartbeat-runs?agentId=${encodeURIComponent(agentId)}&limit=10`);
+      return Array.isArray(v) ? v.filter((r) => !!r && typeof r === "object") : null;
+    },
+    async get(runId) {
+      const v = await read(`/api/heartbeat-runs/${encodeURIComponent(runId)}`) as Record<string, unknown> | null;
+      return v && v.id === runId ? v : null;
+    },
+  };
 }
 
 /** Every finished task's number and finish time. Throws if any page can't be read, so a partial list never looks whole. */
