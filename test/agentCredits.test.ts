@@ -99,6 +99,11 @@ describe("remembering and logging it", () => {
     assert.ok(c.state("claude-cli", RESET - H, RESET + H));
     assert.equal(c.state("claude-cli", RESET - H, RESET + 2 * H), null);
     assert.equal(c.state("claude-cli", "unknown", RESET + 2 * H), null);
+    // The hub page follows the same rule, and asks about the agent by its real name.
+    const asked: string[] = [];
+    assert.equal(c.current(RESET + 3 * H, (name) => { asked.push(name); return RESET - H; }).length, 0);
+    assert.deepEqual(asked, ["claude-cli"]);
+    assert.deepEqual(c.current(RESET + 3 * H, () => null).map((x) => [x.agent, x.dueBack]), [["claudecli", true]]);
     assert.ok(c.state("claude-cli", null, RESET + 23 * H));
     assert.equal(c.state("claude-cli", null, RESET + 24 * H), null);
     await c.refresh("codex", "b", reader([out("x1", FAILED_AT, "insufficient_quota")]), FAILED_AT);

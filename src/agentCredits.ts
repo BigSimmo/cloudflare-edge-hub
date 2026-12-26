@@ -22,7 +22,7 @@ export interface OutOfCredits {
   dueBack: boolean;
 }
 
-interface Entry { since: number; until: number | null; kind: CreditsNotice["kind"]; runId: string; failedAt: number }
+interface Entry { name: string; since: number; until: number | null; kind: CreditsNotice["kind"]; runId: string; failedAt: number }
 export interface CreditsLogLine { agent: string; event: "out" | "back" | "unproven"; at: string; since: string; until: string | null }
 interface Store { agents: Record<string, Entry>; log: CreditsLogLine[] }
 
@@ -197,7 +197,7 @@ export class AgentCredits {
     }
     const line = { agent: name, since: iso(prior?.since ?? newest.at)!, until: iso(notice?.until ?? prior?.until ?? null) };
     if (notice) {
-      this.store.agents[keyOf(name)] = { since: prior?.since ?? newest.at, until: notice.until, kind: notice.kind, runId: newest.id, failedAt: newest.at };
+      this.store.agents[keyOf(name)] = { name, since: prior?.since ?? newest.at, until: notice.until, kind: notice.kind, runId: newest.id, failedAt: newest.at };
       this.changed = true;
       // "Resets in 3 hours" shifts a little with every failed try; only a real change is a new log line.
       const moved = prior && (prior.until === null) !== (notice.until === null) || Math.abs((prior?.until ?? 0) - (notice.until ?? 0)) > HOUR;
@@ -214,10 +214,10 @@ export class AgentCredits {
     this.changed = true;
   }
 
-  /** Agents out of credits now, by plain key, for display. */
-  current(nowMs: number): Array<OutOfCredits & { agent: string }> {
-    return Object.keys(this.store.agents).flatMap((agent) => {
-      const s = this.state(agent, null, nowMs);
+  /** Agents out of credits now, by plain key, for display. `workSince` is as for state(), so the page and alerts agree. */
+  current(nowMs: number, workSince: (name: string, lastRunMs: number) => number | null | "unknown"): Array<OutOfCredits & { agent: string }> {
+    return Object.entries(this.store.agents).flatMap(([agent, e]) => {
+      const s = this.state(e.name, workSince(e.name, e.failedAt), nowMs);
       return s ? [{ agent, ...s }] : [];
     });
   }
