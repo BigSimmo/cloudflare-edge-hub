@@ -1,10 +1,20 @@
 import type { Env, ShareLinkRow } from "./types";
 import { ensureOpsSchema } from "./opsDb";
-import { sharedDocumentWarning } from "./shareCheck";
+import { SHARE_WARNING_FOUND, sharedDocumentWarning } from "./shareCheck";
 import { checkCorePatientData, jsonResponse, matchesClinicalPolicy } from "./security";
 
 export const MAX_SHARE_BYTES = 5 * 1024 * 1024; // 5 MiB limit
 export const SHARE_SECRET_REFUSED = "Blocked: this file looks like it holds a password, key or token";
+export const SHARE_DOCUMENT_REFUSED = "Blocked by WA Health / clinical privacy policy: this file may contain patient details";
+
+export class ShareBlockedError extends Error {
+  readonly status = 422;
+  readonly code = "blocked_clinical_policy";
+  constructor(message: string) {
+    super(message);
+    this.name = "ShareBlockedError";
+  }
+}
 const TOKEN_RE = /^[A-Za-z0-9_-]{12,80}$/;
 
 function generateShareToken(): string {
@@ -157,6 +167,11 @@ export async function createShareLink(env: Env, input: CreateShareInput) {
     throw new Error("ttlHours must be between 1 and 72");
   }
 
+  const warning = await sharedDocumentWarning(env, bytes, safeFilename, contentType);
+  if (warning === SHARE_WARNING_FOUND) {
+    throw new ShareBlockedError(SHARE_DOCUMENT_REFUSED);
+  }
+
   const token = generateShareToken();
   const r2Key = `shares/${token}/${safeFilename}`;
   const createdAt = new Date();
@@ -182,7 +197,6 @@ export async function createShareLink(env: Env, input: CreateShareInput) {
     )
     .run();
 
-  const warning = await sharedDocumentWarning(env, bytes, safeFilename, contentType);
   return {
     ok: true,
     ...(warning ? { warning } : {}),

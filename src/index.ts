@@ -64,7 +64,7 @@ import { checkHubSnapshotFreshness, checkPaperclipBackupFreshness } from "./pape
 import { refreshPaperclipIssueCacheIfDue } from "./paperclipIssueCache";
 import { refreshMoneyIfDue } from "./hubMoney";
 import { runDependencyWatchIfDue } from "./dependencyWatch";
-import { createShareLink, revokeShareLink, servePublicShare } from "./shares";
+import { ShareBlockedError, createShareLink, revokeShareLink, servePublicShare } from "./shares";
 import { handleBackupGatePost } from "./backupGate";
 import { handleRegistryStatusPost } from "./registryStatus";
 import { handleTextKey, incidentsResponse } from "./textKey";
@@ -805,6 +805,9 @@ export default {
         });
         return jsonResponse(created, 201);
       } catch (err) {
+        if (err instanceof ShareBlockedError) {
+          return jsonResponse({ error: err.code, detail: err.message }, err.status);
+        }
         const detail = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 240);
         const status = /exceeds/i.test(detail) ? 413 : 400;
         const code = /clinical privacy policy/i.test(detail)

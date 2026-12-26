@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { deflateRawSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import { SHARE_WARNING_FOUND, SHARE_WARNING_PICTURES, SHARE_WARNING_UNREAD, sharedDocumentWarning } from "../src/shareCheck.ts";
-import { createShareLink } from "../src/shares.ts";
+import { SHARE_DOCUMENT_REFUSED, ShareBlockedError, createShareLink } from "../src/shares.ts";
+import worker from "../src/index.ts";
 import type { Env } from "../src/types.ts";
 
 // Made-up people only.
@@ -132,7 +133,7 @@ describe("shared PDF and Word files (item 35)", () => {
     assert.equal(await sharedDocumentWarning(none, new TextEncoder().encode("hello"), "a.txt", "text/plain"), null);
   });
 
-  it("still makes the link, and says so with fixed wording only", async () => {
+  it("fails closed with 422 before writing to R2 or D1 when patient details are found", async () => {
     const db = new DatabaseSync(":memory:");
     const stmt = (sql: string, args: any[] = []) => ({
       bind: (...next: any[]) => stmt(sql, next),
@@ -143,15 +144,41 @@ describe("shared PDF and Word files (item 35)", () => {
     const stored: string[] = [];
     const env = {
       ...pdfEnv(PATIENT),
+      EDGE_HUB_TOKEN: "fixture-share-token",
+      OAUTH_KV: { get: async () => null, put: async () => {}, delete: async () => {} },
+      HUB_STATE: { idFromName: () => "primary", get: () => ({ recentStop: async () => null }) },
       BACKUPS_R2: { put: async (key: string) => { stored.push(key); } },
       OPS_DB: { prepare: (sql: string) => stmt(sql), batch: async (list: any[]) => Promise.all(list.map((s) => s.run())), exec: async (sql: string) => db.exec(sql) },
     } as unknown as Env;
-    const made = await createShareLink(env, { filename: "a.pdf", content_base64: Buffer.from(PDF).toString("base64"), content_type: "application/pdf" });
-    assert.equal(made.ok, true);
-    assert.equal(made.warning, SHARE_WARNING_FOUND);
+    await assert.rejects(
+      () => createShareLink(env, { filename: "a.pdf", content_base64: Buffer.from(PDF).toString("base64"), content_type: "application/pdf" }),
+      (err: unknown) => err instanceof ShareBlockedError && err.status === 422 && err.message === SHARE_DOCUMENT_REFUSED && !err.message.includes("Citizen"),
+    );
+    assert.equal(stored.length, 0);
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM share_links").get() as { n: number }).n, 0);
+
+    const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+    const blockedRes = await worker.fetch(
+      new Request("https://edge.joshsimpson.me/api/share/create", {
+        method: "POST",
+        headers: { authorization: "Bearer fixture-share-token", "content-type": "application/json" },
+        body: JSON.stringify({ filename: "a.pdf", content_base64: Buffer.from(PDF).toString("base64"), content_type: "application/pdf" }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(blockedRes.status, 422);
+    const blockedBody = await blockedRes.json() as { error: string; detail: string };
+    assert.equal(blockedBody.error, "blocked_clinical_policy");
+    assert.equal(JSON.stringify(blockedBody).includes("Citizen"), false);
+    assert.equal(stored.length, 0);
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM share_links").get() as { n: number }).n, 0);
+
+    const clean = await createShareLink({ ...env, ...pdfEnv("Agenda") }, { filename: "a.pdf", content_base64: Buffer.from(PDF).toString("base64") });
+    assert.equal(clean.ok, true);
+    assert.equal("warning" in clean, false);
     assert.equal(stored.length, 1);
-    assert.equal(JSON.stringify(made).includes("Citizen"), false);
-    assert.equal("warning" in await createShareLink({ ...env, ...pdfEnv("Agenda") }, { filename: "a.pdf", content_base64: Buffer.from(PDF).toString("base64") }), false);
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM share_links").get() as { n: number }).n, 1);
     await assert.rejects(() => createShareLink(env, { filename: "a.txt", content: PATIENT }), /privacy policy/);
   });
 });
