@@ -561,8 +561,8 @@ export const PC_THEN_DIRECT_TIMEOUT_MS = 26000;
 /** Paperclip's issue search on its 4 GB server often takes longer than 8 s. */
 export const PAPERCLIP_TIMEOUT_MS = 20000;
 
-/** A text copy of a document, rather than the document itself. */
-const OLD_TEXT_COPY = /\.(?:md|markdown|txt|jsonl?|html?)\s*$/i;
+/** A copy that the library made from its own text, rather than the document itself. */
+const OLD_TEXT_COPY = /\.(?:md|markdown|txt|jsonl?|html?|mmd|csv|xlsx?)\s*$|(?:^|[/\\])document_(?:reader|editable|verbatim|plain)\b/i;
 /** Sources whose results are documents, so a hidden flowchart could be one of them. */
 const FILE_SOURCES: ReadonlySet<SearchSourceName> = new Set(["notion", "drive", "onedrive_personal", "pc_files", "zotero"]);
 
@@ -633,13 +633,18 @@ export function buildCloudSearchAdapters(env: Env, options: { hubOwner?: boolean
   /** PC first; the direct route only when the PC does not answer. Sources without a direct route keep the PC alone. */
   const pcFirst = (source: SearchSourceName, askPc: SearchAdapter): SearchAdapter => {
     // Hidden flowcharts stay hidden on both routes: by name, path, id or link, never by wording. Once the
-    // library is corrected the documents show again. A text copy of one, made before that, still has the wrong steps and stays out.
+    // library is corrected the documents show again, by name and link only, because a preview could be the old wrong text. A
+    // copy that the library made from its text before that still has the wrong steps, and stays out.
     const visible = async (rows: RawSearchItem[]) => {
       if (!FILE_SOURCES.has(source)) return rows;
       const isHidden = (r: RawSearchItem) => isWithheldChart([r.title, r.path, r.id, r.link]);
       if (!rows.some(isHidden)) return rows;
       const corrected = await libraryIsCorrected(env);
-      return rows.filter((r) => !isHidden(r) || (corrected && ![r.title, r.path].some((name) => OLD_TEXT_COPY.test(name ?? ""))));
+      return rows.flatMap((r) => {
+        if (!isHidden(r)) return [r];
+        const isCopy = [r.title, r.path, r.id, r.link].some((name) => OLD_TEXT_COPY.test(name ?? ""));
+        return corrected && !isCopy ? [{ ...r, snippet: "" }] : [];
+      });
     };
     const viaPc: SearchAdapter = async (args) => visible(await askPc(args));
     const route = direct[source];

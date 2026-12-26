@@ -113,10 +113,13 @@ describe("hub search, Needs-you and library: smaller faults", () => {
     assert.deepEqual((await search({ pc })).titles, []);
   });
   it("once the library is corrected, its file shows again on both routes, but an old text copy of it does not", async () => {
-    const names = ["Depression_Algorithm.pdf", "2026-12-20_mdd-episode-algorithm.md"];
-    const pc = () => Response.json({ results: names.map((title) => ({ source: "drive", title, snippet: "made-up preview" })), sources: { drive: { status: "ok" } } });
+    const names = ["Depression_Algorithm.pdf", "2026-12-20_mdd-episode-algorithm.md", "Depression_Algorithm.mmd", "Depression_Algorithm tables.xlsx"];
+    const made = ["document_reader.pdf", "document_editable.docx"].map((title) => ({ source: "drive", title, path: `library/Depression_Algorithm/${title}`, snippet: "made-up preview" }));
+    const pc = () => Response.json({ results: [...made, ...names.map((title) => ({ source: "drive", title, snippet: "made-up preview" }))], sources: { drive: { status: "ok" } } });
     const marked = { [LIBRARY_CORRECTED_KEY]: JSON.stringify({ covers: "none", version: "v" }) };
-    assert.deepEqual((await search({ pc, kv: marked })).titles, [names[0]]);
+    const shown = await search({ pc, kv: marked });
+    assert.deepEqual(shown.titles, [names[0]]);
+    assert.equal(shown.out.results[0]!.snippet, "");
     assert.deepEqual((await search({ files: names.map((name) => file(name)), kv: marked })).titles, [names[0]]);
     assert.deepEqual((await search({ pc, kv: { [LIBRARY_CORRECTED_KEY]: "{" } })).titles, []);
   });
