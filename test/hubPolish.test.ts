@@ -280,7 +280,7 @@ describe("JOSA-978 dashboard rendering", () => {
     assert.doesNotMatch(view, /Not connected yet/);
   });
 
-  it("keeps pending prompts, opens Stoicable Drive, and shows lost-phone recovery in the emergency drawer", () => {
+  it("keeps pending prompts, opens Stoicable Drive, and shows the emergency card in the drawer", () => {
     const as_of = new Date(now).toISOString();
     ui.load({ generated_at: as_of });
     ui.build3({ review: { as_of, headline: "ok", lines: [] }, not_connected: { shift_mode: { will_show: "Shift filtering" } } });
@@ -293,7 +293,7 @@ describe("JOSA-978 dashboard rendering", () => {
     assert.equal(drive, "https://drive.google.com/drive/my-drive?authuser=josh%40stoicable.com");
 
     ui.openEmerg();
-    assert.match(contents(drawer), /Lost-phone recovery.*1Password.*Report that your phone is lost.*rotate every agent key/);
+    assert.match(contents(drawer), /Stop everything.*\/go in the hub.*Lost or stolen phone.*1Password/);
   });
 
   it("renders only the five allowed task words, including unknown and legacy source states", () => {
