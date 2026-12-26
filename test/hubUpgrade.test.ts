@@ -133,13 +133,13 @@ describe("service worker caches no signed-in content", () => {
     assert.ok(!/cache\.put|c\.put/.test(HUB_SW_JS));
     assert.ok(!/@/.test(HUB_OFFLINE_HTML) && /1Password/.test(HUB_OFFLINE_HTML));
   });
-  it("serves the lost-phone instructions on an offline navigation", async () => {
+  it("serves the emergency card on an offline navigation", async () => {
     const { responded } = run("https://hub.joshsimpson.me/", "navigate", async () => { throw new Error("Offline"); });
     assert.ok(responded);
     const response = await responded;
     assert.equal(response.status, 503);
     const body = await response.text();
-    assert.match(body, /Lost-phone recovery.*1Password.*Report that your phone is lost.*rotate every agent key/);
+    assert.match(body, /Stop everything.*\/go in the hub.*Lost or stolen phone.*1Password/);
     assert.doesNotMatch(body, /@/);
   });
 });

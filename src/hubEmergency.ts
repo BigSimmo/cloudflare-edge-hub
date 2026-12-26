@@ -4,10 +4,11 @@
  */
 export const EMERGENCY_TITLE = "If things are down";
 export const EMERGENCY_STEPS: ReadonlyArray<readonly [string, string]> = [
-  ["Sign in to 1Password", "Use the 1Password app or website. If a device is lost or locked out, use the printed Emergency Kit to get back in."],
-  ["Lost-phone recovery", "On a trusted device, follow the lost-phone recovery steps in 1Password. Report that your phone is lost so the agents can rotate every agent key."],
-  ["Check the hub's own status", "Open https://hub.joshsimpson.me/health. A reply means the hub is up; no reply means the hub or your connection is down."],
-  ["Stop agents if unsure", "If an agent is misbehaving, turn ESTOP on from the Edge Hub. Do not deploy anything while things are down."],
-  ["Nothing here changes anything", "This hub is read-only. Fixes happen in Paperclip, GitHub or Cloudflare after you sign in."],
+  ["An agent misbehaving? Stop them", "On the hub, press Stop everything, then Yes, stop everything. Hub page broken? Open https://edge.joshsimpson.me/dashboard/estop, sign in, and press STOP all agents. If something keeps running, close it or get help."],
+  ["Starting again", "Only you can lift a stop: send /go in the hub's Telegram stop chat. If it stays stopped, get help."],
+  ["Lost or stolen phone", "From a device you trust, lock the phone first. Then say in your AI System project that your phone is lost."],
+  ["Sign in to 1Password", "Use the 1Password app or website. Locked out? Your printed Emergency Kit can help, if you have it. You may also need your password and a sign-in code."],
+  ["Is the hub working?", "Open https://hub.joshsimpson.me/health. A reply saying \"ok\": true means the hub is up. No reply means the hub or your connection is down."],
+  ["Leave the rest", "Do not install or change anything else while things are down."],
 ];
 export const EMERGENCY_FOOT = "No passwords, keys or codes are shown on this page, ever.";
