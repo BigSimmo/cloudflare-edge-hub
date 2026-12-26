@@ -38,6 +38,8 @@ export default defineConfig({
     domains: ["edge.joshsimpson.me", "hub.joshsimpson.me"],
     workersDev: false,
     observability: { enabled: true, redactQueryString: true, logs: { enabled: true } },
+    // The error reporter. A deploy without this line detaches it (26 Dec 2026).
+    tailConsumers: [{ worker: "josh-tail-monitor" }],
     env: {
       // Live build of this worker, so the hub can show "merged vs live". Bound only when known; never fails a deploy.
       ...(buildInfo.commit ? { HUB_BUILD_COMMIT: bindings.text(buildInfo.commit) } : {}),
