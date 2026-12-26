@@ -248,8 +248,9 @@ describe("change feed: webhook events seen (F55 setup check, JOSA-1285)", () => 
     const env = mkEnv();
     await listChanges(env, Date.now()); // create the schema first
     failOn(env, /INSERT INTO change_feed_events/, "telemetry down");
-    await recordGithubChange(env, "pull_request", mergedPr());
-    const out = await listChanges(env, Date.parse("2026-12-19T12:00:00Z"));
+    // Merged now: rows older than seven days by the real clock are removed as the record is written.
+    await recordGithubChange(env, "pull_request", mergedPr({ merged_at: new Date().toISOString() }));
+    const out = await listChanges(env, Date.now());
     assert.equal(out.items.length, 1);
     assert.equal(out.events_seen!.pull_request, null);
   });
